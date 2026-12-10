@@ -18,11 +18,14 @@ pub struct PromptPreview {
 }
 
 /// 拼装提示词时的可选输入。S1 大多是 `None`，
-/// S2/S3/S7 会陆续把素材摘要、反馈指令、提示词版本接进来。
+/// S2/S3/S7 会陆续把素材摘要、反馈指令接进来。
+///
+/// **没有 `prompt_version.spec` 字段**：S7 接提示词版本时再加。
+/// 现在放进来就得定死一个解析格式（哪一行是字数区间、哪一行是结构），
+/// 而那个格式一旦定错会**静默退回默认值**——用户改了提示词版本却看不到任何变化，
+/// 且没有任何测试会红。等 S7 真有生效版本时，连同格式与测试一起加。
 #[derive(Debug, Clone, Default)]
 pub struct PromptOptions<'a> {
-    /// `prompt_version.spec` —— 字数区间与结构模板（S7 有生效版本后才有值）
-    pub spec: Option<&'a str>,
     /// `feedback_digest.directives` —— 上一周期反馈指令
     pub directives: Option<&'a str>,
     /// 本次选题
@@ -56,15 +59,19 @@ const CONSTRAINT_TEMPLATE: &str = "\
 const HISTORY_TEMPLATE: &str = "[历史] 上一周期反馈指令：{directives}";
 
 /// 本次段模板。
+///
+/// 输出格式用**文字描述**而不是 `标题\n\n正文` 这种字面记号：
+/// 写成字面的反斜杠 n，模型可能原样吐出 `\n` 两个字符；
+/// 写成真实换行，又会把这一行撑成三行、预览里读起来莫名其妙。
 const CURRENT_TEMPLATE: &str = "\
 [本次] 选题：{topic}
 素材摘要：{material_summary}
-输出格式：纯文本「标题\\n\\n正文」，不要 JSON 包裹。";
+输出格式：先输出标题，空一行，再输出正文；纯文本，不要 JSON 包裹。";
 
-/// 默认字数区间。`prompt_version.spec` 生效后由它覆盖（S7）。
+/// 默认字数区间。S7 接提示词版本后由生效版本覆盖。
 pub const DEFAULT_WORD_RANGE: &str = "1200-2000 字";
 
-/// 默认结构模板。`prompt_version.spec` 生效后由它覆盖（S7）。
+/// 默认结构模板。S7 接提示词版本后由生效版本覆盖。
 pub const DEFAULT_STRUCTURE: &str = "标题 + 3-5 个小节 + 结尾互动段";
 
 /// 历史段在没有复盘摘要时的说明。
@@ -93,8 +100,8 @@ pub fn build(profile: &IpProfile, options: &PromptOptions<'_>) -> PromptPreview 
     let constraint = CONSTRAINT_TEMPLATE
         .replace("{banned_topics}", &list_text(profile.banned_topics.as_deref(), "无"))
         .replace("{banned_words}", &list_text(profile.banned_words.as_deref(), "无"))
-        .replace("{word_range}", &word_range(options.spec))
-        .replace("{structure}", &structure(options.spec));
+        .replace("{word_range}", DEFAULT_WORD_RANGE)
+        .replace("{structure}", DEFAULT_STRUCTURE);
 
     let history = HISTORY_TEMPLATE.replace(
         "{directives}",
@@ -144,22 +151,6 @@ fn list_text(v: Option<&str>, fallback: &str) -> String {
         Some(s) if !s.is_empty() => s.to_string(),
         _ => fallback.to_string(),
     }
-}
-
-/// 字数区间：优先用提示词版本 spec 里的，spec 里没写就用默认值。
-fn word_range(spec: Option<&str>) -> String {
-    spec.and_then(|s| s.lines().find_map(|l| l.strip_prefix("字数区间：").map(str::trim)))
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| DEFAULT_WORD_RANGE.to_string())
-}
-
-/// 结构模板：同上。
-fn structure(spec: Option<&str>) -> String {
-    spec.and_then(|s| s.lines().find_map(|l| l.strip_prefix("结构：").map(str::trim)))
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| DEFAULT_STRUCTURE.to_string())
 }
 
 #[cfg(test)]
@@ -277,6 +268,25 @@ mod tests {
         let preview = build(&profile(), &PromptOptions::default());
         assert!(preview.current.contains("[本次]"));
         assert!(preview.current.contains("尚未选题"), "本次段：{}", preview.current);
+    }
+
+    /// 输出格式必须用**文字**描述，不能写字面量 `\n`。
+    ///
+    /// 字面的反斜杠 n 会被模型原样吐进正文（输出里出现 `\n` 两个字符）；
+    /// 真实换行又会把这一行撑成三行、预览里读起来莫名其妙。
+    #[test]
+    fn output_format_is_described_in_words_not_escape_sequences() {
+        let preview = build(&profile(), &PromptOptions::default());
+        assert!(
+            preview.current.contains("空一行"),
+            "本次段应说明「标题、空一行、正文」：{}",
+            preview.current
+        );
+        assert!(
+            !preview.current.contains("\\n"),
+            "本次段里出现了字面的 \\n，模型会原样吐进正文：{}",
+            preview.current
+        );
     }
 
     /// 传了反馈指令与选题时，历史段/本次段要用真实值。
