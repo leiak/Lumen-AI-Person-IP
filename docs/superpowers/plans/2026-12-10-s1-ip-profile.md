@@ -1475,8 +1475,16 @@ function onFieldInput(f: Field, value: string) {
   store.schedulePreview()
 }
 
-async function onSelect(id: number) {
-  await store.select(id)
+/**
+ * NSelect 的 `update:value` 回调签名是 `(value: string | number | null, option: SelectOption | null) => void`。
+ *
+ * 直接写 `@update:value="onSelect"` 且 `onSelect(id: number)` 会被 vue-tsc 拦下
+ * （回调参数类型不兼容，strictFunctionTypes 下是逆变检查）。
+ * 所以这里让 onSelect 收下**同样宽**的类型，再自己转。
+ */
+function onSelect(value: string | number | null) {
+  if (value == null) return
+  void store.select(Number(value))
 }
 
 async function onSave() {
