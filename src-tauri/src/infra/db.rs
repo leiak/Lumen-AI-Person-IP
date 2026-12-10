@@ -87,6 +87,15 @@ fn configure(conn: &Connection) -> Result<(), String> {
 ///      手写版本在 `COMMIT` 失败时只 `?` 返回，会留下**悬空事务与未释放的写锁**，
 ///      连接回池后带着别人的事务写数据，二次 `migrate()` 还会谎报成功。
 pub fn migrate(conn: &Connection) -> Result<(), String> {
+    // 快查：所有迁移都已应用时直接返回，不取写锁。
+    // 否则每次启动都要等一次写锁——别的连接正持锁时会白等满 busy_timeout(5s) 才报错。
+    //
+    // 注意：这只是**快查**，不是判据。真正的判据仍是事务内拿锁后的重查
+    // （并发首启时两个进程都可能看到「未应用」，后拿到锁的那个会发现已被应用并跳过）。
+    if all_applied(conn)? {
+        return Ok(());
+    }
+
     for (version, sql) in MIGRATIONS {
         // IMMEDIATE：事务一开始就拿写锁，避免并发首启时两进程同时建表。
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
@@ -132,11 +141,44 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// 读已应用的版本号。版本表可能还不存在，此时视为「什么都没应用」。
+fn applied_versions(conn: &Connection) -> Result<Vec<i64>, String> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("检查 schema_version 是否存在失败: {e}"))?;
+    if exists == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare("SELECT version FROM schema_version")
+        .map_err(|e| format!("准备查询失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, i64>(0))
+        .map_err(|e| format!("执行查询失败: {e}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("读取版本失败: {e}"))
+}
+
+/// 所有待办迁移是否都已应用。
+fn all_applied(conn: &Connection) -> Result<bool, String> {
+    let applied = applied_versions(conn)?;
+    Ok(MIGRATIONS.iter().all(|(v, _)| applied.contains(v)))
+}
+
 /// SQLite 的错误信息会带上出错语句之后的全部 SQL 全文（实测可达 6000+ 字符），
 /// 真实原因只在第一行。这里截断，避免把大段文本跨 IPC 送到前端。
 fn brief_error(e: &rusqlite::Error) -> String {
     let s = e.to_string();
-    let first = s.lines().next().unwrap_or("").trim().to_string();
+    let mut first = s.lines().next().unwrap_or("").trim().to_string();
+    // SQLite 原文形如 "table X already exists in \n\n<后续 SQL>"，
+    // 取首行后会残留一个悬空的 " in"。
+    if let Some(stripped) = first.strip_suffix(" in") {
+        first = stripped.trim_end().to_string();
+    }
     if first.chars().count() > 200 {
         let cut: String = first.chars().take(200).collect();
         format!("{cut}…（已截断）")
@@ -458,6 +500,14 @@ mod tests {
         let err = migrate(&conn).expect_err("迁移应失败");
         assert!(err.contains("迁移"), "错误信息应指出迁移失败，实际: {err}");
         assert!(
+            !err.trim_end().ends_with(" in"),
+            "错误文案不得残留悬空的 \" in\"，实际: {err}"
+        );
+        assert!(
+            err.contains("table source_config already exists"),
+            "错误文案应保留真实原因，实际: {err}"
+        );
+        assert!(
             conn.is_autocommit(),
             "失败后必须已回滚，事务不得悬空（否则连接回池会带着写锁）"
         );
@@ -568,5 +618,29 @@ mod tests {
             assert_eq!(fk, 1, "每条连接都应开启 foreign_keys");
             assert_eq!(bt, 5000, "每条连接都应有 5 秒 busy_timeout");
         }
+    }
+
+    /// 已经迁移完成的库，再跑 migrate() 不应取写锁——
+    /// 别的连接正持写锁时也应立刻返回 Ok，而不是等满 busy_timeout。
+    #[test]
+    fn migrate_is_noop_when_already_applied() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("noop.db");
+        let pool = open(&path).expect("打开数据库");
+        // 另一个连接持住写锁
+        let blocker = Connection::open(&path).expect("打开连接");
+        blocker
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("持住写锁");
+        let start = std::time::Instant::now();
+        let conn = conn(&pool).expect("取连接");
+        let r = migrate(&conn);
+        let elapsed = start.elapsed();
+        blocker.execute_batch("ROLLBACK;").expect("释放写锁");
+        assert!(r.is_ok(), "已应用完的库再迁移应成功");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "无待办迁移时不应等写锁，实际耗时 {elapsed:?}"
+        );
     }
 }

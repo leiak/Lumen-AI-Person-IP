@@ -88,16 +88,42 @@ impl Default for ScheduleConfig {
 
 /// 采集请求的最小间隔（秒）。低于此值就是对源站无限速抓取。
 pub const MIN_FETCH_INTERVAL_SECS: u64 = 2;
+/// 单篇文章 token 上限的最小值。
+pub const MIN_TOKENS_PER_ARTICLE: u32 = 512;
+/// 单日调用次数上限的最小值。0 意味着一次都调不了。
+pub const MIN_CALLS_PER_DAY: u32 = 1;
+/// 请求超时（秒）的最小值。0 会让每次请求立刻超时。
+pub const MIN_TIMEOUT_SECS: u64 = 10;
+/// 采样温度的合法区间。超出此区间的值会被模型服务拒绝。
+pub const TEMPERATURE_RANGE: (f32, f32) = (0.0, 2.0);
 
 impl Settings {
     /// 把越界字段拉回合法范围。
     ///
-    /// `fetch_interval_secs` 不得小于 2 秒——采集器按这个间隔节流，
-    /// 设成 0 会变成无限速抓取源站。
+    /// - `fetch_interval_secs` 不得小于 2 秒：采集器按这个间隔节流，设成 0 是无限速抓取源站。
+    /// - `max_tokens_per_article` 不得过小：低于 512 会让长文根本写不完。
+    /// - `max_calls_per_day` 不得为 0：否则采集器一次都调不了。
+    /// - `timeout_secs` 不得为 0：本地大模型冷启动慢，设成 0 会让每次请求立刻超时。
+    /// - `temperature` 必须落在 0.0..=2.0：超出区间的值会被模型服务拒绝。
     pub fn normalize(&mut self) {
         if self.fetch_interval_secs < MIN_FETCH_INTERVAL_SECS {
             self.fetch_interval_secs = MIN_FETCH_INTERVAL_SECS;
         }
+        if self.max_tokens_per_article < MIN_TOKENS_PER_ARTICLE {
+            self.max_tokens_per_article = MIN_TOKENS_PER_ARTICLE;
+        }
+        if self.max_calls_per_day < MIN_CALLS_PER_DAY {
+            self.max_calls_per_day = MIN_CALLS_PER_DAY;
+        }
+        if self.llm.timeout_secs < MIN_TIMEOUT_SECS {
+            self.llm.timeout_secs = MIN_TIMEOUT_SECS;
+        }
+        if self.llm_light.timeout_secs < MIN_TIMEOUT_SECS {
+            self.llm_light.timeout_secs = MIN_TIMEOUT_SECS;
+        }
+        let (lo, hi) = TEMPERATURE_RANGE;
+        self.llm.temperature = self.llm.temperature.clamp(lo, hi);
+        self.llm_light.temperature = self.llm_light.temperature.clamp(lo, hi);
     }
 }
 
@@ -139,7 +165,10 @@ impl SettingsStore {
     ///
     /// 直接 `fs::write` 是原地截断写，进程在截断与写完之间崩溃会留下空文件，
     /// 下次启动整份配置归零。
-    pub fn save(&self, settings: &Settings) -> Result<(), String> {
+    ///
+    /// 返回**实际写盘的内容**（已归一化）——调用方必须用返回值更新内存状态，
+    /// 否则内存里留的是归一化前的旧值（例如采集间隔 0），与磁盘不一致。
+    pub fn save(&self, settings: &Settings) -> Result<Settings, String> {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -156,7 +185,8 @@ impl SettingsStore {
         std::fs::rename(&tmp, &self.path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("替换设置文件失败 ({}): {e}", self.path.display())
-        })
+        })?;
+        Ok(normalized)
     }
 
     pub fn path(&self) -> &Path {
@@ -291,5 +321,47 @@ mod tests {
         // 坏文件不被自动改写，用户还能手工修复。
         let after = std::fs::read_to_string(&path).expect("读设置");
         assert!(after.contains("oops"), "不应擅自改写用户的配置文件");
+    }
+
+    /// `normalize()` 的文档承诺"把越界字段拉回合法范围"——
+    /// 每个被承诺的字段都要真的被夹住。
+    #[test]
+    fn normalize_clamps_every_out_of_range_field() {
+        let mut s = Settings {
+            fetch_interval_secs: 0,
+            max_tokens_per_article: 0,
+            max_calls_per_day: 0,
+            ..Default::default()
+        };
+        s.llm.timeout_secs = 0;
+        s.llm_light.timeout_secs = 0;
+        s.llm.temperature = 5.0;
+        s.llm_light.temperature = -1.0;
+        s.normalize();
+        assert_eq!(s.fetch_interval_secs, MIN_FETCH_INTERVAL_SECS);
+        assert_eq!(s.max_tokens_per_article, MIN_TOKENS_PER_ARTICLE);
+        assert_eq!(s.max_calls_per_day, MIN_CALLS_PER_DAY);
+        assert_eq!(s.llm.timeout_secs, MIN_TIMEOUT_SECS);
+        assert_eq!(s.llm_light.timeout_secs, MIN_TIMEOUT_SECS);
+        assert_eq!(s.llm.temperature, 2.0);
+        assert_eq!(s.llm_light.temperature, 0.0);
+    }
+
+    /// `save()` 必须返回**实际写盘的那份**（已归一化），
+    /// 否则调用方手里的内存状态与磁盘不一致（界面显示 0、实际生效 2）。
+    #[test]
+    fn save_returns_the_normalized_content_it_wrote() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let store = SettingsStore::new(dir.path().join("settings.json"));
+        let s = Settings {
+            fetch_interval_secs: 0,
+            ..Default::default()
+        };
+        let written = store.save(&s).expect("保存设置");
+        assert_eq!(written.fetch_interval_secs, MIN_FETCH_INTERVAL_SECS);
+        // 磁盘上的内容必须与返回值一致
+        let loaded = store.load();
+        assert_eq!(loaded.fetch_interval_secs, MIN_FETCH_INTERVAL_SECS);
+        assert_eq!(loaded, written, "返回值必须与磁盘内容一致");
     }
 }
