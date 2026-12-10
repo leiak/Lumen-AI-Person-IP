@@ -2,6 +2,19 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// 长文生成模型的默认 endpoint。
+pub const DEFAULT_LLM_BASE_URL: &str = "http://192.168.18.14:11434/v1";
+/// 钥匙串服务名（Windows 凭据管理器的 target 前缀）。
+pub const DEFAULT_KEYRING_SERVICE: &str = "com.lumen.personip";
+/// 长文生成模型的默认模型名。
+pub const DEFAULT_LLM_MODEL: &str = "qwen3:14b";
+/// 轻量任务模型的默认模型名（评论打标、摘要）。
+pub const DEFAULT_LLM_LIGHT_MODEL: &str = "qwen2.5:7b-instruct";
+/// 长文生成模型在系统钥匙串里的条目名。
+pub const DEFAULT_LLM_KEYRING_USER: &str = "llm-primary";
+/// 轻量任务模型在系统钥匙串里的条目名。
+pub const DEFAULT_LLM_LIGHT_KEYRING_USER: &str = "llm-light";
+
 /// 应用设置。API Key 不落此处，只存钥匙串里的引用名。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -23,7 +36,7 @@ pub struct Settings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", from = "LlmConfigWire")]
 pub struct LlmConfig {
     pub base_url: String,
     pub model: String,
@@ -34,6 +47,53 @@ pub struct LlmConfig {
     pub timeout_secs: u64,
 }
 
+/// 反序列化用的中间结构。
+///
+/// 为什么需要它：`model` / `keyring_user` 与「角色」有关（主模型 vs 轻量模型），
+/// 两者的默认值不同。若 `LlmConfig` 直接用容器级 `#[serde(default)]`，
+/// 缺失字段会填成 `LlmConfig::default()` 的值，于是配置里只写了 `llmLight` 的部分字段时，
+/// 剩下的字段会继承**主模型**的值——轻量模型会去读主模型的钥匙串条目（`llm-primary`）。
+///
+/// 这里让**缺失的 model / keyring_user 一律是空串**（"未指定"），
+/// 再由 `Settings::normalize()` 按角色补齐；
+/// 同时 `LlmConfig::default()` 保持返回主模型的可用值，可以单独使用。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct LlmConfigWire {
+    base_url: String,
+    model: String,
+    keyring_service: String,
+    keyring_user: String,
+    temperature: f32,
+    timeout_secs: u64,
+}
+
+impl Default for LlmConfigWire {
+    fn default() -> Self {
+        Self {
+            base_url: DEFAULT_LLM_BASE_URL.to_string(),
+            model: String::new(),
+            keyring_service: DEFAULT_KEYRING_SERVICE.to_string(),
+            keyring_user: String::new(),
+            temperature: 0.7,
+            timeout_secs: 300,
+        }
+    }
+}
+
+impl From<LlmConfigWire> for LlmConfig {
+    fn from(w: LlmConfigWire) -> Self {
+        Self {
+            base_url: w.base_url,
+            model: w.model,
+            keyring_service: w.keyring_service,
+            keyring_user: w.keyring_user,
+            temperature: w.temperature,
+            timeout_secs: w.timeout_secs,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ScheduleConfig {
@@ -42,15 +102,6 @@ pub struct ScheduleConfig {
     pub digest_enabled: bool,
     pub backup_enabled: bool,
 }
-
-/// 长文生成模型的默认模型名。
-pub const DEFAULT_LLM_MODEL: &str = "qwen3:14b";
-/// 轻量任务模型的默认模型名（评论打标、摘要）。
-pub const DEFAULT_LLM_LIGHT_MODEL: &str = "qwen2.5:7b-instruct";
-/// 长文生成模型在系统钥匙串里的条目名。
-pub const DEFAULT_LLM_KEYRING_USER: &str = "llm-primary";
-/// 轻量任务模型在系统钥匙串里的条目名。
-pub const DEFAULT_LLM_LIGHT_KEYRING_USER: &str = "llm-light";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -80,14 +131,12 @@ impl Default for Settings {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
-            base_url: "http://192.168.18.14:11434/v1".to_string(),
-            // model 与 keyring_user 与「角色」有关（主模型 vs 轻量模型），
-            // 不能在这里定死——否则配置文件里只写了 llmLight 的一部分字段时，
-            // 剩下的字段会被填成主模型的值（轻量模型去读主模型的钥匙串条目）。
-            // 空串 = 未指定，由 Settings::normalize() 按角色补齐。
-            model: String::new(),
-            keyring_service: "com.lumen.personip".to_string(),
-            keyring_user: String::new(),
+            base_url: DEFAULT_LLM_BASE_URL.to_string(),
+            // 默认给**主模型**的值：`LlmConfig::default()` 要能单独用。
+            // 「部分 llmLight 不继承主模型」由 LlmConfigWire 保证（反序列化缺失 → 空串）。
+            model: DEFAULT_LLM_MODEL.to_string(),
+            keyring_service: DEFAULT_KEYRING_SERVICE.to_string(),
+            keyring_user: DEFAULT_LLM_KEYRING_USER.to_string(),
             temperature: 0.7,
             timeout_secs: 300,
         }
@@ -349,6 +398,17 @@ mod tests {
         let s: Settings = serde_json::from_str("{}").expect("解析");
         assert_eq!(s.llm_light.keyring_user, DEFAULT_LLM_LIGHT_KEYRING_USER);
         assert_eq!(s.llm_light.model, DEFAULT_LLM_LIGHT_MODEL);
+    }
+
+    /// `LlmConfig::default()` 要能**单独使用**——model 与 keyring_user 都不能是空串。
+    /// 空串只在反序列化「未指定」时出现。
+    #[test]
+    fn llm_config_default_is_directly_usable() {
+        let c = LlmConfig::default();
+        assert_eq!(c.model, DEFAULT_LLM_MODEL);
+        assert_eq!(c.keyring_user, DEFAULT_LLM_KEYRING_USER);
+        assert!(!c.model.is_empty());
+        assert!(!c.keyring_user.is_empty());
     }
 
     /// 原子写：保存后不留临时文件，且内容是完整的一份 JSON。
