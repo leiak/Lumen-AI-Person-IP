@@ -145,3 +145,12 @@ export interface SourceConfig {
   enabled: boolean
   createdAt: string | null
 }
+
+/** 四段提示词预览（后端 `domain::prompt::build` 的输出）。 */
+export interface PromptPreview {
+  system: string
+  constraint: string
+  history: string
+  current: string
+  full: string
+}
