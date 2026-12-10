@@ -1409,6 +1409,8 @@ git commit -m "feat(web): 人设 api 层与 store，预览防抖刷新"
 
 **Files:**
 - Modify: `src/pages/IpProfile.vue`
+- Modify: `src/stores/ip.ts`（加 `cancelPreview`）
+- Modify: `src/stores/__tests__/ip.test.ts`（补 select / createNew 两条测试）
 
 - [ ] **Step 1: 写页面**
 
@@ -1416,7 +1418,7 @@ git commit -m "feat(web): 人设 api 层与 store，预览防抖刷新"
 
 ```vue
 <script setup lang="ts">
-import { computed, onMounted, watch } from 'vue'
+import { computed, onMounted, onUnmounted, watch } from 'vue'
 import {
   NButton, NCard, NForm, NFormItem,
   NInput, NSelect, NSpace, NSpin, NTag, NText,
@@ -1506,6 +1508,10 @@ onMounted(async () => {
 // 草稿里的关键字段变了就重排预览（表单 onInput 已经调 schedulePreview，
 // 这里覆盖「载入草稿」这条路径）
 watch(() => store.draft.id, () => store.schedulePreview())
+
+// 组件卸载时清掉待触发的防抖定时器，
+// 否则离开页面后还会打一次 preview_prompt 请求
+onUnmounted(() => store.cancelPreview())
 </script>
 
 <template>
@@ -1584,21 +1590,65 @@ watch(() => store.draft.id, () => store.schedulePreview())
 > `IpProfile` 是 `interface`（无索引签名），直接 `as Record<string, unknown>` 会被 TS2352 拦下，
 > 必须经 `unknown` 过渡一次。**不要用 `any`**。
 
-- [ ] **Step 2: 类型检查与构建**
+- [ ] **Step 2: store 加防抖定时器清理 + 补两条 store 测试**
+
+`src/stores/ip.ts` 加：
+
+```ts
+  /** 取消待触发的防抖预览。组件卸载时调用，避免离开页面后还打一次请求。 */
+  function cancelPreview(): void {
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+  }
+```
+
+并在 `return { ... }` 里加上 `cancelPreview`。
+
+`src/stores/__tests__/ip.test.ts`：把 mock 里的 `getIpProfile: vi.fn()` 换成可控制的 `getMock`，
+`beforeEach` 里 `getMock.mockReset()`，并补两条测试：
+
+```ts
+  it('select 会按 id 取回人设并载入草稿', async () => {
+    getMock.mockResolvedValue({ id: 5, name: '老李', domain: '前端', persona: '十年前端' })
+    const store = useIpStore()
+    await store.select(5)
+    expect(getMock).toHaveBeenCalledWith(5)
+    expect(store.currentId).toBe(5)
+    expect(store.draft.name).toBe('老李')
+  })
+
+  it('createNew 清空草稿与预览', async () => {
+    const store = useIpStore()
+    store.draft.name = '老王'
+    store.preview = { system: 's', constraint: 'c', history: 'h', current: 'c2', full: 'f' }
+    store.createNew()
+    expect(store.currentId).toBeNull()
+    expect(store.draft.name).toBe('')
+    expect(store.preview).toBeNull()
+  })
+```
+
+> `select` / `createNew` / `loadIps` 三条路径原本无单测覆盖。
+> 页面 `onMounted` 正是靠 `loadIps` + `select` 起手，这两条路径必须有护栏。
+
+- [ ] **Step 3: 类型检查与构建**
 
 ```bash
+pnpm test
 pnpm typecheck
 pnpm build
 ```
 
-Expected: 零错误。
+Expected: `pnpm test` 11 个通过（基线 9 + 新增 2）；typecheck 与 build 零错误。
 
 > **不要**为了过检查而加 `// @ts-ignore`。
 
-- [ ] **Step 3: 提交**
+- [ ] **Step 4: 提交**
 
 ```bash
-git add src/pages/IpProfile.vue
+git add src/pages/IpProfile.vue src/stores/
 git commit -m "feat(web): 人设配置页，表单改动实时反映到四段提示词预览"
 ```
 
@@ -1618,7 +1668,7 @@ pnpm build
 Expected:
 - Rust：**全绿 70**（实测基线：S0 收官 69 → Task 4 加 `ip_profile_persistence` 1 个 = 70）。
 - Clippy：退出码 0（只剩那 4 条 manifest 级 `unused_dependencies`）。
-- vitest：全绿（S0 基线 3 + api 3 + store 3 = 9）。
+- vitest：全绿（S0 基线 3 + api 3 + store 5 = 11）。
 - `pnpm build`：零错误，产出 `dist/`。
 
 - [ ] **Step 2: 桌面端冒烟**
