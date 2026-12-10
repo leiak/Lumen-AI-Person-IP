@@ -1,6 +1,6 @@
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::path::Path;
 
 /// 连接池：Tauri command 跑在 tokio 上，单 Mutex 连接会阻塞 worker。
@@ -46,40 +46,28 @@ fn configure(conn: &Connection) -> Result<(), String> {
 /// 若用默认的 DEFERRED，两个进程会同时读到空版本表并同时 CREATE TABLE，
 /// 后者报 `table ip_profile already exists`，应用起不来。
 ///
-/// 这里手动管理 `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`，而不是用
-/// `conn.transaction_with_behavior(TransactionBehavior::Immediate)`——
-/// 后者要 `&mut Connection`，而 `migrate` 的签名是 `&Connection`，
-/// 手动管理可保持签名不变，且与 `open()` 里的取连接方式兼容。
+/// 用 rusqlite 的 `Transaction` 而不是手写 `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`：
+///   1. `Transaction::new_unchecked` 接受 `&Connection`，`migrate` 的签名不用改；
+///   2. `commit()` 失败时 `tx` 被 drop → `Drop` → `finish_()` → 自动 `ROLLBACK`。
+///      手写版本在 `COMMIT` 失败时只 `?` 返回，会留下**悬空事务与未释放的写锁**，
+///      连接回池后带着别人的事务写数据，二次 `migrate()` 还会谎报成功。
 pub fn migrate(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_version (
-           version    INTEGER PRIMARY KEY,
-           applied_at TEXT DEFAULT (datetime('now','localtime'))
-         );",
-    )
-    .map_err(|e| format!("创建 schema_version 失败: {e}"))?;
-
-    let applied: Vec<i64> = {
-        let mut stmt = conn
-            .prepare("SELECT version FROM schema_version")
-            .map_err(|e| format!("准备查询失败: {e}"))?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, i64>(0))
-            .map_err(|e| format!("执行查询失败: {e}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("读取版本失败: {e}"))?
-    };
-
     for (version, sql) in MIGRATIONS {
-        if applied.contains(version) {
-            continue;
-        }
         // IMMEDIATE：事务一开始就拿写锁，避免并发首启时两进程同时建表。
-        conn.execute_batch("BEGIN IMMEDIATE")
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
             .map_err(|e| format!("开启 IMMEDIATE 事务失败: {e}"))?;
         let step = (|| -> Result<(), String> {
+            // 版本表也在同一把写锁内建：并发首启时不会在外层 CREATE 上撞
+            // "database is locked"，也不会出现两个进程同时建表。
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_version (
+                   version    INTEGER PRIMARY KEY,
+                   applied_at TEXT DEFAULT (datetime('now','localtime'))
+                 );",
+            )
+            .map_err(|e| format!("创建 schema_version 失败: {e}"))?;
             // 拿到写锁后重查一次：等锁期间可能已有别的进程应用了该版本。
-            let already: i64 = conn
+            let already: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM schema_version WHERE version = ?1",
                     rusqlite::params![version],
@@ -89,10 +77,10 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             if already > 0 {
                 return Ok(());
             }
-            conn.execute_batch(sql)
-                .map_err(|e| format!("迁移 {version} 执行失败: {e}"))?;
+            tx.execute_batch(sql)
+                .map_err(|e| format!("迁移 {version} 执行失败: {}", brief_error(&e)))?;
             // INSERT OR IGNORE：版本记录幂等，重复写入不报错。
-            conn.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
                 rusqlite::params![version],
             )
@@ -101,16 +89,30 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         })();
         match step {
             Ok(()) => {
-                conn.execute_batch("COMMIT")
-                    .map_err(|e| format!("提交迁移失败: {e}"))?;
+                // commit() 失败时 tx 被 drop → 自动 ROLLBACK，不留悬空事务。
+                tx.commit().map_err(|e| format!("提交迁移失败: {e}"))?;
             }
             Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
+                // 显式回滚（错误更完整），tx 随后被 drop（此时已 autocommit，drop 不再动作）。
+                let _ = tx.rollback();
                 return Err(e);
             }
         }
     }
     Ok(())
+}
+
+/// SQLite 的错误信息会带上出错语句之后的全部 SQL 全文（实测可达 6000+ 字符），
+/// 真实原因只在第一行。这里截断，避免把大段文本跨 IPC 送到前端。
+fn brief_error(e: &rusqlite::Error) -> String {
+    let s = e.to_string();
+    let first = s.lines().next().unwrap_or("").trim().to_string();
+    if first.chars().count() > 200 {
+        let cut: String = first.chars().take(200).collect();
+        format!("{cut}…（已截断）")
+    } else {
+        first
+    }
 }
 
 /// 取一个连接；调用方负责归还（连接池自动回收）。
@@ -397,5 +399,91 @@ mod tests {
         for h in handles {
             h.join().expect("线程不应 panic").expect("并发迁移不应失败");
         }
+    }
+
+    /// 迁移失败必须整体回滚：不能留下半应用的表，也不能记版本号，事务也不能悬空。
+    #[test]
+    fn failed_migration_rolls_back_completely() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("fail.db");
+        {
+            // 预先占用 001 里的第二张表名，让迁移在该语句处失败。
+            let conn = Connection::open(&path).expect("打开连接");
+            conn.execute_batch("CREATE TABLE source_config (id INTEGER PRIMARY KEY);")
+                .expect("预建冲突表");
+        }
+        let conn = Connection::open(&path).expect("打开连接");
+        let err = migrate(&conn).expect_err("迁移应失败");
+        assert!(err.contains("迁移"), "错误信息应指出迁移失败，实际: {err}");
+        assert!(
+            conn.is_autocommit(),
+            "失败后必须已回滚，事务不得悬空（否则连接回池会带着写锁）"
+        );
+        let versions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        assert_eq!(versions, 0, "失败迁移不应记录版本号");
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ip_profile'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(tables, 0, "失败迁移应整体回滚，不留半应用的表");
+    }
+
+    /// 迁移失败后，同一条连接上再跑一次迁移必须仍然失败——
+    /// 不能因为悬空事务里"看得见"v1 就谎报成功。
+    #[test]
+    fn failed_migration_does_not_poison_later_attempts() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("fail2.db");
+        {
+            let conn = Connection::open(&path).expect("打开连接");
+            conn.execute_batch("CREATE TABLE source_config (id INTEGER PRIMARY KEY);")
+                .expect("预建冲突表");
+        }
+        let conn = Connection::open(&path).expect("打开连接");
+        assert!(migrate(&conn).is_err(), "首次迁移应失败");
+        assert!(migrate(&conn).is_err(), "二次迁移仍应失败，不能谎报成功");
+        assert!(conn.is_autocommit(), "两次失败后事务都必须已回滚");
+    }
+
+    /// COMMIT 失败时 rusqlite 的 `Transaction` 会在 drop 时自动 ROLLBACK，
+    /// 不留悬空事务与未释放的写锁。
+    ///
+    /// 这是审查复现「COMMIT 失败 → 事务悬空 → 二次 migrate() 谎报成功」的同一手法：
+    /// 用延迟外键把外键检查推迟到 COMMIT，制造 COMMIT 失败。
+    /// 手写 `BEGIN/COMMIT` 的旧实现在这里会留下 `is_autocommit() == false`。
+    #[test]
+    fn transaction_commit_failure_rolls_back_automatically() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("defer.db");
+        let conn = Connection::open(&path).expect("打开连接");
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id));",
+        )
+        .expect("建表");
+        // 外键检查推迟到 COMMIT，于是插入违规行不报错，COMMIT 才失败。
+        conn.execute_batch("PRAGMA defer_foreign_keys = ON;")
+            .expect("延迟外键检查");
+
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
+            .expect("开启 IMMEDIATE 事务");
+        tx.execute_batch("INSERT INTO child (id, pid) VALUES (1, 999);")
+            .expect("插入违规行（此时不报错）");
+        assert!(tx.commit().is_err(), "COMMIT 应因外键违规失败");
+
+        assert!(
+            conn.is_autocommit(),
+            "commit 失败后 tx 被 drop，应自动回滚，不得留下悬空事务"
+        );
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM child", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "回滚后不应留下数据");
     }
 }
