@@ -43,15 +43,29 @@ pub struct ScheduleConfig {
     pub backup_enabled: bool,
 }
 
+/// 长文生成模型的默认模型名。
+pub const DEFAULT_LLM_MODEL: &str = "qwen3:14b";
+/// 轻量任务模型的默认模型名（评论打标、摘要）。
+pub const DEFAULT_LLM_LIGHT_MODEL: &str = "qwen2.5:7b-instruct";
+/// 长文生成模型在系统钥匙串里的条目名。
+pub const DEFAULT_LLM_KEYRING_USER: &str = "llm-primary";
+/// 轻量任务模型在系统钥匙串里的条目名。
+pub const DEFAULT_LLM_LIGHT_KEYRING_USER: &str = "llm-light";
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            llm: LlmConfig::default(),
-            // 轻量模型用于评论打标/摘要：小模型 + 独立的钥匙串条目，
-            // 不能与主模型共用同一把密钥、同一 endpoint。
+            llm: LlmConfig {
+                model: DEFAULT_LLM_MODEL.to_string(),
+                keyring_user: DEFAULT_LLM_KEYRING_USER.to_string(),
+                ..LlmConfig::default()
+            },
+            // 轻量模型用于评论打标/摘要：小模型 + **独立的钥匙串条目**。
+            // 密钥条目必须分开（keyring_user 不同）；
+            // endpoint 可以与主模型共用——本项目默认就指向同一台 Ollama。
             llm_light: LlmConfig {
-                model: "qwen2.5:7b-instruct".to_string(),
-                keyring_user: "llm-light".to_string(),
+                model: DEFAULT_LLM_LIGHT_MODEL.to_string(),
+                keyring_user: DEFAULT_LLM_LIGHT_KEYRING_USER.to_string(),
                 ..LlmConfig::default()
             },
             show_reasoning: false,
@@ -67,9 +81,13 @@ impl Default for LlmConfig {
     fn default() -> Self {
         Self {
             base_url: "http://192.168.18.14:11434/v1".to_string(),
-            model: "qwen3:14b".to_string(),
+            // model 与 keyring_user 与「角色」有关（主模型 vs 轻量模型），
+            // 不能在这里定死——否则配置文件里只写了 llmLight 的一部分字段时，
+            // 剩下的字段会被填成主模型的值（轻量模型去读主模型的钥匙串条目）。
+            // 空串 = 未指定，由 Settings::normalize() 按角色补齐。
+            model: String::new(),
             keyring_service: "com.lumen.personip".to_string(),
-            keyring_user: "llm-primary".to_string(),
+            keyring_user: String::new(),
             temperature: 0.7,
             timeout_secs: 300,
         }
@@ -125,6 +143,20 @@ impl Settings {
         let (lo, hi) = TEMPERATURE_RANGE;
         self.llm.temperature = self.llm.temperature.clamp(lo, hi);
         self.llm_light.temperature = self.llm_light.temperature.clamp(lo, hi);
+        // 角色相关字段的回落：空串 = 未指定。
+        // 配置文件里只写了部分字段时，不能让轻量模型继承主模型的模型名/钥匙串条目。
+        if self.llm.model.trim().is_empty() {
+            self.llm.model = DEFAULT_LLM_MODEL.to_string();
+        }
+        if self.llm.keyring_user.trim().is_empty() {
+            self.llm.keyring_user = DEFAULT_LLM_KEYRING_USER.to_string();
+        }
+        if self.llm_light.model.trim().is_empty() {
+            self.llm_light.model = DEFAULT_LLM_LIGHT_MODEL.to_string();
+        }
+        if self.llm_light.keyring_user.trim().is_empty() {
+            self.llm_light.keyring_user = DEFAULT_LLM_LIGHT_KEYRING_USER.to_string();
+        }
     }
 }
 
@@ -291,11 +323,32 @@ mod tests {
     #[test]
     fn llm_light_is_separate_from_main_model() {
         let s = Settings::default();
-        assert_eq!(s.llm.model, "qwen3:14b");
-        assert_eq!(s.llm_light.model, "qwen2.5:7b-instruct");
+        assert_eq!(s.llm.model, DEFAULT_LLM_MODEL);
+        assert_eq!(s.llm_light.model, DEFAULT_LLM_LIGHT_MODEL);
         assert_ne!(s.llm.keyring_user, s.llm_light.keyring_user);
-        assert_eq!(s.llm.keyring_user, "llm-primary");
-        assert_eq!(s.llm_light.keyring_user, "llm-light");
+        assert_eq!(s.llm.keyring_user, DEFAULT_LLM_KEYRING_USER);
+        assert_eq!(s.llm_light.keyring_user, DEFAULT_LLM_LIGHT_KEYRING_USER);
+    }
+
+    /// 配置文件里只写了 llmLight 的部分字段时，剩下的字段**不能**继承主模型的值——
+    /// 尤其 keyring_user：继承成 "llm-primary" 会让轻量模型去读主模型的钥匙串条目。
+    #[test]
+    fn partial_llm_light_object_does_not_inherit_primary_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"llmLight":{"model":"x"}}"#).expect("解析");
+        let mut s = s;
+        s.normalize();
+        assert_eq!(s.llm_light.keyring_user, DEFAULT_LLM_LIGHT_KEYRING_USER);
+        assert_eq!(s.llm_light.model, "x", "显式指定的值应保留");
+        assert_eq!(s.llm.keyring_user, DEFAULT_LLM_KEYRING_USER);
+        assert_eq!(s.llm.model, DEFAULT_LLM_MODEL);
+    }
+
+    /// 整个 llmLight 对象缺失时，走 Settings::default() 的值。
+    #[test]
+    fn missing_llm_light_object_uses_light_defaults() {
+        let s: Settings = serde_json::from_str("{}").expect("解析");
+        assert_eq!(s.llm_light.keyring_user, DEFAULT_LLM_LIGHT_KEYRING_USER);
+        assert_eq!(s.llm_light.model, DEFAULT_LLM_LIGHT_MODEL);
     }
 
     /// 原子写：保存后不留临时文件，且内容是完整的一份 JSON。
