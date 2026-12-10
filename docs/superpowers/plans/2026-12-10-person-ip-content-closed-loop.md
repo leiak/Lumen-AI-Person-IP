@@ -1,0 +1,108 @@
+# 个人 IP 内容闭环系统 · 实施计划总览
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 用 Tauri 2 + Vue 3 + SQLite 交付「个人 IP 内容闭环系统」桌面端，一次交付 V0.1/V0.2/V0.3 全量能力。
+
+**Architecture:** 四层单向依赖（渲染层 → 命令层 → 领域层 → 基础层）。业务规则全部在 Rust 领域层，前端只做展示与表单校验。全部状态落本地 SQLite，不部署服务端。
+
+**Tech Stack:** Tauri 2.9 / Rust 2024 edition (MSVC toolchain) / Vue 3.5 + TS 6 + Vite 8 / Pinia 4 / vue-router 5 / Naive UI 2.45 / ECharts 6 / SQLite (rusqlite 0.43 bundled + r2d2 0.8)
+
+**设计文档：** `docs/superpowers/specs/2026-12-10-person-ip-content-closed-loop-design.md`
+
+---
+
+## 切片地图
+
+每个切片独立可验收，**切片跑通才开下一个**。详细计划文件在各自开工前写。
+
+| 切片 | 计划文件 | 内容 | 验收 |
+|---|---|---|---|
+| S0 | `2026-12-10-s0-foundation.md` | 脚手架、DB、迁移、IPC 骨架、设置页 | 重启不丢数据；`cargo test` + `vitest` 全绿 |
+| S1 | `2026-12-10-s1-ip-profile.md` | 人设配置 + 提示词实时预览 | 改人设即时看到四段提示词全文变化 |
+| S2 | `2026-12-10-s2-material-collect.md` | 素材录入 + RSS 采集 + 去重 + 打分 | 同一 RSS 重复采集不产生重复行 |
+| S3 | `2026-12-10-s3-generate-qc.md` | 生成 + 流式 + 质检五项 | 产出达标文并保存；禁用词拦截生效 |
+| S4 | `2026-12-10-s4-platform-rewrite.md` | 平台改写 + 导出 MD + 剪贴板 | 一稿四版，导出可直接发布 |
+| S5 | `2026-12-10-s5-publish-record.md` | 发布回填 + 状态流转 | draft→approved→published 全链路 |
+| S6 | `2026-12-10-s6-comments.md` | 评论导入 + 公开页抓取 + LLM 打标 | 评论带三组标签入库 |
+| S7 | `2026-12-10-s7-digest-prompt.md` | 复盘摘要 + 提示词版本 + 切换 | 反馈指令实际改变下一批文章写法，可回滚 |
+| S8 | `2026-12-10-s8-dashboard.md` | 数据看板 | 平台对比与趋势图正确 |
+| S9 | `2026-12-10-s9-backup-schedule.md` | 备份恢复 + 调度 + 更新器 | 备份可恢复；定时任务按频率跑 |
+
+---
+
+## 全局约定（所有切片遵守）
+
+### 目录与命名
+
+| 约定 | 规则 |
+|---|---|
+| Rust 模块 | `src-tauri/src/{commands,domain,infra}/`，`infra` 只做技术设施，`domain` 只做业务规则，`commands` 只做参数校验与事务编排 |
+| 领域层禁依赖 | `domain/**` 不得 `use tauri::`，保证可脱离 Tauri 单测 |
+| 前端 store | 按域拆 `src/stores/{ip,material,article,publish,feedback,prompt,task,settings,dashboard}.ts` |
+| 前端 API | `src/api/` 按域分文件，薄封装 `invoke`，错误统一走 `withToast` |
+| 类型 | `src/types/models.ts` 与 `src-tauri/src/models.rs` 一一对应，字段名 snake_case ↔ camelCase 用 serde `rename_all` |
+| 命令命名 | `动词_名词`，全部返回 `Result<T, String>` |
+
+### TDD 约定
+
+Rust 领域层与 infra 层**先写失败测试再写实现**：
+
+1. 写测试（放 `src-tauri/src/<module>.rs` 的 `#[cfg(test)] mod tests` 或 `src-tauri/tests/*.rs`）
+2. `cargo test --manifest-path src-tauri/Cargo.toml <filter>` 确认失败
+3. 写最小实现
+4. 同命令确认通过
+5. 提交
+
+前端 api 层与 store 用 vitest，同样红→绿。
+
+### 提交约定
+
+每个 Task 至少一次提交，消息用中文 + 语义化前缀：
+
+```
+feat(infra): SQLite 连接池与迁移执行器
+test(domain): 提示词组装四段拼接
+fix(qc): 禁用词匹配忽略大小写
+```
+
+### 验证约定
+
+每个切片结束前必须同时满足：
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml          # 全绿
+cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+pnpm test                                                  # vitest 全绿
+pnpm build                                                 # vue-tsc 无错误
+```
+
+并按切片的「验收」列手工走一遍路径。
+
+### 环境约定（已实测，勿改）
+
+| 项 | 值 |
+|---|---|
+| 包管理器 | `pnpm`（**npm 在本机损坏，禁止使用**） |
+| Rust 工具链 | `stable-x86_64-pc-windows-msvc`（已设为 default） |
+| LLM 服务端 | `http://192.168.18.14:11434`，OpenAI 兼容 `/v1/chat/completions` |
+| 长文模型 | `qwen3:14b`，请求带 `"think": false` |
+| 轻量模型 | `qwen2.5:7b-instruct`，用于评论打标/摘要 |
+| 禁用模型 | `qwen3-coder:30b`（实测输出 Python 代码，不做生产用途） |
+
+### 提示词铁律
+
+1. **模板中禁止出现「IP」二字**，一律用「个人品牌」「人设」「创作者」。实测 `qwen3:14b` 在 system prompt 显式解释「IP 指个人品牌」的情况下，仍把选题理解成「IP地址的用途」，把「IP」全部替换后才切题。
+2. **正文生成必须带 `"think": false`**。qwen3 是推理模型，默认会把 token 耗在 `reasoning` 上，`content` 为空且 `finish_reason: length`。
+3. **长文用纯文本 `标题\n\n正文`** 返回，不用 JSON 包裹；仅评论打标/摘要/选题用 JSON。
+4. 客户端必须单独处理响应里的 `reasoning` 字段（丢弃或单独展示），不得混入正文。
+
+---
+
+## 已完成的前置工作
+
+- [x] 环境探明：pnpm 可用 / npm 损坏 / MSVC BuildTools 18 / WebView2 已装 / Rust 已切 MSVC 工具链
+- [x] 远端 Ollama 已部署 `qwen3:14b` 与 `qwen2.5:7b-instruct`，流式与 JSON 输出均实测通过
+- [x] Tauri 2 + Vue 3 + TS 脚手架已生成并并入仓库根目录
+- [x] 前后端依赖安装完成（含 reqwest 0.13 feature 名修正为 `rustls`）
+- [x] 设计文档写完并提交（`6fed910`）
