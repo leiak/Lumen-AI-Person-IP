@@ -11,15 +11,26 @@ pub type DbConn = r2d2::PooledConnection<SqliteConnectionManager>;
 
 const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../../migrations/001_init.sql"))];
 
+/// `schema_version` 建表语句。
+///
+/// **必须与 `001_init.sql` 里的那份一致**——单元测试
+/// `schema_version_ddl_matches_migration_file` 会把两者归一化空白后逐字比对。
+/// 提成常量是为了让生产代码和测试引用**同一份**，避免"测试测的是副本、
+/// 跑的是另一份"的失效守卫。
+pub const SCHEMA_VERSION_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_version (
+           version    INTEGER PRIMARY KEY,
+           applied_at TEXT DEFAULT (datetime('now','localtime'))
+         );";
+
 /// 打开（或创建）数据库文件并应用全部未执行的迁移。
 pub fn open(path: &Path) -> Result<DbPool, String> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
         // 相对路径（如 "ip.db"）的 parent 是空串，create_dir_all("") 会直接 Ok，
         // 但显式跳过更清楚。
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建数据目录失败 ({}): {e}", parent.display()))?;
-        }
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建数据目录失败 ({}): {e}", parent.display()))?;
     }
 
     // 先探测一次：r2d2 建池失败会一直重试到 connection_timeout 才报错，
@@ -83,13 +94,8 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         let step = (|| -> Result<(), String> {
             // 版本表也在同一把写锁内建：并发首启时不会在外层 CREATE 上撞
             // "database is locked"，也不会出现两个进程同时建表。
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS schema_version (
-                   version    INTEGER PRIMARY KEY,
-                   applied_at TEXT DEFAULT (datetime('now','localtime'))
-                 );",
-            )
-            .map_err(|e| format!("创建 schema_version 失败: {e}"))?;
+            tx.execute_batch(SCHEMA_VERSION_DDL)
+                .map_err(|e| format!("创建 schema_version 失败: {e}"))?;
             // 拿到写锁后重查一次：等锁期间可能已有别的进程应用了该版本。
             let already: i64 = tx
                 .query_row(
@@ -140,6 +146,11 @@ fn brief_error(e: &rusqlite::Error) -> String {
 }
 
 /// 取一个连接；调用方负责归还（连接池自动回收）。
+///
+/// **注意（M1）**：`conn()` 是阻塞调用。Tauri command 跑在 tokio worker 上，
+/// 直接在 async fn 里调会阻塞 worker 线程。涉及数据库的命令必须写成 `async fn`，
+/// 并用 `tauri::async_runtime::spawn_blocking` 把同步的 rusqlite 调用挪出 worker。
+/// 这一条留到 W3（Task 7 命令层）落地。
 pub fn conn(pool: &DbPool) -> Result<DbConn, String> {
     pool.get().map_err(|e| format!("取数据库连接失败: {e}"))
 }
@@ -355,6 +366,9 @@ mod tests {
 
     /// `schema_version` 的 DDL 在 001_init.sql 与 db.rs 各有一份，
     /// 两份必须逐字一致，否则结构漂移且不会报错。这里做归一化空白后的字符串比较。
+    ///
+    /// 比对的是**生产代码用的 `SCHEMA_VERSION_DDL` 常量**，不是测试体内的第三份副本——
+    /// 后者即使生产代码改了也会照样通过，是一道失效的守卫。
     #[test]
     fn schema_version_ddl_matches_migration_file() {
         /// 归一化：去掉注释行、压缩所有空白、转小写。
@@ -383,17 +397,21 @@ mod tests {
         let end = rest.find(';').expect("schema_version 建表语句应有结尾分号") + 1;
         let from_file = &rest[..end];
 
-        // db.rs 内联的那份
-        let inline = "CREATE TABLE IF NOT EXISTS schema_version (
-           version    INTEGER PRIMARY KEY,
-           applied_at TEXT DEFAULT (datetime('now','localtime'))
-         );";
-
         assert_eq!(
             normalize(from_file),
-            normalize(inline),
-            "schema_version 的 DDL 两份不一致：001_init.sql 与 db.rs 内联版本必须逐字相同"
+            normalize(SCHEMA_VERSION_DDL),
+            "schema_version 的 DDL 两份不一致：001_init.sql 与 db.rs 的 SCHEMA_VERSION_DDL 必须逐字相同"
         );
+    }
+
+    /// `MIGRATIONS` 的数组顺序即执行顺序，必须按 version 升序。
+    /// 新增 `002_*.sql` 时写错位置会先执行 002。
+    #[test]
+    fn migrations_are_ordered_by_version() {
+        let versions: Vec<i64> = MIGRATIONS.iter().map(|(v, _)| *v).collect();
+        let mut sorted = versions.clone();
+        sorted.sort_unstable();
+        assert_eq!(versions, sorted, "MIGRATIONS 必须按 version 升序排列");
     }
 
     /// 并发首启不应让迁移失败。

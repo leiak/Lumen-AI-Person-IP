@@ -46,11 +46,17 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             llm: LlmConfig::default(),
-            llm_light: LlmConfig::default(),
+            // 轻量模型用于评论打标/摘要：小模型 + 独立的钥匙串条目，
+            // 不能与主模型共用同一把密钥、同一 endpoint。
+            llm_light: LlmConfig {
+                model: "qwen2.5:7b-instruct".to_string(),
+                keyring_user: "llm-light".to_string(),
+                ..LlmConfig::default()
+            },
             show_reasoning: false,
             max_tokens_per_article: 4096,
             max_calls_per_day: 200,
-            fetch_interval_secs: 2,
+            fetch_interval_secs: MIN_FETCH_INTERVAL_SECS,
             schedule: ScheduleConfig::default(),
         }
     }
@@ -80,6 +86,21 @@ impl Default for ScheduleConfig {
     }
 }
 
+/// 采集请求的最小间隔（秒）。低于此值就是对源站无限速抓取。
+pub const MIN_FETCH_INTERVAL_SECS: u64 = 2;
+
+impl Settings {
+    /// 把越界字段拉回合法范围。
+    ///
+    /// `fetch_interval_secs` 不得小于 2 秒——采集器按这个间隔节流，
+    /// 设成 0 会变成无限速抓取源站。
+    pub fn normalize(&mut self) {
+        if self.fetch_interval_secs < MIN_FETCH_INTERVAL_SECS {
+            self.fetch_interval_secs = MIN_FETCH_INTERVAL_SECS;
+        }
+    }
+}
+
 /// 设置文件读写。文件缺失或损坏时回落到默认值，不让应用起不来。
 pub struct SettingsStore {
     path: PathBuf,
@@ -90,20 +111,52 @@ impl SettingsStore {
         Self { path }
     }
 
+    /// 读设置。文件不存在 → 默认值；读不动或解析失败 → 默认值 + 一条 warn 日志。
+    ///
+    /// 解析失败必须留痕：某个字段类型写错会让整份配置归零，
+    /// 用户改了设置却不知道它没生效，是最难排查的一类问题。
     pub fn load(&self) -> Settings {
-        match std::fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => Settings::default(),
-        }
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Settings::default(),
+            Err(e) => {
+                tracing::warn!("读取设置文件失败 ({}): {e}", self.path.display());
+                return Settings::default();
+            }
+        };
+        let mut settings = match serde_json::from_str::<Settings>(&text) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("设置文件解析失败 ({}): {e}", self.path.display());
+                Settings::default()
+            }
+        };
+        settings.normalize();
+        settings
     }
 
+    /// 写设置。**原子替换**：先写同目录临时文件，再 rename 覆盖。
+    ///
+    /// 直接 `fs::write` 是原地截断写，进程在截断与写完之间崩溃会留下空文件，
+    /// 下次启动整份配置归零。
     pub fn save(&self, settings: &Settings) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("创建设置目录失败: {e}"))?;
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建设置目录失败 ({}): {e}", parent.display()))?;
         }
-        let text = serde_json::to_string_pretty(settings)
+        let mut normalized = settings.clone();
+        normalized.normalize();
+        let text = serde_json::to_string_pretty(&normalized)
             .map_err(|e| format!("序列化设置失败: {e}"))?;
-        std::fs::write(&self.path, text).map_err(|e| format!("写入设置失败: {e}"))
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, text)
+            .map_err(|e| format!("写入临时设置文件失败 ({}): {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("替换设置文件失败 ({}): {e}", self.path.display())
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -157,5 +210,86 @@ mod tests {
         let text = serde_json::to_string(&Settings::default()).expect("序列化");
         assert!(text.contains("maxTokensPerArticle"), "前端读 camelCase 字段");
         assert!(text.contains("llmLight"));
+    }
+
+    /// 采集间隔不得被写成 0（等于无限速抓取源站）。
+    #[test]
+    fn fetch_interval_is_clamped_to_minimum() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let store = SettingsStore::new(dir.path().join("settings.json"));
+        let s = Settings {
+            fetch_interval_secs: 0,
+            ..Default::default()
+        };
+        store.save(&s).expect("保存设置");
+        let loaded = store.load();
+        assert_eq!(
+            loaded.fetch_interval_secs, MIN_FETCH_INTERVAL_SECS,
+            "保存时越界值应被夹到最小间隔"
+        );
+
+        // 直接手改文件写 0，读回来也必须被夹住。
+        let path = store.path().to_path_buf();
+        std::fs::write(&path, r#"{"fetchIntervalSecs":0}"#).expect("手写配置");
+        let loaded = store.load();
+        assert_eq!(
+            loaded.fetch_interval_secs, MIN_FETCH_INTERVAL_SECS,
+            "读取时越界值也必须被夹住"
+        );
+    }
+
+    /// 轻量模型与主模型必须分开：不同模型名，不同钥匙串条目。
+    #[test]
+    fn llm_light_is_separate_from_main_model() {
+        let s = Settings::default();
+        assert_eq!(s.llm.model, "qwen3:14b");
+        assert_eq!(s.llm_light.model, "qwen2.5:7b-instruct");
+        assert_ne!(s.llm.keyring_user, s.llm_light.keyring_user);
+        assert_eq!(s.llm.keyring_user, "llm-primary");
+        assert_eq!(s.llm_light.keyring_user, "llm-light");
+    }
+
+    /// 原子写：保存后不留临时文件，且内容是完整的一份 JSON。
+    #[test]
+    fn save_is_atomic_and_leaves_no_tmp_file() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        store.save(&Settings::default()).expect("保存设置");
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("读目录")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "不应留下临时文件，实际: {leftovers:?}");
+
+        let text = std::fs::read_to_string(&path).expect("读回设置文件");
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("应是完整 JSON");
+        assert!(parsed.get("llm").is_some(), "落盘内容应完整，实际: {text}");
+    }
+
+    /// 单个字段类型写错不应让整份配置静默归零——文件保持原样，
+    /// 读回时退回默认值并留下 warn 日志（这里只断言行为，不抓日志）。
+    #[test]
+    fn bad_single_field_falls_back_to_defaults_without_data_loss() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let mut s = Settings::default();
+        s.llm.model = "m1".to_string();
+        store.save(&s).expect("保存设置");
+
+        // 模拟用户手改出一个类型错误的字段。
+        let text = std::fs::read_to_string(&path).expect("读设置");
+        let broken = text.replace("\"maxTokensPerArticle\": 4096", "\"maxTokensPerArticle\": \"oops\"");
+        std::fs::write(&path, broken).expect("写坏字段");
+
+        let loaded = store.load();
+        assert_eq!(loaded.llm.model, "qwen3:14b", "解析失败应整体退回默认值");
+        // 坏文件不被自动改写，用户还能手工修复。
+        let after = std::fs::read_to_string(&path).expect("读设置");
+        assert!(after.contains("oops"), "不应擅自改写用户的配置文件");
     }
 }

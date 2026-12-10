@@ -34,4 +34,19 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("钥匙串"), "错误文案须含「钥匙串」，实际: {err}");
     }
+
+    /// 钥匙串往返：写入 → 读出 → 删除 → 读不到。
+    /// 用专用测试条目名，不碰任何真实凭据。
+    #[test]
+    fn set_get_delete_round_trip() {
+        let service = "com.lumen.personip.test";
+        let user = "round-trip-test";
+        let secret = "test-secret-value";
+        let _ = delete_secret(service, user); // 清掉可能的残留
+        set_secret(service, user, secret).expect("写入钥匙串");
+        let got = get_secret(service, user).expect("读取钥匙串");
+        assert_eq!(got, secret, "读出的密钥应与写入一致");
+        delete_secret(service, user).expect("删除钥匙串");
+        assert!(get_secret(service, user).is_err(), "删除后应读不到");
+    }
 }
