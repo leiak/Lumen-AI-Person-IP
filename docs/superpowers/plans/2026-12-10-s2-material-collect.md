@@ -198,6 +198,185 @@ src-tauri/tauri.conf.json    ← 改：CSP
     }
 ```
 
+**还要追加两条测试**（这两条是代码质量审查补出来的护栏，别省）：
+
+在 `src-tauri/src/models.rs` 的 `mod tests` 里再追加：
+
+```rust
+    /// 「未打分」与「打了 0 分」必须在**序列化之后**仍然是两回事。
+    ///
+    /// 整个 `Option<f64>` 改动的意义就在这里：如果序列化之后两者都变成 `0`，
+    /// 前端就分不出「没打过」和「打了 0 分」，这个类型改动就白做了。
+    #[test]
+    fn unscored_and_zero_score_serialize_differently() {
+        let mut unscored = Material::default();
+        unscored.hot_score = None;
+        let mut zero = Material::default();
+        zero.hot_score = Some(0.0);
+
+        let a = serde_json::to_value(&unscored).expect("序列化未打分");
+        let b = serde_json::to_value(&zero).expect("序列化 0 分");
+        assert!(
+            a["hotScore"].is_null(),
+            "未打分应序列化为 null，实际: {a}"
+        );
+        assert_eq!(
+            b["hotScore"],
+            serde_json::json!(0.0),
+            "0 分应序列化为 0，实际: {b}"
+        );
+    }
+```
+
+在 `src-tauri/src/infra/db.rs` 的 `mod tests` 里再追加：
+
+```rust
+    /// `material.hot_score` 的**默认值是 0**（见 `001_init.sql` 第 58 行），
+    /// 所以**省略这一列的 INSERT 会存成 0.0**——读回来是「打了 0 分」，
+    /// 而不是「未打分」。这两种状态在业务上完全不同，必须区分。
+    ///
+    /// 这条测试把两条路径都钉住：
+    /// - 显式写 `NULL` → 存成 NULL（「未打分」）——**目标行为**；
+    /// - 省略该列 → 存成 0.0（「打了 0 分」）——**这是坑，不是目标行为**。
+    ///
+    /// 写素材的路径（`domain::material::upsert`）必须**始终显式列出**这一列。
+    /// 这条测试就是那个约定的执行者：将来谁写了省略该列的 INSERT，
+    /// 看到这条测试的注释就会想起来。
+    ///
+    /// **为什么不去改 `001_init.sql` 把默认值改成 NULL**：
+    /// `001_init.sql` 已定稿，后续切片只能通过新增 `002_*.sql` 迁移改结构；
+    /// 而 SQLite 不支持 `ALTER COLUMN`，改默认值只能重建表，
+    /// 而 `material` 被 `article.material_id` 外键引用、还带三个索引。
+    /// 代价远大于收益——应用自己的写入路径总是显式列出这一列。
+    #[test]
+    fn hot_score_default_zero_is_a_trap_for_omitted_columns() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        conn.execute(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
+            [],
+        )
+        .expect("插入人设");
+        let ip_id = conn.last_insert_rowid();
+
+        // 路径一：显式写 NULL —— 目标行为
+        conn.execute(
+            "INSERT INTO material (ip_id, source, title, hot_score)
+             VALUES (?1, 'rss', '显式空', NULL)",
+            rusqlite::params![ip_id],
+        )
+        .expect("插入显式空");
+        // 路径二：省略该列 —— 坑
+        conn.execute(
+            "INSERT INTO material (ip_id, source, title) VALUES (?1, 'rss', '省略列')",
+            rusqlite::params![ip_id],
+        )
+        .expect("插入省略列");
+
+        let explicit: Option<f64> = conn
+            .query_row(
+                "SELECT hot_score FROM material WHERE title = '显式空'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("读显式空");
+        let omitted: Option<f64> = conn
+            .query_row(
+                "SELECT hot_score FROM material WHERE title = '省略列'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("读省略列");
+
+        assert!(
+            explicit.is_none(),
+            "显式写 NULL 应存成 NULL，实际: {explicit:?}"
+        );
+        assert_eq!(
+            omitted,
+            Some(0.0),
+            "省略该列会命中 DEFAULT 0——这正是插入路径必须显式列出它的原因"
+        );
+    }
+```
+
+再追加一条**增量升级路径**的测试（同一个 `mod tests` 里）：
+
+```rust
+    /// 已有 v1 数据库升级到 v2 的路径必须走得通。
+    ///
+    /// 其它迁移测试都是从空库起步，把所有迁移一次性应用——
+    /// **增量升级路径一次都没被测过**。而每个真实用户升级时走的正是这条路径。
+    ///
+    /// 漏了这条测试的代价：将来某个迁移只在空库上能跑，
+    /// 测试全绿，而所有老用户升级即崩。
+    #[test]
+    fn existing_v1_database_upgrades_to_v2() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("ip.db");
+
+        // 造一个「只应用了 001」的 v1 库，并塞进一条真实数据
+        {
+            let raw = rusqlite::Connection::open(&path).expect("打开数据库");
+            raw.execute_batch(MIGRATIONS[0].1).expect("应用 v1");
+            raw.execute(
+                "INSERT OR IGNORE INTO schema_version (version) VALUES (1)",
+                [],
+            )
+            .expect("记版本 1");
+            raw.execute(
+                "INSERT INTO ip_profile (name, domain, persona) VALUES ('老用户', '技术', '人设')",
+                [],
+            )
+            .expect("插人设");
+            let ip_id = raw.last_insert_rowid();
+            raw.execute(
+                "INSERT INTO material (ip_id, source, title, fingerprint)
+                 VALUES (?1, 'rss', '老素材', 'fp-old')",
+                rusqlite::params![ip_id],
+            )
+            .expect("插素材");
+        }
+
+        // 再走正常路径打开：open() 会把没应用的 002 应用上
+        let pool = open(&path).expect("打开数据库");
+        let conn = conn(&pool).expect("取连接");
+
+        let versions = applied_versions(&conn).expect("读版本");
+        assert_eq!(versions, vec![1, 2], "应记录版本 1 与 2");
+
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(material)")
+            .expect("准备 PRAGMA");
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("执行 PRAGMA")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("读取列名");
+        assert!(
+            cols.iter().any(|c| c == "published_at"),
+            "升级后 material 表应有 published_at 列，实际列: {cols:?}"
+        );
+
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM material", [], |r| r.get(0))
+            .expect("计数");
+        assert_eq!(n, 1, "升级不能丢数据");
+
+        let published_at: Option<String> = conn
+            .query_row(
+                "SELECT published_at FROM material WHERE title = '老素材'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("读老素材");
+        assert!(
+            published_at.is_none(),
+            "老素材没有原文发布时间，应为 NULL，实际: {published_at:?}"
+        );
+    }
+```
+
 - [ ] **Step 2: 跑测试确认失败**
 
 ```bash
@@ -224,10 +403,9 @@ Expected: 编译失败 —— `no field 'hot_score' on type 'Material'` / `no fi
 -- 入库即「现在」，按它算热度等于永远新鲜；采集来的素材也会被误判成刚发布。
 -- 热度必须按原文发布时间衰减，所以单独存一列。
 --
--- 为什么不用「重建表 + ALTER ADD CONSTRAINT」的方式：SQLite 不支持
--- ALTER TABLE ... ADD CONSTRAINT，要加约束只能重建表，而 material 被
--- article.material_id 外键引用、还带三个索引，重建会牵动一大片。
--- 本次只需要加一列，ADD COLUMN 足够且零风险。
+-- 本次只加一列，不涉及约束：SQLite 也不支持 ALTER TABLE ... ADD CONSTRAINT，
+-- 要加约束只能重建表，而 material 被 article.material_id 外键引用、
+-- 还带三个索引，重建会牵动一大片。所以新增列用 ADD COLUMN，不加约束。
 ALTER TABLE material ADD COLUMN published_at TEXT;
 ```
 
@@ -263,6 +441,11 @@ const MIGRATIONS: &[(i64, &str)] = &[
 ```rust
     /// 热度分。`None` = **未打分**（手动录入、或采集时无法确定发布时间）。
     /// 与 `Some(0.0)` 语义不同：0 分是「打过分且得 0」，`None` 是「没打过」。
+    ///
+    /// **写入时必须显式列出这一列**，未打分就写 `NULL`。
+    /// 省略它会命中 `001_init.sql` 里的 `DEFAULT 0`，存成 `0.0`——
+    /// 读回来就成了「打了 0 分」，与「未打分」混为一谈，而且不报任何错。
+    /// 护栏见 `infra::db::tests::hot_score_default_zero_is_a_trap_for_omitted_columns`。
     pub hot_score: Option<f64>,
 ```
 
@@ -273,6 +456,9 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ///
     /// 热度分按它衰减。手动录入通常为 `None`。
     /// **注意**：这不是 `created_at`（那是入库时间）。
+    ///
+    /// SQL 里这一列的**物理位置在表末尾**（`ALTER TABLE ADD COLUMN` 是追加的），
+    /// 与本结构体里的字段顺序不一致。按列名取值没问题，按下标取值会错位。
     pub published_at: Option<String>,
 ```
 
@@ -289,7 +475,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Expected: 全绿（原有 80 条 + 新增 2 条）
+Expected: 全绿（原有 80 条 + 新增 5 条 = 85 条）
 
 - [ ] **Step 7: 提交**
 
@@ -1160,6 +1346,47 @@ mod tests {
         let rows = list(&pool, ip_id, None, None).expect("列出");
         let titles: Vec<&str> = rows.iter().map(|m| m.title.as_str()).collect();
         assert_eq!(titles, vec!["高分", "低分", "未打分"]);
+
+        // 光看顺序不够：「未打分」若被写成 0.0，顺序仍然是「高分、低分、未打分」，
+        // 断言照样绿。所以还要查库确认这一行的值**真的是 NULL**。
+        let stored: Option<f64> = conn
+            .query_row(
+                "SELECT hot_score FROM material WHERE title = '未打分'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("读未打分的分数");
+        assert!(
+            stored.is_none(),
+            "未打分的素材在库里必须存成 NULL，实际: {stored:?}"
+        );
+    }
+
+    /// 未打分的素材在**库里**必须存成 NULL，不是 0.0。
+    ///
+    /// `material.hot_score` 的默认值是 `0`——省略这一列的 INSERT 会存成 0.0，
+    /// 读回来变成「打了 0 分」。「未打分」与「0 分」在业务上完全不同，
+    /// 所以 `upsert` 必须**显式列出**该列。
+    #[test]
+    fn upsert_keeps_unscored_hot_score_as_null() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let mut m = rss_material(ip_id, "标题", 1.0);
+        m.fingerprint = Some("fp-null".into());
+        m.hot_score = None;
+
+        let (stored, _) = upsert(&conn, &m).expect("写入");
+        assert_eq!(stored.hot_score, None, "读回来应是「未打分」");
+
+        let raw: Option<f64> = conn
+            .query_row(
+                "SELECT hot_score FROM material WHERE fingerprint = 'fp-null'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("读库里的值");
+        assert!(raw.is_none(), "库里必须存成 NULL，实际: {raw:?}");
     }
 
     #[test]
@@ -4761,7 +4988,7 @@ await listen<Progress>("task://progress", (e) => {
 - 「`material.hot_score` / `article.sim_score` / `source_config.weight` 可空化」这一行 → 改成：
 
 ```
-| `material.hot_score` / `article.sim_score` / `source_config.weight` 可空化 | 三个字段当前是不可空的数值，但「还没打分」与「打了 0 分」不可区分 | **S2 已做 `material.hot_score`；`article.sim_score` 留 S3** | S2 把 `material.hot_score` 在 Rust 侧改成 `Option<f64>`——SQL 列本来就是可空的（`hot_score REAL DEFAULT 0`），**不需要迁移**。`source_config.weight` **不改**：默认 1.0 已经表达了「未特殊配置」。`article.sim_score` 留到 S3（与 `article` 的其它字段一起处理） |
+| `material.hot_score` / `article.sim_score` / `source_config.weight` 可空化 | 三个字段当前是不可空的数值，但「还没打分」与「打了 0 分」不可区分 | **S2 已做 `material.hot_score`；`article.sim_score` 留 S3** | S2 把 `material.hot_score` 在 Rust 侧改成 `Option<f64>`——SQL 列本来就是可空的，**不需要迁移**。但 `001_init.sql` 里该列的默认值是 `0`，省略该列的 INSERT 会存成 `0.0`（读回来是「打了 0 分」）；`001` 已定稿不可改，而 SQLite 改默认值只能重建表（`material` 被外键引用、还带三个索引），代价大于收益。所以约定「**写入路径必须显式列出该列**」，并由 `hot_score_default_zero_is_a_trap_for_omitted_columns` 这条测试守着。`source_config.weight` **不改**：默认 1.0 已经表达了「未特殊配置」。`article.sim_score` 留到 S3（与 `article` 的其它字段一起处理） |
 ```
 
 **已完成的前置工作**里追加：
@@ -4788,6 +5015,9 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 实现完成后逐条核对：
 
 - [ ] `material` 表有 `published_at` 列，`hot_score` 在 Rust 侧是 `Option<f64>`
+- [ ] 「未打分」在**库里**存成 NULL（不是 0.0）——写入路径必须显式列出 `hot_score` 列
+- [ ] 「未打分」与「0 分」在**序列化后**仍是两回事（`null` vs `0`）
+- [ ] v1 → v2 的**增量升级路径**有测试，且升级不丢老数据
 - [ ] 指纹公式与 `001_init.sql` 的规格表**逐字一致**（`None` 与 `Some(0)` 不撞）
 - [ ] upsert 走 `ON CONFLICT`，**没有**「先 SELECT 查重再 INSERT」
 - [ ] upsert 的 `DO UPDATE` **不碰** `used_count`
