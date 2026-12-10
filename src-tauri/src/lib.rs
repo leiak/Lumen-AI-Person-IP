@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod domain;
 pub mod infra;
 pub mod models;
 pub mod state;
