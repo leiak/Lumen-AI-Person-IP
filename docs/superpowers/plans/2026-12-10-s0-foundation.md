@@ -1604,6 +1604,7 @@ git commit -m "feat(infra): 系统钥匙串存取 API Key"
 
 **Files:**
 - Create: `src-tauri/src/models.rs`
+- Create: `src-tauri/tests/model_defaults.rs`（集成测试：默认值必须真的能入库）
 
 > **必读（N11）：带 CHECK 约束的字段不能用 `derive(Default)`。**
 > `Article` / `PublishRecord` / `TaskRun` / `SourceConfig` 若 `#[derive(Default)]`，
@@ -1873,18 +1874,111 @@ mod tests {
         let back: Article = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
         assert_eq!(back, a);
     }
+
+    /// N11 的直接护栏：带 CHECK 约束的字段，其默认值必须**本身就是合法枚举值**。
+    /// 否则命令层用 `..Default::default()` 组装实体入库时，会抛一条难懂的 CHECK 错误。
+    #[test]
+    fn defaulted_entities_use_check_valid_values() {
+        assert_eq!(Article::default().status, "draft");
+        assert_eq!(PublishRecord::default().platform, "wechat");
+        assert_eq!(TaskRun::default().status, "queued");
+        assert_eq!(SourceConfig::default().kind, "rss");
+        assert!(SourceConfig::default().enabled);
+        assert!(!PromptVersion::default().is_active);
+    }
+
+    /// `Comment` 的 `external_id` 必须是 `Option`——手动录入没有平台评论 id。
+    #[test]
+    fn comment_external_id_is_optional() {
+        let c = Comment::default();
+        assert!(c.external_id.is_none());
+        let text = serde_json::to_string(&c).expect("序列化");
+        assert!(text.contains("\"externalId\""), "实际: {text}");
+    }
 }
 ```
 
-- [ ] **Step 2: 运行测试确认通过**
+- [ ] **Step 2: 写集成测试：默认值必须真的能入库**
 
-Run: `cargo test --manifest-path src-tauri/Cargo.toml models:: -- --nocapture`
-Expected: PASS，3 个测试全绿。
+`src-tauri/tests/model_defaults.rs`：
 
-- [ ] **Step 3: 提交**
+```rust
+//! 实测证明「实体的 Default 值」与「数据库的 CHECK 约束」一致。
+//!
+//! 这条护栏在两个模块里各写一半：models.rs 的单元测试断言默认值字符串，
+//! 这里断言这些默认值真的能被数据库接受。任一侧漂移都会红。
+
+use ip_desk_lib::infra::db;
+use ip_desk_lib::models::{Article, PublishRecord, SourceConfig, TaskRun};
+
+#[test]
+fn default_entities_pass_database_check_constraints() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let pool = db::open(&dir.path().join("defaults.db")).expect("打开数据库");
+    let conn = db::conn(&pool).expect("取连接");
+
+    // ip_profile 是 article 的外键父表，先插一条。
+    conn.execute_batch(
+        "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设');",
+    )
+    .expect("插入 ip_profile");
+
+    // Article::default() 的 status = 'draft'，必须能通过 CHECK。
+    let article = Article {
+        id: 0,
+        ip_id: 1,
+        title: "标题".into(),
+        content_md: "正文".into(),
+        ..Default::default()
+    };
+    conn.execute(
+        "INSERT INTO article (ip_id, title, content_md, status) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![article.ip_id, article.title, article.content_md, article.status],
+    )
+    .expect("Article 默认值应能入库");
+
+    // PublishRecord::default() 的 platform = 'wechat'。
+    let record = PublishRecord { article_id: 1, ..Default::default() };
+    conn.execute(
+        "INSERT INTO publish_record (article_id, platform) VALUES (?1, ?2)",
+        rusqlite::params![record.article_id, record.platform],
+    )
+    .expect("PublishRecord 默认值应能入库");
+
+    // TaskRun::default() 的 status = 'queued'。
+    let task = TaskRun { job: "collect".into(), ..Default::default() };
+    conn.execute(
+        "INSERT INTO task_run (job, status) VALUES (?1, ?2)",
+        rusqlite::params![task.job, task.status],
+    )
+    .expect("TaskRun 默认值应能入库");
+
+    // SourceConfig::default() 的 kind = 'rss'、enabled = true。
+    let source = SourceConfig { name: "源".into(), url: "http://example.com/rss".into(), ..Default::default() };
+    conn.execute(
+        "INSERT INTO source_config (kind, name, url, enabled) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![source.kind, source.name, source.url, source.enabled as i64],
+    )
+    .expect("SourceConfig 默认值应能入库");
+}
+```
+
+> 这条集成测试用到了 `rusqlite::params!` 宏。`rusqlite` 已是直接依赖，无需改 Cargo.toml。
+> `ip_desk_lib::models` / `ip_desk_lib::infra` 要能 pub 访问——由 Task 7 的 `pub mod models;` 保证
+> （`infra` 在 Task 3 已经是 `pub mod infra;`）。
+
+- [ ] **Step 3: 运行测试确认通过**
+
+Run: `cargo test --manifest-path src-tauri/Cargo.toml models -- --nocapture`
+Expected: PASS，models.rs 的 5 个单元测试 + 集成测试 `model_defaults` 全绿。
+
+> 集成测试需要 `pub mod models;`（Task 7 才有）。所以本 Task 先只写文件，
+> Task 7 装配完 `lib.rs` 后再回来跑集成测试。**顺序：Task 6 写代码 → Task 7 装配 → 一起跑测试。**
+
+- [ ] **Step 4: 提交**
 
 ```bash
-git add src-tauri/src/models.rs
+git add src-tauri/src/models.rs src-tauri/tests/model_defaults.rs
 git commit -m "feat(models): 实体结构体定义与 camelCase 序列化"
 ```
 
@@ -1899,6 +1993,10 @@ git commit -m "feat(models): 实体结构体定义与 camelCase 序列化"
 - Modify: `src-tauri/src/lib.rs`
 
 - [ ] **Step 1: 写 AppState**
+
+> **前置改动**：给 `src-tauri/src/infra/config.rs` 的 `SettingsStore` 加 `#[derive(Clone)]`
+> （它只含一个 `PathBuf`，可克隆）。命令层要把写盘动作移进 `spawn_blocking`，
+> 需要把 store 克隆一份带进那个 `'static` 闭包。
 
 `src-tauri/src/state.rs`：
 
@@ -1925,21 +2023,33 @@ impl AppState {
         self.settings.read().map(|s| s.clone()).unwrap_or_default()
     }
 
+    /// 落盘设置并更新内存状态。
+    ///
+    /// `save()` 返回**实际写盘的那份**（已归一化）——必须用返回值更新内存状态，
+    /// 否则内存里留的是归一化前的旧值（例如采集间隔 0），与磁盘不一致。
     pub fn save_settings(&self, settings: Settings) -> Result<(), String> {
-        // `save()` 返回**实际写盘的那份**（已归一化）——必须用返回值更新内存状态，
-        // 否则内存里留的是归一化前的旧值（例如采集间隔 0），与磁盘不一致。
         let normalized = self.settings_store.save(&settings)?;
+        self.replace_settings(normalized)
+    }
+
+    /// 只更新内存状态（磁盘已写好的前提下）。
+    pub fn replace_settings(&self, settings: Settings) -> Result<(), String> {
         let mut guard = self
             .settings
             .write()
             .map_err(|_| "设置锁已损坏".to_string())?;
-        *guard = normalized;
+        *guard = settings;
         Ok(())
     }
 }
 ```
 
 - [ ] **Step 2: 写设置命令**
+
+> **M1（务必照做）：凡是要碰数据库或文件的命令，必须是 `async fn` 且把阻塞部分
+> 放进 `tauri::async_runtime::spawn_blocking`。**
+> `infra::db::conn()` 是阻塞调用（最坏等满 `busy_timeout` 5 秒），
+> 直接在 async 命令里调会占住 tokio worker。后续所有切片的数据库命令都照这个模式写。
 
 `src-tauri/src/commands/settings.rs`：
 
@@ -1954,22 +2064,34 @@ pub fn get_settings(state: tauri::State<'_, AppState>) -> Result<Settings, Strin
 }
 
 /// 保存应用设置并落盘。
+///
+/// 文件写入是阻塞操作，放进 `spawn_blocking`——直接在 async 命令里调
+/// `std::fs::write` 会占住 tokio worker。
 #[tauri::command]
-pub fn save_settings(
+pub async fn save_settings(
     state: tauri::State<'_, AppState>,
     settings: Settings,
 ) -> Result<(), String> {
-    state.save_settings(settings)
+    let store = state.settings_store.clone();
+    let normalized = tauri::async_runtime::spawn_blocking(move || store.save(&settings))
+        .await
+        .map_err(|e| format!("保存设置任务失败: {e}"))??;
+    state.replace_settings(normalized)
 }
 
 /// 健康检查：确认数据库连接可用且迁移已应用。
 #[tauri::command]
-pub fn ping(state: tauri::State<'_, AppState>) -> Result<String, String> {
-    let conn = crate::infra::db::conn(&state.db)?;
-    let n: i64 = conn
-        .query_row("SELECT COUNT(*) FROM schema_version", [], |r| r.get(0))
-        .map_err(|e| format!("查询迁移版本失败: {e}"))?;
-    Ok(format!("ok, migrations={n}"))
+pub async fn ping(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = crate::infra::db::conn(&db)?;
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_version", [], |r| r.get(0))
+            .map_err(|e| format!("查询迁移版本失败: {e}"))?;
+        Ok::<String, String>(format!("ok, migrations={n}"))
+    })
+    .await
+    .map_err(|e| format!("健康检查任务失败: {e}"))?
 }
 ```
 
@@ -1984,10 +2106,10 @@ pub mod settings;
 `src-tauri/src/lib.rs`：
 
 ```rust
-mod commands;
-mod infra;
-mod models;
-mod state;
+pub mod commands;
+pub mod infra;
+pub mod models;
+pub mod state;
 
 use infra::config::SettingsStore;
 use infra::db;
@@ -2008,6 +2130,14 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            // 日志：tracing-subscriber 必须装上，否则 infra 层的 tracing::warn!
+            // （设置文件解析失败、读不动等）全部静默丢失，用户改了设置却不知道没生效。
+            // 已知局限：release 包没有控制台（main.rs 设了 windows_subsystem），
+            // 日志只在 dev 模式可见；落盘日志由 S9 的 infra/log 负责。
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .init();
+
             let data_dir: PathBuf = app.path().app_data_dir()?;
             let db_path = data_dir.join("ip.db");
             let pool = db::open(&db_path)?;
@@ -2025,6 +2155,9 @@ pub fn run() {
 }
 ```
 
+> `models` 声明为 `pub mod`：`src-tauri/tests/` 下的集成测试要用
+> `ip_desk_lib::models::*` 验证实体默认值确实满足数据库 CHECK 约束。
+
 > 若 `tauri::generate_context!()` 因缺少 `tauri.conf.json` 中的 `plugins.updater` 段报错，在 `tauri.conf.json` 增加：
 > ```json
 > "plugins": { "updater": { "endpoints": [], "pubkey": "" } }
@@ -2039,7 +2172,7 @@ Expected: 无 error。若报 `app.path()` 未找到，导入 `use tauri::Manager
 - [ ] **Step 5: 提交**
 
 ```bash
-git add src-tauri/src/state.rs src-tauri/src/commands src-tauri/src/lib.rs
+git add src-tauri/src/state.rs src-tauri/src/commands src-tauri/src/lib.rs src-tauri/src/infra/config.rs
 git commit -m "feat(app): AppState、设置命令与 Tauri 装配"
 ```
 
