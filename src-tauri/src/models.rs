@@ -16,11 +16,19 @@ pub struct IpProfile {
     pub ending_tpl: Option<String>,
     pub banned_topics: Option<String>,
     pub banned_words: Option<String>,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
     pub created_at: String,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Material {
     pub id: i64,
@@ -35,7 +43,33 @@ pub struct Material {
     pub hot_score: f64,
     pub used_count: i64,
     pub fingerprint: Option<String>,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
     pub created_at: String,
+}
+
+/// `source` 有 CHECK 约束（'rss'/'manual'/'api'），不能用 derive(Default) 的空串。
+/// 素材入库时大概率来自采集器，默认按 'rss' 处理。
+impl Default for Material {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            ip_id: 0,
+            source: "rss".to_string(),
+            source_id: None,
+            url: None,
+            title: String::new(),
+            summary: None,
+            content: None,
+            category: None,
+            hot_score: 0.0,
+            used_count: 0,
+            fingerprint: None,
+            created_at: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -52,7 +86,15 @@ pub struct Article {
     pub quality_note: Option<String>,
     pub content_words: i64,
     pub sim_score: f64,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
     pub created_at: String,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
     pub updated_at: String,
 }
 
@@ -93,6 +135,10 @@ pub struct PublishRecord {
     pub shares: i64,
     pub fans: i64,
     pub fetched_at: Option<String>,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
     pub created_at: String,
 }
 
@@ -127,6 +173,10 @@ pub struct Comment {
     pub sentiment: Option<String>,
     pub intent: Option<String>,
     pub topic: Option<String>,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
     pub created_at: String,
 }
 
@@ -140,6 +190,10 @@ pub struct FeedbackDigest {
     pub directives: String,
     pub top_topics: Option<String>,
     pub bad_topics: Option<String>,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
     pub created_at: String,
 }
 
@@ -152,6 +206,10 @@ pub struct PromptVersion {
     pub body: String,
     pub spec: Option<String>,
     pub is_active: bool,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
     pub created_at: String,
 }
 
@@ -192,6 +250,10 @@ pub struct SourceConfig {
     pub category: Option<String>,
     pub weight: f64,
     pub enabled: bool,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
     pub created_at: String,
 }
 
@@ -257,6 +319,25 @@ mod tests {
         assert_eq!(SourceConfig::default().kind, "rss");
         assert!(SourceConfig::default().enabled);
         assert!(!PromptVersion::default().is_active);
+        assert_eq!(Material::default().source, "rss");
+    }
+
+    /// 采集器按 models.rs 注释推荐的写法组装素材：
+    /// `Material { ip_id: 1, title: "标题".into(), ..Default::default() }`。
+    ///
+    /// 这条写法必须能通过 `material.source` 的 CHECK 约束——
+    /// 否则入库直接报错，且错误信息里**不出现 "Material" 字样**，排查成本极高。
+    #[test]
+    fn material_default_is_usable_with_struct_update_syntax() {
+        let m = Material {
+            ip_id: 1,
+            title: "标题".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            m.source, "rss",
+            "Material::default() 的 source 必须是合法枚举值，否则入库撞 CHECK 约束"
+        );
     }
 
     /// `Comment` 的 `external_id` 必须是 `Option`——手动录入没有平台评论 id。
