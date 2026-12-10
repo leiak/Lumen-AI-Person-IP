@@ -19,14 +19,18 @@ pub struct IpProfile {
     pub banned_words: Option<String>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
-    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
-    /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
-    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
     ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub updated_at: String,
+    pub created_at: Option<String>,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -46,9 +50,11 @@ pub struct Material {
     pub fingerprint: Option<String>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
+    pub created_at: Option<String>,
 }
 
 /// `source` 有 CHECK 约束（'rss'/'manual'/'api'），不能用 derive(Default) 的空串。
@@ -68,7 +74,7 @@ impl Default for Material {
             hot_score: 0.0,
             used_count: 0,
             fingerprint: None,
-            created_at: String::new(),
+            created_at: None,
         }
     }
 }
@@ -89,14 +95,18 @@ pub struct Article {
     pub sim_score: f64,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
-    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
-    /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
-    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
     ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub updated_at: String,
+    pub created_at: Option<String>,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
+    pub updated_at: Option<String>,
 }
 
 /// `status` 有 CHECK 约束，不能用 derive(Default) 的空串。
@@ -116,8 +126,8 @@ impl Default for Article {
             quality_note: None,
             content_words: 0,
             sim_score: 0.0,
-            created_at: String::new(),
-            updated_at: String::new(),
+            created_at: None,
+            updated_at: None,
         }
     }
 }
@@ -138,9 +148,11 @@ pub struct PublishRecord {
     pub fetched_at: Option<String>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
+    pub created_at: Option<String>,
 }
 
 /// `platform` 有 CHECK 约束，不能用 derive(Default) 的空串。
@@ -158,7 +170,7 @@ impl Default for PublishRecord {
             shares: 0,
             fans: 0,
             fetched_at: None,
-            created_at: String::new(),
+            created_at: None,
         }
     }
 }
@@ -176,9 +188,11 @@ pub struct Comment {
     pub topic: Option<String>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -193,9 +207,11 @@ pub struct FeedbackDigest {
     pub bad_topics: Option<String>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -209,9 +225,11 @@ pub struct PromptVersion {
     pub is_active: bool,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -224,9 +242,17 @@ pub struct TaskRun {
     pub attempt: i64,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
-    /// 任务列表的"开始时间"会变成空的。
-    pub started_at: String,
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
+    pub started_at: Option<String>,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
     pub ended_at: Option<String>,
 }
 
@@ -239,7 +265,7 @@ impl Default for TaskRun {
             status: "queued".to_string(),
             message: None,
             attempt: 0,
-            started_at: String::new(),
+            started_at: None,
             ended_at: None,
         }
     }
@@ -257,9 +283,11 @@ pub struct SourceConfig {
     pub enabled: bool,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
+    pub created_at: Option<String>,
 }
 
 /// `kind` 有 CHECK 约束；`enabled` 的 derive 默认 false 不合语义，应为 true。
@@ -273,7 +301,7 @@ impl Default for SourceConfig {
             category: None,
             weight: 1.0,
             enabled: true,
-            created_at: String::new(),
+            created_at: None,
         }
     }
 }
@@ -356,5 +384,26 @@ mod tests {
         assert!(c.external_id.is_none());
         let text = serde_json::to_string(&c).expect("序列化");
         assert!(text.contains("\"externalId\""), "实际: {text}");
+    }
+
+    /// 时间字段必须是 `Option`：`None` 表示「尚未持久化，交给 DB 默认值」，
+    /// `Some(s)` 表示「DB 已经填了真实时间」。
+    ///
+    /// 用 `String` + 空串默认会让「忘了填」与「DB 没填」不可区分——
+    /// 而空串会覆盖掉 DB 的 `datetime('now','localtime')` 默认值。
+    #[test]
+    fn timestamp_fields_are_optional() {
+        assert!(IpProfile::default().created_at.is_none());
+        assert!(IpProfile::default().updated_at.is_none());
+        assert!(Material::default().created_at.is_none());
+        assert!(Article::default().created_at.is_none());
+        assert!(Article::default().updated_at.is_none());
+        assert!(PublishRecord::default().created_at.is_none());
+        assert!(Comment::default().created_at.is_none());
+        assert!(FeedbackDigest::default().created_at.is_none());
+        assert!(PromptVersion::default().created_at.is_none());
+        assert!(SourceConfig::default().created_at.is_none());
+        assert!(TaskRun::default().started_at.is_none());
+        assert!(TaskRun::default().ended_at.is_none());
     }
 }

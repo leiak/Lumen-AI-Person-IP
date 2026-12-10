@@ -1916,14 +1916,18 @@ pub struct IpProfile {
     pub banned_words: Option<String>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
-    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
-    /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
-    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
     ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub updated_at: String,
+    pub created_at: Option<String>,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1943,9 +1947,11 @@ pub struct Material {
     pub fingerprint: Option<String>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
+    pub created_at: Option<String>,
 }
 
 /// `source` 有 CHECK 约束（'rss'/'manual'/'api'），不能用 derive(Default) 的空串。
@@ -1965,7 +1971,7 @@ impl Default for Material {
             hot_score: 0.0,
             used_count: 0,
             fingerprint: None,
-            created_at: String::new(),
+            created_at: None,
         }
     }
 }
@@ -1986,14 +1992,18 @@ pub struct Article {
     pub sim_score: f64,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
-    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
-    /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
-    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
     ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub updated_at: String,
+    pub created_at: Option<String>,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
+    pub updated_at: Option<String>,
 }
 
 /// `status` 有 CHECK 约束，不能用 derive(Default) 的空串。
@@ -2013,8 +2023,8 @@ impl Default for Article {
             quality_note: None,
             content_words: 0,
             sim_score: 0.0,
-            created_at: String::new(),
-            updated_at: String::new(),
+            created_at: None,
+            updated_at: None,
         }
     }
 }
@@ -2035,9 +2045,11 @@ pub struct PublishRecord {
     pub fetched_at: Option<String>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
+    pub created_at: Option<String>,
 }
 
 /// `platform` 有 CHECK 约束，不能用 derive(Default) 的空串。
@@ -2055,7 +2067,7 @@ impl Default for PublishRecord {
             shares: 0,
             fans: 0,
             fetched_at: None,
-            created_at: String::new(),
+            created_at: None,
         }
     }
 }
@@ -2073,9 +2085,11 @@ pub struct Comment {
     pub topic: Option<String>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -2090,9 +2104,11 @@ pub struct FeedbackDigest {
     pub bad_topics: Option<String>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -2106,9 +2122,11 @@ pub struct PromptVersion {
     pub is_active: bool,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2121,9 +2139,17 @@ pub struct TaskRun {
     pub attempt: i64,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
-    /// 任务列表的"开始时间"会变成空的。
-    pub started_at: String,
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
+    pub started_at: Option<String>,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 列表页就会出现空的创建时间，且没有任何测试会红。
     pub ended_at: Option<String>,
 }
 
@@ -2136,7 +2162,7 @@ impl Default for TaskRun {
             status: "queued".to_string(),
             message: None,
             attempt: 0,
-            started_at: String::new(),
+            started_at: None,
             ended_at: None,
         }
     }
@@ -2154,9 +2180,11 @@ pub struct SourceConfig {
     pub enabled: bool,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
+    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    ///
     /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
     /// 列表页就会出现空的创建时间，且没有任何测试会红。
-    pub created_at: String,
+    pub created_at: Option<String>,
 }
 
 /// `kind` 有 CHECK 约束；`enabled` 的 derive 默认 false 不合语义，应为 true。
@@ -2170,7 +2198,7 @@ impl Default for SourceConfig {
             category: None,
             weight: 1.0,
             enabled: true,
-            created_at: String::new(),
+            created_at: None,
         }
     }
 }
@@ -2253,6 +2281,27 @@ mod tests {
         assert!(c.external_id.is_none());
         let text = serde_json::to_string(&c).expect("序列化");
         assert!(text.contains("\"externalId\""), "实际: {text}");
+    }
+
+    /// 时间字段必须是 `Option`：`None` 表示「尚未持久化，交给 DB 默认值」，
+    /// `Some(s)` 表示「DB 已经填了真实时间」。
+    ///
+    /// 用 `String` + 空串默认会让「忘了填」与「DB 没填」不可区分——
+    /// 而空串会覆盖掉 DB 的 `datetime('now','localtime')` 默认值。
+    #[test]
+    fn timestamp_fields_are_optional() {
+        assert!(IpProfile::default().created_at.is_none());
+        assert!(IpProfile::default().updated_at.is_none());
+        assert!(Material::default().created_at.is_none());
+        assert!(Article::default().created_at.is_none());
+        assert!(Article::default().updated_at.is_none());
+        assert!(PublishRecord::default().created_at.is_none());
+        assert!(Comment::default().created_at.is_none());
+        assert!(FeedbackDigest::default().created_at.is_none());
+        assert!(PromptVersion::default().created_at.is_none());
+        assert!(SourceConfig::default().created_at.is_none());
+        assert!(TaskRun::default().started_at.is_none());
+        assert!(TaskRun::default().ended_at.is_none());
     }
 }
 ```
@@ -2420,10 +2469,10 @@ Expected: PASS，models.rs 的 6 个单元测试 + 集成测试 `model_defaults`
 >
 > 实测（Task 6 + Task 7 一起装配后）：
 > ```
-> running 44 tests ... test result: ok. 44 passed; 0 failed
+> running 45 tests ... test result: ok. 45 passed; 0 failed
 > running 4 tests  ... test result: ok. 4 passed; 0 failed
 > ```
-> 即 44 个单元测试（原有 38 + 第二轮 models 1 + config 2 + 第三轮 config 2 + 本轮 config 1）+ 4 个集成测试 = 48 个，全绿。
+> 即 45 个单元测试（原有 38 + 第二轮 models 1 + config 2 + 第三轮 config 2 + 本轮 config 1 + 时间字段 Option 化 1）+ 4 个集成测试 = 49 个，全绿。
 >
 > 第三轮补的 comment 三列断言是加在**已有**测试 `defaulted_entities_use_check_valid_values` 里的，不新增测试数。
 
@@ -2756,7 +2805,7 @@ Run:
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
-Expected: 测试全绿（44 单元 + 4 集成 = 48），clippy 无 error。
+Expected: 测试全绿（45 单元 + 4 集成 = 49），clippy 无 error。
 
 若报 `app.path()` 未找到，导入 `use tauri::Manager;`。
 
@@ -2802,7 +2851,9 @@ Expected: 测试全绿（44 单元 + 4 集成 = 48），clippy 无 error。
 `src/types/models.ts`：
 
 ```ts
-// 与 src-tauri/src/models.rs 一一对应（camelCase）
+// 与 src-tauri/src/models.rs 一一对应（camelCase）。
+// Rust 侧用 `Option<String>` / `Option<f64>` 的字段，这里对应 `T | null`。
+// 枚举字面量取值来自 001_init.sql 的 CHECK 约束——非法值入库会被数据库拒绝。
 
 export interface LlmConfig {
   baseUrl: string
@@ -2842,8 +2893,8 @@ export interface IpProfile {
   endingTpl: string | null
   bannedTopics: string | null
   bannedWords: string | null
-  createdAt: string
-  updatedAt: string
+  createdAt: string | null
+  updatedAt: string | null
 }
 
 export interface Material {
@@ -2859,7 +2910,7 @@ export interface Material {
   hotScore: number
   usedCount: number
   fingerprint: string | null
-  createdAt: string
+  createdAt: string | null
 }
 
 export interface Article {
@@ -2874,8 +2925,8 @@ export interface Article {
   qualityNote: string | null
   contentWords: number
   simScore: number
-  createdAt: string
-  updatedAt: string
+  createdAt: string | null
+  updatedAt: string | null
 }
 
 export interface PublishRecord {
@@ -2890,7 +2941,7 @@ export interface PublishRecord {
   shares: number
   fans: number
   fetchedAt: string | null
-  createdAt: string
+  createdAt: string | null
 }
 
 export interface Comment {
@@ -2902,7 +2953,7 @@ export interface Comment {
   sentiment: 'positive' | 'neutral' | 'negative' | 'question' | null
   intent: '求更新' | '质疑' | '纠错' | '催更' | '无' | null
   topic: '选题' | '深度' | '观点' | '干货' | '标题' | null
-  createdAt: string
+  createdAt: string | null
 }
 
 export interface FeedbackDigest {
@@ -2913,7 +2964,7 @@ export interface FeedbackDigest {
   directives: string
   topTopics: string | null
   badTopics: string | null
-  createdAt: string
+  createdAt: string | null
 }
 
 export interface PromptVersion {
@@ -2923,7 +2974,7 @@ export interface PromptVersion {
   body: string
   spec: string | null
   isActive: boolean
-  createdAt: string
+  createdAt: string | null
 }
 
 export interface TaskRun {
@@ -2932,7 +2983,7 @@ export interface TaskRun {
   status: 'queued' | 'running' | 'success' | 'failed'
   message: string | null
   attempt: number
-  startedAt: string
+  startedAt: string | null
   endedAt: string | null
 }
 
@@ -2944,7 +2995,7 @@ export interface SourceConfig {
   category: string | null
   weight: number
   enabled: boolean
-  createdAt: string
+  createdAt: string | null
 }
 ```
 
@@ -3424,7 +3475,7 @@ git commit -m "chore(s0): 地基切片验收通过"
 
 | 项 | 实测 |
 |---|---|
-| `cargo test` | **44 单测 + 4 集成 = 48 全绿**（0 failed / 0 ignored） |
+| `cargo test` | **45 单测 + 4 集成 = 49 全绿**（0 failed / 0 ignored） |
 | `cargo clippy --all-targets -- -D warnings` | 退出码 **0**；只剩 4 条 manifest 级 `unused_dependencies`（feed-rs / scraper / sha2 / tokio-cron-scheduler，留给后续切片用） |
 | `pnpm test` | vitest **2 passed** |
 | `pnpm build` | `vue-tsc --noEmit` 零错误；vite 产出 `dist/`（6 个页面 chunk + index 405 kB / gzip 125 kB） |

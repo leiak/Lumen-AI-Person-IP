@@ -40,8 +40,8 @@ export interface IpProfile {
   endingTpl: string | null
   bannedTopics: string | null
   bannedWords: string | null
-  createdAt: string
-  updatedAt: string
+  createdAt: string | null
+  updatedAt: string | null
 }
 
 export interface Material {
@@ -57,7 +57,7 @@ export interface Material {
   hotScore: number
   usedCount: number
   fingerprint: string | null
-  createdAt: string
+  createdAt: string | null
 }
 
 export interface Article {
@@ -72,8 +72,8 @@ export interface Article {
   qualityNote: string | null
   contentWords: number
   simScore: number
-  createdAt: string
-  updatedAt: string
+  createdAt: string | null
+  updatedAt: string | null
 }
 
 export interface PublishRecord {
@@ -88,7 +88,7 @@ export interface PublishRecord {
   shares: number
   fans: number
   fetchedAt: string | null
-  createdAt: string
+  createdAt: string | null
 }
 
 export interface Comment {
@@ -100,7 +100,7 @@ export interface Comment {
   sentiment: 'positive' | 'neutral' | 'negative' | 'question' | null
   intent: '求更新' | '质疑' | '纠错' | '催更' | '无' | null
   topic: '选题' | '深度' | '观点' | '干货' | '标题' | null
-  createdAt: string
+  createdAt: string | null
 }
 
 export interface FeedbackDigest {
@@ -111,7 +111,7 @@ export interface FeedbackDigest {
   directives: string
   topTopics: string | null
   badTopics: string | null
-  createdAt: string
+  createdAt: string | null
 }
 
 export interface PromptVersion {
@@ -121,7 +121,7 @@ export interface PromptVersion {
   body: string
   spec: string | null
   isActive: boolean
-  createdAt: string
+  createdAt: string | null
 }
 
 export interface TaskRun {
@@ -130,7 +130,7 @@ export interface TaskRun {
   status: 'queued' | 'running' | 'success' | 'failed'
   message: string | null
   attempt: number
-  startedAt: string
+  startedAt: string | null
   endedAt: string | null
 }
 
@@ -142,5 +142,5 @@ export interface SourceConfig {
   category: string | null
   weight: number
   enabled: boolean
-  createdAt: string
+  createdAt: string | null
 }
