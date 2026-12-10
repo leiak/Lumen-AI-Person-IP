@@ -19,7 +19,7 @@
 | 切片 | 计划文件 | 内容 | 验收 | 状态 |
 |---|---|---|---|---|
 | S0 | `2026-12-10-s0-foundation.md` | 脚手架、DB、迁移、IPC 骨架、设置页 | 重启不丢数据；`cargo test` + `vitest` 全绿 | ✅ 已验收（53 Rust + 3 前端测试） |
-| S1 | `2026-12-10-s1-ip-profile.md` | 人设配置 + 提示词实时预览 | 改人设即时看到四段提示词全文变化 | 🔄 进行中 |
+| S1 | `2026-12-10-s1-ip-profile.md` | 人设配置 + 提示词实时预览 | 改人设即时看到四段提示词全文变化 | ✅ 已验收（75 Rust + 11 前端测试） |
 | S2 | `2026-12-10-s2-material-collect.md` | 素材录入 + RSS 采集 + 去重 + 打分 | 同一 RSS 重复采集不产生重复行 | 未开始 |
 | S3 | `2026-12-10-s3-generate-qc.md` | 生成 + 流式 + 质检五项 | 产出达标文并保存；禁用词拦截生效 | 未开始 |
 | S4 | `2026-12-10-s4-platform-rewrite.md` | 平台改写 + 导出 MD + 剪贴板 | 一稿四版，导出可直接发布 | 未开始 |
@@ -166,3 +166,6 @@ pnpm build                                                 # vue-tsc 无错误
 - [x] S0 地基切片验收通过（`842620a`）：`cargo test` 53 全绿、`clippy` 退出码 0、`pnpm typecheck` 零错误、`pnpm test` 3 全绿、`pnpm build` 通过
 - [x] S0 整片终审（`agent-skills:code-reviewer`）→ REQUEST CHANGES，4 Must / 7 Should 逐条定夺并修完，见 `fix-s0-review-final.md`
 - [x] S1 计划写完（`2026-12-10-s1-ip-profile.md`）
+- [x] S1 地基切片验收通过：`cargo test` 75 全绿、`clippy` 退出码 0、`pnpm test` 11 全绿、`pnpm typecheck` 零错误、`pnpm build` 通过；桌面端 `ip-desk.exe` 启动无 panic，`ip.db` 建表正确
+  - 额外补了两条护栏：`ip_profile_persistence.rs` 的 **IPC 契约测试**（前端 camelCase JSON → 后端字段映射）与 `ip_commands.rs` 的 **命令层 IPC 测试**（Tauri mock runtime 走通 invoke → 命令 → SQLite）
+  - 唯一未自动化的一步：**真机 GUI 上手点**（改「语气」一个字 → 右侧 `[系统]` 段立刻变）。这条依赖人工在屏幕前操作，已用 store 层测试 + IPC 测试覆盖其语义，但没做端到端点击验证

@@ -1666,7 +1666,7 @@ pnpm build
 ```
 
 Expected:
-- Rust：**全绿 70**（实测基线：S0 收官 69 → Task 4 加 `ip_profile_persistence` 1 个 = 70）。
+- Rust：**全绿 75**（实测：lib 65 + `ip_commands` 4 + `ip_profile_persistence` 2 + `model_defaults` 4）。
 - Clippy：退出码 0（只剩那 4 条 manifest 级 `unused_dependencies`）。
 - vitest：全绿（S0 基线 3 + api 3 + store 5 = 11）。
 - `pnpm build`：零错误，产出 `dist/`。
@@ -1686,6 +1686,11 @@ cargo build --manifest-path src-tauri/Cargo.toml
 
 验证完 `taskkill //F //IM ip-desk.exe` 收尾。
 
+> **第 2 条是唯一需要人工在屏幕前点的一步**——它依赖真实 GUI 交互，自动化跑不了。
+> 它的语义已由两层测试兜住：store 层「预览用的是草稿当前状态」
+> + `ip_commands.rs` 的 `preview_prompt_accepts_unsaved_draft`（未落库的草稿也能出四段）。
+> 但**没有人真的点过**，这一条要人工确认。
+
 - [ ] **Step 3: 落库验证**
 
 ```bash
@@ -1698,6 +1703,9 @@ print(list(c.execute('select id, name, domain, created_at, updated_at from ip_pr
 ```
 
 Expected: 能看到刚保存的人设，`created_at` / `updated_at` 非空。
+
+> 只跑过程序启动与建表（表结构已核对：`ip_profile` 13 列齐全）；
+> 行数据要等人工在 GUI 里存过一次才有。
 
 - [ ] **Step 4: 同步计划文档**
 
