@@ -41,7 +41,11 @@ pub async fn save_ip_profile(
 /// 入参是**前端表单当前状态**——可以还没保存。
 /// 这样「改一个字，右侧立刻变」不需要先落盘。
 ///
-/// 纯函数（不碰数据库），所以不需要 `spawn_blocking`。
+/// **同步命令在主线程上跑**（Tauri v2 只有 `async fn` 命令才会被挪到异步运行时）。
+/// 这里敢用同步，是因为它是**纯计算**：不碰数据库、不碰文件、不等 IO，
+/// 耗时在微秒级，不会卡住 UI。
+/// 若将来往这里加慢操作（例如读文件、查库），必须改成
+/// `async fn` + `tauri::async_runtime::spawn_blocking`。
 #[tauri::command]
 pub fn preview_prompt(
     profile: IpProfile,

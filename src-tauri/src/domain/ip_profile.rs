@@ -1,4 +1,4 @@
-use crate::infra::db::{conn, DbPool};
+use crate::infra::db::{conn, DbConn, DbPool};
 use crate::models::IpProfile;
 use rusqlite::params;
 
@@ -17,7 +17,56 @@ pub fn validate(profile: &IpProfile) -> Result<(), String> {
     if profile.persona.trim().is_empty() {
         return Err("人设描述不能为空".to_string());
     }
+    for (label, limit, value) in field_values(profile) {
+        let n = value.trim().chars().count();
+        if n > limit {
+            return Err(format!("{label}太长了（{n} 字），上限 {limit} 字"));
+        }
+    }
     Ok(())
+}
+
+/// 把 10 个字段收成「标签 / 上限 / 值」的平铺列表，便于统一校验。
+///
+/// **为什么要有上限**：这些字段会**原样**进系统段，S3 起整段提示词要发给 LLM。
+/// 用户粘一段 5000 字的自传 → 上下文溢出 → 模型端报 "context length exceeded"，
+/// 在应用层看只是「生成失败」，排查方向完全错位。宁可在这里拦下并说清楚。
+///
+/// 上限按 **Unicode 字符数**算（`chars().count()`），不是字节数——
+/// 汉字占 3 字节，按字节算的话 500 字的人设描述就超限了。
+fn field_values(p: &IpProfile) -> Vec<(&'static str, usize, &str)> {
+    /// 可空字段取原值（`None` 视为空串）。
+    ///
+    /// 与下面的 `opt`（规范化成 `Option<String>`）刻意不同名，
+    /// 免得两个同名不同义的函数在同一个文件里互相看错。
+    fn value(v: &Option<String>) -> &str {
+        v.as_deref().unwrap_or("")
+    }
+    vec![
+        ("人设名称", 50, p.name.as_str()),
+        ("领域", 50, p.domain.as_str()),
+        ("人设描述", 500, p.persona.as_str()),
+        ("语气", 100, value(&p.tone)),
+        ("读者", 100, value(&p.audience)),
+        ("固定观点", 300, value(&p.fixed_views)),
+        ("口头禅", 100, value(&p.catchphrases)),
+        ("结尾模板", 100, value(&p.ending_tpl)),
+        ("禁用话题", 200, value(&p.banned_topics)),
+        ("禁用词", 500, value(&p.banned_words)),
+    ]
+}
+
+/// 可空字段的规范化：**去首尾空白，全空则存 NULL**。
+///
+/// 为什么要规范：表单里清空一个可选字段，前端发来的是 `null`；
+/// 但「只打了几个空格」在前端看起来是「填了」，
+/// 直接入库就是 `Some("   ")`——读回来既不是 `None`（看不出没填），
+/// 又在提示词里渲染成一段空格。统一成 `None` 才有一致语义。
+fn opt(v: Option<&str>) -> Option<String> {
+    match v.map(str::trim) {
+        Some(s) if !s.is_empty() => Some(s.to_string()),
+        _ => None,
+    }
 }
 
 /// 列出全部人设，按 id 升序。
@@ -35,15 +84,26 @@ pub fn list(pool: &DbPool) -> Result<Vec<IpProfile>, String> {
     Ok(out)
 }
 
-/// 读取单个人设。
-pub fn get(pool: &DbPool, id: i64) -> Result<IpProfile, String> {
-    let conn = conn(pool)?;
+/// 读取单个人设（复用传入的连接）。
+///
+/// `save` 落完库要用**同一条连接**回读：若在这里再 `conn(pool)` 取一条，
+/// 一次 save 就占住两条连接。池上限 8，8 个并发 save 会互相等连接、超时失败。
+fn get_with(conn: &DbConn, id: i64) -> Result<IpProfile, String> {
     let sql = format!("SELECT {COLUMNS} FROM ip_profile WHERE id = ?1");
     let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备人设查询失败: {e}"))?;
     let row = stmt
         .query_row(params![id], row_to_profile)
-        .map_err(|e| format!("人设不存在或读取失败: {e}"))?;
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => "人设不存在".to_string(),
+            other => format!("读取人设失败: {other}"),
+        })?;
     Ok(row)
+}
+
+/// 读取单个人设。
+pub fn get(pool: &DbPool, id: i64) -> Result<IpProfile, String> {
+    let conn = conn(pool)?;
+    get_with(&conn, id)
 }
 
 /// 新建或更新人设，返回**落库后**的那份（含 id 与数据库填的时间戳）。
@@ -66,13 +126,13 @@ pub fn save(pool: &DbPool, profile: &IpProfile) -> Result<IpProfile, String> {
                     profile.name.trim(),
                     profile.domain.trim(),
                     profile.persona.trim(),
-                    profile.tone,
-                    profile.audience,
-                    profile.fixed_views,
-                    profile.catchphrases,
-                    profile.ending_tpl,
-                    profile.banned_topics,
-                    profile.banned_words,
+                    opt(profile.tone.as_deref()),
+                    opt(profile.audience.as_deref()),
+                    opt(profile.fixed_views.as_deref()),
+                    opt(profile.catchphrases.as_deref()),
+                    opt(profile.ending_tpl.as_deref()),
+                    opt(profile.banned_topics.as_deref()),
+                    opt(profile.banned_words.as_deref()),
                     profile.id,
                 ],
             )
@@ -90,40 +150,46 @@ pub fn save(pool: &DbPool, profile: &IpProfile) -> Result<IpProfile, String> {
                 profile.name.trim(),
                 profile.domain.trim(),
                 profile.persona.trim(),
-                profile.tone,
-                profile.audience,
-                profile.fixed_views,
-                profile.catchphrases,
-                profile.ending_tpl,
-                profile.banned_topics,
-                profile.banned_words,
+                opt(profile.tone.as_deref()),
+                opt(profile.audience.as_deref()),
+                opt(profile.fixed_views.as_deref()),
+                opt(profile.catchphrases.as_deref()),
+                opt(profile.ending_tpl.as_deref()),
+                opt(profile.banned_topics.as_deref()),
+                opt(profile.banned_words.as_deref()),
             ],
         )
         .map_err(|e| format!("新建人设失败: {e}"))?;
         conn.last_insert_rowid()
     };
-    get(pool, id)
+    // 回读复用**同一条连接**：再 `conn(pool)` 取第二条会占住两条连接，
+    // 8 个并发 save 会互相等连接、5 秒后集体超时。
+    get_with(&conn, id)
 }
 
 /// 行 → 实体。
 ///
 /// 可空列用 `Option<String>` 读：DB 里是 NULL 就是 `None`，
 /// **不能读成空串**（空串与「没填」不可区分）。
+///
+/// **按列名取值**而不是按下标：`COLUMNS` 一旦增删列，下标全错位，
+/// 而下标错位读出来的是**另一个字段的类型相同的数据**（比如两个都是 TEXT），
+/// 于是 `name` 混进 `persona`，不报错、测试也可能照样绿。列名对不上会直接报错。
 fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<IpProfile> {
     Ok(IpProfile {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        domain: row.get(2)?,
-        persona: row.get(3)?,
-        tone: row.get(4)?,
-        audience: row.get(5)?,
-        fixed_views: row.get(6)?,
-        catchphrases: row.get(7)?,
-        ending_tpl: row.get(8)?,
-        banned_topics: row.get(9)?,
-        banned_words: row.get(10)?,
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
+        id: row.get("id")?,
+        name: row.get("name")?,
+        domain: row.get("domain")?,
+        persona: row.get("persona")?,
+        tone: row.get("tone")?,
+        audience: row.get("audience")?,
+        fixed_views: row.get("fixed_views")?,
+        catchphrases: row.get("catchphrases")?,
+        ending_tpl: row.get("ending_tpl")?,
+        banned_topics: row.get("banned_topics")?,
+        banned_words: row.get("banned_words")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
     })
 }
 
@@ -274,5 +340,55 @@ mod tests {
         save(&pool, &b).expect("保存乙");
         let names: Vec<String> = list(&pool).expect("列出").into_iter().map(|p| p.name).collect();
         assert_eq!(names, vec!["甲".to_string(), "乙".to_string()]);
+    }
+
+    /// 并发保存不能把连接池耗尽。
+    ///
+    /// 池上限 8。`save` 若在写完之后又 `conn(pool)` 取第二条连接回读，
+    /// 8 个并发 save 就会各占一条再各要一条 → 互相等 → 5 秒后集体超时。
+    /// 修法是回读复用同一条连接。
+    #[test]
+    fn concurrent_saves_do_not_exhaust_the_pool() {
+        let (_dir, pool) = temp_pool();
+        let pool = std::sync::Arc::new(pool);
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let pool = pool.clone();
+                std::thread::spawn(move || {
+                    let mut p = profile();
+                    p.name = format!("人设{i}");
+                    save(&pool, &p).expect("并发保存不应失败")
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("线程不应 panic");
+        }
+        assert_eq!(list(&pool).expect("列出人设").len(), 8, "8 个并发保存应全部落库");
+    }
+
+    /// 超过长度上限要拦下，且错误文案要说出是哪个字段、上限是多少。
+    #[test]
+    fn validate_rejects_overlong_fields() {
+        let mut p = profile();
+        p.persona = "长".repeat(501);
+        let err = validate(&p).unwrap_err();
+        assert!(err.contains("人设描述"), "实际: {err}");
+        assert!(err.contains("500"), "错误文案要说出上限: {err}");
+        // 正好 500 字应通过
+        p.persona = "长".repeat(500);
+        assert!(validate(&p).is_ok(), "刚好到上限应通过");
+    }
+
+    /// 可空字段要规范化：去首尾空白，全空存成 NULL。
+    #[test]
+    fn optional_fields_are_trimmed_and_blank_becomes_null() {
+        let (_dir, pool) = temp_pool();
+        let mut p = profile();
+        p.tone = Some("  冷静  ".into());
+        p.audience = Some("   ".into());
+        let saved = save(&pool, &p).expect("保存人设");
+        assert_eq!(saved.tone.as_deref(), Some("冷静"), "可空字段应去掉首尾空白");
+        assert_eq!(saved.audience, None, "全是空白的可空字段应存成 NULL");
     }
 }

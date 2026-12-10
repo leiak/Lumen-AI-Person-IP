@@ -7,6 +7,7 @@
 use ip_desk_lib::domain::ip_profile;
 use ip_desk_lib::infra::db;
 use ip_desk_lib::models::IpProfile;
+use serde_json::Value;
 
 /// IPC 契约护栏：前端发的 JSON（camelCase）必须能被后端反序列化。
 ///
@@ -54,10 +55,22 @@ fn frontend_camel_case_json_maps_onto_backend_fields() {
     assert_eq!(profile.created_at, None);
     assert_eq!(profile.updated_at, None);
 
-    // 反过来：Rust 出参也必须是 camelCase，前端按 camelCase 取字段
-    let out = serde_json::to_value(&profile).expect("IpProfile 应能序列化为 JSON");
+    // 再走一遍真实落库，确认这批值真的存得进去（不是只过了序列化这一关）
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let pool = db::open(&dir.path().join("ip.db")).expect("打开数据库");
+    let saved = ip_profile::save(&pool, &profile).expect("保存人设");
+    assert_eq!(saved.fixed_views.as_deref(), Some("不为了追求新而重写老系统"));
+    assert_eq!(saved.ending_tpl.as_deref(), Some("评论区聊聊你踩过的坑"));
+
+    // 反过来：Rust 出参也必须是 camelCase，前端按 camelCase 取字段。
+    //
+    // 只验「键存在」不够：键在但类型错了（数字/对象/数组），前端照样会炸，
+    // 而类型错了不会有任何编译期或序列化期报错。
+    //
+    // 这里断言的是**落库后**的那份：`createdAt` / `updatedAt` 已是 DB 填的真时间（字符串），
+    // 直接断言未落库的 `profile` 会让这两个键是 null，字符串断言就名不副实了。
+    let out = serde_json::to_value(&saved).expect("IpProfile 应能序列化为 JSON");
     for key in [
-        "id",
         "name",
         "domain",
         "persona",
@@ -71,16 +84,13 @@ fn frontend_camel_case_json_maps_onto_backend_fields() {
         "createdAt",
         "updatedAt",
     ] {
-        assert!(out.get(key).is_some(), "出参缺少 camelCase 键 {key}：{out}");
+        assert!(
+            out.get(key).is_some_and(Value::is_string),
+            "出参 {key} 应存在且是字符串：{out}"
+        );
     }
+    assert!(out.get("id").is_some_and(Value::is_i64), "出参 id 应是数字：{out}");
     assert!(out.get("fixed_views").is_none(), "出参不该出现 snake_case 键：{out}");
-
-    // 再走一遍真实落库，确认这批值真的存得进去（不是只过了序列化这一关）
-    let dir = tempfile::tempdir().expect("创建临时目录");
-    let pool = db::open(&dir.path().join("ip.db")).expect("打开数据库");
-    let saved = ip_profile::save(&pool, &profile).expect("保存人设");
-    assert_eq!(saved.fixed_views.as_deref(), Some("不为了追求新而重写老系统"));
-    assert_eq!(saved.ending_tpl.as_deref(), Some("评论区聊聊你踩过的坑"));
 }
 
 #[test]

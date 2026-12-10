@@ -88,36 +88,81 @@ const NO_MATERIAL_HINT: &str = "暂无（尚未选择素材）";
 /// **纯函数**：不碰数据库、不碰文件，同样的入参永远得到同样的输出——
 /// 这样「改人设 → 预览变化」可以直接在测试里断言。
 pub fn build(profile: &IpProfile, options: &PromptOptions<'_>) -> PromptPreview {
-    let system = SYSTEM_TEMPLATE
-        .replace("{persona}", &text(profile.persona.trim()))
-            .replace("{domain}", &text(profile.domain.trim()))
-            .replace("{tone}", &opt_text(profile.tone.as_deref()))
-            .replace("{audience}", &opt_text(profile.audience.as_deref()))
-            .replace("{fixed_views}", &opt_text(profile.fixed_views.as_deref()))
-            .replace("{catchphrases}", &opt_text(profile.catchphrases.as_deref()))
-            .replace("{ending_tpl}", &opt_text(profile.ending_tpl.as_deref()));
-
-    let constraint = CONSTRAINT_TEMPLATE
-        .replace("{banned_topics}", &list_text(profile.banned_topics.as_deref(), "无"))
-        .replace("{banned_words}", &list_text(profile.banned_words.as_deref(), "无"))
-        .replace("{word_range}", DEFAULT_WORD_RANGE)
-        .replace("{structure}", DEFAULT_STRUCTURE);
-
-    let history = HISTORY_TEMPLATE.replace(
-        "{directives}",
-        &fallback_text(options.directives, NO_DIGEST_HINT),
+    let persona = text(profile.persona.trim());
+    let domain = text(profile.domain.trim());
+    let tone = opt_text(profile.tone.as_deref());
+    let audience = opt_text(profile.audience.as_deref());
+    let fixed_views = opt_text(profile.fixed_views.as_deref());
+    let catchphrases = opt_text(profile.catchphrases.as_deref());
+    let ending_tpl = opt_text(profile.ending_tpl.as_deref());
+    let system = render(
+        SYSTEM_TEMPLATE,
+        &[
+            ("persona", &persona),
+            ("domain", &domain),
+            ("tone", &tone),
+            ("audience", &audience),
+            ("fixed_views", &fixed_views),
+            ("catchphrases", &catchphrases),
+            ("ending_tpl", &ending_tpl),
+        ],
     );
 
-    let current = CURRENT_TEMPLATE
-        .replace("{topic}", &fallback_text(options.topic, NO_TOPIC_HINT))
-        .replace(
-            "{material_summary}",
-            &fallback_text(options.material_summary, NO_MATERIAL_HINT),
-        );
+    let banned_topics = list_text(profile.banned_topics.as_deref(), "无");
+    let banned_words = list_text(profile.banned_words.as_deref(), "无");
+    let constraint = render(
+        CONSTRAINT_TEMPLATE,
+        &[
+            ("banned_topics", &banned_topics),
+            ("banned_words", &banned_words),
+            ("word_range", DEFAULT_WORD_RANGE),
+            ("structure", DEFAULT_STRUCTURE),
+        ],
+    );
+
+    let directives = fallback_text(options.directives, NO_DIGEST_HINT);
+    let history = render(HISTORY_TEMPLATE, &[("directives", &directives)]);
+
+    let topic = fallback_text(options.topic, NO_TOPIC_HINT);
+    let material_summary = fallback_text(options.material_summary, NO_MATERIAL_HINT);
+    let current = render(
+        CURRENT_TEMPLATE,
+        &[("topic", &topic), ("material_summary", &material_summary)],
+    );
 
     let full = format!("{system}\n\n{constraint}\n\n{history}\n\n{current}");
 
     PromptPreview { system, constraint, history, current, full }
+}
+
+/// 单遍替换：插入的**值**不再参与后续替换。
+///
+/// 为什么不能链式 `.replace()`：链式替换是「替换完的整段文本再被下一轮扫描」，
+/// 于是**用户填的内容里若恰好含有占位符，就会被二次替换**。
+/// 例：人设描述填「我的领域其实是 {domain}」，
+/// 链式渲染的结果是「我的领域其实是 后端架构」——用户写的字被静默改掉了。
+/// 单遍渲染只在**原始模板**上找占位符，插入的值原样带出去。
+fn render(tpl: &str, pairs: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(tpl.len());
+    let mut rest = tpl;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let Some(end) = rest.find('}') else {
+            // 没有配对的 '}'——原样带出去
+            out.push_str(rest);
+            return out;
+        };
+        let name = &rest[1..end];
+        match pairs.iter().find(|(k, _)| *k == name) {
+            Some((_, v)) => out.push_str(v),
+            // 未知占位符原样保留（不吞掉）
+            None => out.push_str(&rest[..=end]),
+        }
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 必填文本：空就退化成占位符（必填字段在 domain::ip_profile::validate 里拦，
@@ -286,6 +331,62 @@ mod tests {
             !preview.current.contains("\\n"),
             "本次段里出现了字面的 \\n，模型会原样吐进正文：{}",
             preview.current
+        );
+        assert!(
+            !preview.full.contains("\\n"),
+            "完整提示词里出现了字面的 \\n，模型会原样吐进正文：{}",
+            preview.full
+        );
+    }
+
+    /// 人设名称**不进**系统段。
+    ///
+    /// `name` 是给用户看的人设标签（列表里显示「老王聊后端」），
+    /// 不是给模型看的人设描述——描述是 `persona`（设计文档 5.1 明确列了 7 个字段，不含 name）。
+    /// 混进去会让模型把品牌名当成人设定义。
+    #[test]
+    fn system_segment_does_not_contain_profile_name() {
+        let mut p = profile();
+        p.name = "老王聊后端".into();
+        let preview = build(&p, &PromptOptions::default());
+        assert!(
+            !preview.system.contains("老王聊后端"),
+            "系统段不该带人设名称：{}",
+            preview.system
+        );
+    }
+
+    /// 用户填的内容里若含有占位符字面量，不能被二次替换。
+    ///
+    /// 链式 `.replace()` 的通病：先替换 `{persona}`，产出的整段文本再被下一轮扫描，
+    /// 于是「人设描述 = 我的领域其实是 {domain}」会被悄悄改成「我的领域其实是 后端架构」。
+    /// 用户写的字被静默篡改，且没有任何测试会红。
+    #[test]
+    fn user_content_containing_placeholders_is_not_resubstituted() {
+        let mut p = profile();
+        p.persona = "我的领域其实是 {domain}".into();
+        p.domain = "写 Rust，用 {tone} 风格".into();
+        p.fixed_views = Some("认同 {catchphrases}".into());
+        let preview = build(&p, &PromptOptions::default());
+        assert!(
+            preview.system.contains("我的领域其实是 {domain}"),
+            "用户内容里的占位符被替换了：{}",
+            preview.system
+        );
+        assert!(
+            preview.system.contains("写 Rust，用 {tone} 风格"),
+            "用户内容里的占位符被替换了：{}",
+            preview.system
+        );
+        assert!(
+            preview.system.contains("认同 {catchphrases}"),
+            "用户内容里的占位符被替换了：{}",
+            preview.system
+        );
+        assert!(
+            !preview.system.contains("我的领域其实是 后端架构"),
+            "用户内容里的占位符被替换了：{}",
+            preview.system
         );
     }
 
