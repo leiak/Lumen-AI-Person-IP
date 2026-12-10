@@ -2,6 +2,7 @@ use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::path::Path;
+use std::time::Duration;
 
 /// 连接池：Tauri command 跑在 tokio 上，单 Mutex 连接会阻塞 worker。
 /// WAL 模式下读并发安全，写由 SQLite 自身串行化。
@@ -13,13 +14,33 @@ const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../../migrations/001_init
 /// 打开（或创建）数据库文件并应用全部未执行的迁移。
 pub fn open(path: &Path) -> Result<DbPool, String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败: {e}"))?;
+        // 相对路径（如 "ip.db"）的 parent 是空串，create_dir_all("") 会直接 Ok，
+        // 但显式跳过更清楚。
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建数据目录失败 ({}): {e}", parent.display()))?;
+        }
     }
-    let manager = SqliteConnectionManager::file(path);
+
+    // 先探测一次：r2d2 建池失败会一直重试到 connection_timeout 才报错，
+    // 数据路径不可用时不能让应用白等 30 秒。
+    Connection::open(path)
+        .map_err(|e| format!("打开数据库文件失败 ({}): {e}", path.display()))?;
+
+    // foreign_keys 与 busy_timeout 是**连接级**设置，必须每条新建连接都设；
+    // journal_mode=WAL 是**库文件级**设置，持久生效，只需设一次（在 configure 里）。
+    let manager = SqliteConnectionManager::file(path).with_init(|c| {
+        c.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )
+    });
+
     let pool = Pool::builder()
         .max_size(8)
+        .connection_timeout(Duration::from_secs(5))
         .build(manager)
-        .map_err(|e| format!("数据库连接池创建失败: {e}"))?;
+        .map_err(|e| format!("数据库连接池创建失败 ({}): {e}", path.display()))?;
     {
         let conn = pool.get().map_err(|e| format!("取数据库连接失败: {e}"))?;
         configure(&conn)?;
@@ -28,14 +49,17 @@ pub fn open(path: &Path) -> Result<DbPool, String> {
     Ok(pool)
 }
 
-/// 建库后立刻施加的 PRAGMA：WAL 提升并发，外键约束必须显式开启。
+/// 建库后立刻施加的 PRAGMA。
+///
+/// - `journal_mode = WAL` 是**库文件级**设置，写进库文件头，持久生效，设一次即可。
+/// - `foreign_keys` 与 `busy_timeout` 是**连接级**设置，由
+///   `SqliteConnectionManager::with_init` 在**每条新建连接**上施加（见 `open()`）。
+///   （此前只在 `open()` 里对取到的那一条连接设置，虽然 bundled SQLite 的
+///   `SQLITE_DEFAULT_FOREIGN_KEYS=1` 与 rusqlite 的默认 busy_timeout(5000)
+///   恰好兜住了，但那是编译期默认值兜底，不是显式保证——换系统 SQLite 就会静默失效。）
 fn configure(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
-    )
-    .map_err(|e| format!("设置 PRAGMA 失败: {e}"))
+    conn.execute_batch("PRAGMA journal_mode = WAL;")
+        .map_err(|e| format!("设置 WAL 模式失败: {e}"))
 }
 
 /// 按 schema_version 顺序执行未应用的迁移，可重复调用。
@@ -485,5 +509,46 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM child", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0, "回滚后不应留下数据");
+    }
+
+    /// 数据路径不可用时应快速失败，而不是让 r2d2 重试到 30 秒超时。
+    #[test]
+    fn open_fails_fast_on_unusable_path() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let as_dir = dir.path().join("not_a_file");
+        std::fs::create_dir_all(&as_dir).expect("建目录");
+        let start = std::time::Instant::now();
+        let result = open(&as_dir);
+        let elapsed = start.elapsed();
+        let err = result.expect_err("路径是目录时应报错");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "不可用路径应快速失败，实际耗时 {elapsed:?}"
+        );
+        assert!(
+            err.contains(&as_dir.display().to_string()),
+            "错误信息必须带路径，用户才知道是哪个目录出问题，实际: {err}"
+        );
+    }
+
+    /// foreign_keys 与 busy_timeout 是连接级设置，必须每条新建连接都生效。
+    ///
+    /// 必须**同时持有** 8 条连接，连接池才会真的建 8 条不同的连接；
+    /// 一条一条取（取完就还）池里始终只有一条连接，测不出问题。
+    #[test]
+    fn every_pooled_connection_has_pragmas_applied() {
+        let (_dir, pool) = temp_db();
+        let conns: Vec<DbConn> = (0..8).map(|_| conn(&pool).expect("取连接")).collect();
+        assert_eq!(conns.len(), 8);
+        for c in &conns {
+            let fk: i64 = c
+                .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+                .expect("读 foreign_keys");
+            let bt: i64 = c
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .expect("读 busy_timeout");
+            assert_eq!(fk, 1, "每条连接都应开启 foreign_keys");
+            assert_eq!(bt, 5000, "每条连接都应有 5 秒 busy_timeout");
+        }
     }
 }
