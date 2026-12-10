@@ -163,7 +163,7 @@ git commit -m "chore: 项目身份与打包配置（ip-desk / com.lumen.personip
 **Files:**
 - Create: `src-tauri/migrations/001_init.sql`
 
-- [ ] **Step 1: 写迁移文件**
+- [x] **Step 1: 写迁移文件**
 
 ```sql
 -- 001_init.sql · 个人IP内容闭环系统 全量表结构
@@ -216,7 +216,7 @@ CREATE INDEX idx_prompt_ip ON prompt_version(ip_id);
 CREATE TABLE material (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   ip_id       INTEGER NOT NULL REFERENCES ip_profile(id),
-  source      TEXT NOT NULL,
+  source      TEXT NOT NULL CHECK (source IN ('rss','manual','api')),
   source_id   INTEGER REFERENCES source_config(id),
   url         TEXT,
   title       TEXT NOT NULL,
@@ -230,7 +230,12 @@ CREATE TABLE material (
 );
 -- 素材归属某个 IP，唯一性作用域为 (ip_id, fingerprint)。
 -- fingerprint = sha256( source_id || '\x1f' || (url ?? '') || '\x1f' || title )
--- source_id 为 NULL（手动录入）时按空串处理；不同来源的同名标题不会碰撞。
+-- NULL 语义（Rust 侧必须照此实现，否则 fingerprint 会变成 NULL，唯一索引静默失效）：
+--   source_id=12, url='https://a.com/p', title='标题' → "12\x1fhttps://a.com/p\x1f标题"
+--   source_id=NULL, url='https://a.com/p', title='标题' → "\x1fhttps://a.com/p\x1f标题"
+--   source_id=NULL, url=NULL, title='标题'             → "\x1f\x1f标题"
+-- 即：source_id 与 url 的 NULL 一律按空串处理（Rust 侧用 unwrap_or_default()，
+-- 不要把 Option 直接交给 format!（会得到 "None"）或让 None 参与 + 拼接（会得到 None））。
 CREATE UNIQUE INDEX idx_material_ip_fp ON material(ip_id, fingerprint);
 CREATE INDEX idx_material_ip_hot ON material(ip_id, hot_score DESC);
 CREATE INDEX idx_material_ip_category ON material(ip_id, category);
@@ -266,24 +271,27 @@ CREATE TABLE publish_record (
   fetched_at   TEXT,
   created_at   TEXT DEFAULT (datetime('now','localtime'))
 );
-CREATE INDEX idx_publish_article ON publish_record(article_id);
 -- 一篇文章在同一平台只应有一条发布记录，防止数据重复累加
+-- （该唯一索引的左前缀已覆盖 article_id 查询，故不另建 idx_publish_article）
 CREATE UNIQUE INDEX idx_publish_article_platform ON publish_record(article_id, platform);
 -- 看板 S8 需要「按平台 + 时间段」统计
 CREATE INDEX idx_publish_platform_time ON publish_record(platform, published_at);
 
 CREATE TABLE comment (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  record_id  INTEGER NOT NULL REFERENCES publish_record(id),
-  content    TEXT NOT NULL,
-  sentiment  TEXT CHECK (sentiment IN ('positive','neutral','negative','question')),
-  intent     TEXT CHECK (intent IN ('求更新','质疑','纠错','催更','无')),
-  topic      TEXT CHECK (topic IN ('选题','深度','观点','干货','标题')),
-  created_at TEXT DEFAULT (datetime('now','localtime'))
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  record_id   INTEGER NOT NULL REFERENCES publish_record(id),
+  external_id TEXT,                -- 平台侧评论 id；手动录入为 NULL
+  content     TEXT NOT NULL,
+  sentiment   TEXT CHECK (sentiment IN ('positive','neutral','negative','question')),
+  intent      TEXT CHECK (intent IN ('求更新','质疑','纠错','催更','无')),
+  topic       TEXT CHECK (topic IN ('选题','深度','观点','干货','标题')),
+  created_at  TEXT DEFAULT (datetime('now','localtime'))
 );
-CREATE INDEX idx_comment_record ON comment(record_id);
--- 同一发布记录下重复内容只入库一次，防止重复导入产生重复评论
-CREATE UNIQUE INDEX idx_comment_record_content ON comment(record_id, content);
+-- 平台抓取的评论：按平台评论 id 去重，同文案不同用户互不影响
+-- （该唯一索引的左前缀已覆盖 record_id 查询，故不另建 idx_comment_record）
+CREATE UNIQUE INDEX idx_comment_record_external ON comment(record_id, external_id);
+-- 手动录入的评论（无平台 id）：同记录下同内容只留一条
+CREATE UNIQUE INDEX idx_comment_manual_dup ON comment(record_id, content) WHERE external_id IS NULL;
 
 CREATE TABLE feedback_digest (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -326,7 +334,22 @@ CREATE TABLE IF NOT EXISTS schema_version (
 > ```
 > fingerprint = sha256( source_id || '\x1f' || (url ?? '') || '\x1f' || title )
 > ```
-> `source_id` 为 NULL（手动录入）时按空串处理。唯一性作用域是 `(ip_id, fingerprint)`（`CREATE UNIQUE INDEX idx_material_ip_fp`），不是全局唯一——素材归属某个 IP，第二个 IP 复用同一 RSS 源是合法的。旧规格 `sha256(title + source)` 会让两个不同 RSS 源的同名标题碰撞，造成假去重、真实条目被静默丢弃。
+> `source_id` 与 `url` 的 NULL 一律按空串处理。**Rust 侧写法**：
+> ```rust
+> let sid = source_id.map(|v| v.to_string()).unwrap_or_default();  // Option<i64> 先转字符串
+> let u   = url.as_deref().unwrap_or_default();                     // Option<&str> 直接用
+> ```
+> 不要把 `Option` 直接交给 `format!`（会得到字面量 `"None"`）或让 `None` 参与 `+` 拼接（会得到 `None`）。一旦 fingerprint 变成 NULL，SQLite 唯一索引遇 NULL 互不相等，去重会**静默失效**。
+>
+> | source_id | url | title | fingerprint 输入 |
+> |---|---|---|---|
+> | 12 | `https://a.com/p` | `标题` | `"12\x1fhttps://a.com/p\x1f标题"` |
+> | NULL | `https://a.com/p` | `标题` | `"\x1fhttps://a.com/p\x1f标题"` |
+> | NULL | NULL | `标题` | `"\x1f\x1f标题"` |
+>
+> 注意 `source_id` 是 `Option<i64>`：直接写 `source_id.unwrap_or_default()` 会得到 `"0"` 而不是空串，与上表的 NULL→空串语义不符（实测两者结果不同）。上表是规范。
+>
+> 唯一性作用域是 `(ip_id, fingerprint)`（`CREATE UNIQUE INDEX idx_material_ip_fp`），不是全局唯一——素材归属某个 IP，第二个 IP 复用同一 RSS 源是合法的。旧规格 `sha256(title + source)` 会让两个不同 RSS 源的同名标题碰撞，造成假去重、真实条目被静默丢弃。
 
 > **表数量**：9 张业务表 + `schema_version` = **10 张表**。`sqlite_master` 里另有 AUTOINCREMENT 自动创建的 `sqlite_sequence`，统计 table 总数时是 **11** 个。断言表结构按表名逐个查，不要用数量。
 
@@ -639,14 +662,47 @@ mod tests {
             [],
         );
         assert!(err.is_err(), "同 IP 同周期的重复 digest 应被拒绝");
-        // 同记录重复评论 → 拒绝
+        // 手动来源（external_id 为 NULL）同记录重复内容 → 拒绝
         conn.execute_batch("INSERT INTO comment (record_id, content) VALUES (1, '评论');")
             .unwrap();
         let err = conn.execute(
             "INSERT INTO comment (record_id, content) VALUES (1, '评论')",
             [],
         );
-        assert!(err.is_err(), "同一发布记录下的重复评论应被拒绝");
+        assert!(err.is_err(), "手动录入的重复评论应被部分唯一索引拒绝");
+        // 平台来源同 external_id → 拒绝
+        conn.execute_batch(
+            "INSERT INTO comment (record_id, external_id, content) VALUES (1, 'ext1', '求更新');",
+        )
+        .unwrap();
+        let err = conn.execute(
+            "INSERT INTO comment (record_id, external_id, content) VALUES (1, 'ext1', '求更新')",
+            [],
+        );
+        assert!(err.is_err(), "同 external_id 的重复评论应被拒绝");
+    }
+
+    /// 评论去重语义：平台来源靠 external_id，同文案不同用户互不影响。
+    #[test]
+    fn comment_dedup_by_external_id_keeps_same_text_from_different_users() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        conn.execute_batch(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设');
+             INSERT INTO article (ip_id, title, content_md) VALUES (1, 't', 'c');
+             INSERT INTO publish_record (article_id, platform) VALUES (1, 'zhihu');",
+        )
+        .unwrap();
+        // 同文案、不同用户 → 两行都应保留
+        conn.execute_batch(
+            "INSERT INTO comment (record_id, external_id, content) VALUES (1, 'u1', '求更新');
+             INSERT INTO comment (record_id, external_id, content) VALUES (1, 'u2', '求更新');",
+        )
+        .expect("不同 external_id 的同文案评论应都能入库");
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM comment", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2, "同文案不同用户的评论不应被误杀");
     }
 
     /// 计划缺陷 B：`schema_version` 的 DDL 在 001_init.sql 与 db.rs 各有一份，
@@ -783,6 +839,21 @@ git commit -m "feat(infra): SQLite 连接池、PRAGMA 配置与幂等迁移执�
 `001_init.sql` 里有一份 `CREATE TABLE IF NOT EXISTS schema_version`，`infra/db.rs::migrate()` 里还要先建一份（因为必须先查版本号，存在鸡生蛋问题）。两份必须逐字一致，否则结构漂移且不会报错。
 
 **修正方案（已实测）**：在 `infra/db.rs` 加单元测试 `schema_version_ddl_matches_migration_file`，读取 `migrations/001_init.sql`，抽出其中 `schema_version` 的 CREATE 语句，与 `db.rs` 内联的那份做归一化空白后的字符串比较，不一致就 fail。这比靠人记靠得住。归一化规则：去注释行、压缩所有空白、转小写。
+
+### 唯一约束与 upsert 约定（后续切片照此实现）
+
+`001_init.sql` 给下列表加了唯一约束，**重复写入会抛 UNIQUE 错误**。S2 采集、S5 发布回填、S7 复盘必须用 upsert：
+
+| 表 | 冲突目标 | 重复写入时的正确做法 |
+|---|---|---|
+| `material` | `(ip_id, fingerprint)` | `INSERT ... ON CONFLICT(ip_id, fingerprint) DO UPDATE SET hot_score=excluded.hot_score, content=excluded.content`——采集到更新素材时刷新内容与热度，不新增行 |
+| `publish_record` | `(article_id, platform)` | `INSERT ... ON CONFLICT(article_id, platform) DO UPDATE SET views=excluded.views, likes=excluded.likes, ...`——数据回填是更新，不是追加，避免数值重复累加 |
+| `feedback_digest` | `(ip_id, period)` | `INSERT ... ON CONFLICT(ip_id, period) DO UPDATE SET summary=excluded.summary, directives=excluded.directives`——同周期重跑 digest 是覆盖 |
+| `comment` | `(record_id, external_id)` | 平台来源按 `external_id` upsert；手动来源（`external_id IS NULL`）靠部分唯一索引 `idx_comment_manual_dup`，插入前先查重 |
+
+> `comment` 的手动录入走部分唯一索引（`WHERE external_id IS NULL`），SQLite 的 `ON CONFLICT` 不能直接指定部分索引的冲突目标，手动路径请先 `SELECT` 查重再决定 INSERT 还是跳过。
+
+> `001_init.sql` 已定稿，后续切片只能通过新增 `002_*.sql` 迁移改结构，**不能再改 001**。
 
 ---
 
@@ -1042,6 +1113,23 @@ git commit -m "feat(infra): 系统钥匙串存取 API Key"
 **Files:**
 - Create: `src-tauri/src/models.rs`
 
+> **必读（N11）：带 CHECK 约束的字段不能用 `derive(Default)`。**
+> `Article` / `PublishRecord` / `TaskRun` / `SourceConfig` 若 `#[derive(Default)]`，
+> 则 `status` / `platform` / `kind` 默认是空串 `""`，而 CHECK 不接受空串——
+> 命令层用 `..Default::default()` 组装实体入库会抛一条难懂的 CHECK 错误。
+> 这四个类型改为**手写 `impl Default`**（逐字段列出，不要写 `..Default::default()`，那会无限递归）。
+>
+> | 类型 | 字段 | 默认值 |
+> |---|---|---|
+> | `Article` | `status` | `"draft"` |
+> | `PublishRecord` | `platform` | `"wechat"` |
+> | `TaskRun` | `status` | `"queued"` |
+> | `SourceConfig` | `kind` | `"rss"` |
+> | `SourceConfig` | `enabled` | `true` |
+> | `PromptVersion` | `is_active` | `false`（derive 默认即 `false`，符合预期，无需手写） |
+>
+> `Comment` 增加 `external_id: Option<String>` 字段（平台侧评论 id，手动录入为 `None`），与 `001_init.sql` 的 `comment` 表对齐。
+
 - [ ] **Step 1: 写模型**
 
 ```rust
@@ -1085,7 +1173,7 @@ pub struct Material {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Article {
     pub id: i64,
@@ -1103,7 +1191,30 @@ pub struct Article {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+/// `status` 有 CHECK 约束，不能用 derive(Default) 的空串。
+/// 注意：这里**不能**写 `..Default::default()`——那会无限递归。
+/// 全部字段显式列出，或用 `..fields::default()` 之类的独立基结构。
+impl Default for Article {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            ip_id: 0,
+            material_id: None,
+            prompt_id: None,
+            title: String::new(),
+            content_md: String::new(),
+            variants: None,
+            status: "draft".to_string(),
+            quality_note: None,
+            content_words: 0,
+            sim_score: 0.0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishRecord {
     pub id: i64,
@@ -1120,11 +1231,33 @@ pub struct PublishRecord {
     pub created_at: String,
 }
 
+/// `platform` 有 CHECK 约束，不能用 derive(Default) 的空串。
+impl Default for PublishRecord {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            article_id: 0,
+            platform: "wechat".to_string(),
+            url: None,
+            published_at: None,
+            views: 0,
+            likes: 0,
+            saves: 0,
+            shares: 0,
+            fans: 0,
+            fetched_at: None,
+            created_at: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Comment {
     pub id: i64,
     pub record_id: i64,
+    /// 平台侧评论 id；手动录入为 None。去重靠它，不靠 content。
+    pub external_id: Option<String>,
     pub content: String,
     pub sentiment: Option<String>,
     pub intent: Option<String>,
@@ -1157,7 +1290,7 @@ pub struct PromptVersion {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRun {
     pub id: i64,
@@ -1169,7 +1302,22 @@ pub struct TaskRun {
     pub ended_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+/// `status` 有 CHECK 约束，不能用 derive(Default) 的空串。
+impl Default for TaskRun {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            job: String::new(),
+            status: "queued".to_string(),
+            message: None,
+            attempt: 0,
+            started_at: String::new(),
+            ended_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceConfig {
     pub id: i64,
@@ -1180,6 +1328,22 @@ pub struct SourceConfig {
     pub weight: f64,
     pub enabled: bool,
     pub created_at: String,
+}
+
+/// `kind` 有 CHECK 约束；`enabled` 的 derive 默认 false 不合语义，应为 true。
+impl Default for SourceConfig {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            kind: "rss".to_string(),
+            name: String::new(),
+            url: String::new(),
+            category: None,
+            weight: 1.0,
+            enabled: true,
+            created_at: String::new(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1497,6 +1661,8 @@ export interface PublishRecord {
 export interface Comment {
   id: number
   recordId: number
+  /** 平台侧评论 id；手动录入为 null。去重靠它，不靠 content。 */
+  externalId: string | null
   content: string
   sentiment: 'positive' | 'neutral' | 'negative' | 'question' | null
   intent: '求更新' | '质疑' | '纠错' | '催更' | '无' | null

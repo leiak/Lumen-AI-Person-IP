@@ -79,6 +79,21 @@ pnpm build                                                 # vue-tsc 无错误
 
 并按切片的「验收」列手工走一遍路径。
 
+### 唯一约束与 upsert 约定
+
+`001_init.sql` 给下列表加了唯一约束，**重复写入会抛 UNIQUE 错误**。后续切片（尤其 S2 采集、S5 发布回填、S7 复盘）必须用 upsert，不得直接 INSERT 撞约束：
+
+| 表 | 冲突目标 | 重复写入时的正确做法 |
+|---|---|---|
+| `material` | `(ip_id, fingerprint)` | `INSERT ... ON CONFLICT(ip_id, fingerprint) DO UPDATE SET hot_score=excluded.hot_score, content=excluded.content`——采集到更新素材时刷新内容与热度，不新增行 |
+| `publish_record` | `(article_id, platform)` | `INSERT ... ON CONFLICT(article_id, platform) DO UPDATE SET views=excluded.views, likes=excluded.likes, ...`——数据回填是更新，不是追加，避免数值重复累加 |
+| `feedback_digest` | `(ip_id, period)` | `INSERT ... ON CONFLICT(ip_id, period) DO UPDATE SET summary=excluded.summary, directives=excluded.directives`——同周期重跑 digest 是覆盖 |
+| `comment` | `(record_id, external_id)` | 平台来源按 `external_id` upsert；手动来源（`external_id IS NULL`）靠部分唯一索引 `idx_comment_manual_dup`，插入前先查重 |
+
+> 注意：`comment` 的手动录入走部分唯一索引（`WHERE external_id IS NULL`），SQLite 的 `ON CONFLICT` 不能直接指定部分索引的冲突目标，手动路径请先 `SELECT` 查重再决定 INSERT 还是跳过。
+
+> `001_init.sql` 已定稿，后续切片只能通过新增 `002_*.sql` 迁移改结构，**不能再改 001**。
+
 ### 环境约定（已实测，勿改）
 
 | 项 | 值 |

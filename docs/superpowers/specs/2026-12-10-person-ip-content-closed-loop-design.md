@@ -138,6 +138,13 @@ D:\work-ai\0401-lumen-Person-IP\
 | `source_config.kind` | `rss` / `comment_page` |
 | `source_config.enabled` | `0` / `1` |
 | `prompt_version.is_active` | `0` / `1` |
+| `material.source` | `rss` / `manual` / `api` |
+
+**评论去重语义（N1）**：`comment` 表用 `external_id`（平台侧评论 id）作为来源侧标识——
+
+- 平台抓取的评论：`UNIQUE(record_id, external_id)`，同文案不同用户互不影响
+- 手动录入的评论（`external_id IS NULL`）：`UNIQUE(record_id, content) WHERE external_id IS NULL`（部分唯一索引），同记录下同内容只留一条
+- 「求更新」「收藏了」这类高频通用文案，若不同用户各有一条，平台来源下会**全部保留**（靠 `external_id` 区分），不会被误判为重复而静默丢弃
 
 **指纹计算规格（S2 实现时必须照此实现）**：
 
@@ -145,15 +152,45 @@ D:\work-ai\0401-lumen-Person-IP\
 fingerprint = sha256( source_id || '\x1f' || (url ?? '') || '\x1f' || title )
 ```
 
-- `source_id` 为 NULL（手动录入）时该段按空串处理
+`source_id` 与 `url` 的 NULL 一律按空串处理：
+
+| source_id | url | title | fingerprint 输入 |
+|---|---|---|---|
+| 12 | `https://a.com/p` | `标题` | `"12\x1fhttps://a.com/p\x1f标题"` |
+| NULL | `https://a.com/p` | `标题` | `"\x1fhttps://a.com/p\x1f标题"` |
+| NULL | NULL | `标题` | `"\x1f\x1f标题"` |
+
+**Rust 侧实现要求**：
+
+```rust
+let sid = source_id.map(|v| v.to_string()).unwrap_or_default();  // Option<i64> 先转字符串
+let u   = url.as_deref().unwrap_or_default();                     // Option<&str> 直接用
+let fingerprint = sha256(format!("{sid}\x1f{u}\x1f{title}"));
+```
+
+**不要**直接把 `Option` 交给 `format!`（会得到字面量 `"None"`）或让 `None` 参与 `+` 拼接（会得到 `None`）。一旦 fingerprint 变成 NULL，SQLite 唯一索引遇 NULL 互不相等，去重会**静默失效**——重复采集会不断产生新行，且没有任何报错。
+
+> 注意 `source_id` 是 `Option<i64>`：直接写 `source_id.unwrap_or_default()` 会得到 `"0"` 而不是空串，与上表的 NULL→空串语义不符。上表是规范，实测确认两者结果不同。
+
 - 同一 IP 下同一来源的同一 URL 只入库一次
 - 不同来源的同名标题不会碰撞（旧规格 `sha256(title + source)` 会碰撞，造成假去重、真实条目被静默丢弃）
 - 手动录入的同名不同内容仍会碰撞——手动录入时前端应允许用户显式补充 url 或后缀来区分（由 S2 决定）
 
 唯一性作用域为 `(ip_id, fingerprint)`，不是全局唯一：素材归属某个 IP，第二个 IP 复用同一 RSS 源是合法的。
 
+> **去重作用域的重要澄清（S2 开发者必读）**：「同一 RSS 重复采集不产生重复行」**只在单个 IP 内成立**。多 IP 场景下，同一篇文章会在每个 IP 下各存一份——因为 `source_config` 是全局表、指纹本身不含 `ip_id`，唯一索引按 `ip_id` 分组。这是**有意的裁决**（素材归属某个 IP，各 IP 的素材库独立演进），**不得按全局去重理解**。
+
 ```sql
+-- 注意：下面第一行只是说明「WAL 是目标状态」，**001 迁移文件里不含此行**。
+-- journal_mode 是连接级设置且在事务内修改无效，由 infra/db.rs 的连接级
+-- configure() 负责设置（PRAGMA foreign_keys = ON 同理）。
 PRAGMA journal_mode = WAL;
+
+-- 建表顺序：被引用方先建（source_config → material，prompt_version → article）
+-- `PRAGMA foreign_keys = ON` 保留在 001 里，但运行时真正生效的是
+-- `infra/db.rs` 的连接级 `configure()`（每条连接都要单独设置）。
+-- SQLite 在事务内修改 foreign_keys 是空操作，故迁移脚本内的这一行
+-- 仅在用 sqlite3 CLI 单独执行迁移时起作用。
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE ip_profile (
@@ -163,11 +200,11 @@ CREATE TABLE ip_profile (
   persona       TEXT NOT NULL,
   tone          TEXT,
   audience      TEXT,
-  fixed_views   TEXT,          -- ⬆ JSON 数组：业务方案「固定观点」
-  catchphrases  TEXT,          -- ⬆ JSON 数组：业务方案「专属口头禅」
-  ending_tpl    TEXT,          -- 结尾互动模板
-  banned_topics TEXT,          -- JSON 数组
-  banned_words  TEXT,          -- JSON 数组
+  fixed_views   TEXT,
+  catchphrases  TEXT,
+  ending_tpl    TEXT,
+  banned_topics TEXT,
+  banned_words  TEXT,
   created_at    TEXT DEFAULT (datetime('now','localtime')),
   updated_at    TEXT DEFAULT (datetime('now','localtime'))
 );
@@ -197,19 +234,26 @@ CREATE INDEX idx_prompt_ip ON prompt_version(ip_id);
 CREATE TABLE material (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   ip_id       INTEGER NOT NULL REFERENCES ip_profile(id),
-  source      TEXT NOT NULL,          -- rss / manual / api
-  source_id   INTEGER REFERENCES source_config(id), -- ⬆ 来源配置 id
+  source      TEXT NOT NULL CHECK (source IN ('rss','manual','api')),
+  source_id   INTEGER REFERENCES source_config(id),
   url         TEXT,
   title       TEXT NOT NULL,
   summary     TEXT,
   content     TEXT,
-  category    TEXT,                   -- ⬆ 五类：hot/dry/pain/dispute/avoid
+  category    TEXT,
   hot_score   REAL DEFAULT 0,
   used_count  INTEGER DEFAULT 0,
-  fingerprint TEXT,                   -- sha256(source_id \x1f url \x1f title)，见上方指纹规格
+  fingerprint TEXT,
   created_at  TEXT DEFAULT (datetime('now','localtime'))
 );
--- 唯一性作用域按 IP
+-- 素材归属某个 IP，唯一性作用域为 (ip_id, fingerprint)。
+-- fingerprint = sha256( source_id || '\x1f' || (url ?? '') || '\x1f' || title )
+-- NULL 语义（Rust 侧必须照此实现，否则 fingerprint 会变成 NULL，唯一索引静默失效）：
+--   source_id=12, url='https://a.com/p', title='标题' → "12\x1fhttps://a.com/p\x1f标题"
+--   source_id=NULL, url='https://a.com/p', title='标题' → "\x1fhttps://a.com/p\x1f标题"
+--   source_id=NULL, url=NULL, title='标题'             → "\x1f\x1f标题"
+-- 即：source_id 与 url 的 NULL 一律按空串处理（Rust 侧用 unwrap_or_default()，
+-- 不要把 Option 直接交给 format!（会得到 "None"）或让 None 参与 + 拼接（会得到 None））。
 CREATE UNIQUE INDEX idx_material_ip_fp ON material(ip_id, fingerprint);
 CREATE INDEX idx_material_ip_hot ON material(ip_id, hot_score DESC);
 CREATE INDEX idx_material_ip_category ON material(ip_id, category);
@@ -221,11 +265,11 @@ CREATE TABLE article (
   prompt_id     INTEGER REFERENCES prompt_version(id),
   title         TEXT NOT NULL,
   content_md    TEXT NOT NULL,
-  variants      TEXT,                 -- JSON：四平台改写版本
+  variants      TEXT,
   status        TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','approved','published','archived')),
-  quality_note  TEXT,                 -- 质检结论（JSON：各项检查结果）
-  content_words INTEGER DEFAULT 0,    -- ⬆ 字数，质检与看板用
-  sim_score     REAL DEFAULT 0,       -- ⬆ 与历史文章最大相似度
+  quality_note  TEXT,
+  content_words INTEGER DEFAULT 0,
+  sim_score     REAL DEFAULT 0,
   created_at    TEXT DEFAULT (datetime('now','localtime')),
   updated_at    TEXT DEFAULT (datetime('now','localtime'))
 );
@@ -245,37 +289,44 @@ CREATE TABLE publish_record (
   fetched_at   TEXT,
   created_at   TEXT DEFAULT (datetime('now','localtime'))
 );
-CREATE INDEX idx_publish_article ON publish_record(article_id);
+-- 一篇文章在同一平台只应有一条发布记录，防止数据重复累加
+-- （该唯一索引的左前缀已覆盖 article_id 查询，故不另建 idx_publish_article）
 CREATE UNIQUE INDEX idx_publish_article_platform ON publish_record(article_id, platform);
+-- 看板 S8 需要「按平台 + 时间段」统计
 CREATE INDEX idx_publish_platform_time ON publish_record(platform, published_at);
 
 CREATE TABLE comment (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  record_id  INTEGER NOT NULL REFERENCES publish_record(id),
-  content    TEXT NOT NULL,
-  sentiment  TEXT CHECK (sentiment IN ('positive','neutral','negative','question')),
-  intent     TEXT CHECK (intent IN ('求更新','质疑','纠错','催更','无')),
-  topic      TEXT CHECK (topic IN ('选题','深度','观点','干货','标题')),
-  created_at TEXT DEFAULT (datetime('now','localtime'))
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  record_id   INTEGER NOT NULL REFERENCES publish_record(id),
+  external_id TEXT,                -- 平台侧评论 id；手动录入为 NULL
+  content     TEXT NOT NULL,
+  sentiment   TEXT CHECK (sentiment IN ('positive','neutral','negative','question')),
+  intent      TEXT CHECK (intent IN ('求更新','质疑','纠错','催更','无')),
+  topic       TEXT CHECK (topic IN ('选题','深度','观点','干货','标题')),
+  created_at  TEXT DEFAULT (datetime('now','localtime'))
 );
-CREATE INDEX idx_comment_record ON comment(record_id);
-CREATE UNIQUE INDEX idx_comment_record_content ON comment(record_id, content);
+-- 平台抓取的评论：按平台评论 id 去重，同文案不同用户互不影响
+-- （该唯一索引的左前缀已覆盖 record_id 查询，故不另建 idx_comment_record）
+CREATE UNIQUE INDEX idx_comment_record_external ON comment(record_id, external_id);
+-- 手动录入的评论（无平台 id）：同记录下同内容只留一条
+CREATE UNIQUE INDEX idx_comment_manual_dup ON comment(record_id, content) WHERE external_id IS NULL;
 
 CREATE TABLE feedback_digest (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   ip_id      INTEGER NOT NULL REFERENCES ip_profile(id),
-  period     TEXT NOT NULL,           -- 2026-W49
+  period     TEXT NOT NULL,
   summary    TEXT NOT NULL,
-  directives TEXT NOT NULL,           -- 可直接拼进提示词的写作指令
-  top_topics TEXT,                    -- JSON
-  bad_topics TEXT,                    -- JSON
+  directives TEXT NOT NULL,
+  top_topics TEXT,
+  bad_topics TEXT,
   created_at TEXT DEFAULT (datetime('now','localtime'))
 );
+-- 同 IP 同周期只应有一条，重跑 digest 应覆盖而非追加
 CREATE UNIQUE INDEX idx_digest_ip_period ON feedback_digest(ip_id, period);
 
 CREATE TABLE task_run (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  job        TEXT NOT NULL,           -- collect / generate / fetch / digest / backup
+  job        TEXT NOT NULL,
   status     TEXT NOT NULL CHECK (status IN ('queued','running','success','failed')),
   message    TEXT,
   attempt    INTEGER DEFAULT 0,
@@ -284,7 +335,9 @@ CREATE TABLE task_run (
 );
 CREATE INDEX idx_taskrun_started ON task_run(started_at DESC);
 
-CREATE TABLE IF NOT EXISTS schema_version (  -- ⬆ 迁移版本表
+-- schema_version 会被迁移执行器（infra/db.rs）在跑迁移前先行创建，
+-- 故此处用 IF NOT EXISTS，避免重复建表报错。
+CREATE TABLE IF NOT EXISTS schema_version (
   version    INTEGER PRIMARY KEY,
   applied_at TEXT DEFAULT (datetime('now','localtime'))
 );
