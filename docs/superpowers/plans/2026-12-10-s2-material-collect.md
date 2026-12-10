@@ -1,0 +1,4806 @@
+# S2 切片：素材录入 + RSS 采集 + 去重 + 打分 Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 让桌面端能录入/采集「素材」——手动录入一条素材，或从配置的 RSS 源拉取条目，按指纹去重、按分类与热度打分，最终在「素材库」页面里看到一张可筛选的表格。
+
+**Architecture:** 三层新增，`src-tauri/src/domain/{fingerprint,classify,score,material,source_config,task_run,collector}.rs` 全部是**纯逻辑 + SQL**（不含 `tauri::` 依赖）；`src-tauri/src/infra/{http,robots}.rs` 是**出网**层（限速 + robots.txt）；`src-tauri/src/commands/{material,task}.rs` 只做**参数校验与编排**。采集是异步任务：`collect_materials` 立刻返回一条 `task_run` 行，实际抓取在后台 `spawn`，通过 `task://progress` 事件把进度推给前端。
+
+**Tech Stack:** Rust 2024 / Tauri 2.13 / rusqlite 0.43 + r2d2 / reqwest 0.13 / feed-rs 3.1 / scraper 0.29 / sha2 0.11 / chrono 0.4 / Vue 3.5 + TS + Naive UI + Pinia + vitest
+
+---
+
+## 上下文
+
+- 上一切片：**S1 人设与提示词**（已完成并终审通过）。本切片是 S2，与 S1 无耦合。
+- 整体切片地图见 `docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md`。
+- 设计文档见 `docs/superpowers/specs/2026-12-10-person-ip-content-closed-loop-design.md`（§4 指纹规格、§5 采集链路、§6 IPC 表）。
+- S1 切片计划见 `docs/superpowers/plans/2026-12-10-s1-ip-profile.md`——**格式与代码风格照它抄**。
+
+## 切片验收标准（来自整体计划）
+
+> 素材录入 + RSS 采集 + 去重 + 打分 ｜ **同一 RSS 重复采集不产生重复行**
+
+「同一 RSS 重复采集不产生重复行」必须由**自动化测试**证明（`src-tauri/tests/collect_pipeline.rs`，用本地 `TcpListener` 起假 HTTP 服务，不依赖互联网）。
+
+---
+
+## 开工前必须知道的八条
+
+### 1. 本切片必须先落 CSP，否则远程内容无法安全渲染
+
+`src-tauri/tauri.conf.json` 现在是 `"csp": null`。S2 开始把 RSS 的标题/摘要渲染到界面上，必须先把 CSP 落下来。
+
+最小可用形式（tauri-utils 2.11 `config.rs:3296` 官方示例）：
+
+```json
+"csp": "default-src 'self'; connect-src ipc: http://ipc.localhost"
+```
+
+- `ipc:` 与 `http://ipc.localhost` **一个都不能省**。省掉后 IPC 静默失败——界面全白、不报错，最难查。
+- `devCsp` 需要额外放行 Vite 的 HMR WebSocket（端口 1421）与内联脚本：
+
+```json
+"devCsp": "default-src 'self'; connect-src ipc: http://ipc.localhost ws://localhost:1421 ws://127.0.0.1:1421; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'"
+```
+
+### 2. 前端 invoke 的参数名是 camelCase
+
+tauri-macros 默认 `argument_case = ArgumentCase::Camel`。Rust 侧的 `ip_id` → 前端传 `ipId`；`source_id` → `sourceId`。`category` / `limit` / `title` / `content` / `url` / `id` / `profile` / `directives` 都是单词，不变。
+
+传错键名的后果分两种：必填参数 → `missing required key`；`Option<T>` 参数 → **静默变成 `None`**（不报错，只是这个参数没生效）。所以本切片每个命令的参数名都写一条契约测试。
+
+### 3. 指纹公式不得改动
+
+```
+sha256(source_id || '\x1f' || (url ?? '') || '\x1f' || title)
+```
+
+- `source_id` 与 `url` 的 NULL 一律按**空串**处理。
+- Rust 侧必须写 `source_id.map(|v| v.to_string()).unwrap_or_default()`——**不能**写 `source_id.unwrap_or_default()`（`Option<i64>` 的 `unwrap_or_default()` 得到 `0`，会变成字符串 `"0"`，与规格表不符）。
+- 也不能把 `Option` 直接交给 `format!`。
+
+### 4. upsert 不用「先 SELECT 查重再 INSERT」
+
+那是 TOCTOU 竞态：两个采集任务同时跑同一源，会插出两行。必须用
+
+```sql
+INSERT INTO material (...) VALUES (...)
+ON CONFLICT(ip_id, fingerprint) DO UPDATE SET
+  summary = excluded.summary,
+  content = excluded.content,
+  category = excluded.category,
+  hot_score = excluded.hot_score,
+  published_at = excluded.published_at
+```
+
+- **不要**更新 `used_count`——那是 S3 选题消费时累加的，采集器碰它就是越权。
+- `ON CONFLICT` 依赖 `001_init.sql` 里的 `CREATE UNIQUE INDEX idx_material_ip_fp ON material(ip_id, fingerprint)`。
+
+### 5. `domain/**` 不得 `use tauri::`
+
+SQL 只允许出现在 `domain/<entity>.rs` 里。`infra/db.rs` 只负责连接池与迁移。`commands/` 只做参数校验与编排。
+
+`domain` 里可以 `use crate::models;` 与 `use crate::infra::db;`。
+
+### 6. 时间戳约定
+
+- **插入语句一律不列 `created_at` / `updated_at`**（交给 DB 的 `datetime('now','localtime')` 默认值）。
+- **UPDATE 必须显式写** `updated_at = datetime('now','localtime')`。
+- `material` 表**没有** `updated_at` 列——只有 `created_at`。所以 material 的 UPDATE **不能**写 `updated_at`（会报 "no such column"）。这条是本切片最容易踩的坑之一。
+
+### 7. 采集自律（硬约束）
+
+- 单域名**并发 1**，请求间隔 **≥ 2 秒**。
+- 遵守 `robots.txt`。
+- 总时长上限（180 秒）+ 可一键停用（把 `source_config.enabled` 置 0 即停用该源）。
+- **不携带登录态**：只用公开可访问的 URL，不做登录态抓取。
+- 用户 Agent 里带可识别的 `LumenPersonIP` token，便于对方站长识别与封禁。
+
+### 8. 环境约定
+
+- **只用 pnpm**（本机 npm 是坏的）。
+- vitest 是 `environment: 'node'`，`include: ['src/**/*.test.ts']`——**不要写组件测试**（本机 jsdom 31 是坏的）。
+- cargo 命令一律带 `--manifest-path src-tauri/Cargo.toml`。
+- 跑 Rust 测试：`cargo test --manifest-path src-tauri/Cargo.toml`。
+- 跑 clippy：`cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`。
+
+---
+
+## 文件结构
+
+```
+src-tauri/src/
+├── domain/
+│   ├── fingerprint.rs      ← 新建：指纹计算（纯函数，无依赖）
+│   ├── classify.rs         ← 新建：关键词分类 + HTML 转纯文本
+│   ├── score.rs            ← 新建：时效衰减 + 热度分
+│   ├── material.rs         ← 新建：material 的 SQL（list/upsert/add_manual）
+│   ├── source_config.rs    ← 新建：采集源的 SQL（list/save/delete）
+│   ├── task_run.rs         ← 新建：任务记录的 SQL（start/mark_running/finish/list）
+│   └── collector.rs        ← 新建：采集编排（纯解析 + 落库）
+├── infra/
+│   ├── http.rs             ← 新建：reqwest 客户端 + 单域名限速
+│   └── robots.rs           ← 新建：robots.txt 解析与判定
+├── commands/
+│   ├── material.rs         ← 新建：素材与采集源命令
+│   └── task.rs             ← 新建：任务列表命令
+├── models.rs               ← 改：Material 加 published_at、hot_score 改 Option<f64>；加 Progress / SourceConfig 相关
+├── state.rs                ← 不改
+└── lib.rs                  ← 改：注册 7 个新命令
+src-tauri/migrations/
+└── 002_material_published_at.sql   ← 新建
+src-tauri/tests/
+├── material_persistence.rs  ← 新建：入库/去重/列表的 DB 契约
+├── material_commands.rs     ← 新建：IPC 契约（参数名 camelCase）
+└── collect_pipeline.rs      ← 新建：端到端「重复采集不产生重复行」
+src/
+├── api/material.ts          ← 新建：前端调用封装
+├── stores/material.ts       ← 新建：Pinia store
+├── types/models.ts          ← 改：Material 字段 + Progress 类型
+└── pages/Materials.vue      ← 改：素材库页面
+src-tauri/tauri.conf.json    ← 改：CSP
+```
+
+---
+
+## Task 1: 迁移 002 + `Material` 模型加 `published_at`、`hot_score` 可空
+
+**背景：** 热度分要按**发布时间**衰减，而 `material.created_at` 是**入库时间**——手动录入的素材入库即「现在」，按它算热度等于永远新鲜，采集来的素材也会被算成「刚发布」。所以必须新增一列 `published_at` 存原文发布时间。
+
+`hot_score` 为什么改成 `Option<f64>`：手动录入、未经打分的素材，热度是「**未打分**」，不是「0 分」。用 `f64` 的话这两种状态无法区分——`Some(0.0)` 与 `None` 语义完全不同。（SQL 侧 `hot_score REAL DEFAULT 0` 本来就允许 NULL，所以**这一步不需要 SQL 迁移**，只改 Rust 类型。）
+
+**Files:**
+- Create: `src-tauri/migrations/002_material_published_at.sql`
+- Modify: `src-tauri/src/infra/db.rs`（`MIGRATIONS` 常量 + 新增一个测试）
+- Modify: `src-tauri/src/models.rs`（`Material` 字段 + `Default` impl + 新增测试）
+
+- [ ] **Step 1: 写失败测试**
+
+在 `src-tauri/src/infra/db.rs` 的 `mod tests` 里追加：
+
+```rust
+    /// `material` 表必须有 `published_at` 列。
+    ///
+    /// 热度分按**发布时间**衰减，`created_at` 是入库时间，不能顶替。
+    /// 迁移漏了会怎样：`published_at` 读出来是 NULL，时效衰减退化成 0.5 常数，
+    /// 老文章和新文章热度一样——而且**不会报任何错**。
+    #[test]
+    fn material_has_published_at_column() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(material)")
+            .expect("准备 PRAGMA");
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("执行 PRAGMA")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("读取列名");
+        assert!(
+            cols.iter().any(|c| c == "published_at"),
+            "material 表缺少 published_at 列，实际列: {cols:?}"
+        );
+    }
+```
+
+在 `src-tauri/src/models.rs` 的 `mod tests` 里追加：
+
+```rust
+    /// 手动录入、未经打分的素材，热度是「未打分」而不是「0 分」。
+    ///
+    /// 用 `f64` 的话这两者无法区分：`Some(0.0)` 与 `None` 语义完全不同。
+    #[test]
+    fn material_hot_score_is_optional() {
+        let m = Material::default();
+        assert!(m.hot_score.is_none(), "默认应是「未打分」");
+        assert!(m.published_at.is_none(), "默认应无发布时间");
+    }
+```
+
+- [ ] **Step 2: 跑测试确认失败**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml material_has_published_at_column
+```
+
+Expected: FAIL —— `material 表缺少 published_at 列`
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml material_hot_score_is_optional
+```
+
+Expected: 编译失败 —— `no field 'hot_score' on type 'Material'` / `no field 'published_at'`
+
+- [ ] **Step 3: 写迁移文件**
+
+创建 `src-tauri/migrations/002_material_published_at.sql`：
+
+```sql
+-- 002_material_published_at.sql
+-- 给 material 增加「原文发布时间」列。
+--
+-- 为什么不能复用 created_at：created_at 是**入库时间**，手动录入的素材
+-- 入库即「现在」，按它算热度等于永远新鲜；采集来的素材也会被误判成刚发布。
+-- 热度必须按原文发布时间衰减，所以单独存一列。
+--
+-- 为什么不用「重建表 + ALTER ADD CONSTRAINT」的方式：SQLite 不支持
+-- ALTER TABLE ... ADD CONSTRAINT，要加约束只能重建表，而 material 被
+-- article.material_id 外键引用、还带三个索引，重建会牵动一大片。
+-- 本次只需要加一列，ADD COLUMN 足够且零风险。
+ALTER TABLE material ADD COLUMN published_at TEXT;
+```
+
+- [ ] **Step 4: 注册迁移**
+
+`src-tauri/src/infra/db.rs` 第 12 行，把
+
+```rust
+const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../../migrations/001_init.sql"))];
+```
+
+改成
+
+```rust
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../../migrations/001_init.sql")),
+    (2, include_str!("../../migrations/002_material_published_at.sql")),
+];
+```
+
+> `every_migration_file_is_registered` 这条测试会扫 `migrations/` 目录，**漏注册会直接红**。文件名前缀必须是 `002_`。
+
+- [ ] **Step 5: 改模型**
+
+`src-tauri/src/models.rs` 的 `Material` 结构体，把
+
+```rust
+    pub hot_score: f64,
+```
+
+改成
+
+```rust
+    /// 热度分。`None` = **未打分**（手动录入、或采集时无法确定发布时间）。
+    /// 与 `Some(0.0)` 语义不同：0 分是「打过分且得 0」，`None` 是「没打过」。
+    pub hot_score: Option<f64>,
+```
+
+并在 `used_count` 之后插入
+
+```rust
+    /// 原文发布时间（`%Y-%m-%d %H:%M:%S`）。
+    ///
+    /// 热度分按它衰减。手动录入通常为 `None`。
+    /// **注意**：这不是 `created_at`（那是入库时间）。
+    pub published_at: Option<String>,
+```
+
+`impl Default for Material` 里对应改两行：
+
+```rust
+            hot_score: None,
+            published_at: None,
+```
+
+- [ ] **Step 6: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+Expected: 全绿（原有 80 条 + 新增 2 条）
+
+- [ ] **Step 7: 提交**
+
+```bash
+git add src-tauri/migrations/002_material_published_at.sql src-tauri/src/infra/db.rs src-tauri/src/models.rs
+git commit -m "feat(schema): material 增加 published_at 列，hot_score 改为可空"
+```
+
+---
+
+## Task 2: `domain/fingerprint.rs` —— 指纹计算
+
+**Files:**
+- Create: `src-tauri/src/domain/fingerprint.rs`
+- Modify: `src-tauri/src/domain/mod.rs`（加 `pub mod fingerprint;`）
+
+- [ ] **Step 1: 写失败测试**
+
+创建 `src-tauri/src/domain/fingerprint.rs`：
+
+```rust
+use sha2::{Digest, Sha256};
+
+/// 指纹原文的分隔符。
+///
+/// 用 `\x1f`（单元分隔符）而不是 `\n`/`|`：这些字符可能出现在标题里，
+/// 分隔符被内容包含就会让不同的三元组拼出同一个原文——
+/// `("12", "a", "b\nc")` 与 `("12\na", "", "b\nc")` 之类。
+const SEP: char = '\x1f';
+
+/// 计算素材指纹。
+///
+/// 公式见 `migrations/001_init.sql` 第 64 行的规格：
+/// `sha256(source_id || '\x1f' || (url ?? '') || '\x1f' || title)`
+///
+/// **NULL 一律按空串处理**：`source_id` 为 `None` → 空串，不是 `"0"`。
+pub fn compute(source_id: Option<i64>, url: Option<&str>, title: &str) -> String {
+    let sid = source_id.map(|v| v.to_string()).unwrap_or_default();
+    let u = url.unwrap_or_default();
+    sha256_hex(&format!("{sid}{SEP}{u}{SEP}{title}"))
+}
+
+/// SHA-256 的十六进制小写表示。
+///
+/// **不能写 `format!("{:x}", out)`**——`sha2` 0.11 的输出类型是
+/// `hybrid_array::Array`，它没有实现 `LowerHex`，编译不过。
+pub fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let out = hasher.finalize();
+    out.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SHA-256("abc") 的标准值。用它锁住哈希实现本身。
+    #[test]
+    fn sha256_matches_known_vector() {
+        assert_eq!(
+            sha256_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn sha256_hex_is_lowercase_and_64_chars() {
+        let h = sha256_hex("任意输入");
+        assert_eq!(h.len(), 64, "SHA-256 十六进制应为 64 字符，实际: {h}");
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    /// 指纹原文必须严格是 `source_id \x1f url \x1f title`。
+    #[test]
+    fn fingerprint_input_matches_spec() {
+        let expected = sha256_hex("12\u{1f}https://a.com/p\u{1f}标题");
+        assert_eq!(
+            compute(Some(12), Some("https://a.com/p"), "标题"),
+            expected,
+            "指纹原文必须是 source_id \\x1f url \\x1f title"
+        );
+    }
+
+    /// `source_id` 为 NULL 时按**空串**处理，不是 "0"。
+    ///
+    /// 这条最容易写错：`Option<i64>` 的 `unwrap_or_default()` 得到 `0`，
+    /// 拼进字符串就是 `"0"`——于是「无源素材」和「来源 id 为 0 的素材」
+    /// 撞成同一个指纹，后者会把前者静默覆盖掉。
+    #[test]
+    fn null_source_id_is_not_zero() {
+        assert_ne!(
+            compute(None, None, "标题"),
+            compute(Some(0), None, "标题"),
+            "None 与 Some(0) 必须产生不同指纹"
+        );
+        assert_eq!(
+            compute(None, Some("https://a.com/p"), "标题"),
+            sha256_hex("\u{1f}https://a.com/p\u{1f}标题"),
+            "source_id 为 NULL 时应拼空串"
+        );
+    }
+
+    #[test]
+    fn null_url_is_empty_string() {
+        assert_eq!(
+            compute(None, None, "标题"),
+            sha256_hex("\u{1f}\u{1f}标题"),
+            "url 为 NULL 时应拼空串"
+        );
+    }
+
+    /// 不同来源的同标题素材不能撞指纹——否则一个源的采集会覆盖另一个源的。
+    #[test]
+    fn different_sources_do_not_collide() {
+        assert_ne!(compute(Some(1), None, "标题"), compute(Some(2), None, "标题"));
+    }
+
+    /// 同一组输入必须永远得到同一个指纹（去重依赖这一点）。
+    #[test]
+    fn fingerprint_is_deterministic() {
+        assert_eq!(
+            compute(Some(7), Some("https://a.com/p"), "标题"),
+            compute(Some(7), Some("https://a.com/p"), "标题")
+        );
+    }
+}
+```
+
+- [ ] **Step 2: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml domain::fingerprint
+```
+
+Expected: PASS（6 条）
+
+> 这一步先不注册模块也能跑——`mod tests` 在文件内。但下一步要注册。
+
+- [ ] **Step 3: 注册模块**
+
+`src-tauri/src/domain/mod.rs` 改成：
+
+```rust
+pub mod fingerprint;
+pub mod ip_profile;
+pub mod prompt;
+```
+
+- [ ] **Step 4: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+Expected: 全绿
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add src-tauri/src/domain/fingerprint.rs src-tauri/src/domain/mod.rs
+git commit -m "feat(domain): 素材指纹计算，严格对齐 001_init.sql 的规格"
+```
+
+---
+
+## Task 3: `domain/classify.rs`（分类）+ `domain/score.rs`（打分）
+
+**分类的五个桶**（来自业务方案 模块二·3）：`热点选题` / `干货素材` / `用户痛点` / `争议话题` / `避雷内容`。
+
+**为什么不列「干货素材」的关键词表**：干货是**兜底桶**——四个特征桶都不命中就是干货。再维护一张干货词表，既要保证它跟另外四张不重叠，又要保证「不重叠」的素材最终能落到干货——写成兜底就没有这个维护负担。
+
+**优先级**（先到先得）：`避雷内容` > `用户痛点` > `争议话题` > `热点选题` > `干货素材`（兜底）。
+避雷排第一：踩坑类内容的行动价值最高，不能被「热点」抢走。
+
+**签名保持稳定**：`classify(title: &str, summary: &str) -> &'static str`。S3 要换成 LLM 打标时，只换实现、不换调用点。
+
+**Files:**
+- Create: `src-tauri/src/domain/classify.rs`
+- Create: `src-tauri/src/domain/score.rs`
+- Modify: `src-tauri/src/domain/mod.rs`
+
+- [ ] **Step 1: 写失败测试**
+
+创建 `src-tauri/src/domain/classify.rs`：
+
+```rust
+use scraper::Html;
+
+/// 五个分类桶。取值即写进 `material.category` 列。
+pub const CATEGORY_HOT: &str = "热点选题";
+pub const CATEGORY_DRY: &str = "干货素材";
+pub const CATEGORY_PAIN: &str = "用户痛点";
+pub const CATEGORY_CONTROVERSY: &str = "争议话题";
+pub const CATEGORY_AVOID: &str = "避雷内容";
+
+/// 避雷词。排在优先级第一位。
+const WORDS_AVOID: &[&str] = &[
+    "避雷", "踩坑", "翻车", "千万别", "不要买", "后悔", "坑位", "血泪", "教训", "警惕",
+];
+
+/// 用户痛点词。
+const WORDS_PAIN: &[&str] = &[
+    "怎么办", "求助", "卡住", "解决不了", "不会用", "报错", "异常", "求教", "疑难",
+];
+
+/// 争议话题词。
+const WORDS_CONTROVERSY: &[&str] = &[
+    "争议", "反对", "质疑", "到底是", "反驳", "不认同", "对立", "扯淡", "打脸",
+];
+
+/// 热点选题词。
+const WORDS_HOT: &[&str] = &[
+    "热点", "最新", "发布", "上线", "首发", "官宣", "新版本", "重磅", "突发", "刷屏", "爆火",
+];
+
+/// 把 HTML 摘要转成纯文本。
+///
+/// **用 scraper 而不是自己剥标签**：手写标签剥离器会漏掉 `<script>` 里的内容、
+/// 实体（`&amp;`）也不会解码，RSS 摘要里这两样都不罕见。
+pub fn plain_text(html: &str) -> String {
+    let doc = Html::parse_document(html);
+    let joined = doc.root_element().text().collect::<Vec<_>>().join(" ");
+    // 折叠连续空白，但**保留中文之间的连续字**（split_whitespace 不会切开中文词）。
+    joined.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 判定素材分类。
+///
+/// 入参可以是 HTML（内部会先转纯文本），但调用方最好直接传纯文本。
+/// 返回值是 `'static str`——桶是编译期固定的五个常量。
+pub fn classify(title: &str, summary: &str) -> &'static str {
+    let text = format!("{} {}", plain_text(title), plain_text(summary));
+
+    if WORDS_AVOID.iter().any(|w| text.contains(w)) {
+        return CATEGORY_AVOID;
+    }
+    if WORDS_PAIN.iter().any(|w| text.contains(w)) {
+        return CATEGORY_PAIN;
+    }
+    if WORDS_CONTROVERSY.iter().any(|w| text.contains(w)) {
+        return CATEGORY_CONTROVERSY;
+    }
+    if WORDS_HOT.iter().any(|w| text.contains(w)) {
+        return CATEGORY_HOT;
+    }
+    CATEGORY_DRY
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avoid_wins_over_everything() {
+        assert_eq!(classify("最新发布，但千万别买这款", ""), CATEGORY_AVOID);
+    }
+
+    #[test]
+    fn pain_beats_controversy_and_hot() {
+        assert_eq!(classify("求助：报错怎么办", ""), CATEGORY_PAIN);
+        assert_eq!(classify("新版本上线，用户卡住求助", ""), CATEGORY_PAIN);
+    }
+
+    #[test]
+    fn controversy_beats_hot() {
+        assert_eq!(classify("最新发布被质疑，到底是炒作吗", ""), CATEGORY_CONTROVERSY);
+    }
+
+    #[test]
+    fn hot_is_detected() {
+        assert_eq!(classify("官方重磅发布新版本", ""), CATEGORY_HOT);
+    }
+
+    #[test]
+    fn dry_is_the_fallback_bucket() {
+        assert_eq!(classify("如何写好一篇技术文章", ""), CATEGORY_DRY);
+        assert_eq!(classify("", ""), CATEGORY_DRY);
+    }
+
+    /// 摘要也要参与判定——很多信号只出现在摘要里。
+    #[test]
+    fn summary_participates_in_classification() {
+        assert_eq!(classify("标题很普通", "正文提到了踩坑"), CATEGORY_AVOID);
+    }
+
+    /// 五张词表必须**两两不相交**。
+    ///
+    /// 相交的话同一条素材可能被两个桶命中，分类结果取决于词表顺序——
+    /// 而词表顺序是没有业务含义的，改一次词表就会静默改变一批老素材的分类。
+    #[test]
+    fn word_lists_are_pairwise_disjoint() {
+        let lists: [(&str, &[&str]); 4] = [
+            ("avoid", WORDS_AVOID),
+            ("pain", WORDS_PAIN),
+            ("controversy", WORDS_CONTROVERSY),
+            ("hot", WORDS_HOT),
+        ];
+        for i in 0..lists.len() {
+            for j in (i + 1)..lists.len() {
+                for a in lists[i].1 {
+                    for b in lists[j].1 {
+                        assert!(
+                            !a.contains(b) && !b.contains(a),
+                            "词表 {} 与 {} 的词互相包含: {a:?} / {b:?}",
+                            lists[i].0,
+                            lists[j].0
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_text_strips_tags_and_decodes_entities() {
+        let html = "<p>踩坑<br/>指南 &amp; 避雷</p>";
+        let text = plain_text(html);
+        assert!(text.contains("踩坑"), "实际: {text}");
+        assert!(text.contains("&"), "实体应被解码，实际: {text}");
+        assert!(!text.contains("<p>"), "标签应被剥掉，实际: {text}");
+    }
+
+    /// 标签里的文字不算内容——否则 `<b>避雷</b>` 这种装饰性用法会误判。
+    #[test]
+    fn plain_text_ignores_script_content() {
+        let html = "<div><script>var x = '避雷';</script>正文</div>";
+        let text = plain_text(html);
+        assert!(!text.contains("避雷"), "script 内容不应进入正文，实际: {text}");
+    }
+}
+```
+
+- [ ] **Step 2: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml domain::classify
+```
+
+Expected: PASS（9 条）
+
+> `plain_text_ignores_script_content` 这条若失败，说明 scraper 的行为与预期不同——**先查证再改测试**，不要直接删断言。
+
+- [ ] **Step 3: 写 `domain/score.rs`**
+
+创建 `src-tauri/src/domain/score.rs`：
+
+```rust
+use chrono::{Local, NaiveDateTime, TimeZone};
+
+/// 热度半衰期（天）。7 天前的素材，热度减半。
+pub const HALF_LIFE_DAYS: f64 = 7.0;
+
+/// 时间未知时的时效系数。
+///
+/// 取 0.5 而不是 0 或 1：时间未知不代表「很旧」也不代表「很新」，
+/// 取中位数让它既不占便宜也不吃亏。
+pub const UNKNOWN_RECENCY: f64 = 0.5;
+
+/// 来源权重的下界。
+pub const MIN_WEIGHT: f64 = 0.1;
+
+/// 来源权重的上界。
+pub const MAX_WEIGHT: f64 = 3.0;
+
+/// 时间戳的存储格式（**本地时间**，与 DB 的 `datetime('now','localtime')` 对齐）。
+pub const TS_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+
+/// 解析 `%Y-%m-%d %H:%M:%S` 格式的时间戳。解析不了返回 `None`。
+pub fn parse_published_at(s: &str) -> Option<NaiveDateTime> {
+    NaiveDateTime::parse_from_str(s.trim(), TS_FORMAT).ok()
+}
+
+/// 把 Unix 秒级时间戳格式化成本地时间字符串。
+pub fn format_local(secs: i64) -> Option<String> {
+    Local
+        .timestamp_opt(secs, 0)
+        .single()
+        .map(|dt| dt.format(TS_FORMAT).to_string())
+}
+
+/// 时效系数：`0.5 ^ (age_days / 7)`。
+///
+/// - 未来时间 → 1.0（不是 >1）
+/// - 今天 → 1.0
+/// - 解析不了或为 `None` → `UNKNOWN_RECENCY`
+pub fn recency(published_at: Option<&str>, now: NaiveDateTime) -> f64 {
+    let Some(raw) = published_at else {
+        return UNKNOWN_RECENCY;
+    };
+    let Some(t) = parse_published_at(raw) else {
+        return UNKNOWN_RECENCY;
+    };
+    let age_days = (now - t).num_days();
+    if age_days <= 0 {
+        return 1.0;
+    }
+    0.5f64.powf(age_days as f64 / HALF_LIFE_DAYS)
+}
+
+/// 热度分 = 来源权重 × 时效系数。
+///
+/// 权重被夹到 `[0.1, 3.0]`——用户可能填 0 或 100，前者会让素材永远沉底，
+/// 后者会让它永远置顶。
+pub fn hot_score(weight: f64, published_at: Option<&str>, now: NaiveDateTime) -> f64 {
+    let w = weight.clamp(MIN_WEIGHT, MAX_WEIGHT);
+    (w * recency(published_at, now) * 10_000.0).round() / 10_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now() -> NaiveDateTime {
+        NaiveDateTime::parse_from_str("2026-12-10 12:00:00", TS_FORMAT).unwrap()
+    }
+
+    fn ts(offset_days: i64) -> String {
+        (now() - chrono::Duration::days(offset_days))
+            .format(TS_FORMAT)
+            .to_string()
+    }
+
+    #[test]
+    fn unknown_published_at_uses_neutral_recency() {
+        assert_eq!(recency(None, now()), UNKNOWN_RECENCY);
+        assert_eq!(recency(Some("不是时间"), now()), UNKNOWN_RECENCY);
+    }
+
+    #[test]
+    fn today_is_full_recency() {
+        assert!((recency(Some(&ts(0)), now()) - 1.0).abs() < 1e-9);
+    }
+
+    /// 半衰期就是 7 天——这条锁住衰减曲线。
+    #[test]
+    fn seven_days_halves_recency() {
+        assert!((recency(Some(&ts(7)), now()) - 0.5).abs() < 1e-6);
+        assert!((recency(Some(&ts(14)), now()) - 0.25).abs() < 1e-6);
+    }
+
+    /// 未来时间不能给 >1 的系数——那会让「还没发布」的内容霸榜。
+    #[test]
+    fn future_published_at_is_capped_at_one() {
+        assert_eq!(recency(Some(&ts(-3)), now()), 1.0);
+    }
+
+    #[test]
+    fn weight_is_clamped() {
+        let s = hot_score(0.0, Some(&ts(0)), now());
+        assert!((s - MIN_WEIGHT).abs() < 1e-9, "权重下界应夹到 0.1，实际: {s}");
+
+        let s = hot_score(100.0, Some(&ts(0)), now());
+        assert!((s - MAX_WEIGHT).abs() < 1e-9, "权重上界应夹到 3.0，实际: {s}");
+    }
+
+    #[test]
+    fn hot_score_combines_weight_and_recency() {
+        let s = hot_score(2.0, Some(&ts(7)), now());
+        assert!((s - 1.0).abs() < 1e-6, "2.0 × 0.5 = 1.0，实际: {s}");
+    }
+
+    /// 分数保留 4 位小数，避免浮点噪声写进库里。
+    #[test]
+    fn hot_score_is_rounded_to_four_decimals() {
+        let s = hot_score(1.23456, Some(&ts(3)), now());
+        let decimals = s.to_string().split('.').nth(1).map(|d| d.len()).unwrap_or(0);
+        assert!(decimals <= 4, "小数位不应超过 4，实际: {s}");
+    }
+
+    #[test]
+    fn parse_rejects_bad_format() {
+        assert!(parse_published_at("2026/12/10").is_none());
+        assert!(parse_published_at("").is_none());
+        assert!(parse_published_at("2026-12-10 12:00:00").is_some());
+    }
+
+    /// Unix 秒 → 本地时间字符串。跨时区时也必须能跑通。
+    #[test]
+    fn format_local_round_trips() {
+        let s = format_local(1_700_000_000).expect("格式化");
+        assert_eq!(s.len(), 19, "格式应为 YYYY-MM-DD HH:MM:SS，实际: {s}");
+    }
+}
+```
+
+- [ ] **Step 4: 注册模块**
+
+`src-tauri/src/domain/mod.rs` 改成：
+
+```rust
+pub mod classify;
+pub mod fingerprint;
+pub mod ip_profile;
+pub mod prompt;
+pub mod score;
+```
+
+- [ ] **Step 5: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+Expected: 全绿
+
+- [ ] **Step 6: 提交**
+
+```bash
+git add src-tauri/src/domain/classify.rs src-tauri/src/domain/score.rs src-tauri/src/domain/mod.rs
+git commit -m "feat(domain): 关键词分类 + 时效衰减热度分"
+```
+
+---
+
+## Task 4: `domain/material.rs` —— 素材的 SQL（列表 / upsert / 手动录入）
+
+**Files:**
+- Create: `src-tauri/src/domain/material.rs`
+- Modify: `src-tauri/src/domain/mod.rs`
+
+- [ ] **Step 1: 写文件**
+
+创建 `src-tauri/src/domain/material.rs`：
+
+```rust
+use crate::domain::{classify, fingerprint};
+use crate::infra::db::{conn, DbConn, DbPool};
+use crate::models::Material;
+use rusqlite::params;
+
+const COLUMNS: &str = "id, ip_id, source, source_id, url, title, summary, content, \
+                       category, hot_score, used_count, fingerprint, published_at, created_at";
+
+/// 列表默认条数。
+pub const DEFAULT_LIMIT: i64 = 200;
+
+/// 列表条数上限。
+///
+/// 上限存在的理由：`limit` 是前端传进来的，一个 `limit = 1000000`
+/// 会把整库素材拉进内存——素材库是随采集不断增长的单表。
+pub const MAX_LIMIT: i64 = 1000;
+
+/// 列出某个人设的素材。
+///
+/// `category` 为 `None` 表示不限分类；`limit` 为 `None` 用默认条数。
+/// 排序：热度分降序、id 降序。**未打分（NULL）的素材排在最后**——
+/// SQLite 在 `DESC` 下把 NULL 排在末尾，符合「打分过的优先看」的预期。
+pub fn list(
+    pool: &DbPool,
+    ip_id: i64,
+    category: Option<&str>,
+    limit: Option<i64>,
+) -> Result<Vec<Material>, String> {
+    let conn = conn(pool)?;
+    let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let sql = format!(
+        "SELECT {COLUMNS} FROM material \
+         WHERE ip_id = ?1 AND (?2 IS NULL OR category = ?2) \
+         ORDER BY hot_score DESC, id DESC LIMIT ?3"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备素材列表查询失败: {e}"))?;
+    let rows = stmt
+        .query_map(params![ip_id, category, limit], row_to_material)
+        .map_err(|e| format!("查询素材列表失败: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("读取素材列表出错: {e}"))?);
+    }
+    Ok(out)
+}
+
+/// 写入或更新一条素材。
+///
+/// **必须用 `ON CONFLICT` upsert，不能「先 SELECT 查重再 INSERT」**——
+/// 后者是 TOCTOU 竞态：两个采集任务同时处理同一条目时，
+/// 两次 SELECT 都没查到，各自 INSERT，插出两行。
+///
+/// **DO UPDATE 不碰 `used_count`**：那是 S3 选题消费时累加的，采集器碰它是越权。
+///
+/// 返回 `(落库后的行, 是否新增)`。
+pub fn upsert(conn: &DbConn, m: &Material) -> Result<(Material, bool), String> {
+    let fp = m
+        .fingerprint
+        .as_deref()
+        .ok_or_else(|| "素材指纹缺失，无法入库".to_string())?;
+    if m.title.trim().is_empty() {
+        return Err("素材标题不能为空".to_string());
+    }
+
+    // 插入前记下 last_insert_rowid：INSERT 会把它改成新行 id，
+    // UPDATE 不会动它。两者不等 → 本次是新增。
+    //
+    // 为什么不用 `changes()`：`INSERT ... ON CONFLICT DO UPDATE`
+    // 在两条路径上都返回 1，分不出新增还是更新。
+    let before = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO material (ip_id, source, source_id, url, title, summary, content,
+                               category, hot_score, published_at, fingerprint)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(ip_id, fingerprint) DO UPDATE SET
+           summary     = excluded.summary,
+           content     = excluded.content,
+           category    = excluded.category,
+           hot_score   = excluded.hot_score,
+           published_at = excluded.published_at",
+        params![
+            m.ip_id,
+            m.source,
+            m.source_id,
+            m.url,
+            m.title.trim(),
+            m.summary,
+            m.content,
+            m.category,
+            m.hot_score,
+            m.published_at,
+            fp,
+        ],
+    )
+    .map_err(|e| format!("写入素材失败: {e}"))?;
+    let inserted = conn.last_insert_rowid() != before;
+
+    let stored = get_by_fingerprint(conn, m.ip_id, fp)?;
+    Ok((stored, inserted))
+}
+
+/// 按 (ip_id, fingerprint) 读一条素材（复用传入的连接）。
+fn get_by_fingerprint(conn: &DbConn, ip_id: i64, fp: &str) -> Result<Material, String> {
+    let sql = format!("SELECT {COLUMNS} FROM material WHERE ip_id = ?1 AND fingerprint = ?2");
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备素材查询失败: {e}"))?;
+    let row = stmt
+        .query_row(params![ip_id, fp], row_to_material)
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => "素材不存在".to_string(),
+            other => format!("读取素材失败: {other}"),
+        })?;
+    Ok(row)
+}
+
+/// 统计某人设下的素材条数。
+pub fn count(conn: &DbConn, ip_id: i64) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM material WHERE ip_id = ?1",
+        params![ip_id],
+        |r| r.get(0),
+    )
+    .map_err(|e| format!("统计素材失败: {e}"))
+}
+
+/// 统计某个采集源下的素材条数（删源前的守卫用）。
+pub fn count_by_source(conn: &DbConn, source_id: i64) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM material WHERE source_id = ?1",
+        params![source_id],
+        |r| r.get(0),
+    )
+    .map_err(|e| format!("统计源下素材失败: {e}"))
+}
+
+/// 手动录入一条素材。
+///
+/// **指纹的偏离（要记在文档里）**：
+/// 规格公式是 `sha256(source_id || '\x1f' || (url ?? '') || '\x1f' || title)`。
+/// 手动素材 `source_id` 恒为 NULL，于是同标题的两条手动素材会算出**同一个指纹**，
+/// 后录的那条会把先录的静默覆盖掉——用户以为自己存了两条，其实只剩一条。
+///
+/// 所以：**有 url 的**手动素材照规格公式算（url 不同则指纹不同）；
+/// **没有 url 的**手动素材改用 `sha256("manual\x1f{title}\x1f{content}")`。
+/// 存的 `url` 列仍然是 NULL——偏离只发生在指纹计算，不污染数据。
+///
+/// 分类：用户指定就用用户指定的，没指定就按关键词自动分类。
+pub fn add_manual(
+    pool: &DbPool,
+    ip_id: i64,
+    title: &str,
+    content: Option<&str>,
+    url: Option<&str>,
+    category: Option<&str>,
+) -> Result<Material, String> {
+    if title.trim().is_empty() {
+        return Err("素材标题不能为空".to_string());
+    }
+    let title = title.trim().to_string();
+    let content = content.map(str::trim).filter(|s| !s.is_empty());
+    let url = url.map(str::trim).filter(|s| !s.is_empty());
+
+    let fp = match url {
+        Some(u) => fingerprint::compute(None, Some(u), &title),
+        None => fingerprint::sha256_hex(&format!("manual\x1f{title}\x1f{}", content.unwrap_or(""))),
+    };
+
+    let category = category
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| classify::classify(&title, content.unwrap_or("")).to_string());
+
+    let m = Material {
+        ip_id,
+        source: "manual".to_string(),
+        source_id: None,
+        url: url.map(str::to_string),
+        title,
+        summary: None,
+        content: content.map(str::to_string),
+        category: Some(category),
+        // 手动录入**不打分**：hot_score 留 None（「未打分」），不是 0。
+        hot_score: None,
+        used_count: 0,
+        fingerprint: Some(fp),
+        published_at: None,
+        created_at: None,
+    };
+
+    let conn = conn(pool)?;
+    let (stored, _inserted) = upsert(&conn, &m)?;
+    Ok(stored)
+}
+
+/// 行 → 实体。
+///
+/// **按列名取值**而不是按下标：列序一变就全错位，而错位读出来的
+/// 是另一个同类型字段的值，不报错、测试也可能照样绿。
+fn row_to_material(row: &rusqlite::Row<'_>) -> rusqlite::Result<Material> {
+    Ok(Material {
+        id: row.get("id")?,
+        ip_id: row.get("ip_id")?,
+        source: row.get("source")?,
+        source_id: row.get("source_id")?,
+        url: row.get("url")?,
+        title: row.get("title")?,
+        summary: row.get("summary")?,
+        content: row.get("content")?,
+        category: row.get("category")?,
+        hot_score: row.get("hot_score")?,
+        used_count: row.get("used_count")?,
+        fingerprint: row.get("fingerprint")?,
+        published_at: row.get("published_at")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        (dir, pool)
+    }
+
+    /// 建一个 ip_profile，返回它的 id。
+    fn seed_ip(conn: &DbConn) -> i64 {
+        conn.execute(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
+            [],
+        )
+        .expect("插入人设");
+        conn.last_insert_rowid()
+    }
+
+    fn rss_material(ip_id: i64, title: &str, score: f64) -> Material {
+        Material {
+            ip_id,
+            source: "rss".into(),
+            source_id: Some(1),
+            url: Some("https://a.com/p".into()),
+            title: title.into(),
+            summary: Some("摘要".into()),
+            content: None,
+            category: Some("干货素材".into()),
+            hot_score: Some(score),
+            used_count: 0,
+            fingerprint: Some(fingerprint::compute(Some(1), Some("https://a.com/p"), title)),
+            published_at: Some("2026-12-01 10:00:00".into()),
+            created_at: None,
+        }
+    }
+
+    /// 同一 (ip_id, fingerprint) 重复写入 → 只更新，不新增行。
+    ///
+    /// 这是 S2 的核心验收点之一。
+    #[test]
+    fn upsert_same_fingerprint_updates_instead_of_inserting() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+
+        let m = rss_material(ip_id, "标题", 1.5);
+        let (first, inserted) = upsert(&conn, &m).expect("首次写入");
+        assert!(inserted, "首次应新增");
+
+        let mut m2 = m.clone();
+        m2.summary = Some("更新后的摘要".into());
+        m2.hot_score = Some(2.5);
+        let (second, inserted2) = upsert(&conn, &m2).expect("二次写入");
+        assert!(!inserted2, "同指纹二次写入应是更新");
+        assert_eq!(first.id, second.id, "应是同一行");
+        assert_eq!(second.summary.as_deref(), Some("更新后的摘要"));
+        assert_eq!(second.hot_score, Some(2.5));
+        assert_eq!(count(&conn, ip_id).unwrap(), 1, "行数不应增加");
+    }
+
+    /// 采集器更新素材时**不能**动 `used_count`——那是 S3 的消费计数。
+    #[test]
+    fn upsert_does_not_touch_used_count() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let m = rss_material(ip_id, "标题", 1.0);
+        upsert(&conn, &m).expect("写入");
+        conn.execute(
+            "UPDATE material SET used_count = 7 WHERE ip_id = ?1",
+            params![ip_id],
+        )
+        .expect("改计数");
+        upsert(&conn, &m).expect("再次写入");
+        let n: i64 = conn
+            .query_row(
+                "SELECT used_count FROM material WHERE ip_id = ?1",
+                params![ip_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 7, "采集器不得重置 used_count");
+    }
+
+    /// 不同 IP 的同 fingerprint 可以共存——不同人设可以复用同一个 RSS 源。
+    #[test]
+    fn same_fingerprint_across_ips_is_allowed() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip1 = seed_ip(&conn);
+        conn.execute(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试2', '技术', '人设2')",
+            [],
+        )
+        .expect("插入人设2");
+        let ip2 = conn.last_insert_rowid();
+
+        upsert(&conn, &rss_material(ip1, "标题", 1.0)).expect("写入 IP1");
+        upsert(&conn, &rss_material(ip2, "标题", 1.0)).expect("写入 IP2");
+        assert_eq!(count(&conn, ip1).unwrap(), 1);
+        assert_eq!(count(&conn, ip2).unwrap(), 1);
+    }
+
+    /// 列表按热度降序，未打分的排最后。
+    #[test]
+    fn list_orders_by_hot_score_desc_with_nulls_last() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+
+        let mut low = rss_material(ip_id, "低分", 0.5);
+        low.fingerprint = Some("fp-low".into());
+        let mut high = rss_material(ip_id, "高分", 9.0);
+        high.fingerprint = Some("fp-high".into());
+        let mut none = rss_material(ip_id, "未打分", 0.0);
+        none.fingerprint = Some("fp-none".into());
+        none.hot_score = None;
+
+        upsert(&conn, &low).expect("写入低分");
+        upsert(&conn, &high).expect("写入高分");
+        upsert(&conn, &none).expect("写入未打分");
+
+        let rows = list(&pool, ip_id, None, None).expect("列出");
+        let titles: Vec<&str> = rows.iter().map(|m| m.title.as_str()).collect();
+        assert_eq!(titles, vec!["高分", "低分", "未打分"]);
+    }
+
+    #[test]
+    fn list_filters_by_category() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let mut a = rss_material(ip_id, "甲", 1.0);
+        a.fingerprint = Some("fp-a".into());
+        a.category = Some("热点选题".into());
+        let mut b = rss_material(ip_id, "乙", 1.0);
+        b.fingerprint = Some("fp-b".into());
+        b.category = Some("避雷内容".into());
+        upsert(&conn, &a).expect("写入甲");
+        upsert(&conn, &b).expect("写入乙");
+
+        let rows = list(&pool, ip_id, Some("避雷内容"), None).expect("列出");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "乙");
+    }
+
+    /// limit 超出上限要被夹住——前端传多大都不能把整库拉出来。
+    #[test]
+    fn list_clamps_limit() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let mut m = rss_material(ip_id, "标题", 1.0);
+        m.fingerprint = Some("fp-1".into());
+        upsert(&conn, &m).expect("写入");
+        assert_eq!(list(&pool, ip_id, None, Some(0)).unwrap().len(), 1, "limit=0 应夹到 1");
+        assert_eq!(
+            list(&pool, ip_id, None, Some(999_999)).unwrap().len(),
+            1,
+            "超大 limit 不应报错"
+        );
+    }
+
+    /// 手动录入：标题空要报错，且失败不落库。
+    #[test]
+    fn add_manual_rejects_empty_title() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let err = add_manual(&pool, ip_id, "   ", Some("内容"), None, None).unwrap_err();
+        assert!(err.contains("标题"), "实际: {err}");
+        assert_eq!(count(&conn, ip_id).unwrap(), 0);
+    }
+
+    /// 手动素材**不打分**——hot_score 读回来是 None（未打分），不是 0。
+    #[test]
+    fn add_manual_leaves_hot_score_unscored() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let m = add_manual(&pool, ip_id, "标题", Some("内容"), None, None).expect("录入");
+        assert_eq!(m.hot_score, None, "手动录入不应打分");
+        assert_eq!(m.source, "manual");
+        assert_eq!(m.source_id, None);
+    }
+
+    /// 同标题、不同内容的两条手动素材必须**都留下**。
+    ///
+    /// 这条守的是「无 url 的手动素材改用 content 参与指纹」那个偏离。
+    /// 若照搬规格公式（source_id=NULL、url=NULL），两条会撞成同一个指纹，
+    /// 后一条把前一条覆盖掉——用户存了两条只剩一条。
+    #[test]
+    fn manual_materials_without_url_do_not_overwrite_each_other() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        add_manual(&pool, ip_id, "同一个标题", Some("内容一"), None, None).expect("录入一");
+        add_manual(&pool, ip_id, "同一个标题", Some("内容二"), None, None).expect("录入二");
+        assert_eq!(
+            count(&conn, ip_id).unwrap(),
+            2,
+            "同标题不同内容的手动素材不应互相覆盖"
+        );
+    }
+
+    /// 手动素材自动分类。
+    #[test]
+    fn add_manual_classifies_when_no_category_given() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let m = add_manual(&pool, ip_id, "千万别买这款", None, None, None).expect("录入");
+        assert_eq!(m.category.as_deref(), Some("避雷内容"));
+    }
+
+    /// 用户指定的分类优先于自动分类。
+    #[test]
+    fn add_manual_respects_explicit_category() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let m = add_manual(&pool, ip_id, "千万别买这款", None, None, Some("干货素材")).expect("录入");
+        assert_eq!(m.category.as_deref(), Some("干货素材"));
+    }
+
+    /// 插入不列 created_at——时间戳由数据库默认值填。
+    #[test]
+    fn created_at_is_filled_by_database() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let (m, _) = upsert(&conn, &rss_material(ip_id, "标题", 1.0)).expect("写入");
+        let s = m.created_at.expect("created_at 应有值");
+        assert_eq!(s.len(), 19, "格式应为 YYYY-MM-DD HH:MM:SS，实际: {s}");
+    }
+
+    /// 并发写不能把连接池耗尽。
+    #[test]
+    fn concurrent_upserts_do_not_exhaust_the_pool() {
+        let (_dir, pool) = temp_pool();
+        let pool = std::sync::Arc::new(pool);
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let pool = pool.clone();
+                std::thread::spawn(move || {
+                    let c = conn(&pool).expect("取连接");
+                    let mut m = rss_material(ip_id, format!("标题{i}"), 1.0);
+                    m.fingerprint = Some(format!("fp-{i}"));
+                    upsert(&c, &m).expect("并发写入不应失败")
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("线程不应 panic");
+        }
+        assert_eq!(count(&conn, ip_id).unwrap(), 8);
+    }
+}
+```
+
+- [ ] **Step 2: 注册模块**
+
+`src-tauri/src/domain/mod.rs` 改成：
+
+```rust
+pub mod classify;
+pub mod fingerprint;
+pub mod ip_profile;
+pub mod material;
+pub mod prompt;
+pub mod score;
+```
+
+- [ ] **Step 3: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml domain::material
+```
+
+Expected: PASS（14 条）
+
+- [ ] **Step 4: 跑全量测试**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+Expected: 全绿
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add src-tauri/src/domain/material.rs src-tauri/src/domain/mod.rs
+git commit -m "feat(domain): 素材列表/upsert/手动录入，upsert 走 ON CONFLICT"
+```
+
+---
+
+## Task 5: `domain/source_config.rs` + `domain/task_run.rs`
+
+**Files:**
+- Create: `src-tauri/src/domain/source_config.rs`
+- Create: `src-tauri/src/domain/task_run.rs`
+- Modify: `src-tauri/src/domain/mod.rs`
+
+- [ ] **Step 1: 写 `domain/source_config.rs`**
+
+```rust
+use crate::domain::score::{MAX_WEIGHT, MIN_WEIGHT};
+use crate::infra::db::{conn, DbConn, DbPool};
+use crate::models::SourceConfig;
+use rusqlite::params;
+
+const COLUMNS: &str = "id, kind, name, url, category, weight, enabled, created_at";
+
+/// S2 只开放 RSS 源。
+///
+/// `comment_page`（评论页源）在 S6 才开放——那时的采集器是另一套逻辑
+/// （抓评论而不是抓条目），放在 S2 只会让用户建了一个采不出东西的源。
+pub const KIND_RSS: &str = "rss";
+
+/// 源名称长度上限。
+const MAX_NAME_LEN: usize = 50;
+
+/// 校验一个采集源。错误文案直接可展示给用户。
+pub fn validate(src: &SourceConfig) -> Result<(), String> {
+    let name = src.name.trim();
+    if name.is_empty() {
+        return Err("采集源名称不能为空".to_string());
+    }
+    if name.chars().count() > MAX_NAME_LEN {
+        return Err(format!(
+            "采集源名称太长了（{} 字），上限 {MAX_NAME_LEN} 字",
+            name.chars().count()
+        ));
+    }
+    if src.kind.trim() != KIND_RSS {
+        return Err(format!(
+            "当前只支持 RSS 源（kind = {KIND_RSS}），评论页源将在后续版本开放"
+        ));
+    }
+    let url = src.url.trim();
+    if url.is_empty() {
+        return Err("采集源地址不能为空".to_string());
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("采集源地址必须以 http:// 或 https:// 开头".to_string());
+    }
+    Ok(())
+}
+
+/// 列出全部采集源，按 id 升序。
+pub fn list(pool: &DbPool) -> Result<Vec<SourceConfig>, String> {
+    let conn = conn(pool)?;
+    let sql = format!("SELECT {COLUMNS} FROM source_config ORDER BY id");
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备采集源查询失败: {e}"))?;
+    let rows = stmt
+        .query_map([], row_to_source)
+        .map_err(|e| format!("查询采集源失败: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("读取采集源出错: {e}"))?);
+    }
+    Ok(out)
+}
+
+/// 列出**启用状态**的 RSS 源（采集器只跑这些）。
+pub fn list_enabled_rss(conn: &DbConn) -> Result<Vec<SourceConfig>, String> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM source_config WHERE enabled = 1 AND kind = ?1 ORDER BY id"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备采集源查询失败: {e}"))?;
+    let rows = stmt
+        .query_map(params![KIND_RSS], row_to_source)
+        .map_err(|e| format!("查询采集源失败: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("读取采集源出错: {e}"))?);
+    }
+    Ok(out)
+}
+
+/// 新建或更新采集源，返回**落库后**的那份。
+///
+/// `id == 0` 表示新建；`id > 0` 表示更新。
+/// 权重被夹到 `[0.1, 3.0]`——用户可能填 0 或 100。
+///
+/// **注意**：`source_config` 表**没有** `updated_at` 列，
+/// 所以 UPDATE 里不能写 `updated_at`（会报 "no such column"）。
+pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
+    validate(src)?;
+    let conn = conn(pool)?;
+    let weight = src.weight.clamp(MIN_WEIGHT, MAX_WEIGHT);
+    let id = if src.id > 0 {
+        let n = conn
+            .execute(
+                "UPDATE source_config SET kind = ?1, name = ?2, url = ?3, category = ?4,
+                 weight = ?5, enabled = ?6 WHERE id = ?7",
+                params![
+                    src.kind.trim(),
+                    src.name.trim(),
+                    src.url.trim(),
+                    src.category,
+                    weight,
+                    src.enabled,
+                    src.id,
+                ],
+            )
+            .map_err(|e| format!("更新采集源失败: {e}"))?;
+        if n == 0 {
+            return Err("采集源不存在，可能已被删除".to_string());
+        }
+        src.id
+    } else {
+        conn.execute(
+            "INSERT INTO source_config (kind, name, url, category, weight, enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                src.kind.trim(),
+                src.name.trim(),
+                src.url.trim(),
+                src.category,
+                weight,
+                src.enabled,
+            ],
+        )
+        .map_err(|e| format!("新建采集源失败: {e}"))?;
+        conn.last_insert_rowid()
+    };
+    get_with(&conn, id)
+}
+
+/// 读取单个采集源（复用传入的连接）。
+fn get_with(conn: &DbConn, id: i64) -> Result<SourceConfig, String> {
+    let sql = format!("SELECT {COLUMNS} FROM source_config WHERE id = ?1");
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备采集源查询失败: {e}"))?;
+    let row = stmt
+        .query_row(params![id], row_to_source)
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => "采集源不存在".to_string(),
+            other => format!("读取采集源失败: {other}"),
+        })?;
+    Ok(row)
+}
+
+/// 删除采集源。
+///
+/// 源下还有素材时**拒绝删除**——`material.source_id` 外键指着它，
+/// 硬删会撞外键约束，报出来的是一句看不懂的 SQL 错误。
+/// 想停用一个源，应该把它 `enabled` 置 0。
+pub fn delete(pool: &DbPool, id: i64) -> Result<(), String> {
+    let conn = conn(pool)?;
+    let n = crate::domain::material::count_by_source(&conn, id)?;
+    if n > 0 {
+        return Err(format!(
+            "该采集源下还有 {n} 条素材，请把它停用（enabled = 0）而不是删除"
+        ));
+    }
+    let affected = conn
+        .execute("DELETE FROM source_config WHERE id = ?1", params![id])
+        .map_err(|e| format!("删除采集源失败: {e}"))?;
+    if affected == 0 {
+        return Err("采集源不存在，可能已被删除".to_string());
+    }
+    Ok(())
+}
+
+/// 行 → 实体（按列名取值）。
+fn row_to_source(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceConfig> {
+    Ok(SourceConfig {
+        id: row.get("id")?,
+        kind: row.get("kind")?,
+        name: row.get("name")?,
+        url: row.get("url")?,
+        category: row.get("category")?,
+        weight: row.get("weight")?,
+        enabled: row.get("enabled")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        (dir, pool)
+    }
+
+    fn source() -> SourceConfig {
+        SourceConfig {
+            id: 0,
+            kind: "rss".into(),
+            name: "阮一峰周刊".into(),
+            url: "https://www.ruanyifeng.com/blog/atom.xml".into(),
+            category: None,
+            weight: 1.0,
+            enabled: true,
+            created_at: None,
+        }
+    }
+
+    #[test]
+    fn validate_rejects_bad_input() {
+        let mut s = source();
+        s.name = "  ".into();
+        assert!(validate(&s).unwrap_err().contains("名称"));
+
+        let mut s = source();
+        s.url = "ftp://x.com/feed".into();
+        assert!(validate(&s).unwrap_err().contains("http://"));
+
+        let mut s = source();
+        s.kind = "comment_page".into();
+        assert!(validate(&s).unwrap_err().contains("RSS"));
+    }
+
+    #[test]
+    fn save_then_list_round_trips() {
+        let (_dir, pool) = temp_pool();
+        let saved = save(&pool, &source()).expect("保存");
+        assert!(saved.id > 0);
+        assert_eq!(saved.name, "阮一峰周刊");
+        assert!(saved.created_at.is_some(), "created_at 应由数据库填");
+        assert_eq!(list(&pool).expect("列出").len(), 1);
+    }
+
+    /// 权重要被夹到 [0.1, 3.0]。
+    #[test]
+    fn weight_is_clamped_on_save() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.weight = 0.0;
+        let saved = save(&pool, &s).expect("保存");
+        assert!((saved.weight - 0.1).abs() < 1e-9, "实际: {}", saved.weight);
+
+        let mut s = source();
+        s.weight = 100.0;
+        let saved = save(&pool, &s).expect("保存");
+        assert!((saved.weight - 3.0).abs() < 1e-9, "实际: {}", saved.weight);
+    }
+
+    /// 停用的源不出现在「启用列表」里。
+    #[test]
+    fn disabled_sources_are_excluded_from_enabled_list() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let mut s = source();
+        s.enabled = false;
+        save(&pool, &s).expect("保存停用源");
+        assert!(list_enabled_rss(&conn).expect("列出启用源").is_empty());
+    }
+
+    /// 源下有素材时不能删——外键会挡，给个能看懂的错误。
+    #[test]
+    fn delete_refuses_when_materials_exist() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let saved = save(&pool, &source()).expect("保存源");
+        conn.execute(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
+            [],
+        )
+        .expect("插入人设");
+        conn.execute(
+            "INSERT INTO material (ip_id, source, source_id, title, fingerprint)
+             VALUES (1, 'rss', ?1, '标题', 'fp1')",
+            params![saved.id],
+        )
+        .expect("插入素材");
+        let err = delete(&pool, saved.id).unwrap_err();
+        assert!(err.contains("素材"), "实际: {err}");
+    }
+
+    #[test]
+    fn delete_removes_empty_source() {
+        let (_dir, pool) = temp_pool();
+        let saved = save(&pool, &source()).expect("保存源");
+        delete(&pool, saved.id).expect("删除");
+        assert!(list(&pool).expect("列出").is_empty());
+    }
+
+    #[test]
+    fn delete_of_missing_source_fails() {
+        let (_dir, pool) = temp_pool();
+        assert!(delete(&pool, 999).is_err());
+    }
+
+    /// 更新不存在的 id 要报错，不能静默成功。
+    #[test]
+    fn update_of_missing_id_fails() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.id = 999;
+        assert!(save(&pool, &s).unwrap_err().contains("不存在"));
+    }
+}
+```
+
+- [ ] **Step 2: 写 `domain/task_run.rs`**
+
+```rust
+use crate::infra::db::{conn, DbConn, DbPool};
+use crate::models::TaskRun;
+use rusqlite::params;
+
+const COLUMNS: &str = "id, job, status, message, attempt, started_at, ended_at";
+
+/// 任务状态：排队中。
+pub const STATUS_QUEUED: &str = "queued";
+/// 任务状态：执行中。
+pub const STATUS_RUNNING: &str = "running";
+/// 任务状态：成功。
+pub const STATUS_SUCCESS: &str = "success";
+/// 任务状态：失败。
+pub const STATUS_FAILED: &str = "failed";
+
+/// 新建一条任务记录，返回**落库后**的那份。
+///
+/// **插入时不填 `started_at`**——它有 DEFAULT，会在 INSERT 的瞬间就写入，
+/// 于是「排队中」的任务看起来已经开始了。显式写 NULL，
+/// 等 `mark_running` 时再填真正的开始时间。
+///
+/// `task_run` 表**没有** `created_at` 列，不要试图写它。
+pub fn start(conn: &DbConn, job: &str) -> Result<TaskRun, String> {
+    conn.execute(
+        "INSERT INTO task_run (job, status, started_at) VALUES (?1, ?2, NULL)",
+        params![job, STATUS_QUEUED],
+    )
+    .map_err(|e| format!("创建任务记录失败: {e}"))?;
+    let id = conn.last_insert_rowid();
+    get_with(conn, id)
+}
+
+/// 标记任务开始执行。
+pub fn mark_running(conn: &DbConn, id: i64) -> Result<(), String> {
+    conn.execute(
+        "UPDATE task_run SET status = ?2, started_at = datetime('now','localtime'),
+         attempt = attempt + 1 WHERE id = ?1",
+        params![id, STATUS_RUNNING],
+    )
+    .map_err(|e| format!("更新任务状态失败: {e}"))?;
+    Ok(())
+}
+
+/// 标记任务结束。
+pub fn finish(conn: &DbConn, id: i64, status: &str, message: Option<&str>) -> Result<(), String> {
+    conn.execute(
+        "UPDATE task_run SET status = ?2, message = ?3, ended_at = datetime('now','localtime')
+         WHERE id = ?1",
+        params![id, status, message],
+    )
+    .map_err(|e| format!("更新任务状态失败: {e}"))?;
+    Ok(())
+}
+
+/// 列出最近的任务记录，按 id 降序。
+pub fn list(conn: &DbConn, limit: i64) -> Result<Vec<TaskRun>, String> {
+    let sql = format!("SELECT {COLUMNS} FROM task_run ORDER BY id DESC LIMIT ?1");
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备任务查询失败: {e}"))?;
+    let rows = stmt
+        .query_map(params![limit.max(1)], row_to_task)
+        .map_err(|e| format!("查询任务失败: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("读取任务出错: {e}"))?);
+    }
+    Ok(out)
+}
+
+/// 读取单条任务（复用传入的连接）。
+fn get_with(conn: &DbConn, id: i64) -> Result<TaskRun, String> {
+    let sql = format!("SELECT {COLUMNS} FROM task_run WHERE id = ?1");
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备任务查询失败: {e}"))?;
+    let row = stmt
+        .query_row(params![id], row_to_task)
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => "任务不存在".to_string(),
+            other => format!("读取任务失败: {other}"),
+        })?;
+    Ok(row)
+}
+
+/// 行 → 实体（按列名取值）。
+fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRun> {
+    Ok(TaskRun {
+        id: row.get("id")?,
+        job: row.get("job")?,
+        status: row.get("status")?,
+        message: row.get("message")?,
+        attempt: row.get("attempt")?,
+        started_at: row.get("started_at")?,
+        ended_at: row.get("ended_at")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        (dir, pool)
+    }
+
+    #[test]
+    fn start_creates_queued_task_without_started_at() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "collect").expect("创建任务");
+        assert_eq!(t.status, STATUS_QUEUED);
+        assert!(t.started_at.is_none(), "排队中的任务不应有开始时间");
+        assert!(t.ended_at.is_none());
+    }
+
+    #[test]
+    fn lifecycle_goes_queued_running_success() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "collect").expect("创建任务");
+        mark_running(&conn, t.id).expect("标记运行");
+        finish(&conn, t.id, STATUS_SUCCESS, Some("采到 3 条")).expect("标记完成");
+
+        let rows = list(&conn, 10).expect("列出");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, STATUS_SUCCESS);
+        assert_eq!(rows[0].message.as_deref(), Some("采到 3 条"));
+        assert!(rows[0].started_at.is_some(), "运行后应有开始时间");
+        assert!(rows[0].ended_at.is_some(), "结束后应有结束时间");
+        assert_eq!(rows[0].attempt, 1, "应记录尝试次数");
+    }
+
+    #[test]
+    fn list_returns_newest_first() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        start(&conn, "a").expect("创建");
+        start(&conn, "b").expect("创建");
+        let rows = list(&conn, 10).expect("列出");
+        assert_eq!(rows[0].job, "b");
+        assert_eq!(rows[1].job, "a");
+    }
+
+    #[test]
+    fn list_respects_limit() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        for i in 0..5 {
+            start(&conn, &format!("job{i}")).expect("创建");
+        }
+        assert_eq!(list(&conn, 2).expect("列出").len(), 2);
+    }
+}
+```
+
+- [ ] **Step 3: 注册模块**
+
+`src-tauri/src/domain/mod.rs` 改成：
+
+```rust
+pub mod classify;
+pub mod fingerprint;
+pub mod ip_profile;
+pub mod material;
+pub mod prompt;
+pub mod score;
+pub mod source_config;
+pub mod task_run;
+```
+
+- [ ] **Step 4: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml domain::source_config domain::task_run
+```
+
+Expected: PASS（source_config 9 条 + task_run 4 条）
+
+> `cargo test` 只接受一个过滤串。跑两个过滤器要分两次，或者用 `cargo test --manifest-path src-tauri/Cargo.toml domain::` 一次跑全部 domain 测试。
+
+- [ ] **Step 5: 跑全量测试并提交**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml
+git add src-tauri/src/domain/source_config.rs src-tauri/src/domain/task_run.rs src-tauri/src/domain/mod.rs
+git commit -m "feat(domain): 采集源与任务记录的 SQL"
+```
+
+---
+
+## Task 6: `infra/http.rs` —— HTTP 客户端 + 单域名限速
+
+**这是采集自律的落点。** 两条硬规则在这里用代码保证，不靠自觉：
+
+1. **单域名并发 1**：同域名的请求靠一把 `tokio::sync::Mutex` 串行化——许可（permit）在请求期间被持有，第二个同域请求拿不到许可就排队。
+2. **间隔 ≥ 2 秒**：许可里记着上一次请求的**开始时刻**，下一次要等 `上次开始 + 2s` 才放行。
+
+**UA 里必须带 `LumenPersonIP` token**：让对方站长一眼看出这是采集器而不是爬虫滥用，能联系、能解封。
+
+**Files:**
+- Create: `src-tauri/src/infra/http.rs`
+- Modify: `src-tauri/src/infra/mod.rs`
+
+- [ ] **Step 1: 写文件**
+
+创建 `src-tauri/src/infra/http.rs`：
+
+```rust
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use reqwest::Client;
+use std::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+/// 采集器 User-Agent。
+///
+/// **必须带 `LumenPersonIP` token**：对方站长能一眼认出这是采集器，
+/// 能联系、能解封。用 UA 冒充浏览器既不体面，也会让对方更难识别问题。
+pub const USER_AGENT: &str = "LumenPersonIP/0.1 (个人品牌内容闭环系统)";
+
+/// UA 里的产品 token。`robots.txt` 的分组也用它来匹配。
+pub const UA_TOKEN: &str = "LumenPersonIP";
+
+/// 同一域名的最小请求间隔。
+pub const MIN_INTERVAL: Duration = Duration::from_secs(2);
+
+/// 单个请求的超时。
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 建立 TCP 连接的超时（比整体超时短，避免连接卡死拖住整个采集）。
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// HTTP 响应。
+pub struct HttpResponse {
+    pub status: u16,
+    pub bytes: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// 按 UTF-8（容错）解码正文。
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+}
+
+/// 拆解 URL：`(origin, host, path)`。
+///
+/// - `origin` = `scheme://host[:port]`，用于拼 `robots.txt` 的地址；
+/// - `host` = 主机名（不含端口），用于限速分桶；
+/// - `path` = 路径 + 查询串，用于 robots 规则匹配。
+pub fn split_url(url: &str) -> Result<(String, String, String), String> {
+    let u = reqwest::Url::parse(url).map_err(|e| format!("解析地址失败 ({url}): {e}"))?;
+    let scheme = u.scheme().to_string();
+    let host = u
+        .host_str()
+        .ok_or_else(|| format!("地址缺少主机名: {url}"))?
+        .to_string();
+    let origin = match u.port() {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    };
+    let mut path = u.path().to_string();
+    if let Some(q) = u.query() {
+        path.push('?');
+        path.push_str(q);
+    }
+    Ok((origin, host, path))
+}
+
+/// 单域名限速器。
+///
+/// 每个域名一把锁：持有许可期间该域名的并发恒为 1。
+pub struct RateLimiter {
+    gates: Mutex<HashMap<String, Arc<AsyncMutex<Option<Instant>>>>>,
+    min_interval: Duration,
+}
+
+impl RateLimiter {
+    pub fn new(min_interval: Duration) -> Self {
+        Self {
+            gates: Mutex::new(HashMap::new()),
+            min_interval,
+        }
+    }
+
+    fn gate_for(&self, host: &str) -> Arc<AsyncMutex<Option<Instant>>> {
+        let mut gates = self.gates.lock().expect("限速器锁中毒");
+        gates
+            .entry(host.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+            .clone()
+    }
+
+    /// 取得某域名的请求许可。
+    ///
+    /// **返回的许可必须活到请求结束**（`let _permit = ...` 绑到作用域末尾），
+    /// 否则同域名的两个请求会重叠——这把锁正是「单域名并发 1」的唯一保证。
+    pub async fn acquire(&self, host: &str) -> HostPermit {
+        let gate = self.gate_for(host);
+        let mut guard = Arc::clone(&gate).lock_owned().await;
+        if let Some(last) = *guard {
+            let elapsed = last.elapsed();
+            if elapsed < self.min_interval {
+                tokio::time::sleep(self.min_interval - elapsed).await;
+            }
+        }
+        // 记下**本次请求的开始时刻**，下一次按它算间隔。
+        *guard = Some(Instant::now());
+        HostPermit { _guard: guard }
+    }
+}
+
+/// 域名许可。持有期间该域名不允许第二个请求。
+pub struct HostPermit {
+    _guard: OwnedMutexGuard<Option<Instant>>,
+}
+
+/// 全局限速器。
+///
+/// 用 `RwLock<Option<Arc<..>>>` 而不是 `OnceLock`：**测试需要把间隔调短**——
+/// 2 秒间隔会让每个端到端用例多等好几秒。
+/// 集成测试是**独立的进程**（`tests/` 下每个文件一个二进制），
+/// 所以在这里改全局限速器不会影响别的测试文件。
+static LIMITER: RwLock<Option<Arc<RateLimiter>>> = RwLock::new(None);
+
+/// 取全局限速器（首次调用时按 `MIN_INTERVAL` 创建）。
+pub fn limiter() -> Arc<RateLimiter> {
+    {
+        let guard = LIMITER.read().expect("限速器锁中毒");
+        if let Some(l) = guard.as_ref() {
+            return Arc::clone(l);
+        }
+    }
+    let mut guard = LIMITER.write().expect("限速器锁中毒");
+    if guard.is_none() {
+        *guard = Some(Arc::new(RateLimiter::new(MIN_INTERVAL)));
+    }
+    Arc::clone(guard.as_ref().expect("刚创建，不可能是 None"))
+}
+
+/// 覆盖全局限速器的请求间隔。**仅测试用**。
+pub fn set_min_interval(interval: Duration) {
+    let mut guard = LIMITER.write().expect("限速器锁中毒");
+    *guard = Some(Arc::new(RateLimiter::new(interval)));
+}
+
+/// 全局 HTTP 客户端。
+///
+/// 复用同一个 client：连接池会被复用，少建 TLS 连接。
+pub fn client() -> Result<&'static Client, String> {
+    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .user_agent(USER_AGENT)
+                .timeout(REQUEST_TIMEOUT)
+                .connect_timeout(CONNECT_TIMEOUT)
+                .build()
+                .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+/// 发起一次 GET（**自动取得该域名的限速许可**）。
+///
+/// 许可在函数返回前一直持有，所以同域名的并发被限制为 1。
+pub async fn get(url: &str) -> Result<HttpResponse, String> {
+    let (_origin, host, _path) = split_url(url)?;
+    let _permit = limiter().acquire(&host).await;
+    let c = client()?;
+    let resp = c
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("请求 {url} 失败: {e}"))?;
+    let status = resp.status().as_u16();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取响应体失败 ({url}): {e}"))?;
+    Ok(HttpResponse {
+        status,
+        bytes: bytes.to_vec(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_url_extracts_origin_host_and_path() {
+        let (origin, host, path) = split_url("https://a.com/feed.xml?x=1").expect("拆解");
+        assert_eq!(origin, "https://a.com");
+        assert_eq!(host, "a.com");
+        assert_eq!(path, "/feed.xml?x=1");
+    }
+
+    #[test]
+    fn split_url_keeps_port() {
+        let (origin, host, path) = split_url("http://127.0.0.1:8080/feed.xml").expect("拆解");
+        assert_eq!(origin, "http://127.0.0.1:8080");
+        assert_eq!(host, "127.0.0.1");
+        assert_eq!(path, "/feed.xml");
+    }
+
+    #[test]
+    fn split_url_rejects_garbage() {
+        assert!(split_url("不是地址").is_err());
+        assert!(split_url("").is_err());
+    }
+
+    /// 同域名的两个请求**间隔不小于 min_interval**。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_host_requests_are_spaced() {
+        let limiter = RateLimiter::new(Duration::from_millis(150));
+        let start = Instant::now();
+        let a = limiter.acquire("a.com").await;
+        let first = start.elapsed();
+        drop(a);
+        let _b = limiter.acquire("a.com").await;
+        let second = start.elapsed();
+        let gap = second - first;
+        assert!(
+            gap >= Duration::from_millis(120),
+            "同域名两次请求的间隔应不小于 min_interval，实际: {gap:?}"
+        );
+    }
+
+    /// 同域名的两个请求**不重叠**：第一个还持有许可时，第二个拿不到。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn same_host_permits_do_not_overlap() {
+        let limiter = Arc::new(RateLimiter::new(Duration::from_millis(50)));
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        let l1 = Arc::clone(&limiter);
+        let holder = tokio::spawn(async move {
+            let permit = l1.acquire("x.com").await;
+            let _ = tx.send(()).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(permit);
+        });
+        rx.recv().await.expect("第一个请求应拿到许可");
+
+        let l2 = Arc::clone(&limiter);
+        let waiter = tokio::spawn(async move {
+            let _permit = l2.acquire("x.com").await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !waiter.is_finished(),
+            "同域名的第二个请求不应与第一个重叠"
+        );
+        holder.await.expect("持有者不应 panic");
+        waiter.await.expect("等待者不应 panic");
+    }
+
+    /// 不同域名**不互相阻塞**。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn different_hosts_do_not_serialize() {
+        let limiter = RateLimiter::new(Duration::from_millis(500));
+        let start = Instant::now();
+        let l1 = Arc::clone(&limiter);
+        let l2 = Arc::clone(&limiter);
+        let (a, b) = tokio::join!(
+            tokio::spawn(async move {
+                let _p = l1.acquire("a.com").await;
+            }),
+            tokio::spawn(async move {
+                let _p = l2.acquire("b.com").await;
+            })
+        );
+        a.expect("a 不应 panic");
+        b.expect("b 不应 panic");
+        assert!(
+            start.elapsed() < Duration::from_millis(400),
+            "不同域名不应互相等待"
+        );
+    }
+
+    /// UA 里必须带产品 token。
+    #[test]
+    fn user_agent_carries_product_token() {
+        assert!(USER_AGENT.contains(UA_TOKEN));
+    }
+}
+```
+
+- [ ] **Step 2: 注册模块**
+
+`src-tauri/src/infra/mod.rs` 加上 `pub mod http;`（保留原有的模块声明）。
+
+- [ ] **Step 3: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml infra::http
+```
+
+Expected: PASS（8 条）
+
+- [ ] **Step 4: 提交**
+
+```bash
+git add src-tauri/src/infra/http.rs src-tauri/src/infra/mod.rs
+git commit -m "feat(infra): HTTP 客户端 + 单域名限速（并发 1、间隔 2 秒）"
+```
+
+---
+
+## Task 7: `infra/robots.rs` —— robots.txt 解析与判定
+
+**解析器与网络访问分开**：`is_allowed(rules, path)` 是**纯函数**，可以用固定文本测；
+`check(url)` 才去网上取 robots.txt。
+
+**规则**（按 Google 的 robots.txt 规范简化）：
+
+- 按 `User-agent:` 分组，连续多个 `User-agent:` 属于同一组；
+- 优先用**精确匹配** `LumenPersonIP` 的组；没有就用 `*` 组；都没有 → 允许；
+- 组内**最长匹配优先**，长度相同时 **Allow 优先**；
+- `Disallow:`（值为空）= 不限制任何路径 → 跳过该条；
+- `Allow:` / `Disallow:` 支持 `*` 通配与 `$` 结尾锚。
+
+**Files:**
+- Create: `src-tauri/src/infra/robots.rs`
+- Modify: `src-tauri/src/infra/mod.rs`
+
+- [ ] **Step 1: 写文件**
+
+创建 `src-tauri/src/infra/robots.rs`：
+
+```rust
+use crate::infra::http;
+
+/// 一组 robots 规则。
+struct Group {
+    agents: Vec<String>,
+    /// `(是否允许, 路径模式)`
+    rules: Vec<(bool, String)>,
+}
+
+/// 拆解 robots.txt 文本为分组。
+fn parse_groups(text: &str) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    let mut agents: Vec<String> = Vec::new();
+    let mut rules: Vec<(bool, String)> = Vec::new();
+
+    for raw in text.lines() {
+        // `#` 之后是注释
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().to_lowercase();
+        let value = value.trim().to_string();
+        match key.as_str() {
+            "user-agent" => {
+                // 遇到新的 UA 行时，如果已经攒了规则，说明上一组结束了
+                if !rules.is_empty() {
+                    groups.push(Group {
+                        agents: std::mem::take(&mut agents),
+                        rules: std::mem::take(&mut rules),
+                    });
+                }
+                agents.push(value.to_lowercase());
+            }
+            "allow" => rules.push((true, value)),
+            "disallow" => rules.push((false, value)),
+            _ => {}
+        }
+    }
+    if !agents.is_empty() {
+        groups.push(Group { agents, rules });
+    }
+    groups
+}
+
+/// 路径模式匹配（支持 `*` 与结尾的 `$`）。
+fn glob_match(pattern: &str, path: &str) -> bool {
+    let anchored = pattern.ends_with('$');
+    let core = if anchored {
+        &pattern[..pattern.len() - 1]
+    } else {
+        pattern
+    };
+    let segs: Vec<&str> = core.split('*').collect();
+    if segs.len() == 1 {
+        return if anchored {
+            path == core
+        } else {
+            path.starts_with(core)
+        };
+    }
+    if !path.starts_with(segs[0]) {
+        return false;
+    }
+    let mut rest = &path[segs[0].len()..];
+    for seg in &segs[1..segs.len() - 1] {
+        match rest.find(seg) {
+            Some(i) => rest = &rest[i + seg.len()..],
+            None => return false,
+        }
+    }
+    let last = segs[segs.len() - 1];
+    if anchored {
+        rest.ends_with(last)
+    } else {
+        rest.contains(last)
+    }
+}
+
+/// 判定某个路径是否被 robots.txt 允许。
+///
+/// **纯函数**：输入是 robots.txt 正文与路径，输出是允许/拒绝。
+/// 没有匹配到任何组 → 允许（没有针对我们的规则）。
+pub fn is_allowed(rules: &str, path: &str) -> bool {
+    let groups = parse_groups(rules);
+    let group = groups
+        .iter()
+        .find(|g| g.agents.iter().any(|a| a == http::UA_TOKEN))
+        .or_else(|| groups.iter().find(|g| g.agents.iter().any(|a| a == "*")));
+    let Some(group) = group else {
+        return true;
+    };
+
+    // 最长匹配优先；同长度时 Allow 优先。
+    let mut best: Option<(usize, bool)> = None;
+    for (allow, pattern) in &group.rules {
+        // `Disallow:` 空值 = 不限制任何路径，跳过
+        if pattern.is_empty() {
+            continue;
+        }
+        if !glob_match(pattern, path) {
+            continue;
+        }
+        let len = pattern.chars().count();
+        match best {
+            None => best = Some((len, *allow)),
+            Some((best_len, best_allow)) => {
+                if len > best_len || (len == best_len && *allow && !best_allow) {
+                    best = Some((len, *allow));
+                }
+            }
+        }
+    }
+    match best {
+        Some((_, allow)) => allow,
+        None => true,
+    }
+}
+
+/// 取某个地址的 robots.txt 并判定路径是否被允许。
+///
+/// - `2xx` → 按规则判定；
+/// - `404` / `410` → 没有 robots.txt → 允许；
+/// - `401` / `403` → 服务器明确拒绝 → **不允许**；
+/// - 其它状态码或网络错误 → 允许，但记一条 `warn` 日志
+///   （宁可少抓一条，也不要因为对方站点挂了就整个采集失败）。
+pub async fn check(url: &str) -> Result<bool, String> {
+    let (origin, _host, path) = http::split_url(url)?;
+    let robots_url = format!("{origin}/robots.txt");
+    match http::get(&robots_url).await {
+        Ok(resp) if resp.status == 404 || resp.status == 410 => Ok(true),
+        Ok(resp) if resp.status == 401 || resp.status == 403 => Ok(false),
+        Ok(resp) if resp.status < 400 => Ok(is_allowed(&resp.text(), &path)),
+        Ok(resp) => {
+            tracing::warn!("robots.txt 返回状态码 {}，按允许处理: {robots_url}", resp.status);
+            Ok(true)
+        }
+        Err(e) => {
+            tracing::warn!("获取 robots.txt 失败，按允许处理: {robots_url} ({e})");
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_rules_means_allowed() {
+        assert!(is_allowed("", "/feed.xml"));
+        assert!(is_allowed("User-agent: *\n", "/feed.xml"));
+    }
+
+    #[test]
+    fn wildcard_group_disallows_prefix() {
+        let rules = "User-agent: *\nDisallow: /private\n";
+        assert!(!is_allowed(rules, "/private/feed.xml"));
+        assert!(is_allowed(rules, "/public/feed.xml"));
+    }
+
+    /// 精确匹配的 UA 组**优先于** `*` 组。
+    #[test]
+    fn exact_agent_group_wins_over_wildcard() {
+        let rules = "User-agent: *\nDisallow: /\n\nUser-agent: LumenPersonIP\nDisallow: /nope\n";
+        assert!(is_allowed(rules, "/feed.xml"), "精确组放行时应允许");
+        assert!(!is_allowed(rules, "/nope/x"), "精确组禁止时应拒绝");
+    }
+
+    /// 最长匹配优先。
+    #[test]
+    fn longest_match_wins() {
+        let rules = "User-agent: *\nDisallow: /a\nAllow: /a/b\n";
+        assert!(!is_allowed(rules, "/a/x"));
+        assert!(is_allowed(rules, "/a/b/x"));
+    }
+
+    /// 长度相同时 Allow 优先。
+    #[test]
+    fn allow_wins_on_tie() {
+        let rules = "User-agent: *\nDisallow: /x\nAllow: /x\n";
+        assert!(is_allowed(rules, "/x/y"));
+    }
+
+    /// `Disallow:` 空值 = 不限制任何路径。
+    #[test]
+    fn empty_disallow_allows_everything() {
+        let rules = "User-agent: *\nDisallow:\n";
+        assert!(is_allowed(rules, "/anything"));
+    }
+
+    #[test]
+    fn wildcard_pattern_matches() {
+        let rules = "User-agent: *\nDisallow: /*.xml\n";
+        assert!(!is_allowed(rules, "/feed.xml"));
+        assert!(is_allowed(rules, "/feed.json"));
+    }
+
+    #[test]
+    fn dollar_anchor_matches_exactly() {
+        let rules = "User-agent: *\nDisallow: /exact$\n";
+        assert!(!is_allowed(rules, "/exact"));
+        assert!(is_allowed(rules, "/exact/more"));
+    }
+
+    /// 注释不生效。
+    #[test]
+    fn comments_are_ignored() {
+        let rules = "# Disallow: /\nUser-agent: *\nAllow: /\n";
+        assert!(is_allowed(rules, "/feed.xml"));
+    }
+
+    /// 连续多个 User-agent 行属于同一组。
+    #[test]
+    fn consecutive_user_agent_lines_share_a_group() {
+        let rules = "User-agent: LumenPersonIP\nUser-agent: OtherBot\nDisallow: /x\n";
+        assert!(!is_allowed(rules, "/x/y"));
+    }
+}
+```
+
+- [ ] **Step 2: 注册模块**
+
+`src-tauri/src/infra/mod.rs` 加上 `pub mod robots;`。
+
+- [ ] **Step 3: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml infra::robots
+```
+
+Expected: PASS（11 条）
+
+- [ ] **Step 4: 提交**
+
+```bash
+git add src-tauri/src/infra/robots.rs src-tauri/src/infra/mod.rs
+git commit -m "feat(infra): robots.txt 解析与判定"
+```
+
+---
+
+## Task 8: `domain/collector.rs` —— 采集编排
+
+**分层提醒**：`domain/**` 不得 `use tauri::`。所以采集的**编排循环放在 domain**，但用 `tokio::task::spawn_blocking`（而不是 `tauri::async_runtime::spawn_blocking`）做数据库调用——两者底层都是 tokio 的 blocking 池，而 domain 不该依赖 tauri。
+
+**时间上限**：整个采集最多跑 `COLLECT_TIME_LIMIT_SECS = 180` 秒。超过就停下并把「已达上限」记进报告的错误列表——**不静默截断**，用户得知道素材没采全。
+
+**一键停用**：跑的过程中把源 `enabled` 置 0，那一个源就会被跳过。实现方式是**处理每个源之前重新读一次它的当前状态**，而不是只在开始时读一遍。
+
+**Files:**
+- Create: `src-tauri/src/domain/collector.rs`
+- Modify: `src-tauri/src/domain/mod.rs`
+- Modify: `src-tauri/src/domain/source_config.rs`（补一个公开的 `get`）
+- Modify: `src-tauri/src/models.rs`（加 `CollectReport`）
+
+- [ ] **Step 1: 给 `source_config` 补一个公开的 `get`**
+
+在 `src-tauri/src/domain/source_config.rs` 里，把私有的 `get_with` 改成公开的 `get`（并把内部调用处一并改名），或者直接追加：
+
+```rust
+/// 读取单个采集源。
+pub fn get(pool: &DbPool, id: i64) -> Result<SourceConfig, String> {
+    let conn = conn(pool)?;
+    get_with(&conn, id)
+}
+```
+
+> 采集器要在**处理每个源之前重新读一次**它的状态，这样用户在采集过程中把源停用就能生效。
+
+- [ ] **Step 2: 给 `models.rs` 加 `CollectReport`**
+
+在 `src-tauri/src/models.rs` 的 `Material` 结构体之后追加：
+
+```rust
+/// 一次采集的结果汇总。
+///
+/// 前端用它显示「采了几个源、抓了多少条、新增多少、更新多少」。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectReport {
+    /// 处理的采集源数量。
+    pub sources: i64,
+    /// 抓到的条目总数。
+    pub fetched: i64,
+    /// 新入库的条数。
+    pub inserted: i64,
+    /// 更新已有素材的条数。
+    pub updated: i64,
+    /// 因为被停用而跳过的源数量。
+    pub skipped: i64,
+    /// 出错的说明（一条源一条）。
+    pub errors: Vec<String>,
+}
+```
+
+- [ ] **Step 3: 写 `domain/collector.rs`**
+
+创建 `src-tauri/src/domain/collector.rs`：
+
+```rust
+use std::time::{Duration, Instant};
+
+use chrono::NaiveDateTime;
+use feed_rs::model::Link;
+use feed_rs::parser;
+
+use crate::domain::{classify, fingerprint, material, score, source_config};
+use crate::infra::db::{conn, DbPool};
+use crate::infra::{http, robots};
+use crate::models::{CollectReport, Material, SourceConfig};
+
+/// 单个源最多采集多少条。
+///
+/// 上限存在的理由：一个订阅源可能有几千条历史条目，全抓一遍既慢又没必要
+/// （用户要的是**新**素材）。而且条目越多，单次采集的时长越容易撞上总时长上限。
+pub const MAX_ENTRIES_PER_SOURCE: usize = 50;
+
+/// 一次采集的总时长上限（秒）。
+pub const COLLECT_TIME_LIMIT_SECS: u64 = 180;
+
+/// 从 RSS / Atom 里解析出来的一条条目。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeedEntry {
+    pub title: String,
+    pub url: Option<String>,
+    pub summary: Option<String>,
+    pub content: Option<String>,
+    /// 原文发布时间（`%Y-%m-%d %H:%M:%S`），解析不出来是 `None`。
+    pub published_at: Option<String>,
+}
+
+/// 解析 feed 字节流为条目列表（**纯函数**，不联网）。
+///
+/// 支持 RSS 2.0 与 Atom（`feed-rs` 两种都认）。
+pub fn parse_feed(bytes: &[u8]) -> Result<Vec<FeedEntry>, String> {
+    let feed = parser::parse(bytes).map_err(|e| format!("解析订阅源失败: {e}"))?;
+    let mut out = Vec::new();
+    for entry in feed.entries {
+        let title_raw = entry.title.map(|t| t.content);
+        let summary_raw = entry.summary.map(|t| t.content);
+        let content_raw = entry.content.and_then(|c| c.body);
+        let url = pick_link(&entry.links);
+        let published_at = entry
+            .published
+            .or(entry.updated)
+            .and_then(|z| score::format_local(z.timestamp().as_second()));
+
+        let title = title_raw
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .or_else(|| url.clone())
+            .unwrap_or_else(|| "(无标题)".to_string());
+
+        out.push(FeedEntry {
+            title,
+            url,
+            summary: summary_raw
+                .map(|s| classify::plain_text(&s))
+                .filter(|s| !s.is_empty()),
+            content: content_raw
+                .map(|s| classify::plain_text(&s))
+                .filter(|s| !s.is_empty()),
+            published_at,
+        });
+    }
+    Ok(out)
+}
+
+/// 挑条目的主链接。
+///
+/// 优先 `rel = "alternate"`（Atom 惯例），其次无 `rel` 的（RSS 惯例），
+/// 最后退到第一条。
+fn pick_link(links: &[Link]) -> Option<String> {
+    links
+        .iter()
+        .find(|l| l.rel.as_deref() == Some("alternate"))
+        .or_else(|| links.iter().find(|l| l.rel.is_none()))
+        .or_else(|| links.first())
+        .map(|l| l.href.trim().to_string())
+        .filter(|h| !h.is_empty())
+}
+
+/// 把条目组装成待入库的素材（**纯函数**）。
+pub fn build_materials(
+    ip_id: i64,
+    source: &SourceConfig,
+    entries: &[FeedEntry],
+    now: NaiveDateTime,
+) -> Vec<Material> {
+    entries
+        .iter()
+        .take(MAX_ENTRIES_PER_SOURCE)
+        .map(|e| {
+            let category = classify::classify(&e.title, e.summary.as_deref().unwrap_or(""));
+            let hot = score::hot_score(source.weight, e.published_at.as_deref(), now);
+            Material {
+                ip_id,
+                source: "rss".to_string(),
+                source_id: Some(source.id),
+                url: e.url.clone(),
+                title: e.title.clone(),
+                summary: e.summary.clone(),
+                content: e.content.clone(),
+                category: Some(category.to_string()),
+                hot_score: Some(hot),
+                used_count: 0,
+                fingerprint: Some(fingerprint::compute(
+                    Some(source.id),
+                    e.url.as_deref(),
+                    &e.title,
+                )),
+                published_at: e.published_at.clone(),
+                created_at: None,
+            }
+        })
+        .collect()
+}
+
+/// 把素材写入数据库（**同步**，调用方负责放进 blocking 线程）。
+///
+/// 返回 `(新增数, 更新数)`。
+pub fn persist(pool: &DbPool, materials: &[Material]) -> Result<(usize, usize), String> {
+    let conn = conn(pool)?;
+    let mut inserted = 0usize;
+    let mut updated = 0usize;
+    for m in materials {
+        let (_stored, is_new) = material::upsert(&conn, m)?;
+        if is_new {
+            inserted += 1;
+        } else {
+            updated += 1;
+        }
+    }
+    Ok((inserted, updated))
+}
+
+/// 抓一个源：robots 判定 → 取内容 → 解析。
+async fn fetch_source(source: &SourceConfig) -> Result<Vec<FeedEntry>, String> {
+    if !robots::check(&source.url).await? {
+        return Err(format!(
+            "robots.txt 不允许抓取该路径，已跳过：{}",
+            source.url
+        ));
+    }
+    let resp = http::get(&source.url).await?;
+    if resp.status >= 400 {
+        return Err(format!(
+            "采集源返回状态码 {}：{}",
+            resp.status, source.url
+        ));
+    }
+    parse_feed(&resp.bytes)
+}
+
+/// 跑一轮采集。
+///
+/// `on_progress` 收到 `(百分比, 说明)`，用于向前端推 `task://progress`。
+/// 百分比是**粗粒度**的（按源数均分），不是精确到条。
+///
+/// **必须在 tokio 运行时里调用**：内部用 `tokio::task::spawn_blocking` 做数据库调用。
+/// Tauri 的异步运行时就是 tokio，`tauri::async_runtime::spawn` 出来的任务满足这一点；
+/// 单元测试里用 `#[tokio::test]`。
+pub async fn collect_all<F>(pool: DbPool, ip_id: i64, mut on_progress: F) -> CollectReport
+where
+    F: FnMut(u8, &str) + Send + 'static,
+{
+    let start = Instant::now();
+    let mut report = CollectReport::default();
+
+    // 列出全部源（含停用的）——处理每个源之前再复查它的当前状态。
+    let sources: Vec<SourceConfig> = {
+        let p = pool.clone();
+        match tokio::task::spawn_blocking(move || source_config::list(&p)).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                report.errors.push(format!("读取采集源失败: {e}"));
+                return report;
+            }
+            Err(e) => {
+                report.errors.push(format!("读取采集源任务失败: {e}"));
+                return report;
+            }
+        }
+    };
+
+    let total = sources.len().max(1);
+    let mut done = 0usize;
+
+    for source in sources {
+        if source.kind != source_config::KIND_RSS {
+            continue;
+        }
+        if start.elapsed().as_secs() >= COLLECT_TIME_LIMIT_SECS {
+            report.errors.push(format!(
+                "采集已达总时长上限（{COLLECT_TIME_LIMIT_SECS} 秒），已停止"
+            ));
+            break;
+        }
+
+        // 复查状态：用户在采集过程中把源停用了，就跳过它。
+        let live: Option<SourceConfig> = {
+            let p = pool.clone();
+            let id = source.id;
+            match tokio::task::spawn_blocking(move || source_config::get(&p, id)).await {
+                Ok(Ok(v)) => Some(v),
+                _ => None,
+            }
+        };
+        match live {
+            Some(v) if v.enabled => {}
+            _ => {
+                report.skipped += 1;
+                done += 1;
+                let pct = ((done * 100) / total) as u8;
+                on_progress(pct, &format!("已跳过停用的源：{}", source.name));
+                continue;
+            }
+        }
+
+        done += 1;
+        let pct = ((done * 100) / total) as u8;
+        on_progress(pct, &format!("正在采集：{}", source.name));
+
+        match fetch_source(&source).await {
+            Ok(entries) => {
+                report.fetched += entries.len() as i64;
+                let now = chrono::Local::now().naive_local();
+                let materials = build_materials(ip_id, &source, &entries, now);
+                let p = pool.clone();
+                let m = materials;
+                match tokio::task::spawn_blocking(move || persist(&p, &m)).await {
+                    Ok(Ok((ins, upd))) => {
+                        report.inserted += ins as i64;
+                        report.updated += upd as i64;
+                    }
+                    Ok(Err(e)) => report.errors.push(format!("{}：写入失败 {e}", source.name)),
+                    Err(e) => report.errors.push(format!("{}：写入任务失败 {e}", source.name)),
+                }
+            }
+            Err(e) => report.errors.push(format!("{}：{e}", source.name)),
+        }
+    }
+
+    on_progress(100, "采集完成");
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RSS_SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>测试源</title>
+    <link>https://example.com</link>
+    <description>测试</description>
+    <item>
+      <title>踩坑实录</title>
+      <link>https://example.com/a</link>
+      <description>&lt;p&gt;这是&lt;b&gt;摘要&lt;/b&gt;&lt;/p&gt;</description>
+      <pubDate>Tue, 01 Dec 2026 10:00:00 +0800</pubDate>
+    </item>
+    <item>
+      <title>普通一篇</title>
+      <link>https://example.com/b</link>
+      <description>没有时间</description>
+    </item>
+  </channel>
+</rss>"#;
+
+    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        (dir, pool)
+    }
+
+    fn seed_ip(pool: &DbPool) -> i64 {
+        let conn = conn(pool).expect("取连接");
+        conn.execute(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
+            [],
+        )
+        .expect("插入人设");
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn parse_feed_reads_titles_links_and_summaries() {
+        let entries = parse_feed(RSS_SAMPLE.as_bytes()).expect("解析");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].title, "踩坑实录");
+        assert_eq!(entries[0].url.as_deref(), Some("https://example.com/a"));
+        assert!(entries[0].summary.as_deref().unwrap().contains("这是"));
+    }
+
+    /// 摘要里的 HTML 要转成纯文本再存。
+    #[test]
+    fn summaries_are_stripped_to_plain_text() {
+        let entries = parse_feed(RSS_SAMPLE.as_bytes()).expect("解析");
+        let s = entries[0].summary.as_deref().unwrap();
+        assert!(!s.contains("<b>"), "摘要应转成纯文本，实际: {s}");
+    }
+
+    /// 解析出了发布时间。
+    #[test]
+    fn published_at_is_parsed() {
+        let entries = parse_feed(RSS_SAMPLE.as_bytes()).expect("解析");
+        let p = entries[0].published_at.as_deref().expect("应解析出发布时间");
+        assert_eq!(p.len(), 19, "格式应为 YYYY-MM-DD HH:MM:SS，实际: {p}");
+        assert!(entries[1].published_at.is_none(), "没有 pubDate 时应为 None");
+    }
+
+    #[test]
+    fn parse_feed_rejects_garbage() {
+        assert!(parse_feed(b"这不是 xml").is_err());
+    }
+
+    /// 没有标题时退到链接，再没有就退到「(无标题)」。
+    #[test]
+    fn missing_title_falls_back() {
+        let xml = r#"<?xml version="1.0"?><rss version="2.0"><channel>
+          <title>t</title><link>https://e.com</link><description>d</description>
+          <item><link>https://e.com/x</link></item>
+        </channel></rss>"#;
+        let entries = parse_feed(xml.as_bytes()).expect("解析");
+        assert_eq!(entries[0].title, "https://e.com/x");
+
+        let xml2 = r#"<?xml version="1.0"?><rss version="2.0"><channel>
+          <title>t</title><link>https://e.com</link><description>d</description>
+          <item><description>只有描述</description></item>
+        </channel></rss>"#;
+        let entries = parse_feed(xml2.as_bytes()).expect("解析");
+        assert_eq!(entries[0].title, "(无标题)");
+    }
+
+    /// 组装素材：分类、热度、指纹都要对。
+    #[test]
+    fn build_materials_sets_category_score_and_fingerprint() {
+        let source = SourceConfig {
+            id: 7,
+            kind: "rss".into(),
+            name: "测试源".into(),
+            url: "https://example.com/feed.xml".into(),
+            category: None,
+            weight: 1.0,
+            enabled: true,
+            created_at: None,
+        };
+        let entries = parse_feed(RSS_SAMPLE.as_bytes()).expect("解析");
+        let now = NaiveDateTime::parse_from_str("2026-12-10 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let mats = build_materials(1, &source, &entries, now);
+        assert_eq!(mats.len(), 2);
+        assert_eq!(mats[0].source_id, Some(7));
+        assert_eq!(mats[0].category.as_deref(), Some("避雷内容"));
+        assert!(mats[0].hot_score.is_some(), "采集来的素材应打分");
+        assert_eq!(
+            mats[0].fingerprint,
+            Some(fingerprint::compute(
+                Some(7),
+                Some("https://example.com/a"),
+                "踩坑实录"
+            ))
+        );
+    }
+
+    /// 单个源的条目数有上限。
+    #[test]
+    fn build_materials_truncates_to_max_entries() {
+        let source = SourceConfig {
+            id: 1,
+            kind: "rss".into(),
+            name: "s".into(),
+            url: "https://example.com/feed.xml".into(),
+            category: None,
+            weight: 1.0,
+            enabled: true,
+            created_at: None,
+        };
+        let entries: Vec<FeedEntry> = (0..(MAX_ENTRIES_PER_SOURCE as i64 + 10))
+            .map(|i| FeedEntry {
+                title: format!("条目{i}"),
+                url: Some(format!("https://example.com/{i}")),
+                summary: None,
+                content: None,
+                published_at: None,
+            })
+            .collect();
+        let now = NaiveDateTime::parse_from_str("2026-12-10 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let mats = build_materials(1, &source, &entries, now);
+        assert_eq!(mats.len(), MAX_ENTRIES_PER_SOURCE);
+    }
+
+    /// 写两次同一批素材，第二次全部是更新、行数不变。
+    ///
+    /// 这是 S2 的核心验收点之一（这里测的是写入层，
+    /// 端到端的版本在 `tests/collect_pipeline.rs`）。
+    #[test]
+    fn persist_is_idempotent_for_same_batch() {
+        let (_dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let source = SourceConfig {
+            id: 1,
+            kind: "rss".into(),
+            name: "s".into(),
+            url: "https://example.com/feed.xml".into(),
+            category: None,
+            weight: 1.0,
+            enabled: true,
+            created_at: None,
+        };
+        let entries = parse_feed(RSS_SAMPLE.as_bytes()).expect("解析");
+        let now = NaiveDateTime::parse_from_str("2026-12-10 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let mats = build_materials(ip_id, &source, &entries, now);
+
+        let (ins, upd) = persist(&pool, &mats).expect("首次写入");
+        assert_eq!((ins, upd), (2, 0));
+        let (ins2, upd2) = persist(&pool, &mats).expect("二次写入");
+        assert_eq!((ins2, upd2), (0, 2), "同一批素材二次写入应全是更新");
+
+        let conn = conn(&pool).expect("取连接");
+        let n = material::count(&conn, ip_id).expect("计数");
+        assert_eq!(n, 2, "行数不应增加");
+    }
+}
+```
+
+- [ ] **Step 4: 注册模块**
+
+`src-tauri/src/domain/mod.rs` 改成：
+
+```rust
+pub mod classify;
+pub mod collector;
+pub mod fingerprint;
+pub mod ip_profile;
+pub mod material;
+pub mod prompt;
+pub mod score;
+pub mod source_config;
+pub mod task_run;
+```
+
+- [ ] **Step 5: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml domain::collector
+```
+
+Expected: PASS（8 条）
+
+> `parse_feed` 的用例依赖 `feed-rs` 能解析 `pubDate`。若 `published_at_is_parsed` 失败，**先打印实际的解析结果**再判断是测试数据的问题还是实现的问题——不要直接删断言。
+
+- [ ] **Step 6: 跑全量测试并提交**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml
+git add src-tauri/src/domain/collector.rs src-tauri/src/domain/mod.rs src-tauri/src/domain/source_config.rs src-tauri/src/models.rs
+git commit -m "feat(domain): 采集编排（robots 判定、限速、限长、幂等落库）"
+```
+
+---
+
+## Task 9: `commands/material.rs` + `commands/task.rs` + 命令注册
+
+**命令层只做参数校验与编排**，不写 SQL、不写业务规则。
+
+**参数名是 camelCase**：`ip_id` → 前端传 `ipId`。每个命令都有一条 IPC 契约测试（Task 12）守着这条。
+
+**`collect_materials` 用 `tauri::AppHandle` 拿事件发送器——它进不了 mock runtime 的 IPC 测试。**
+
+原因：`tauri::AppHandle` 就是 `AppHandle<Wry>`，而 tauri 只为 `AppHandle<R>`（R = 当前运行时）实现了
+`CommandArg`。在 mock 测试里运行时是 `MockRuntime`，`AppHandle<Wry>: CommandArg<'_, MockRuntime>`
+不成立——`generate_handler!` 会**编译报错**，不是运行时报错。
+
+所以：`collect_materials` **不注册进 mock 的 `generate_handler!`**。它的契约由两处补上：
+- 前端侧：`src/api/__tests__/material.test.ts` 钉住前端发出的 `{ ipId }`；
+- 后端侧：`tests/collect_pipeline.rs` 直接驱动 `collector::collect_all`（命令层只是薄薄一层胶水）。
+
+其余 6 个命令全部进 mock IPC 测试。
+
+**采集是异步的**：`collect_materials` 立刻返回一条 `task_run` 记录（状态 `queued`），
+真正的抓取在后台跑，通过 `task://progress` 事件推进度。
+**不要让命令同步等采集结束**——一个源限速 2 秒，抓 3 个源就要 6 秒以上，
+同步等会把 IPC 挂住，前端转圈。
+
+**Files:**
+- Create: `src-tauri/src/commands/material.rs`
+- Create: `src-tauri/src/commands/task.rs`
+- Modify: `src-tauri/src/models.rs`（加 `Progress`）
+- Modify: `src-tauri/src/lib.rs`（注册 7 个命令）
+
+- [ ] **Step 1: 给 `models.rs` 加 `Progress`**
+
+在 `src-tauri/src/models.rs` 的 `CollectReport` 之后追加：
+
+```rust
+/// 任务进度事件（`task://progress`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    /// 任务名（如 `collect_materials`）。
+    pub job: String,
+    /// 百分比 0–100。
+    pub pct: u8,
+    /// 人类可读的当前状态。
+    pub msg: String,
+    /// 是否是**最后一条**。
+    ///
+    /// 前端靠它关掉进度条：`done = true` 时不再等后续事件。
+    /// 进度事件是「至少发一条」而不是「恰好一条」，
+    /// 所以前端不能假设「收到 100% 就是结束」——100% 可能出现在中间。
+    pub done: bool,
+}
+```
+
+- [ ] **Step 2: 写 `commands/material.rs`**
+
+创建 `src-tauri/src/commands/material.rs`：
+
+```rust
+use tauri::Emitter;
+
+use crate::domain::{collector, material, source_config, task_run};
+use crate::infra::db::conn;
+use crate::models::{CollectReport, Material, Progress, SourceConfig, TaskRun};
+use crate::state::AppState;
+
+/// 进度事件名。前后端共用。
+pub const PROGRESS_EVENT: &str = "task://progress";
+
+/// 采集任务名。
+const JOB_COLLECT: &str = "collect_materials";
+
+/// 列出某人设的素材。
+#[tauri::command]
+pub async fn list_materials(
+    state: tauri::State<'_, AppState>,
+    ip_id: i64,
+    category: Option<String>,
+    limit: Option<i64>,
+) -> Result<Vec<Material>, String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        material::list(&pool, ip_id, category.as_deref(), limit)
+    })
+    .await
+    .map_err(|e| format!("读取素材列表任务失败: {e}"))?
+}
+
+/// 手动录入一条素材。
+#[tauri::command]
+pub async fn add_material(
+    state: tauri::State<'_, AppState>,
+    ip_id: i64,
+    title: String,
+    content: Option<String>,
+    url: Option<String>,
+    category: Option<String>,
+) -> Result<Material, String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        material::add_manual(
+            &pool,
+            ip_id,
+            &title,
+            content.as_deref(),
+            url.as_deref(),
+            category.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("录入素材任务失败: {e}"))?
+}
+
+/// 触发一次采集。**立刻返回**任务记录，实际抓取在后台跑。
+#[tauri::command]
+pub async fn collect_materials(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    ip_id: i64,
+) -> Result<TaskRun, String> {
+    let pool = state.db().clone();
+
+    // 先落一条 queued 任务记录——前端马上就能看到「任务已创建」。
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        let c = conn(&pool).map_err(|e| e.to_string())?;
+        task_run::start(&c, JOB_COLLECT)
+    })
+    .await
+    .map_err(|e| format!("创建采集任务失败: {e}"))??;
+
+    let work_pool = state.db().clone();
+    let task_id = task.id;
+
+    tauri::async_runtime::spawn(async move {
+        // 标记开始执行
+        let _ = tauri::async_runtime::spawn_blocking({
+            let p = work_pool.clone();
+            move || {
+                let c = conn(&p).map_err(|e| e.to_string())?;
+                task_run::mark_running(&c, task_id)
+            }
+        })
+        .await;
+
+        let emit_app = app.clone();
+        let report: CollectReport = collector::collect_all(work_pool.clone(), ip_id, move |pct, msg| {
+            let _ = emit_app.emit(
+                PROGRESS_EVENT,
+                Progress {
+                    job: JOB_COLLECT.to_string(),
+                    pct,
+                    msg: msg.to_string(),
+                    done: false,
+                },
+            );
+        })
+        .await;
+
+        // 收尾：写任务结果，发最后一条 done = true 的进度
+        let message = summarize(&report);
+        let status = if report.errors.is_empty() {
+            task_run::STATUS_SUCCESS
+        } else {
+            task_run::STATUS_FAILED
+        };
+        let _ = tauri::async_runtime::spawn_blocking({
+            let p = work_pool.clone();
+            let m = message.clone();
+            move || {
+                let c = conn(&p).map_err(|e| e.to_string())?;
+                task_run::finish(&c, task_id, status, Some(&m))
+            }
+        })
+        .await;
+
+        let _ = app.emit(
+            PROGRESS_EVENT,
+            Progress {
+                job: JOB_COLLECT.to_string(),
+                pct: 100,
+                msg: message,
+                done: true,
+            },
+        );
+    });
+
+    Ok(task)
+}
+
+/// 把采集报告压成一句话。
+fn summarize(report: &CollectReport) -> String {
+    let mut s = format!(
+        "处理 {} 个源，抓到 {} 条，新增 {} 条，更新 {} 条",
+        report.sources, report.fetched, report.inserted, report.updated
+    );
+    if report.skipped > 0 {
+        s.push_str(&format!("，跳过 {} 个停用的源", report.skipped));
+    }
+    if !report.errors.is_empty() {
+        s.push_str(&format!("，{} 个源出错", report.errors.len()));
+    }
+    s
+}
+
+/// 列出全部采集源。
+#[tauri::command]
+pub async fn list_sources(state: tauri::State<'_, AppState>) -> Result<Vec<SourceConfig>, String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || source_config::list(&pool))
+        .await
+        .map_err(|e| format!("读取采集源列表任务失败: {e}"))?
+}
+
+/// 新建或更新采集源，返回**落库后**的那份。
+#[tauri::command]
+pub async fn save_source(
+    state: tauri::State<'_, AppState>,
+    source: SourceConfig,
+) -> Result<SourceConfig, String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || source_config::save(&pool, &source))
+        .await
+        .map_err(|e| format!("保存采集源任务失败: {e}"))?
+}
+
+/// 删除采集源。源下还有素材时拒绝。
+#[tauri::command]
+pub async fn delete_source(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+) -> Result<(), String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || source_config::delete(&pool, id))
+        .await
+        .map_err(|e| format!("删除采集源任务失败: {e}"))?
+}
+```
+
+- [ ] **Step 3: 写 `commands/task.rs`**
+
+创建 `src-tauri/src/commands/task.rs`：
+
+```rust
+use crate::domain::task_run;
+use crate::models::TaskRun;
+use crate::state::AppState;
+
+/// 列出最近的任务记录。
+#[tauri::command]
+pub async fn list_task_runs(
+    state: tauri::State<'_, AppState>,
+    limit: Option<i64>,
+) -> Result<Vec<TaskRun>, String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = crate::infra::db::conn(&pool).map_err(|e| e.to_string())?;
+        task_run::list(&conn, limit.unwrap_or(20))
+    })
+    .await
+    .map_err(|e| format!("读取任务列表任务失败: {e}"))?
+}
+```
+
+- [ ] **Step 4: 注册命令**
+
+`src-tauri/src/lib.rs` 的 `invoke_handler` 改成：
+
+```rust
+        .invoke_handler(tauri::generate_handler![
+            commands::settings::get_settings,
+            commands::settings::save_settings,
+            commands::settings::ping,
+            commands::ip::list_ips,
+            commands::ip::get_ip_profile,
+            commands::ip::save_ip_profile,
+            commands::ip::preview_prompt,
+            commands::material::list_materials,
+            commands::material::add_material,
+            commands::material::collect_materials,
+            commands::material::list_sources,
+            commands::material::save_source,
+            commands::material::delete_source,
+            commands::task::list_task_runs,
+        ])
+```
+
+- [ ] **Step 5: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
+
+Expected: 测试全绿；clippy 无告警
+
+- [ ] **Step 6: 提交**
+
+```bash
+git add src-tauri/src/commands/material.rs src-tauri/src/commands/task.rs src-tauri/src/models.rs src-tauri/src/lib.rs
+git commit -m "feat(app): 素材与采集源命令，采集走后台任务 + task://progress"
+```
+
+---
+
+## Task 10: 前端类型 + API 封装
+
+**Files:**
+- Modify: `src/types/models.ts`
+- Create: `src/api/material.ts`
+- Create: `src/api/events.ts`
+
+- [ ] **Step 1: 改 `src/types/models.ts`**
+
+把 `Material` 接口改成：
+
+```ts
+/** 素材分类。取值来自后端 `domain::classify` 的五个桶。 */
+export const MATERIAL_CATEGORIES = [
+  '热点选题',
+  '干货素材',
+  '用户痛点',
+  '争议话题',
+  '避雷内容',
+] as const
+
+export type MaterialCategory = (typeof MATERIAL_CATEGORIES)[number]
+
+export interface Material {
+  id: number
+  ipId: number
+  /** SQL 的 CHECK 限定为 'rss' / 'manual' / 'api'。 */
+  source: 'rss' | 'manual' | 'api'
+  sourceId: number | null
+  url: string | null
+  title: string
+  summary: string | null
+  content: string | null
+  category: string | null
+  /** `null` = **未打分**（手动录入），不是 0 分。 */
+  hotScore: number | null
+  usedCount: number
+  fingerprint: string | null
+  /** 原文发布时间。热度分按它衰减，不是入库时间。 */
+  publishedAt: string | null
+  createdAt: string | null
+}
+```
+
+在文件末尾追加：
+
+```ts
+/** 一次采集的结果汇总（后端 `models::CollectReport`）。 */
+export interface CollectReport {
+  sources: number
+  fetched: number
+  inserted: number
+  updated: number
+  skipped: number
+  errors: string[]
+}
+
+/** 任务进度事件（后端 `models::Progress`）。 */
+export interface Progress {
+  job: string
+  pct: number
+  msg: string
+  /** 最后一条进度。`done = false` 的事件后面可能还有。 */
+  done: boolean
+}
+```
+
+- [ ] **Step 2: 建 `src/api/events.ts`**
+
+```ts
+import { listen } from '@tauri-apps/api/event'
+import type { UnlistenFn } from '@tauri-apps/api/event'
+
+/**
+ * 订阅后端事件。
+ *
+ * **为什么要包一层**：测试里要能替换事件源。
+ * 直接在 store 里 `import { listen } from '@tauri-apps/api/event'`，
+ * 测试就得去 mock 整个 Tauri 包；包一层之后 mock 自己的一行就行。
+ */
+export async function onEvent<T>(name: string, handler: (payload: T) => void): Promise<UnlistenFn> {
+  return listen<T>(name, (e) => handler(e.payload))
+}
+```
+
+- [ ] **Step 3: 建 `src/api/material.ts`**
+
+```ts
+import { invokeApi } from './client'
+import type {
+  CollectReport,
+  Material,
+  Progress,
+  SourceConfig,
+  TaskRun,
+} from '../types/models'
+
+/** 进度事件名。与后端 `commands::material::PROGRESS_EVENT` 一致。 */
+export const PROGRESS_EVENT = 'task://progress'
+
+/**
+ * 列出素材。
+ *
+ * **参数名是 camelCase**：后端 Rust 侧写的是 `ip_id`，
+ * 但 tauri-macros 默认 `argument_case = ArgumentCase::Camel`，
+ * 所以这里必须传 `ipId`——传 `ip_id` 会得到 "missing required key"。
+ *
+ * 可选参数传 `null` 而不是省略：`Option<T>` 缺失时后端给 `None`，
+ * 两种写法等价，传 `null` 更直白。
+ */
+export const listMaterials = (
+  ipId: number,
+  category?: string | null,
+  limit?: number | null,
+) => invokeApi<Material[]>('list_materials', { ipId, category: category ?? null, limit: limit ?? null })
+
+/** 手动录入一条素材。 */
+export const addMaterial = (payload: {
+  ipId: number
+  title: string
+  content?: string | null
+  url?: string | null
+  category?: string | null
+}) =>
+  invokeApi<Material>('add_material', {
+    ipId: payload.ipId,
+    title: payload.title,
+    content: payload.content ?? null,
+    url: payload.url ?? null,
+    category: payload.category ?? null,
+  })
+
+/** 触发采集。**立刻返回**任务记录，实际抓取在后台跑。 */
+export const collectMaterials = (ipId: number) => invokeApi<TaskRun>('collect_materials', { ipId })
+
+export const listSources = () => invokeApi<SourceConfig[]>('list_sources')
+
+export const saveSource = (source: SourceConfig) => invokeApi<SourceConfig>('save_source', { source })
+
+export const deleteSource = (id: number) => invokeApi<null>('delete_source', { id })
+
+export const listTaskRuns = (limit?: number | null) =>
+  invokeApi<TaskRun[]>('list_task_runs', { limit: limit ?? null })
+
+export type { CollectReport, Progress }
+```
+
+- [ ] **Step 4: 跑类型检查**
+
+```bash
+pnpm typecheck
+```
+
+Expected: 零错误
+
+> 这一步会**报错**——`src/types/models.ts` 的 `Material.hotScore` 从 `number` 改成 `number | null` 之后，
+> 现有引用它的地方会类型不匹配。本切片还没有页面在用素材（只有占位页），
+> 若确实报错，说明有别处引用了它——按报错逐个修。
+> `Materials.vue` 目前是占位页，**不引用** `Material`，所以理论上不会报错。
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add src/types/models.ts src/api/material.ts src/api/events.ts
+git commit -m "feat(ui): 素材相关类型与 API 封装"
+```
+
+---
+
+## Task 11: `src/stores/material.ts`
+
+**Files:**
+- Create: `src/stores/material.ts`
+- Create: `src/stores/material.test.ts`
+
+- [ ] **Step 1: 写 store**
+
+创建 `src/stores/material.ts`：
+
+```ts
+import { defineStore } from 'pinia'
+import { onScopeDispose, ref } from 'vue'
+import {
+  addMaterial,
+  collectMaterials,
+  deleteSource,
+  listMaterials,
+  listSources,
+  listTaskRuns,
+  PROGRESS_EVENT,
+  saveSource,
+} from '../api/material'
+import { onEvent } from '../api/events'
+import { withToast } from '../api/client'
+import type { Material, Progress, SourceConfig, TaskRun } from '../types/models'
+
+export const useMaterialStore = defineStore('material', () => {
+  /** 素材列表 */
+  const materials = ref<Material[]>([])
+  /** 采集源列表 */
+  const sources = ref<SourceConfig[]>([])
+  /** 最近的任务记录 */
+  const tasks = ref<TaskRun[]>([])
+  /** 当前分类筛选（null = 不限） */
+  const category = ref<string | null>(null)
+  /** 最近一条进度 */
+  const progress = ref<Progress | null>(null)
+  /** 是否正在采集 */
+  const collecting = ref(false)
+  /** 是否正在加载素材列表 */
+  const loading = ref(false)
+
+  /** 进度事件的退订函数。 */
+  let unlisten: (() => void) | null = null
+
+  /** 退订进度监听。 */
+  function stopListening(): void {
+    if (unlisten) {
+      unlisten()
+      unlisten = null
+    }
+  }
+
+  // store 被销毁时退订——否则组件卸载后事件还在往一个没人看的 ref 里写。
+  onScopeDispose(stopListening)
+
+  /** 拉素材列表。 */
+  async function loadMaterials(ipId: number): Promise<void> {
+    loading.value = true
+    try {
+      const list = await withToast(
+        listMaterials(ipId, category.value),
+        '读取素材列表',
+      )
+      if (list) materials.value = list
+    } finally {
+      loading.value = false
+    }
+  }
+
+  /** 切换分类筛选并重新加载。 */
+  async function setCategory(ipId: number, value: string | null): Promise<void> {
+    category.value = value
+    await loadMaterials(ipId)
+  }
+
+  /** 手动录入一条素材。返回是否成功。 */
+  async function add(
+    ipId: number,
+    payload: { title: string; content?: string | null; url?: string | null; category?: string | null },
+  ): Promise<boolean> {
+    const saved = await withToast(
+      addMaterial({ ipId, ...payload }),
+      '录入素材',
+    )
+    if (!saved) return false
+    await loadMaterials(ipId)
+    return true
+  }
+
+  /**
+   * 触发采集。
+   *
+   * **监听不能在这里就退订**：命令立刻返回，真正的抓取还在后台跑，
+   * 进度事件会在这之后陆续到达。此处退订 = 前端一个进度都收不到。
+   * 正确的时机是收到 `done = true` 那一条。
+   */
+  async function collect(ipId: number): Promise<void> {
+    stopListening()
+    progress.value = null
+    collecting.value = true
+    unlisten = await onEvent<Progress>(PROGRESS_EVENT, (p) => {
+      progress.value = p
+      if (p.done) {
+        collecting.value = false
+        stopListening()
+        void loadMaterials(ipId)
+        void loadTasks()
+      }
+    })
+    const task = await withToast(collectMaterials(ipId), '触发采集')
+    if (!task) {
+      collecting.value = false
+      stopListening()
+      return
+    }
+    await loadTasks()
+  }
+
+  /** 拉采集源列表。 */
+  async function loadSources(): Promise<void> {
+    const list = await withToast(listSources(), '读取采集源')
+    if (list) sources.value = list
+  }
+
+  /** 新建或更新采集源。返回是否成功。 */
+  async function saveSource(source: SourceConfig): Promise<boolean> {
+    const saved = await withToast(saveSource(source), '保存采集源')
+    if (!saved) return false
+    await loadSources()
+    return true
+  }
+
+  /** 删除采集源。返回是否成功。 */
+  async function removeSource(id: number): Promise<boolean> {
+    const ok = await withToast(deleteSource(id), '删除采集源')
+    if (!ok) return false
+    await loadSources()
+    return true
+  }
+
+  /** 拉最近的任务记录。 */
+  async function loadTasks(): Promise<void> {
+    const list = await withToast(listTaskRuns(), '读取任务记录')
+    if (list) tasks.value = list
+  }
+
+  return {
+    materials, sources, tasks, category, progress, collecting, loading,
+    loadMaterials, setCategory, add, collect,
+    loadSources, saveSource, removeSource, loadTasks,
+    stopListening,
+  }
+})
+```
+
+- [ ] **Step 2: 写测试**
+
+创建 `src/stores/material.test.ts`：
+
+```ts
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+
+const api = {
+  listMaterials: vi.fn(),
+  addMaterial: vi.fn(),
+  collectMaterials: vi.fn(),
+  listSources: vi.fn(),
+  saveSource: vi.fn(),
+  deleteSource: vi.fn(),
+  listTaskRuns: vi.fn(),
+}
+
+vi.mock('../api/material', () => ({
+  PROGRESS_EVENT: 'task://progress',
+  listMaterials: api.listMaterials,
+  addMaterial: api.addMaterial,
+  collectMaterials: api.collectMaterials,
+  listSources: api.listSources,
+  saveSource: api.saveSource,
+  deleteSource: api.deleteSource,
+  listTaskRuns: api.listTaskRuns,
+}))
+
+/** 捕获事件订阅的处理器，测试里手动触发。 */
+let handler: ((p: { job: string; pct: number; msg: string; done: boolean }) => void) | null = null
+const unlisten = vi.fn()
+
+vi.mock('../api/events', () => ({
+  onEvent: vi.fn(async (_name: string, h: typeof handler) => {
+    handler = h
+    return unlisten
+  }),
+}))
+
+import { useMaterialStore } from './material'
+
+describe('素材 store', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    handler = null
+    api.listMaterials.mockResolvedValue([
+      { id: 1, ipId: 1, source: 'rss', sourceId: 1, url: null, title: '甲', summary: null, content: null, category: '干货素材', hotScore: 1.5, usedCount: 0, fingerprint: 'fp', publishedAt: null, createdAt: null },
+    ])
+    api.listTaskRuns.mockResolvedValue([])
+    api.collectMaterials.mockResolvedValue({ id: 9, job: 'collect_materials', status: 'queued', message: null, attempt: 0, startedAt: null, endedAt: null })
+  })
+
+  it('加载素材后列表有数据', async () => {
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    expect(api.listMaterials).toHaveBeenCalledWith(1, null)
+    expect(store.materials).toHaveLength(1)
+  })
+
+  it('切换分类会把分类传给后端', async () => {
+    const store = useMaterialStore()
+    await store.setCategory(1, '避雷内容')
+    expect(api.listMaterials).toHaveBeenCalledWith(1, '避雷内容')
+    expect(store.category).toBe('避雷内容')
+  })
+
+  it('触发采集会进入 collecting 状态', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    expect(api.collectMaterials).toHaveBeenCalledWith(1)
+    expect(store.collecting).toBe(true)
+  })
+
+  it('收到 done 事件后退出 collecting 并刷新列表', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', pct: 100, msg: '完成', done: true })
+    expect(store.collecting).toBe(false)
+    expect(store.progress?.done).toBe(true)
+    expect(api.listMaterials).toHaveBeenCalled()
+  })
+
+  it('组件卸载后不再监听进度', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    store.stopListening()
+    expect(unlisten).toHaveBeenCalled()
+  })
+})
+```
+
+- [ ] **Step 3: 跑测试确认通过**
+
+```bash
+pnpm test
+```
+
+Expected: PASS（原有 4 个文件 + 新增 1 个文件）
+
+> 本机 vitest 是 `environment: 'node'`，**不要写组件测试**（jsdom 31 在本机是坏的）。
+> store 测试不需要 DOM——它只测状态与调用。
+
+- [ ] **Step 4: 提交**
+
+```bash
+git add src/stores/material.ts src/stores/material.test.ts
+git commit -m "feat(ui): 素材 store，含进度事件订阅与退订"
+```
+
+---
+
+## Task 12: `src/pages/Materials.vue` + 落 CSP
+
+**CSP 必须先落**（见「开工前必须知道的八条」第 1 条）。S2 开始渲染**来自互联网的标题与摘要**，
+CSP 是这一层唯一的防线。
+
+**不渲染可点击的外部链接**：外部 URL 只以纯文本显示。理由有二——
+一是 webview 里点外链可能被导航走（把应用页面替换成别人的站点）；
+二是 CSP 下外链的行为在不同平台上不一致。复制链接用不着点。
+
+**Files:**
+- Modify: `src/pages/Materials.vue`（整页替换）
+- Modify: `src-tauri/tauri.conf.json`（加 CSP）
+
+- [ ] **Step 1: 先落 CSP**
+
+`src-tauri/tauri.conf.json` 的 `app.security` 改成：
+
+```json
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data: asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'",
+      "devCsp": "default-src 'self'; connect-src ipc: http://ipc.localhost ws://localhost:1421 ws://127.0.0.1:1421; img-src 'self' data: asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'"
+    }
+```
+
+- [ ] **Step 2: 写页面**
+
+整页替换 `src/pages/Materials.vue`：
+
+```vue
+<script setup lang="ts">
+import { computed, h, onMounted, ref, watch } from 'vue'
+import {
+  NButton, NCard, NDataTable, NEmpty, NForm, NFormItem, NInput,
+  NPopconfirm, NProgress, NSelect, NSpace, NSpin, NSwitch, NTag, NText,
+} from 'naive-ui'
+import type { DataTableColumns } from 'naive-ui'
+import { useIpStore } from '../stores/ip'
+import { useMaterialStore } from '../stores/material'
+import { MATERIAL_CATEGORIES } from '../types/models'
+import type { Material, SourceConfig } from '../types/models'
+
+const ip = useIpStore()
+const mat = useMaterialStore()
+
+/** 人设下拉项。素材是挂在人设下面的，所以先要有人设。 */
+const ipOptions = computed(() =>
+  ip.ips.map((p) => ({ label: p.name || `未命名 #${p.id}`, value: p.id })),
+)
+
+/** 分类筛选项：「全部」+ 五个桶。 */
+const categoryOptions = computed(() => [
+  { label: '全部分类', value: '' },
+  ...MATERIAL_CATEGORIES.map((c) => ({ label: c, value: c })),
+])
+
+/** 手动录入的表单草稿。 */
+const draft = ref({ title: '', content: '', url: '', category: null as string | null })
+
+/** 新采集源的表单草稿。 */
+const sourceDraft = ref({ name: '', url: '', weight: 1.0 })
+
+/** 分类 → NTag 的颜色。 */
+function categoryType(c: string | null): 'default' | 'info' | 'success' | 'warning' | 'error' {
+  switch (c) {
+    case '避雷内容':
+      return 'error'
+    case '用户痛点':
+      return 'warning'
+    case '争议话题':
+      return 'info'
+    case '热点选题':
+      return 'success'
+    default:
+      return 'default'
+  }
+}
+
+const columns: DataTableColumns<Material> = [
+  { title: '标题', key: 'title', minWidth: 260 },
+  {
+    title: '分类',
+    key: 'category',
+    width: 110,
+    render: (row) =>
+      h(
+        NTag,
+        { size: 'small', type: categoryType(row.category), bordered: false },
+        { default: () => row.category ?? '未分类' },
+      ),
+  },
+  {
+    title: '热度',
+    key: 'hotScore',
+    width: 90,
+    // 未打分 ≠ 0 分，要区分显示
+    render: (row) => (row.hotScore == null ? '未打分' : row.hotScore.toFixed(2)),
+  },
+  {
+    title: '来源',
+    key: 'source',
+    width: 80,
+    render: (row) =>
+      row.source === 'rss' ? 'RSS' : row.source === 'manual' ? '手动' : row.source,
+  },
+  {
+    title: '发布时间',
+    key: 'publishedAt',
+    width: 160,
+    render: (row) => row.publishedAt ?? '—',
+  },
+  {
+    title: '地址',
+    key: 'url',
+    minWidth: 200,
+    // 纯文本显示，不做成可点链接——见本任务的说明
+    render: (row) => (row.url ? row.url.slice(0, 80) : '—'),
+  },
+]
+
+/** 当前人设 id。有人设才谈得上素材。 */
+const currentIpId = computed(() => ip.currentId)
+
+/** 重新拉素材。 */
+async function reload() {
+  if (currentIpId.value == null) return
+  await mat.loadMaterials(currentIpId.value)
+}
+
+/** 切换分类筛选。 */
+async function onCategory(value: string | number | null) {
+  if (currentIpId.value == null) return
+  await mat.setCategory(currentIpId.value, value === '' || value == null ? null : String(value))
+}
+
+/** 切换人设。 */
+function onIpChange(value: string | number | null) {
+  if (value == null) return
+  void ip.select(Number(value))
+}
+
+/** 手动录入。 */
+async function onAdd() {
+  if (currentIpId.value == null) return
+  const ok = await mat.add(currentIpId.value, {
+    title: draft.value.title,
+    content: draft.value.content || null,
+    url: draft.value.url || null,
+    category: draft.value.category,
+  })
+  if (ok) {
+    draft.value = { title: '', content: '', url: '', category: null }
+  }
+}
+
+/** 触发采集。 */
+async function onCollect() {
+  if (currentIpId.value == null) return
+  await mat.collect(currentIpId.value)
+}
+
+/** 新建采集源。 */
+async function onAddSource() {
+  const ok = await mat.saveSource({
+    id: 0,
+    kind: 'rss',
+    name: sourceDraft.value.name,
+    url: sourceDraft.value.url,
+    category: null,
+    weight: sourceDraft.value.weight,
+    enabled: true,
+    createdAt: null,
+  })
+  if (ok) {
+    sourceDraft.value = { name: '', url: '', weight: 1.0 }
+  }
+}
+
+/** 切换采集源的启用状态（= 一键停用）。 */
+async function onToggleSource(row: SourceConfig, enabled: boolean) {
+  await mat.saveSource({ ...row, enabled })
+}
+
+/** 删除采集源。 */
+async function onDeleteSource(row: SourceConfig) {
+  await mat.removeSource(row.id)
+}
+
+onMounted(async () => {
+  await ip.loadIps()
+  if (ip.ips.length > 0) {
+    await ip.select(ip.ips[0].id)
+  }
+  await mat.loadSources()
+  await reload()
+})
+
+// 切换人设后重新拉素材
+watch(currentIpId, () => void reload())
+</script>
+
+<template>
+  <n-space vertical size="large">
+    <n-card title="素材库" :bordered="false">
+      <template #header-extra>
+        <n-space align="center">
+          <n-select
+            v-if="ipOptions.length"
+            :value="ip.currentId"
+            :options="ipOptions"
+            placeholder="选择人设"
+            style="width: 200px"
+            @update:value="onIpChange"
+          />
+          <n-select
+            :value="mat.category ?? ''"
+            :options="categoryOptions"
+            style="width: 140px"
+            @update:value="onCategory"
+          />
+          <n-button size="small" type="primary" :loading="mat.collecting" @click="onCollect">
+            采集
+          </n-button>
+        </n-space>
+      </template>
+
+      <n-space vertical size="medium">
+        <n-progress
+          v-if="mat.progress"
+          type="line"
+          :percentage="mat.progress.pct"
+          :status="mat.progress.done ? 'success' : 'default'"
+          :processing="!mat.progress.done"
+        />
+        <n-text v-if="mat.progress" depth="3">{{ mat.progress.msg }}</n-text>
+
+        <n-spin :show="mat.loading">
+          <n-data-table
+            v-if="mat.materials.length"
+            :columns="columns"
+            :data="mat.materials"
+            :row-key="(row: Material) => row.id"
+            size="small"
+            :max-height="420"
+          />
+          <n-empty v-else description="还没有素材。点「采集」从订阅源抓，或在下方手动录入。" />
+        </n-spin>
+      </n-space>
+    </n-card>
+
+    <n-card title="手动录入素材" :bordered="false">
+      <n-form label-placement="top">
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0 24px">
+          <n-form-item label="标题">
+            <n-input
+              v-model:value="draft.title"
+              placeholder="例：一次线上故障的复盘"
+            />
+          </n-form-item>
+          <n-form-item label="分类（留空则自动判定）">
+            <n-select
+              v-model:value="draft.category"
+              :options="categoryOptions.slice(1)"
+              clearable
+              placeholder="自动判定"
+            />
+          </n-form-item>
+          <n-form-item label="原文地址（可留空）">
+            <n-input v-model:value="draft.url" placeholder="https://" />
+          </n-form-item>
+          <n-form-item label="正文 / 摘要">
+            <n-input
+              v-model:value="draft.content"
+              type="textarea"
+              :autosize="{ minRows: 2, maxRows: 6 }"
+              placeholder="素材内容"
+            />
+          </n-form-item>
+        </div>
+        <n-button type="primary" :disabled="!draft.title.trim()" @click="onAdd">
+          录入
+        </n-button>
+      </n-form>
+    </n-card>
+
+    <n-card title="采集源" :bordered="false">
+      <n-form inline label-placement="left">
+        <n-form-item label="名称">
+          <n-input v-model:value="sourceDraft.name" placeholder="例：阮一峰周刊" style="width: 180px" />
+        </n-form-item>
+        <n-form-item label="地址">
+          <n-input v-model:value="sourceDraft.url" placeholder="https://example.com/feed.xml" style="width: 300px" />
+        </n-form-item>
+        <n-form-item label="权重">
+          <n-input-number v-model:value="sourceDraft.weight" :min="0.1" :max="3" :step="0.1" />
+        </n-form-item>
+        <n-form-item>
+          <n-button
+            type="primary"
+            :disabled="!sourceDraft.name.trim() || !sourceDraft.url.trim()"
+            @click="onAddSource"
+          >
+            添加
+          </n-button>
+        </n-form-item>
+      </n-form>
+
+      <n-space vertical size="small">
+        <n-space v-if="mat.sources.length === 0" align="center">
+          <n-text depth="3">还没有采集源</n-text>
+        </n-space>
+        <n-space v-for="s in mat.sources" :key="s.id" align="center" size="small">
+          <n-text>{{ s.name }}</n-text>
+          <n-text depth="3" style="font-size: 12px">{{ s.url }}</n-text>
+          <n-tag size="small" :bordered="false">权重 {{ s.weight.toFixed(1) }}</n-tag>
+          <n-switch
+            :value="s.enabled"
+            size="small"
+            @update:value="(v: boolean) => onToggleSource(s, v)"
+          />
+          <n-popconfirm @positive-click="onDeleteSource(s)">
+            <template #trigger>
+              <n-button size="small" quaternary type="error">删除</n-button>
+            </template>
+            删除采集源「{{ s.name }}」？
+          </n-popconfirm>
+        </n-space>
+      </n-space>
+    </n-card>
+  </n-space>
+</template>
+```
+
+- [ ] **Step 3: 跑类型检查与构建**
+
+```bash
+pnpm typecheck
+pnpm build
+```
+
+Expected: 零错误；构建成功
+
+- [ ] **Step 4: 提交**
+
+```bash
+git add src/pages/Materials.vue src-tauri/tauri.conf.json
+git commit -m "feat(ui): 素材库页面；落 CSP 防线"
+```
+
+---
+
+## Task 13: IPC 契约测试（后端 mock runtime + 前端 invoke 形状）
+
+**两头都要钉**：
+- 后端侧（`src-tauri/tests/material_commands.rs`）：用 Tauri 的 mock runtime 真跑一遍 invoke，
+  证明**参数键、命令名、返回体的 camelCase**都对得上；
+- 前端侧（`src/api/__tests__/material.test.ts`）：钉住前端发出的 invoke 形状。
+
+**只钉一头等于没钉**：前端单测 mock 掉了 invoke，后端单测直接调函数，
+两边各自都能绿，而真机上会报 "command not found" / "missing required key"。
+
+**Files:**
+- Create: `src-tauri/tests/material_commands.rs`
+- Create: `src/api/__tests__/material.test.ts`
+
+- [ ] **Step 1: 写后端 IPC 契约测试**
+
+创建 `src-tauri/tests/material_commands.rs`：
+
+```rust
+//! 素材相关命令的 IPC 契约测试（走 Tauri 的 mock runtime）。
+//!
+//! 参照 `tests/ip_commands.rs`：这里证明「从 webview 发出的 invoke 能真的跑通」——
+//! 命令名、参数键（`{ ipId }` / `{ source }`）、serde 的 camelCase 命名、返回结构。
+//!
+//! **注意**：`collect_materials` 不在这里。
+//! 它带 `tauri::AppHandle` 参数，而 `AppHandle<Wry>` 没有实现
+//! `CommandArg<'_, MockRuntime>`——注册进 mock 的 `generate_handler!` 会**编译报错**。
+//! 它的契约由前端测试（`src/api/__tests__/material.test.ts`）与
+//! `tests/collect_pipeline.rs`（端到端驱动 `collector::collect_all`）补上。
+
+use ip_desk_lib::commands::material;
+use ip_desk_lib::commands::task;
+use ip_desk_lib::infra::config::SettingsStore;
+use ip_desk_lib::infra::db;
+use ip_desk_lib::state::AppState;
+use serde_json::{Value, json};
+use std::path::Path;
+use tauri::ipc::{CallbackFn, InvokeBody};
+use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context, noop_assets};
+use tauri::webview::InvokeRequest;
+use tauri::{Manager, WebviewWindowBuilder};
+
+/// 造一个带真实 SQLite 的 mock 应用。
+fn mock_app(dir: &Path) -> tauri::App<MockRuntime> {
+    let pool = db::open(&dir.join("ip.db")).expect("打开数据库");
+    let store = SettingsStore::new(dir.join("settings.json"));
+    let app = mock_builder()
+        .manage(AppState::new(pool, store))
+        .invoke_handler(tauri::generate_handler![
+            material::list_materials,
+            material::add_material,
+            material::list_sources,
+            material::save_source,
+            material::delete_source,
+            task::list_task_runs,
+        ])
+        .build(mock_context(noop_assets()))
+        .expect("构建 mock 应用");
+    WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("创建主窗口");
+    app
+}
+
+/// 发一条 invoke，返回 JSON 结果（成功是 Ok，失败是 Err）。
+fn invoke(app: &tauri::App<MockRuntime>, cmd: &str, body: Value) -> Result<Value, Value> {
+    let webview = app.get_webview_window("main").expect("取主窗口");
+    get_ipc_response(
+        &webview,
+        InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "http://tauri.localhost".parse().unwrap(),
+            body: InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        },
+    )
+    .map(|body| body.deserialize::<Value>().expect("响应应是合法 JSON"))
+}
+
+/// 建一个人设，返回它的 id（素材有外键指着人设）。
+fn seed_ip(app: &tauri::App<MockRuntime>) -> i64 {
+    let pool = app.state::<AppState>().db().clone();
+    let conn = db::conn(&pool).expect("取连接");
+    conn.execute(
+        "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
+        [],
+    )
+    .expect("插入人设");
+    conn.last_insert_rowid()
+}
+
+/// 前端 `saveSource` 发的形状——camelCase。
+fn source_json(name: &str, url: &str) -> Value {
+    json!({
+        "id": 0,
+        "kind": "rss",
+        "name": name,
+        "url": url,
+        "category": null,
+        "weight": 1.0,
+        "enabled": true,
+        "createdAt": null,
+    })
+}
+
+/// 录入 → 列表全链路跑通。
+///
+/// 覆盖前端发出的参数名 `{ ipId }`、命令名，以及返回体的 camelCase。
+#[test]
+fn add_then_list_materials_over_ipc() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+    let ip_id = seed_ip(&app);
+
+    let saved = invoke(
+        &app,
+        "add_material",
+        json!({
+            "ipId": ip_id,
+            "title": "一次线上故障的复盘",
+            "content": "正文内容",
+            "url": "https://example.com/post",
+            "category": "干货素材",
+        }),
+    )
+    .expect("add_material 应成功");
+
+    assert!(saved["id"].as_i64().expect("应返回自增 id") > 0);
+    assert_eq!(saved["title"], "一次线上故障的复盘");
+    assert_eq!(saved["ipId"], ip_id);
+    assert_eq!(saved["source"], "manual");
+    // 未打分 → hotScore 是 null，不是 0
+    assert!(
+        saved["hotScore"].is_null(),
+        "手动录入的热度应是 null（未打分），实际 {}",
+        saved["hotScore"]
+    );
+    assert!(saved["publishedAt"].is_null(), "手动录入没有发布时间");
+    assert!(
+        saved["createdAt"].as_str().is_some_and(|s| !s.is_empty()),
+        "createdAt 应由 DB 填出真时间，实际 {}",
+        saved["createdAt"]
+    );
+
+    let list = invoke(&app, "list_materials", json!({ "ipId": ip_id })).expect("list_materials 应成功");
+    let arr = list.as_array().expect("应返回数组");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["title"], "一次线上故障的复盘");
+}
+
+/// **参数名必须是 camelCase**：传 `ip_id` 必须失败。
+///
+/// 这条测试钉的是「tauri-macros 的 `argument_case = ArgumentCase::Camel`」
+/// 这条约定。哪天有人改了 `argument_case`，或者前端把 `ipId` 写成 `ip_id`，
+/// 这条会红——而没有它，两边会各自绿到真机才炸。
+#[test]
+fn list_materials_rejects_snake_case_ip_id() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+    let ip_id = seed_ip(&app);
+
+    let ok = invoke(&app, "list_materials", json!({ "ipId": ip_id })).expect("camelCase 应成功");
+    assert!(ok.is_array());
+
+    let err = invoke(&app, "list_materials", json!({ "ip_id": ip_id }))
+        .expect_err("snake_case 的 ip_id 必须被拒绝");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ipId"),
+        "错误信息应点名期望的键名 ipId，实际: {msg}"
+    );
+}
+
+/// 可选参数**不传**不能报 "missing required key"。
+#[test]
+fn list_materials_works_without_optional_keys() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+    let ip_id = seed_ip(&app);
+
+    let list = invoke(&app, "list_materials", json!({ "ipId": ip_id })).expect("缺可选键不应报错");
+    assert!(list.as_array().expect("应是数组").is_empty());
+}
+
+/// 标题为空要返回**可读的中文错误**。
+#[test]
+fn add_material_with_empty_title_returns_chinese_error() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+    let ip_id = seed_ip(&app);
+
+    let err = invoke(
+        &app,
+        "add_material",
+        json!({ "ipId": ip_id, "title": "   " }),
+    )
+    .expect_err("空标题应报错");
+    assert!(err.to_string().contains("标题"), "实际: {err}");
+}
+
+/// 采集源：保存 → 列表 → 删除全链路。
+#[test]
+fn save_list_delete_source_over_ipc() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+
+    let saved = invoke(
+        &app,
+        "save_source",
+        json!({ "source": source_json("阮一峰周刊", "https://example.com/feed.xml") }),
+    )
+    .expect("save_source 应成功");
+    let id = saved["id"].as_i64().expect("应返回自增 id");
+    assert!(id > 0);
+    assert_eq!(saved["name"], "阮一峰周刊");
+    assert_eq!(saved["kind"], "rss");
+    assert_eq!(saved["enabled"], true);
+    assert!(
+        saved["createdAt"].as_str().is_some_and(|s| !s.is_empty()),
+        "createdAt 应由 DB 填出真时间"
+    );
+
+    let list = invoke(&app, "list_sources", json!({})).expect("list_sources 应成功");
+    let arr = list.as_array().expect("应返回数组");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["url"], "https://example.com/feed.xml");
+
+    invoke(&app, "delete_source", json!({ "id": id })).expect("delete_source 应成功");
+    let list = invoke(&app, "list_sources", json!({})).expect("list_sources 应成功");
+    assert!(list.as_array().expect("应是数组").is_empty());
+}
+
+/// 非 http(s) 地址要报错。
+#[test]
+fn save_source_rejects_bad_url() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+    let err = invoke(
+        &app,
+        "save_source",
+        json!({ "source": source_json("坏地址", "ftp://example.com/feed.xml") }),
+    )
+    .expect_err("非 http(s) 地址应报错");
+    assert!(err.to_string().contains("http://"), "实际: {err}");
+}
+
+/// 任务列表命令能跑通（此刻没有任务，返回空数组）。
+#[test]
+fn list_task_runs_over_ipc() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+    let list = invoke(&app, "list_task_runs", json!({})).expect("list_task_runs 应成功");
+    assert!(list.as_array().expect("应是数组").is_empty());
+}
+```
+
+- [ ] **Step 2: 写前端 invoke 形状测试**
+
+创建 `src/api/__tests__/material.test.ts`：
+
+```ts
+import { describe, expect, it, vi } from 'vitest'
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+
+// client.ts 在模块顶层 import 了 naive-ui 的 createDiscreteApi。
+// 这里替换成空实现，避免把整个 naive-ui 拖进 node 环境。
+vi.mock('naive-ui', () => ({
+  createDiscreteApi: vi.fn(() => ({ message: { error: vi.fn() } })),
+}))
+
+import { invoke } from '@tauri-apps/api/core'
+import {
+  addMaterial,
+  collectMaterials,
+  deleteSource,
+  listMaterials,
+  listSources,
+  listTaskRuns,
+  saveSource,
+} from '../material'
+
+/**
+ * IPC 契约护栏：命令名与参数键不得漂移。
+ *
+ * 后端 Rust 侧写的是 `ip_id`，但 tauri-macros 默认
+ * `argument_case = ArgumentCase::Camel`——前端必须发 `ipId`。
+ * 这里把命令名与参数键钉死；后端侧的对应用例在
+ * `src-tauri/tests/material_commands.rs`。
+ */
+describe('api/material 命令契约', () => {
+  it('命令名与参数键不得漂移', async () => {
+    vi.mocked(invoke).mockResolvedValue([] as never)
+
+    await listMaterials(7)
+    await addMaterial({ ipId: 7, title: '标题' })
+    await collectMaterials(7)
+    await listSources()
+    await saveSource({} as never)
+    await deleteSource(3)
+    await listTaskRuns()
+
+    expect(vi.mocked(invoke).mock.calls.map((c) => c[0])).toEqual([
+      'list_materials',
+      'add_material',
+      'collect_materials',
+      'list_sources',
+      'save_source',
+      'delete_source',
+      'list_task_runs',
+    ])
+
+    // 参数键必须是 camelCase
+    expect(vi.mocked(invoke).mock.calls[0][1]).toEqual({
+      ipId: 7,
+      category: null,
+      limit: null,
+    })
+    expect(vi.mocked(invoke).mock.calls[1][1]).toEqual({
+      ipId: 7,
+      title: '标题',
+      content: null,
+      url: null,
+      category: null,
+    })
+    expect(vi.mocked(invoke).mock.calls[2][1]).toEqual({ ipId: 7 })
+    expect(vi.mocked(invoke).mock.calls[4][1]).toEqual({ source: {} })
+    expect(vi.mocked(invoke).mock.calls[5][1]).toEqual({ id: 3 })
+  })
+})
+```
+
+- [ ] **Step 3: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --test material_commands
+pnpm test
+```
+
+Expected: 后端 7 条绿；前端多 1 个文件绿
+
+> `list_materials_rejects_snake_case_ip_id` 这条断言错误信息里含 `ipId`。
+> 若实际文案不同（例如只说 "missing required key"），**按实际文案调整断言**，
+> 但**不能删掉这条测试**——它守的就是「参数名必须 camelCase」这条约定。
+
+- [ ] **Step 4: 提交**
+
+```bash
+git add src-tauri/tests/material_commands.rs src/api/__tests__/material.test.ts
+git commit -m "test: 素材命令的 IPC 契约（后端 mock runtime + 前端 invoke 形状）"
+```
+
+---
+
+## Task 14: 端到端采集测试（本地假 HTTP 服务）
+
+**这是本切片的核心验收**：「同一 RSS 重复采集不产生重复行」。
+
+**不依赖互联网**：用 `std::net::TcpListener` 在本地起一个极简 HTTP 服务，
+提供 `/robots.txt`、`/feed.xml`、`/private/feed.xml`。
+
+**限速间隔调短**：`http::set_min_interval(10ms)`。默认 2 秒会让这个测试多等好几秒。
+集成测试是独立进程，改全局限速器不影响别的测试文件。
+
+**Files:**
+- Create: `src-tauri/tests/collect_pipeline.rs`
+
+- [ ] **Step 1: 写文件**
+
+创建 `src-tauri/tests/collect_pipeline.rs`：
+
+```rust
+//! 端到端采集测试：本地起一个假 HTTP 服务，跑真实的采集链路。
+//!
+//! 守的是 S2 的核心验收点：**同一 RSS 重复采集不产生重复行**。
+//!
+//! 为什么不用 mock HTTP：`collect_all` 的价值恰恰在于把
+//! 「robots 判定 → 取内容 → 解析 → 分类 → 打分 → 指纹 → upsert」
+//! 串起来跑一遍。mock 掉 HTTP 就等于把最容易出错的那段（指纹与 upsert）
+//! 留在测试之外。
+//!
+//! 为什么不连真实互联网：CI 不该依赖第三方站点，且真实站点会变。
+//! 本地假服务的行为完全可控。
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::thread;
+use std::time::Duration;
+
+use ip_desk_lib::domain::{collector, material, source_config};
+use ip_desk_lib::infra::{db, http};
+use ip_desk_lib::models::SourceConfig;
+
+/// 假源站返回的 RSS。
+const FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>本地测试源</title>
+    <link>http://127.0.0.1/</link>
+    <description>测试</description>
+    <item>
+      <title>踩坑实录：一次线上故障复盘</title>
+      <link>http://127.0.0.1/post/1</link>
+      <description>&lt;p&gt;这是&lt;b&gt;摘要&lt;/b&gt;&lt;/p&gt;</description>
+      <pubDate>Tue, 01 Dec 2026 10:00:00 +0800</pubDate>
+    </item>
+    <item>
+      <title>新版本发布：值得一看</title>
+      <link>http://127.0.0.1/post/2</link>
+      <description>另一条</description>
+    </item>
+  </channel>
+</rss>"#;
+
+/// 假源站的 robots.txt：禁止抓 `/private`。
+const ROBOTS: &str = "User-agent: *\nDisallow: /private\n";
+
+/// 起一个本地 HTTP 服务，返回端口号。
+///
+/// 服务是「一次请求一个线程」的极简实现——测试用不着更完整的 HTTP 语义。
+fn start_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地端口");
+    let port = listener.local_addr().expect("读本地地址").port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            thread::spawn(move || {
+                let Ok(clone) = stream.try_clone() else { return };
+                let mut reader = BufReader::new(clone);
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    return;
+                }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                // 读掉剩余请求头，直到空行
+                loop {
+                    let mut header = String::new();
+                    match reader.read_line(&mut header) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if header == "\r\n" || header == "\n" {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                let (status, content_type, body): (&str, &str, &str) = match path.as_str() {
+                    "/robots.txt" => ("200 OK", "text/plain; charset=utf-8", ROBOTS),
+                    "/feed.xml" | "/private/feed.xml" => {
+                        ("200 OK", "application/rss+xml; charset=utf-8", FEED)
+                    }
+                    _ => ("404 Not Found", "text/plain; charset=utf-8", "not found"),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    port
+}
+
+/// 建库 + 建人设 + 建源，返回 `(连接池, ip_id)`。
+fn setup(port: u16, path: &str) -> (db::DbPool, i64) {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    // 目录必须活到测试结束——用 `std::mem::forget` 泄漏 TempDir 不优雅，
+    // 改成把 pool 与目录一起返回。
+    let pool = db::open(&dir.path().join("ip.db")).expect("打开数据库");
+    {
+        let conn = db::conn(&pool).expect("取连接");
+        conn.execute(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
+            [],
+        )
+        .expect("插入人设");
+        let ip_id = conn.last_insert_rowid();
+        source_config::save(
+            &pool,
+            &SourceConfig {
+                id: 0,
+                kind: "rss".to_string(),
+                name: "本地源".to_string(),
+                url: format!("http://127.0.0.1:{port}{path}"),
+                category: None,
+                weight: 1.0,
+                enabled: true,
+                created_at: None,
+            },
+        )
+        .expect("保存采集源");
+        // TempDir 在这里被 drop 会删掉库文件——所以泄漏它。
+        std::mem::forget(dir);
+        (pool, ip_id)
+    }
+}
+
+/// **同一 RSS 重复采集不产生重复行** —— S2 的核心验收点。
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_collection_does_not_duplicate_rows() {
+    // 限速间隔调短，否则每个请求要等 2 秒
+    http::set_min_interval(Duration::from_millis(10));
+
+    let port = start_server();
+    let (pool, ip_id) = setup(port, "/feed.xml");
+
+    // 第一次采集：全部是新增
+    let first = collector::collect_all(pool.clone(), ip_id, |_pct, _msg| {}).await;
+    assert!(
+        first.errors.is_empty(),
+        "首次采集不该有错误，实际: {:?}",
+        first.errors
+    );
+    assert_eq!(first.fetched, 2, "应抓到 2 条，实际报告: {first:?}");
+    assert_eq!(first.inserted, 2, "首次应新增 2 条，实际报告: {first:?}");
+    assert_eq!(first.updated, 0);
+
+    {
+        let conn = db::conn(&pool).expect("取连接");
+        assert_eq!(material::count(&conn, ip_id).expect("计数"), 2);
+    }
+
+    // 第二次采集：**全部是更新，行数不变**
+    let second = collector::collect_all(pool.clone(), ip_id, |_pct, _msg| {}).await;
+    assert!(
+        second.errors.is_empty(),
+        "二次采集不该有错误，实际: {:?}",
+        second.errors
+    );
+    assert_eq!(second.fetched, 2, "仍应抓到 2 条，实际报告: {second:?}");
+    assert_eq!(second.inserted, 0, "二次采集不应新增任何行，实际报告: {second:?}");
+    assert_eq!(second.updated, 2, "二次采集应全部是更新，实际报告: {second:?}");
+
+    {
+        let conn = db::conn(&pool).expect("取连接");
+        assert_eq!(
+            material::count(&conn, ip_id).expect("计数"),
+            2,
+            "重复采集后行数不应增加"
+        );
+    }
+}
+
+/// robots.txt 禁止的路径**不能被抓**。
+#[tokio::test(flavor = "multi_thread")]
+async fn robots_disallow_blocks_collection() {
+    http::set_min_interval(Duration::from_millis(10));
+
+    let port = start_server();
+    let (pool, ip_id) = setup(port, "/private/feed.xml");
+
+    let report = collector::collect_all(pool.clone(), ip_id, |_pct, _msg| {}).await;
+    assert_eq!(report.inserted, 0, "被 robots 禁止的路径不应入库");
+    assert_eq!(report.fetched, 0, "被 robots 禁止的路径不应抓到内容");
+    assert_eq!(
+        report.errors.len(),
+        1,
+        "应记录一条错误，实际: {:?}",
+        report.errors
+    );
+    assert!(
+        report.errors[0].contains("robots"),
+        "错误信息应说清是 robots 拦的，实际: {}",
+        report.errors[0]
+    );
+
+    let conn = db::conn(&pool).expect("取连接");
+    assert_eq!(material::count(&conn, ip_id).expect("计数"), 0);
+}
+
+/// 采来的素材要有分类、有热度分、有发布时间。
+#[tokio::test(flavor = "multi_thread")]
+async fn collected_materials_are_classified_and_scored() {
+    http::set_min_interval(Duration::from_millis(10));
+
+    let port = start_server();
+    let (pool, ip_id) = setup(port, "/feed.xml");
+    collector::collect_all(pool.clone(), ip_id, |_pct, _msg| {}).await;
+
+    let conn = db::conn(&pool).expect("取连接");
+    let list = material::list(&pool, ip_id, None, None).expect("列素材");
+    assert_eq!(list.len(), 2);
+
+    // 标题含「踩坑」→ 避雷内容
+    let avoid = list.iter().find(|m| m.title.contains("踩坑")).expect("应有一条踩坑素材");
+    assert_eq!(avoid.category.as_deref(), Some("避雷内容"));
+    assert!(avoid.hot_score.is_some(), "采集来的素材应打分");
+    assert!(
+        avoid.published_at.is_some(),
+        "有 pubDate 的条目应存下发布时间"
+    );
+    assert_eq!(avoid.source, "rss");
+    assert!(avoid.fingerprint.is_some(), "采集来的素材必须有指纹");
+}
+```
+
+- [ ] **Step 2: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --test collect_pipeline
+```
+
+Expected: PASS（3 条）
+
+> 若 `repeated_collection_does_not_duplicate_rows` 报 `inserted` 不等于 2，
+> **先打印 `first` 报告**（含 `errors`）再判断——多半是假服务器的响应格式不对，
+> 而不是去重逻辑有问题。
+
+- [ ] **Step 3: 跑全量测试**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+Expected: 全绿
+
+- [ ] **Step 4: 提交**
+
+```bash
+git add src-tauri/tests/collect_pipeline.rs
+git commit -m "test: 端到端采集——重复采集不产生重复行、robots 拦截、分类打分"
+```
+
+---
+
+## Task 15: 验收 + 文档同步
+
+- [ ] **Step 1: 跑全套验收**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+pnpm test
+pnpm typecheck
+pnpm build
+```
+
+Expected:
+- `cargo test` 全绿，**零失败零忽略**
+- `cargo clippy --all-targets -- -D warnings` 退出码 0（**零告警**）
+- `pnpm test` 全绿
+- `pnpm typecheck` 零错误
+- `pnpm build` 成功
+
+> `cargo test` 的输出里若有 `ignored`，要确认那不是本切片新增的。
+> 本切片**不允许**有被忽略的测试——每条测试都是护栏，忽略掉等于拆护栏。
+
+- [ ] **Step 2: 手工验收（真机）**
+
+```bash
+pnpm tauri dev
+```
+
+按顺序走一遍：
+
+1. 应用能启动，`ip.db` 里 `material` 表多出 `published_at` 列；
+2. 打开「素材库」页 → 手动录入一条标题为「千万别买这款」的素材
+   → 列表里它的分类是**避雷内容**，热度列显示**未打分**；
+3. 加一个采集源（填一个真实的 RSS 地址）→ 点「采集」
+   → 进度条动 → 几秒后列表里出现新素材，分类与热度有值；
+4. **再点一次「采集」** → 列表**行数不变**（只更新，不新增）；
+5. 把采集源的开关关掉 → 再点「采集」→ 提示该源被跳过。
+
+第 4 条是核心验收点；自动化版本在 `tests/collect_pipeline.rs`。
+
+- [ ] **Step 3: 更新设计文档的 IPC 表**
+
+`docs/superpowers/specs/2026-12-10-person-ip-content-closed-loop-design.md`，
+把 §6 的 IPC 表里这 7 行替换成：
+
+```
+| `list_materials` | ip_id, category?, limit? | Vec<Material> | 素材列表 |
+| `add_material` | ip_id, title, content?, url?, category? | Material | 手动录入素材 |
+| `collect_materials` | ip_id | TaskRun | 触发采集，异步返回任务（进度走 `task://progress`） |
+| `list_sources` | — | Vec<SourceConfig> | 采集源列表 |
+| `save_source` | source | SourceConfig | 新增/更新采集源（返回**落库后**的那一份） |
+| `delete_source` | id | () | 删除采集源（源下有素材时拒绝） |
+| `list_task_runs` | limit? | Vec<TaskRun> | 任务中心 |
+```
+
+并把「进度推送」那一段改成：
+
+```rust
+app.emit("task://progress", Progress { job: "collect_materials".into(), pct: 50, msg: "正在采集：阮一峰周刊", done: false })
+```
+
+```ts
+await listen<Progress>("task://progress", (e) => {
+  taskStore.setProgress(e.payload.job, e.payload.pct, e.payload.msg)
+  if (e.payload.done) taskStore.finishProgress(e.payload.job)
+})
+```
+
+并在其后补一句说明：
+
+> **`Progress` 有 `done` 字段**：进度事件是「至少发一条」而不是「恰好一条」，
+> `pct = 100` 可能出现在中间（例如先报某个源采完）。前端要靠 `done = true` 判定结束，
+> 不能靠「收到 100% 就是结束」。
+
+- [ ] **Step 4: 更新整体计划的切片地图与推迟项登记**
+
+`docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md`：
+
+**切片地图**里 S2 那一行改成：
+
+```
+| S2 | `2026-12-10-s2-material-collect.md` | 素材录入 + RSS 采集 + 去重 + 打分 | 同一 RSS 重复采集不产生重复行 | ✅ 已验收（<实际 Rust 测试数> Rust + <实际前端测试数> 前端测试） |
+```
+
+（测试数按 Step 1 的实际输出填。）
+
+**推迟项登记**里：
+
+- 「CSP 为空」这一行 → 删掉，并在表格上方加一句：
+  > CSP 已于 S2 落地（`tauri.conf.json` 的 `csp` + `devCsp`）。S2 起渲染的远端 RSS 标题与摘要已在 CSP 约束内。
+- 「`material.hot_score` / `article.sim_score` / `source_config.weight` 可空化」这一行 → 改成：
+
+```
+| `material.hot_score` / `article.sim_score` / `source_config.weight` 可空化 | 三个字段当前是不可空的数值，但「还没打分」与「打了 0 分」不可区分 | **S2 已做 `material.hot_score`；`article.sim_score` 留 S3** | S2 把 `material.hot_score` 在 Rust 侧改成 `Option<f64>`——SQL 列本来就是可空的（`hot_score REAL DEFAULT 0`），**不需要迁移**。`source_config.weight` **不改**：默认 1.0 已经表达了「未特殊配置」。`article.sim_score` 留到 S3（与 `article` 的其它字段一起处理） |
+```
+
+**已完成的前置工作**里追加：
+
+```
+- [x] S2 计划写完（`2026-12-10-s2-material-collect.md`）
+- [x] S2 切片验收通过：`cargo test` <实际数> 全绿、`clippy` 退出码 0、`pnpm test` <实际数> 全绿、`pnpm typecheck` 零错误、`pnpm build` 通过
+  - 核心护栏：`tests/collect_pipeline.rs` 的**端到端采集测试**（本地假 HTTP 服务，不依赖互联网）证明「同一 RSS 重复采集不产生重复行」
+  - 契约护栏：`tests/material_commands.rs`（Tauri mock runtime）+ `src/api/__tests__/material.test.ts`（前端 invoke 形状）两头钉住参数名
+  - 采集自律已落到代码：单域名并发 1、间隔 ≥ 2 秒、robots.txt 判定、总时长上限、一键停用
+```
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add docs/superpowers/specs/2026-12-10-person-ip-content-closed-loop-design.md docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md
+git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
+```
+
+---
+
+## 切片自检清单
+
+实现完成后逐条核对：
+
+- [ ] `material` 表有 `published_at` 列，`hot_score` 在 Rust 侧是 `Option<f64>`
+- [ ] 指纹公式与 `001_init.sql` 的规格表**逐字一致**（`None` 与 `Some(0)` 不撞）
+- [ ] upsert 走 `ON CONFLICT`，**没有**「先 SELECT 查重再 INSERT」
+- [ ] upsert 的 `DO UPDATE` **不碰** `used_count`
+- [ ] `domain/**` 里**没有** `use tauri::`
+- [ ] SQL 只出现在 `domain/<entity>.rs`
+- [ ] 插入语句**没有**列 `created_at` / `updated_at`
+- [ ] `material` 的 UPDATE **没有**写 `updated_at`（表里没这列）
+- [ ] 采集：单域名并发 1、间隔 ≥ 2 秒、robots 判定、总时长上限、可一键停用
+- [ ] **没有**自动发布、**没有**登录态抓取、**没有**携带 Cookie
+- [ ] API key 仍然只走 keyring，配置里只有 `keyring_service` / `keyring_user`
+- [ ] CSP 已落（`csp` + `devCsp`）
+- [ ] 提示词模板里**没有**「IP」二字（本切片不新增提示词，但要确认没破坏）
+- [ ] `cargo clippy --all-targets -- -D warnings` 退出码 0
+- [ ] `pnpm test` / `pnpm typecheck` / `pnpm build` 全过
+- [ ] 没有新增被 `#[ignore]` 的测试
+
