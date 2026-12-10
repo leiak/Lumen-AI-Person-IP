@@ -507,6 +507,35 @@ mod tests {
         assert_eq!(versions, sorted, "MIGRATIONS 必须按 version 升序排列");
     }
 
+    /// `migrations/` 目录下的每个 .sql 文件都必须在 `MIGRATIONS` 里注册。
+    ///
+    /// 漏注册的后果是**静默**的：迁移不执行、`ping` 依然报 `ok, schema=v1`，
+    /// 直到业务代码第一次查那张表才炸 "no such table"，且报错点在业务代码里，
+    /// 排查成本极高。已有的 `migrations_are_ordered_by_version` 只保证
+    /// 「已注册的按版本升序」，完全不覆盖「磁盘上的文件都注册了」。
+    #[test]
+    fn every_migration_file_is_registered() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut on_disk: Vec<i64> = std::fs::read_dir(&dir)
+            .expect("读 migrations 目录")
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.ends_with(".sql") {
+                    return None;
+                }
+                // 文件名约定：`NNN_描述.sql`，前缀即版本号。
+                name.split('_').next()?.parse().ok()
+            })
+            .collect();
+        on_disk.sort_unstable();
+        assert_eq!(
+            on_disk,
+            expected_versions(),
+            "migrations/ 目录里的文件与 MIGRATIONS 注册表不一致：有文件没注册，或注册了没文件"
+        );
+    }
+
     /// 并发首启不应让迁移失败。
     /// 4 个连接同时对同一个库文件跑 migrate()，全部应成功。
     /// 注意：这是时序敏感的测试，若 `migrate()` 退回 DEFERRED，
