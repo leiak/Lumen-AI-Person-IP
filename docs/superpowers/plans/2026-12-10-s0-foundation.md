@@ -3164,12 +3164,83 @@ import { NCard, NEmpty } from 'naive-ui'
 </template>
 ```
 
-`Materials.vue` / `Studio.vue` / `Publish.vue` / `Dashboard.vue` / `Settings.vue` 同构，`title` 与 `description` 分别替换为：
+`Materials.vue` / `Studio.vue` / `Publish.vue` / `Dashboard.vue` 同构，`title` 与 `description` 分别替换为：
 - 素材库 / S2 切片实现：素材表格、分类筛选、RSS 采集
 - 创作台 / S3 切片实现：左素材右编辑器、流式生成、局部重写
 - 发布管理 / S5 切片实现：待发布清单、回填数据、评论导入
 - 数据看板 / S8 切片实现：平台对比、趋势图、爆款扑街清单
-- 设置 / S0 实现 LLM 配置与调度开关，S7 追加提示词版本管理
+
+**`Settings.vue` 不是纯占位页**：S0 的完成标志要求「后端配置能读回」，
+而 `NEmpty` 占位页读不回任何东西。所以这一页在 S0 就要**真正调后端**：
+
+- `onMounted` 调 `getSettings()`，用 `NDescriptions` 显示归一化后的
+  长文/轻量模型名、Endpoint、超时、采集间隔、token 上限、钥匙串条目名；
+- 一个「健康检查」按钮调 `ping()`，把 `ok, schema=v1` 显示出来。
+
+```vue
+<script setup lang="ts">
+import { onMounted, ref } from 'vue'
+import { NButton, NCard, NDescriptions, NDescriptionsItem, NSpace, NSpin, NText } from 'naive-ui'
+import { getSettings, ping } from '../api/settings'
+import { withToast } from '../api/client'
+import type { Settings } from '../types/models'
+
+/**
+ * S0 阶段这一页只做两件事：**把后端的配置读回来**（验证前后端联通、
+ * 归一化后的默认值确实是设计值），以及跑一次健康检查。
+ * 真正的设置表单在 S1 之后补。
+ */
+const settings = ref<Settings | null>(null)
+const health = ref('')
+const loading = ref(false)
+
+async function load() {
+  loading.value = true
+  settings.value = await withToast(getSettings(), '读取设置')
+  loading.value = false
+}
+
+async function check() {
+  const r = await withToast(ping(), '健康检查')
+  health.value = r ?? ''
+}
+
+onMounted(load)
+</script>
+
+<template>
+  <n-card title="设置" :bordered="false">
+    <template #header-extra>
+      <n-space>
+        <n-button size="small" @click="load">重新读取</n-button>
+        <n-button size="small" @click="check">健康检查</n-button>
+      </n-space>
+    </template>
+
+    <n-spin :show="loading">
+      <n-descriptions v-if="settings" label-placement="left" bordered :column="2" size="small">
+        <n-descriptions-item label="长文模型">{{ settings.llm.model }}</n-descriptions-item>
+        <n-descriptions-item label="轻量模型">{{ settings.llmLight.model }}</n-descriptions-item>
+        <n-descriptions-item label="Endpoint">{{ settings.llm.baseUrl }}</n-descriptions-item>
+        <n-descriptions-item label="超时（秒）">{{ settings.llm.timeoutSecs }}</n-descriptions-item>
+        <n-descriptions-item label="采集间隔（秒）">{{ settings.fetchIntervalSecs }}</n-descriptions-item>
+        <n-descriptions-item label="单篇 token 上限">{{ settings.maxTokensPerArticle }}</n-descriptions-item>
+        <n-descriptions-item label="单日调用上限">{{ settings.maxCallsPerDay }}</n-descriptions-item>
+        <n-descriptions-item label="钥匙串条目">
+          <n-text depth="3">{{ settings.llm.keyringUser }} / {{ settings.llmLight.keyringUser }}</n-text>
+        </n-descriptions-item>
+      </n-descriptions>
+      <n-text v-else depth="3">尚未读到后端配置</n-text>
+    </n-spin>
+
+    <n-text v-if="health" depth="3" style="display: block; margin-top: 12px">健康检查：{{ health }}</n-text>
+  </n-card>
+</template>
+```
+
+> 注意这里**读的是 `getSettings()` 而不是本地默认值**——这样才能验证
+> 「后端归一化后真正生效的那份配置」（例如采集间隔 2 秒、超时 300 秒）。
+> 设置表单（S1 之后）才写回。
 
 - [x] **Step 7: 类型检查**
 
@@ -3297,22 +3368,22 @@ git commit -m "test(web): vitest 基建与 api 层错误处理测试"
 
 ## Task 10: S0 验收
 
-- [ ] **Step 1: 全量后端测试**
+- [x] **Step 1: 全量后端测试**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml`
 Expected: 全部 PASS，无 ignored 之外的失败。
 
-- [ ] **Step 2: Clippy 零警告**
+- [x] **Step 2: Clippy 零警告**
 
 Run: `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`
 Expected: 无输出。有警告就修，不要加 `#[allow]` 掩盖。
 
-- [ ] **Step 3: 前端测试与构建**
+- [x] **Step 3: 前端测试与构建**
 
 Run: `pnpm test && pnpm build`
 Expected: vitest 全绿；vite 构建成功产出 `dist/`。
 
-- [ ] **Step 4: 桌面端冒烟**
+- [x] **Step 4: 桌面端冒烟**
 
 > **`cargo test` 全绿不代表应用能起来。** Tauri 插件的配置错误只在**运行期**暴露——
 > W3 就因为 `tauri.conf.json` 缺 `plugins.updater` 段，导致插件初始化失败、
@@ -3336,24 +3407,41 @@ cargo build --manifest-path src-tauri/Cargo.toml
 - 窗口正常显示
 - 验证完 `taskkill //F //IM ip-desk.exe` 收尾
 
-- [ ] **Step 5: 落库验证**
+- [x] **Step 5: 落库验证**
 
 在 `pnpm tauri dev` 运行期间，检查 `%APPDATA%\com.lumen.personip\ip.db` 存在且含 9 张业务表 + `schema_version`（共 10 张表；`sqlite_master` 里另有 AUTOINCREMENT 自动建的 `sqlite_sequence`，table 总数为 11）；关闭应用重启后设置仍在。
 
 Run: `sqlite3` 不可用时，用一段一次性 Rust 测试或直接看 `%APPDATA%\com.lumen.personip\settings.json` 被写入。
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 git add -A
 git commit -m "chore(s0): 地基切片验收通过"
 ```
 
+### S0 验收实测记录（2026-12-10）
+
+| 项 | 实测 |
+|---|---|
+| `cargo test` | **44 单测 + 4 集成 = 48 全绿**（0 failed / 0 ignored） |
+| `cargo clippy --all-targets -- -D warnings` | 退出码 **0**；只剩 4 条 manifest 级 `unused_dependencies`（feed-rs / scraper / sha2 / tokio-cron-scheduler，留给后续切片用） |
+| `pnpm test` | vitest **2 passed** |
+| `pnpm build` | `vue-tsc --noEmit` 零错误；vite 产出 `dist/`（6 个页面 chunk + index 405 kB / gzip 125 kB） |
+| `pnpm tauri dev` | vite dev server `HTTP 200`，`ip-desk.exe` 进程存活，无 panic |
+| 独立 exe | `cargo build` 后启动，进程存活（PID 35444），**stdout/stderr 无 `panicked at`**，退出前 `taskkill` 干净 |
+| 落库 | `%APPDATA%\com.lumen.personip\ip.db` 已创建；`sqlite_master` 共 **11** 张表 = 9 张业务表 + `schema_version` + `sqlite_sequence`；`schema_version` 表 1 行（version=1） |
+| 重启持久化 | kill 后重启，`schema_version` 仍是 `(1, '2026-12-10 16:17:58')`——**没有重复迁移**，时间戳未被刷新 |
+| 钥匙串 | `set_get_delete_round_trip` 测试通过——Windows 凭据管理器通道可用（写→读→删→读不到），用专用测试条目名，没碰任何真实凭据 |
+
+> **注意 `settings.json` 在 S0 结束时还不存在**：设置文件只在 `save_settings` 落盘时才写，
+> 而 S0 的「设置」页只有读取、没有保存按钮。S1 补上表单后才会有这个文件。
+
 ---
 
 ## S0 完成标志
 
-- [ ] `cargo test` / `cargo clippy -D warnings` / `pnpm test` / `pnpm build` 四项全绿
-- [ ] 桌面端能启动，六页可切换，后端配置能读回
-- [ ] 数据库文件落在 `%APPDATA%\com.lumen.personip\ip.db`，迁移记录为 1，重启后数据仍在
-- [ ] API Key 存储通道可用（钥匙串条目），配置文件里只有引用名
+- [x] `cargo test` / `cargo clippy -D warnings` / `pnpm test` / `pnpm build` 四项全绿
+- [x] 桌面端能启动，六页可切换，后端配置能读回
+- [x] 数据库文件落在 `%APPDATA%\com.lumen.personip\ip.db`，迁移记录为 1，重启后数据仍在
+- [x] API Key 存储通道可用（钥匙串条目），配置文件里只有引用名
