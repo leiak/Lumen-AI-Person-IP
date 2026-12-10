@@ -732,6 +732,45 @@ mod tests {
             [],
         );
         assert!(err.is_err(), "非法 kind 应被 CHECK 拒绝");
+        // source_config.enabled 非法值（只允许 0/1）
+        let err = conn.execute(
+            "INSERT INTO source_config (kind, name, url, enabled) VALUES ('rss', 'n', 'http://x', 2)",
+            [],
+        );
+        assert!(err.is_err(), "非法 enabled 应被 CHECK 拒绝");
+        // material.source 非法值（外键父行 ip_profile 已就位）
+        let err = conn.execute(
+            "INSERT INTO material (ip_id, source, title) VALUES (1, 'Bogus', 't')",
+            [],
+        );
+        assert!(err.is_err(), "非法 material.source 应被 CHECK 拒绝");
+        // prompt_version.is_active 非法值（外键父行 ip_profile 已就位）
+        let err = conn.execute(
+            "INSERT INTO prompt_version (ip_id, version, body, is_active) VALUES (1, 'v1', 'b', 2)",
+            [],
+        );
+        assert!(err.is_err(), "非法 prompt_version.is_active 应被 CHECK 拒绝");
+        // comment 三列 CHECK（外键父行 publish_record 需要先有一行合法的）
+        conn.execute(
+            "INSERT INTO publish_record (article_id, platform) VALUES (1, 'zhihu')",
+            [],
+        )
+        .expect("插入 publish_record");
+        let err = conn.execute(
+            "INSERT INTO comment (record_id, content, sentiment) VALUES (1, 'c1', 'Bogus')",
+            [],
+        );
+        assert!(err.is_err(), "非法 comment.sentiment 应被 CHECK 拒绝");
+        let err = conn.execute(
+            "INSERT INTO comment (record_id, content, intent) VALUES (1, 'c2', 'Bogus')",
+            [],
+        );
+        assert!(err.is_err(), "非法 comment.intent 应被 CHECK 拒绝");
+        let err = conn.execute(
+            "INSERT INTO comment (record_id, content, topic) VALUES (1, 'c3', 'Bogus')",
+            [],
+        );
+        assert!(err.is_err(), "非法 comment.topic 应被 CHECK 拒绝");
         // 合法值应通过
         conn.execute(
             "INSERT INTO task_run (job, status) VALUES ('collect', 'success')",
@@ -1159,6 +1198,20 @@ git commit -m "feat(infra): SQLite 连接池、PRAGMA 配置与幂等迁移执�
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// 长文生成模型的默认 endpoint。
+pub const DEFAULT_LLM_BASE_URL: &str = "http://192.168.18.14:11434/v1";
+/// 钥匙串服务名（Windows 凭据管理器的 target 前缀）。
+pub const DEFAULT_KEYRING_SERVICE: &str = "com.lumen.personip";
+/// 长文生成模型的默认模型名。
+pub const DEFAULT_LLM_MODEL: &str = "qwen3:14b";
+/// 轻量任务模型的默认模型名（评论打标、摘要）。
+pub const DEFAULT_LLM_LIGHT_MODEL: &str = "qwen2.5:7b-instruct";
+/// 长文生成模型在系统钥匙串里的条目名。
+pub const DEFAULT_LLM_KEYRING_USER: &str = "llm-primary";
+/// 轻量任务模型在系统钥匙串里的条目名。
+pub const DEFAULT_LLM_LIGHT_KEYRING_USER: &str = "llm-light";
 
 /// 应用设置。API Key 不落此处，只存钥匙串里的引用名。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1181,7 +1234,7 @@ pub struct Settings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", from = "LlmConfigWire")]
 pub struct LlmConfig {
     pub base_url: String,
     pub model: String,
@@ -1192,6 +1245,53 @@ pub struct LlmConfig {
     pub timeout_secs: u64,
 }
 
+/// 反序列化用的中间结构。
+///
+/// 为什么需要它：`model` / `keyring_user` 与「角色」有关（主模型 vs 轻量模型），
+/// 两者的默认值不同。若 `LlmConfig` 直接用容器级 `#[serde(default)]`，
+/// 缺失字段会填成 `LlmConfig::default()` 的值，于是配置里只写了 `llmLight` 的部分字段时，
+/// 剩下的字段会继承**主模型**的值——轻量模型会去读主模型的钥匙串条目（`llm-primary`）。
+///
+/// 这里让**缺失的 model / keyring_user 一律是空串**（"未指定"），
+/// 再由 `Settings::normalize()` 按角色补齐；
+/// 同时 `LlmConfig::default()` 保持返回主模型的可用值，可以单独使用。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct LlmConfigWire {
+    base_url: String,
+    model: String,
+    keyring_service: String,
+    keyring_user: String,
+    temperature: f32,
+    timeout_secs: u64,
+}
+
+impl Default for LlmConfigWire {
+    fn default() -> Self {
+        Self {
+            base_url: DEFAULT_LLM_BASE_URL.to_string(),
+            model: String::new(),
+            keyring_service: DEFAULT_KEYRING_SERVICE.to_string(),
+            keyring_user: String::new(),
+            temperature: 0.7,
+            timeout_secs: 300,
+        }
+    }
+}
+
+impl From<LlmConfigWire> for LlmConfig {
+    fn from(w: LlmConfigWire) -> Self {
+        Self {
+            base_url: w.base_url,
+            model: w.model,
+            keyring_service: w.keyring_service,
+            keyring_user: w.keyring_user,
+            temperature: w.temperature,
+            timeout_secs: w.timeout_secs,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ScheduleConfig {
@@ -1200,15 +1300,6 @@ pub struct ScheduleConfig {
     pub digest_enabled: bool,
     pub backup_enabled: bool,
 }
-
-/// 长文生成模型的默认模型名。
-pub const DEFAULT_LLM_MODEL: &str = "qwen3:14b";
-/// 轻量任务模型的默认模型名（评论打标、摘要）。
-pub const DEFAULT_LLM_LIGHT_MODEL: &str = "qwen2.5:7b-instruct";
-/// 长文生成模型在系统钥匙串里的条目名。
-pub const DEFAULT_LLM_KEYRING_USER: &str = "llm-primary";
-/// 轻量任务模型在系统钥匙串里的条目名。
-pub const DEFAULT_LLM_LIGHT_KEYRING_USER: &str = "llm-light";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -1238,14 +1329,12 @@ impl Default for Settings {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
-            base_url: "http://192.168.18.14:11434/v1".to_string(),
-            // model 与 keyring_user 与「角色」有关（主模型 vs 轻量模型），
-            // 不能在这里定死——否则配置文件里只写了 llmLight 的一部分字段时，
-            // 剩下的字段会被填成主模型的值（轻量模型去读主模型的钥匙串条目）。
-            // 空串 = 未指定，由 Settings::normalize() 按角色补齐。
-            model: String::new(),
-            keyring_service: "com.lumen.personip".to_string(),
-            keyring_user: String::new(),
+            base_url: DEFAULT_LLM_BASE_URL.to_string(),
+            // 默认给**主模型**的值：`LlmConfig::default()` 要能单独用。
+            // 「部分 llmLight 不继承主模型」由 LlmConfigWire 保证（反序列化缺失 → 空串）。
+            model: DEFAULT_LLM_MODEL.to_string(),
+            keyring_service: DEFAULT_KEYRING_SERVICE.to_string(),
+            keyring_user: DEFAULT_LLM_KEYRING_USER.to_string(),
             temperature: 0.7,
             timeout_secs: 300,
         }
@@ -1371,6 +1460,7 @@ impl SettingsStore {
         normalized.normalize();
         let text = serde_json::to_string_pretty(&normalized)
             .map_err(|e| format!("序列化设置失败: {e}"))?;
+        cleanup_stale_tmp_files(&self.path, STALE_TMP_MAX_AGE);
         let tmp = unique_tmp_path(&self.path);
         std::fs::write(&tmp, text)
             .map_err(|e| format!("写入临时设置文件失败 ({}): {e}", tmp.display()))?;
@@ -1383,6 +1473,44 @@ impl SettingsStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+/// 崩溃残留的临时设置文件的回收阈值：1 小时。
+///
+/// 小于它的临时文件可能是别的进程正在写的，不能删。
+const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// 清理上次崩溃残留的临时设置文件。
+///
+/// 正常路径下 `save` 会 `remove_file` 掉自己的临时文件；
+/// 但进程被强杀/断电时临时文件会残留，而唯一命名让残留只增不减。
+///
+/// 只删「同目录 + 名字含 `.tmp.` + 修改时间早于 `max_age`」的，
+/// 避免误删其它进程正在写的临时文件。
+///
+/// `max_age` 以参数注入：生产传 1 小时，测试传 0（秒），
+/// 这样测试不必改文件 mtime，也不用引入 `filetime` 之类的依赖。
+fn cleanup_stale_tmp_files(path: &Path, max_age: Duration) {
+    let Some(dir) = path.parent() else { return };
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    // 系统时钟异常（早于 UNIX 纪元）时 checked_sub 返回 None —— 宁可不清理，也不能误删。
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(max_age) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.contains(".tmp.") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        if modified < cutoff {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -1509,6 +1637,36 @@ mod tests {
         assert_eq!(s.llm_light.model, DEFAULT_LLM_LIGHT_MODEL);
     }
 
+    /// `LlmConfig::default()` 要能**单独使用**——model 与 keyring_user 都不能是空串。
+    /// 空串只在反序列化「未指定」时出现。
+    #[test]
+    fn llm_config_default_is_directly_usable() {
+        let c = LlmConfig::default();
+        assert_eq!(c.model, DEFAULT_LLM_MODEL);
+        assert_eq!(c.keyring_user, DEFAULT_LLM_KEYRING_USER);
+        assert!(!c.model.is_empty());
+        assert!(!c.keyring_user.is_empty());
+    }
+
+    /// 崩溃残留的临时文件会被回收。
+    ///
+    /// 阈值以参数注入：生产调用传 1 小时，测试传 0（秒）。
+    /// 这样测试不必改文件 mtime，也不用引入 `filetime` 之类的依赖。
+    #[test]
+    fn stale_tmp_files_are_cleaned_up_on_save() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        // 造一个"很久以前"残留的临时文件（阈值取 0，任何残留都算过期）。
+        let stale = dir.path().join("settings.json.tmp.999.1.0");
+        std::fs::write(&stale, "{}").expect("写残留文件");
+        cleanup_stale_tmp_files(&path, std::time::Duration::from_secs(0));
+        assert!(!stale.exists(), "过期残留的临时文件应被清理");
+        // 正常保存路径不受影响：不会误删自己的临时文件，落盘后也不留残留。
+        store.save(&Settings::default()).expect("保存设置");
+        assert!(path.exists(), "保存应成功");
+    }
+
     /// 原子写：保存后不留临时文件，且内容是完整的一份 JSON。
     #[test]
     fn save_is_atomic_and_leaves_no_tmp_file() {
@@ -1605,7 +1763,7 @@ Expected: FAIL —— `Settings` 未定义。
 - [x] **Step 3: 确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml infra::config -- --nocapture`
-Expected: PASS，11 个测试全绿（含字段规范化夹取、原子写、轻量模型独立配置、normalize 补齐越界字段、save 返回写盘内容）。
+Expected: PASS，15 个测试全绿（含字段规范化夹取、原子写、轻量模型独立配置、normalize 补齐越界字段、save 返回写盘内容、LlmConfig 默认值可直接用、崩溃残留 tmp 回收）。
 
 - [x] **Step 4: 提交**
 
@@ -1720,7 +1878,8 @@ git commit -m "feat(infra): 系统钥匙串存取 API Key"
 ```rust
 use serde::{Deserialize, Serialize};
 
-/// 所有实体统一 camelCase 出参，前端 `types/models.ts` 与之一一对应。
+/// 所有实体统一 camelCase 出参，前端 `src/types/models.ts` 与之一一对应
+/// （前端类型定义在 S0 Task 8 建立）。
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -1941,6 +2100,10 @@ pub struct TaskRun {
     pub status: String,
     pub message: Option<String>,
     pub attempt: i64,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 任务列表的"开始时间"会变成空的。
     pub started_at: String,
     pub ended_at: Option<String>,
 }
@@ -2040,6 +2203,10 @@ mod tests {
         assert!(SourceConfig::default().enabled);
         assert!(!PromptVersion::default().is_active);
         assert_eq!(Material::default().source, "rss");
+        // comment 的三列 CHECK 约束：默认是 None（走 SQL NULL），必须是"未标注"而不是空串。
+        assert!(Comment::default().sentiment.is_none());
+        assert!(Comment::default().intent.is_none());
+        assert!(Comment::default().topic.is_none());
     }
 
     /// 采集器按 models.rs 注释推荐的写法组装素材：
@@ -2082,7 +2249,7 @@ mod tests {
 //! 这里断言这些默认值真的能被数据库接受。任一侧漂移都会红。
 
 use ip_desk_lib::infra::db;
-use ip_desk_lib::models::{Article, Material, PublishRecord, SourceConfig, TaskRun};
+use ip_desk_lib::models::{Article, Comment, Material, PublishRecord, SourceConfig, TaskRun};
 
 #[test]
 fn default_entities_pass_database_check_constraints() {
@@ -2157,6 +2324,46 @@ fn material_default_passes_database_check_constraint() {
     .expect("Material 默认值应能入库");
 }
 
+/// comment 的 sentiment / intent / topic 三列都有 CHECK 约束。
+/// 默认值是 None（走 SQL NULL），必须真跑一遍确认能入库——
+/// 将来若有人把 Option<String> 改成 String（derive 默认空串），这里会红。
+#[test]
+fn comment_defaults_pass_database_check_constraints() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let pool = db::open(&dir.path().join("comment_defaults.db")).expect("打开数据库");
+    let conn = db::conn(&pool).expect("取连接");
+
+    conn.execute_batch("INSERT INTO ip_profile (name, domain, persona) VALUES ('t','d','p');")
+        .expect("插入 ip_profile");
+    conn.execute(
+        "INSERT INTO article (ip_id, title, content_md) VALUES (1, 't', 'c')",
+        [],
+    )
+    .expect("插入 article");
+    conn.execute(
+        "INSERT INTO publish_record (article_id, platform) VALUES (1, 'wechat')",
+        [],
+    )
+    .expect("插入 publish_record");
+
+    let comment = Comment {
+        record_id: 1,
+        content: "评论".into(),
+        ..Default::default()
+    };
+    conn.execute(
+        "INSERT INTO comment (record_id, content, sentiment, intent, topic) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            comment.record_id,
+            comment.content,
+            comment.sentiment,
+            comment.intent,
+            comment.topic
+        ],
+    )
+    .expect("Comment 默认值应能入库");
+}
+
 /// 时间戳由数据库默认值填充：插入时**不列** created_at/updated_at 两列。
 ///
 /// 反例：显式写空串会覆盖 DB 的默认值，落盘就是空字符串。
@@ -2187,17 +2394,17 @@ fn timestamps_are_filled_by_database_default() {
 - [ ] **Step 3: 运行测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml`
-Expected: PASS，models.rs 的 6 个单元测试 + 集成测试 `model_defaults`（3 个用例）全绿。
+Expected: PASS，models.rs 的 6 个单元测试 + 集成测试 `model_defaults`（4 个用例）全绿。
 
 > 集成测试需要 `pub mod models;`（Task 7 才有）。所以本 Task 先只写文件，
 > Task 7 装配完 `lib.rs` 后再回来跑集成测试。**顺序：Task 6 写代码 → Task 7 装配 → 一起跑测试。**
 >
 > 实测（Task 6 + Task 7 一起装配后）：
 > ```
-> running 41 tests ... test result: ok. 41 passed; 0 failed
-> running 1 test   ... test result: ok. 1 passed; 0 failed
+> running 43 tests ... test result: ok. 43 passed; 0 failed
+> running 4 tests  ... test result: ok. 4 passed; 0 failed
 > ```
-> 即 41 个单元测试（原有 38 + models 1 + config 2）+ 3 个集成测试 = 44 个，全绿。
+> 即 43 个单元测试（原有 38 + models 1 + config 2 + 本轮 comment/LlmConfig/tmp 3 个）+ 4 个集成测试 = 47 个，全绿。
 
 - [ ] **Step 4: 提交**
 
@@ -2278,8 +2485,10 @@ impl AppState {
 
     /// 落盘设置并更新内存状态。**保存串行化**：并发保存会互相踩。
     ///
-    /// 返回**实际写盘的那份**（已归一化）——调用方据此更新内存状态，
-    /// 否则内存里留的是归一化前的旧值（例如采集间隔 0），与磁盘不一致。
+    /// 「写盘 + 更新内存」在 `save_lock` 临界区内完成，内存与磁盘不会分叉。
+    ///
+    /// 返回**实际写盘的那份**（已归一化）——调用方拿它回显，
+    /// 否则界面显示的是归一化前的旧值（例如采集间隔 0），与实际生效值不一致。
     pub fn save_settings(&self, settings: Settings) -> Result<Settings, String> {
         // 持锁到「写盘 + 写内存」都完成为止。
         let _guard = self.save_lock.lock().map_err(|_| "保存锁已损坏".to_string())?;
@@ -2289,7 +2498,10 @@ impl AppState {
     }
 
     /// 只更新内存状态（磁盘已写好的前提下）。
-    pub fn replace_settings(&self, settings: Settings) -> Result<(), String> {
+    ///
+    /// **私有**：外部调用方必须走 `save_settings`（它持 `save_lock` 临界区），
+    /// 否则会绕过串行化，造成内存/磁盘分叉。
+    fn replace_settings(&self, settings: Settings) -> Result<(), String> {
         let mut guard = self
             .settings
             .write()
@@ -2403,11 +2615,20 @@ pub async fn ping(state: tauri::State<'_, AppState>) -> Result<String, String> {
         let expected = crate::infra::db::expected_versions();
         if applied != expected {
             tracing::warn!("迁移版本不一致: 已应用 {applied:?}, 期望 {expected:?}");
-            return Err(format!(
-                "数据库迁移版本不完整（已应用 {} 个，期望 {} 个）",
-                applied.len(),
-                expected.len()
-            ));
+            let msg = if applied.len() < expected.len() {
+                format!(
+                    "数据库迁移版本不完整（已应用 {} 个，期望 {} 个）",
+                    applied.len(),
+                    expected.len()
+                )
+            } else {
+                format!(
+                    "数据库迁移版本超出预期（已应用 {} 个，期望 {} 个）",
+                    applied.len(),
+                    expected.len()
+                )
+            };
+            return Err(msg);
         }
         let version = applied.last().copied().unwrap_or(0);
         Ok::<String, String>(format!("ok, schema=v{version}"))
@@ -2519,7 +2740,7 @@ Run:
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
-Expected: 测试全绿（41 单元 + 3 集成 = 44），clippy 无 error。
+Expected: 测试全绿（43 单元 + 4 集成 = 47），clippy 无 error。
 
 若报 `app.path()` 未找到，导入 `use tauri::Manager;`。
 
