@@ -140,11 +140,18 @@ D:\work-ai\0401-lumen-Person-IP\
 | `prompt_version.is_active` | `0` / `1` |
 | `material.source` | `rss` / `manual` / `api` |
 
+> **`material.source` 与 `source_config.kind` 是两个维度，不要混淆**：`material.source` 记的是**采集方式**（怎么拿到的），`source_config.kind` 记的是**源配置类型**（这个源是什么）。两套枚举都含 `rss` 但含义不同。SQLite 无法跨列约束，故在应用层保证预期映射：`material.source='rss'` ⇒ `source_id` 指向一条 `kind='rss'` 的 `source_config`；`material.source='manual'` ⇒ `source_id` 为 NULL。
+
 **评论去重语义（N1）**：`comment` 表用 `external_id`（平台侧评论 id）作为来源侧标识——
 
 - 平台抓取的评论：`UNIQUE(record_id, external_id)`，同文案不同用户互不影响
 - 手动录入的评论（`external_id IS NULL`）：`UNIQUE(record_id, content) WHERE external_id IS NULL`（部分唯一索引），同记录下同内容只留一条
 - 「求更新」「收藏了」这类高频通用文案，若不同用户各有一条，平台来源下会**全部保留**（靠 `external_id` 区分），不会被误判为重复而静默丢弃
+
+> **`external_id` 必须非空且稳定（实现约束）**：平台来源的评论若在导入时取不到 `external_id` 而置为 NULL，
+> 该条评论就会落进「手动来源」分支，从此受「同记录同内容只留一条」的约束——等于退回 N1 修复前的误杀问题。
+> 因此：平台来源的评论若无法取得 `external_id`，**不应按平台来源入库**（应报错跳过，或降级为手动录入并显式标记）。
+> 另注意作用域是 `(record_id, external_id)` 而非平台全局 id——同一平台评论 id 在不同发布记录下会各存一条，这是有意的保守设计。
 
 **指纹计算规格（S2 实现时必须照此实现）**：
 
@@ -168,7 +175,7 @@ let u   = url.as_deref().unwrap_or_default();                     // Option<&str
 let fingerprint = sha256(format!("{sid}\x1f{u}\x1f{title}"));
 ```
 
-**不要**直接把 `Option` 交给 `format!`（会得到字面量 `"None"`）或让 `None` 参与 `+` 拼接（会得到 `None`）。一旦 fingerprint 变成 NULL，SQLite 唯一索引遇 NULL 互不相等，去重会**静默失效**——重复采集会不断产生新行，且没有任何报错。
+**不要**直接把 `Option` 交给 `format!`——`format!("{:?}", opt)` 会得到字面量 `"None"`，而 `format!("{}", opt)` 根本编译不过（`Option` 未实现 `Display`）；也不要让 `None` 参与 `+` 拼接（会得到 `None`）。一旦 fingerprint 变成 NULL，SQLite 唯一索引遇 NULL 互不相等，去重会**静默失效**——重复采集会不断产生新行，且没有任何报错。
 
 > 注意 `source_id` 是 `Option<i64>`：直接写 `source_id.unwrap_or_default()` 会得到 `"0"` 而不是空串，与上表的 NULL→空串语义不符。上表是规范，实测确认两者结果不同。
 
@@ -253,7 +260,9 @@ CREATE TABLE material (
 --   source_id=NULL, url='https://a.com/p', title='标题' → "\x1fhttps://a.com/p\x1f标题"
 --   source_id=NULL, url=NULL, title='标题'             → "\x1f\x1f标题"
 -- 即：source_id 与 url 的 NULL 一律按空串处理（Rust 侧用 unwrap_or_default()，
--- 不要把 Option 直接交给 format!（会得到 "None"）或让 None 参与 + 拼接（会得到 None））。
+-- 不要把 Option 直接交给 format!——format!("{:?}", opt) 会得到 "None"，
+-- 而 format!("{}", opt) 根本编译不过（Option 未实现 Display）；
+-- 更不要让 None 参与 + 拼接（会得到 None））。
 CREATE UNIQUE INDEX idx_material_ip_fp ON material(ip_id, fingerprint);
 CREATE INDEX idx_material_ip_hot ON material(ip_id, hot_score DESC);
 CREATE INDEX idx_material_ip_category ON material(ip_id, category);

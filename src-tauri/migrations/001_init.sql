@@ -70,8 +70,9 @@ CREATE TABLE material (
 --   let sid = source_id.map(|v| v.to_string()).unwrap_or_default();  // Option<i64> 先转字符串
 --   let u   = url.as_deref().unwrap_or_default();                     // Option<&str> 直接用
 -- 注意：source_id 是 Option<i64>，直接写 source_id.unwrap_or_default() 会得到 "0"
--- 而非空串，与上表不符；也不要把 Option 直接交给 format!（会得到 "None"）
--- 或让 None 参与 + 拼接（会得到 None）。
+-- 而非空串，与上表不符；也不要把 Option 直接交给 format!——
+-- format!("{:?}", opt) 会得到 "None"，而 format!("{}", opt) 根本编译不过
+-- （Option 未实现 Display）；更不要让 None 参与 + 拼接（会得到 None）。
 CREATE UNIQUE INDEX idx_material_ip_fp ON material(ip_id, fingerprint);
 CREATE INDEX idx_material_ip_hot ON material(ip_id, hot_score DESC);
 CREATE INDEX idx_material_ip_category ON material(ip_id, category);

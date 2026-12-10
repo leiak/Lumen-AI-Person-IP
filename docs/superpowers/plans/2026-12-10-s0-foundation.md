@@ -235,7 +235,9 @@ CREATE TABLE material (
 --   source_id=NULL, url='https://a.com/p', title='标题' → "\x1fhttps://a.com/p\x1f标题"
 --   source_id=NULL, url=NULL, title='标题'             → "\x1f\x1f标题"
 -- 即：source_id 与 url 的 NULL 一律按空串处理（Rust 侧用 unwrap_or_default()，
--- 不要把 Option 直接交给 format!（会得到 "None"）或让 None 参与 + 拼接（会得到 None））。
+-- 不要把 Option 直接交给 format!——format!("{:?}", opt) 会得到 "None"，
+-- 而 format!("{}", opt) 根本编译不过（Option 未实现 Display）；
+-- 更不要让 None 参与 + 拼接（会得到 None））。
 CREATE UNIQUE INDEX idx_material_ip_fp ON material(ip_id, fingerprint);
 CREATE INDEX idx_material_ip_hot ON material(ip_id, hot_score DESC);
 CREATE INDEX idx_material_ip_category ON material(ip_id, category);
@@ -339,7 +341,7 @@ CREATE TABLE IF NOT EXISTS schema_version (
 > let sid = source_id.map(|v| v.to_string()).unwrap_or_default();  // Option<i64> 先转字符串
 > let u   = url.as_deref().unwrap_or_default();                     // Option<&str> 直接用
 > ```
-> 不要把 `Option` 直接交给 `format!`（会得到字面量 `"None"`）或让 `None` 参与 `+` 拼接（会得到 `None`）。一旦 fingerprint 变成 NULL，SQLite 唯一索引遇 NULL 互不相等，去重会**静默失效**。
+> 不要把 `Option` 直接交给 `format!`——`format!("{:?}", opt)` 会得到字面量 `"None"`，而 `format!("{}", opt)` 根本编译不过（`Option` 未实现 `Display`）；也不要让 `None` 参与 `+` 拼接（会得到 `None`）。一旦 fingerprint 变成 NULL，SQLite 唯一索引遇 NULL 互不相等，去重会**静默失效**。
 >
 > | source_id | url | title | fingerprint 输入 |
 > |---|---|---|---|
@@ -849,9 +851,23 @@ git commit -m "feat(infra): SQLite 连接池、PRAGMA 配置与幂等迁移执�
 | `material` | `(ip_id, fingerprint)` | `INSERT ... ON CONFLICT(ip_id, fingerprint) DO UPDATE SET hot_score=excluded.hot_score, content=excluded.content`——采集到更新素材时刷新内容与热度，不新增行 |
 | `publish_record` | `(article_id, platform)` | `INSERT ... ON CONFLICT(article_id, platform) DO UPDATE SET views=excluded.views, likes=excluded.likes, ...`——数据回填是更新，不是追加，避免数值重复累加 |
 | `feedback_digest` | `(ip_id, period)` | `INSERT ... ON CONFLICT(ip_id, period) DO UPDATE SET summary=excluded.summary, directives=excluded.directives`——同周期重跑 digest 是覆盖 |
-| `comment` | `(record_id, external_id)` | 平台来源按 `external_id` upsert；手动来源（`external_id IS NULL`）靠部分唯一索引 `idx_comment_manual_dup`，插入前先查重 |
+| `comment` | `(record_id, external_id)` | 平台来源：`ON CONFLICT(record_id, external_id) DO UPDATE`——同 `external_id` 视为同一条评论的更新 |
+| `comment` | `(record_id, content) WHERE external_id IS NULL` | 手动来源：`ON CONFLICT(record_id, content) WHERE external_id IS NULL DO UPDATE`——见下方说明 |
 
-> `comment` 的手动录入走部分唯一索引（`WHERE external_id IS NULL`），SQLite 的 `ON CONFLICT` 不能直接指定部分索引的冲突目标，手动路径请先 `SELECT` 查重再决定 INSERT 还是跳过。
+> **手动评论的 upsert 写法（实测可行，勿再用「先 SELECT 查重再 INSERT」）**：
+>
+> ```sql
+> INSERT INTO comment(record_id, external_id, content) VALUES (?, ?, ?)
+> ON CONFLICT(record_id, content) WHERE external_id IS NULL
+> DO UPDATE SET content = excluded.content
+> ```
+>
+> SQLite **支持**在冲突目标里带上部分索引的谓词（`WHERE external_id IS NULL`）。
+> 冲突目标必须与索引谓词**完全一致**：写成 `ON CONFLICT(record_id, content)`（漏掉 WHERE 子句）
+> 会报 `ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint`。
+>
+> 「先 `SELECT` 查重、再 `INSERT`」是 TOCTOU 竞态——并发导入两条相同的手动评论时，
+> 两条都通过 SELECT 检查，后一条仍会撞唯一约束报错。带谓词的 `ON CONFLICT` 由数据库原子仲裁，天然免疫。
 
 > `001_init.sql` 已定稿，后续切片只能通过新增 `002_*.sql` 迁移改结构，**不能再改 001**。
 
