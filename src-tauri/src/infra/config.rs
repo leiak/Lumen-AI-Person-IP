@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// 长文生成模型的默认 endpoint。
 pub const DEFAULT_LLM_BASE_URL: &str = "http://192.168.18.14:11434/v1";
@@ -262,6 +263,7 @@ impl SettingsStore {
         normalized.normalize();
         let text = serde_json::to_string_pretty(&normalized)
             .map_err(|e| format!("序列化设置失败: {e}"))?;
+        cleanup_stale_tmp_files(&self.path, STALE_TMP_MAX_AGE);
         let tmp = unique_tmp_path(&self.path);
         std::fs::write(&tmp, text)
             .map_err(|e| format!("写入临时设置文件失败 ({}): {e}", tmp.display()))?;
@@ -274,6 +276,44 @@ impl SettingsStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+/// 崩溃残留的临时设置文件的回收阈值：1 小时。
+///
+/// 小于它的临时文件可能是别的进程正在写的，不能删。
+const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// 清理上次崩溃残留的临时设置文件。
+///
+/// 正常路径下 `save` 会 `remove_file` 掉自己的临时文件；
+/// 但进程被强杀/断电时临时文件会残留，而唯一命名让残留只增不减。
+///
+/// 只删「同目录 + 名字含 `.tmp.` + 修改时间早于 `max_age`」的，
+/// 避免误删其它进程正在写的临时文件。
+///
+/// `max_age` 以参数注入：生产传 1 小时，测试传 0（秒），
+/// 这样测试不必改文件 mtime，也不用引入 `filetime` 之类的依赖。
+fn cleanup_stale_tmp_files(path: &Path, max_age: Duration) {
+    let Some(dir) = path.parent() else { return };
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    // 系统时钟异常（早于 UNIX 纪元）时 checked_sub 返回 None —— 宁可不清理，也不能误删。
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(max_age) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.contains(".tmp.") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        if modified < cutoff {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -409,6 +449,25 @@ mod tests {
         assert_eq!(c.keyring_user, DEFAULT_LLM_KEYRING_USER);
         assert!(!c.model.is_empty());
         assert!(!c.keyring_user.is_empty());
+    }
+
+    /// 崩溃残留的临时文件会被回收。
+    ///
+    /// 阈值以参数注入：生产调用传 1 小时，测试传 0（秒）。
+    /// 这样测试不必改文件 mtime，也不用引入 `filetime` 之类的依赖。
+    #[test]
+    fn stale_tmp_files_are_cleaned_up_on_save() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        // 造一个"很久以前"残留的临时文件（阈值取 0，任何残留都算过期）。
+        let stale = dir.path().join("settings.json.tmp.999.1.0");
+        std::fs::write(&stale, "{}").expect("写残留文件");
+        cleanup_stale_tmp_files(&path, std::time::Duration::from_secs(0));
+        assert!(!stale.exists(), "过期残留的临时文件应被清理");
+        // 正常保存路径不受影响：不会误删自己的临时文件，落盘后也不留残留。
+        store.save(&Settings::default()).expect("保存设置");
+        assert!(path.exists(), "保存应成功");
     }
 
     /// 原子写：保存后不留临时文件，且内容是完整的一份 JSON。

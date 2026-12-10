@@ -35,11 +35,20 @@ pub async fn ping(state: tauri::State<'_, AppState>) -> Result<String, String> {
         let expected = crate::infra::db::expected_versions();
         if applied != expected {
             tracing::warn!("迁移版本不一致: 已应用 {applied:?}, 期望 {expected:?}");
-            return Err(format!(
-                "数据库迁移版本不完整（已应用 {} 个，期望 {} 个）",
-                applied.len(),
-                expected.len()
-            ));
+            let msg = if applied.len() < expected.len() {
+                format!(
+                    "数据库迁移版本不完整（已应用 {} 个，期望 {} 个）",
+                    applied.len(),
+                    expected.len()
+                )
+            } else {
+                format!(
+                    "数据库迁移版本超出预期（已应用 {} 个，期望 {} 个）",
+                    applied.len(),
+                    expected.len()
+                )
+            };
+            return Err(msg);
         }
         let version = applied.last().copied().unwrap_or(0);
         Ok::<String, String>(format!("ok, schema=v{version}"))

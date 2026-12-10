@@ -44,8 +44,10 @@ impl AppState {
 
     /// 落盘设置并更新内存状态。**保存串行化**：并发保存会互相踩。
     ///
-    /// 返回**实际写盘的那份**（已归一化）——调用方据此更新内存状态，
-    /// 否则内存里留的是归一化前的旧值（例如采集间隔 0），与磁盘不一致。
+    /// 「写盘 + 更新内存」在 `save_lock` 临界区内完成，内存与磁盘不会分叉。
+    ///
+    /// 返回**实际写盘的那份**（已归一化）——调用方拿它回显，
+    /// 否则界面显示的是归一化前的旧值（例如采集间隔 0），与实际生效值不一致。
     pub fn save_settings(&self, settings: Settings) -> Result<Settings, String> {
         // 持锁到「写盘 + 写内存」都完成为止。
         let _guard = self.save_lock.lock().map_err(|_| "保存锁已损坏".to_string())?;
@@ -55,7 +57,10 @@ impl AppState {
     }
 
     /// 只更新内存状态（磁盘已写好的前提下）。
-    pub fn replace_settings(&self, settings: Settings) -> Result<(), String> {
+    ///
+    /// **私有**：外部调用方必须走 `save_settings`（它持 `save_lock` 临界区），
+    /// 否则会绕过串行化，造成内存/磁盘分叉。
+    fn replace_settings(&self, settings: Settings) -> Result<(), String> {
         let mut guard = self
             .settings
             .write()
