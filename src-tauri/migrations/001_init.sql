@@ -48,7 +48,7 @@ CREATE INDEX idx_prompt_ip ON prompt_version(ip_id);
 CREATE TABLE material (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   ip_id       INTEGER NOT NULL REFERENCES ip_profile(id),
-  source      TEXT NOT NULL,
+  source      TEXT NOT NULL CHECK (source IN ('rss','manual','api')),
   source_id   INTEGER REFERENCES source_config(id),
   url         TEXT,
   title       TEXT NOT NULL,
@@ -62,7 +62,16 @@ CREATE TABLE material (
 );
 -- 素材归属某个 IP，唯一性作用域为 (ip_id, fingerprint)。
 -- fingerprint = sha256( source_id || '\x1f' || (url ?? '') || '\x1f' || title )
--- source_id 为 NULL（手动录入）时按空串处理；不同来源的同名标题不会碰撞。
+-- NULL 语义（Rust 侧必须照此实现，否则 fingerprint 会变成 NULL，唯一索引静默失效）：
+--   source_id=12, url='https://a.com/p', title='标题' → "12\x1fhttps://a.com/p\x1f标题"
+--   source_id=NULL, url='https://a.com/p', title='标题' → "\x1fhttps://a.com/p\x1f标题"
+--   source_id=NULL, url=NULL, title='标题'             → "\x1f\x1f标题"
+-- 即：source_id 与 url 的 NULL 一律按空串处理。Rust 侧写法：
+--   let sid = source_id.map(|v| v.to_string()).unwrap_or_default();  // Option<i64> 先转字符串
+--   let u   = url.as_deref().unwrap_or_default();                     // Option<&str> 直接用
+-- 注意：source_id 是 Option<i64>，直接写 source_id.unwrap_or_default() 会得到 "0"
+-- 而非空串，与上表不符；也不要把 Option 直接交给 format!（会得到 "None"）
+-- 或让 None 参与 + 拼接（会得到 None）。
 CREATE UNIQUE INDEX idx_material_ip_fp ON material(ip_id, fingerprint);
 CREATE INDEX idx_material_ip_hot ON material(ip_id, hot_score DESC);
 CREATE INDEX idx_material_ip_category ON material(ip_id, category);
@@ -98,24 +107,27 @@ CREATE TABLE publish_record (
   fetched_at   TEXT,
   created_at   TEXT DEFAULT (datetime('now','localtime'))
 );
-CREATE INDEX idx_publish_article ON publish_record(article_id);
 -- 一篇文章在同一平台只应有一条发布记录，防止数据重复累加
+-- （该唯一索引的左前缀已覆盖 article_id 查询，故不另建 idx_publish_article）
 CREATE UNIQUE INDEX idx_publish_article_platform ON publish_record(article_id, platform);
 -- 看板 S8 需要「按平台 + 时间段」统计
 CREATE INDEX idx_publish_platform_time ON publish_record(platform, published_at);
 
 CREATE TABLE comment (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  record_id  INTEGER NOT NULL REFERENCES publish_record(id),
-  content    TEXT NOT NULL,
-  sentiment  TEXT CHECK (sentiment IN ('positive','neutral','negative','question')),
-  intent     TEXT CHECK (intent IN ('求更新','质疑','纠错','催更','无')),
-  topic      TEXT CHECK (topic IN ('选题','深度','观点','干货','标题')),
-  created_at TEXT DEFAULT (datetime('now','localtime'))
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  record_id   INTEGER NOT NULL REFERENCES publish_record(id),
+  external_id TEXT,                -- 平台侧评论 id；手动录入为 NULL
+  content     TEXT NOT NULL,
+  sentiment   TEXT CHECK (sentiment IN ('positive','neutral','negative','question')),
+  intent      TEXT CHECK (intent IN ('求更新','质疑','纠错','催更','无')),
+  topic       TEXT CHECK (topic IN ('选题','深度','观点','干货','标题')),
+  created_at  TEXT DEFAULT (datetime('now','localtime'))
 );
-CREATE INDEX idx_comment_record ON comment(record_id);
--- 同一发布记录下重复内容只入库一次，防止重复导入产生重复评论
-CREATE UNIQUE INDEX idx_comment_record_content ON comment(record_id, content);
+-- 平台抓取的评论：按平台评论 id 去重，同文案不同用户互不影响
+-- （该唯一索引的左前缀已覆盖 record_id 查询，故不另建 idx_comment_record）
+CREATE UNIQUE INDEX idx_comment_record_external ON comment(record_id, external_id);
+-- 手动录入的评论（无平台 id）：同记录下同内容只留一条
+CREATE UNIQUE INDEX idx_comment_manual_dup ON comment(record_id, content) WHERE external_id IS NULL;
 
 CREATE TABLE feedback_digest (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
