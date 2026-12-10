@@ -489,6 +489,24 @@ mod tests {
         assert!(!legacy.exists(), "旧版固定名残留的临时文件应被清理");
     }
 
+    /// 未过期的临时文件**不能**被删——它可能是另一个进程正在写的。
+    ///
+    /// 现有三个相关测试全部用 `max_age = 0`（删光），也就是说：
+    /// 把年龄判断整段删掉，所有测试依然全绿，而生产行为退化成
+    /// 「每次保存都删掉同目录所有 `.tmp.` 文件」，包括别人正在写的那个。
+    #[test]
+    fn fresh_tmp_files_are_kept() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("settings.json");
+        let fresh = dir.path().join("settings.json.tmp.123.1.0");
+        std::fs::write(&fresh, "{}").expect("写临时文件");
+        cleanup_stale_tmp_files(&path, std::time::Duration::from_secs(3600));
+        assert!(
+            fresh.exists(),
+            "未过期的临时文件可能是别的进程正在写的，不能删"
+        );
+    }
+
     /// 原子写：保存后不留临时文件，且内容是完整的一份 JSON。
     #[test]
     fn save_is_atomic_and_leaves_no_tmp_file() {
