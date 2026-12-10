@@ -54,6 +54,10 @@ pub fn run() {
             commands::settings::get_settings,
             commands::settings::save_settings,
             commands::settings::ping,
+            commands::ip::list_ips,
+            commands::ip::get_ip_profile,
+            commands::ip::save_ip_profile,
+            commands::ip::preview_prompt,
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");
