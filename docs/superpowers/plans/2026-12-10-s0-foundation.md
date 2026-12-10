@@ -467,6 +467,15 @@ fn configure(conn: &Connection) -> Result<(), String> {
 ///      手写版本在 `COMMIT` 失败时只 `?` 返回，会留下**悬空事务与未释放的写锁**，
 ///      连接回池后带着别人的事务写数据，二次 `migrate()` 还会谎报成功。
 pub fn migrate(conn: &Connection) -> Result<(), String> {
+    // 快查：所有迁移都已应用时直接返回，不取写锁。
+    // 否则每次启动都要等一次写锁——别的连接正持锁时会白等满 busy_timeout(5s) 才报错。
+    //
+    // 注意：这只是**快查**，不是判据。真正的判据仍是事务内拿锁后的重查
+    // （并发首启时两个进程都可能看到「未应用」，后拿到锁的那个会发现已被应用并跳过）。
+    if all_applied(conn)? {
+        return Ok(());
+    }
+
     for (version, sql) in MIGRATIONS {
         // IMMEDIATE：事务一开始就拿写锁，避免并发首启时两进程同时建表。
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
@@ -512,11 +521,44 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// 读已应用的版本号。版本表可能还不存在，此时视为「什么都没应用」。
+fn applied_versions(conn: &Connection) -> Result<Vec<i64>, String> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("检查 schema_version 是否存在失败: {e}"))?;
+    if exists == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare("SELECT version FROM schema_version")
+        .map_err(|e| format!("准备查询失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, i64>(0))
+        .map_err(|e| format!("执行查询失败: {e}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("读取版本失败: {e}"))
+}
+
+/// 所有待办迁移是否都已应用。
+fn all_applied(conn: &Connection) -> Result<bool, String> {
+    let applied = applied_versions(conn)?;
+    Ok(MIGRATIONS.iter().all(|(v, _)| applied.contains(v)))
+}
+
 /// SQLite 的错误信息会带上出错语句之后的全部 SQL 全文（实测可达 6000+ 字符），
 /// 真实原因只在第一行。这里截断，避免把大段文本跨 IPC 送到前端。
 fn brief_error(e: &rusqlite::Error) -> String {
     let s = e.to_string();
-    let first = s.lines().next().unwrap_or("").trim().to_string();
+    let mut first = s.lines().next().unwrap_or("").trim().to_string();
+    // SQLite 原文形如 "table X already exists in \n\n<后续 SQL>"，
+    // 取首行后会残留一个悬空的 " in"。
+    if let Some(stripped) = first.strip_suffix(" in") {
+        first = stripped.trim_end().to_string();
+    }
     if first.chars().count() > 200 {
         let cut: String = first.chars().take(200).collect();
         format!("{cut}…（已截断）")
@@ -838,6 +880,14 @@ mod tests {
         let err = migrate(&conn).expect_err("迁移应失败");
         assert!(err.contains("迁移"), "错误信息应指出迁移失败，实际: {err}");
         assert!(
+            !err.trim_end().ends_with(" in"),
+            "错误文案不得残留悬空的 \" in\"，实际: {err}"
+        );
+        assert!(
+            err.contains("table source_config already exists"),
+            "错误文案应保留真实原因，实际: {err}"
+        );
+        assert!(
             conn.is_autocommit(),
             "失败后必须已回滚，事务不得悬空（否则连接回池会带着写锁）"
         );
@@ -949,6 +999,30 @@ mod tests {
             assert_eq!(bt, 5000, "每条连接都应有 5 秒 busy_timeout");
         }
     }
+
+    /// 已经迁移完成的库，再跑 migrate() 不应取写锁——
+    /// 别的连接正持写锁时也应立刻返回 Ok，而不是等满 busy_timeout。
+    #[test]
+    fn migrate_is_noop_when_already_applied() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("noop.db");
+        let pool = open(&path).expect("打开数据库");
+        // 另一个连接持住写锁
+        let blocker = Connection::open(&path).expect("打开连接");
+        blocker
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("持住写锁");
+        let start = std::time::Instant::now();
+        let conn = conn(&pool).expect("取连接");
+        let r = migrate(&conn);
+        let elapsed = start.elapsed();
+        blocker.execute_batch("ROLLBACK;").expect("释放写锁");
+        assert!(r.is_ok(), "已应用完的库再迁移应成功");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "无待办迁移时不应等写锁，实际耗时 {elapsed:?}"
+        );
+    }
 }
 ```
 
@@ -980,7 +1054,7 @@ Expected: FAIL —— `mod config; mod keyring;` 尚不存在，或 `migrate` �
 - [x] **Step 4: 运行测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml infra::db -- --nocapture`
-Expected: PASS，17 个测试全绿（含 CHECK 约束、唯一约束、DDL 一致性、并发首启、失败回滚、快速失败、每连接 PRAGMA）。
+Expected: PASS，18 个测试全绿（含 CHECK 约束、唯一约束、DDL 一致性、并发首启、失败回滚、快速失败、每连接 PRAGMA、空跑不取写锁）。
 
 - [x] **Step 5: 提交**
 
@@ -1152,16 +1226,42 @@ impl Default for ScheduleConfig {
 
 /// 采集请求的最小间隔（秒）。低于此值就是对源站无限速抓取。
 pub const MIN_FETCH_INTERVAL_SECS: u64 = 2;
+/// 单篇文章 token 上限的最小值。
+pub const MIN_TOKENS_PER_ARTICLE: u32 = 512;
+/// 单日调用次数上限的最小值。0 意味着一次都调不了。
+pub const MIN_CALLS_PER_DAY: u32 = 1;
+/// 请求超时（秒）的最小值。0 会让每次请求立刻超时。
+pub const MIN_TIMEOUT_SECS: u64 = 10;
+/// 采样温度的合法区间。超出此区间的值会被模型服务拒绝。
+pub const TEMPERATURE_RANGE: (f32, f32) = (0.0, 2.0);
 
 impl Settings {
     /// 把越界字段拉回合法范围。
     ///
-    /// `fetch_interval_secs` 不得小于 2 秒——采集器按这个间隔节流，
-    /// 设成 0 会变成无限速抓取源站。
+    /// - `fetch_interval_secs` 不得小于 2 秒：采集器按这个间隔节流，设成 0 是无限速抓取源站。
+    /// - `max_tokens_per_article` 不得过小：低于 512 会让长文根本写不完。
+    /// - `max_calls_per_day` 不得为 0：否则采集器一次都调不了。
+    /// - `timeout_secs` 不得为 0：本地大模型冷启动慢，设成 0 会让每次请求立刻超时。
+    /// - `temperature` 必须落在 0.0..=2.0：超出区间的值会被模型服务拒绝。
     pub fn normalize(&mut self) {
         if self.fetch_interval_secs < MIN_FETCH_INTERVAL_SECS {
             self.fetch_interval_secs = MIN_FETCH_INTERVAL_SECS;
         }
+        if self.max_tokens_per_article < MIN_TOKENS_PER_ARTICLE {
+            self.max_tokens_per_article = MIN_TOKENS_PER_ARTICLE;
+        }
+        if self.max_calls_per_day < MIN_CALLS_PER_DAY {
+            self.max_calls_per_day = MIN_CALLS_PER_DAY;
+        }
+        if self.llm.timeout_secs < MIN_TIMEOUT_SECS {
+            self.llm.timeout_secs = MIN_TIMEOUT_SECS;
+        }
+        if self.llm_light.timeout_secs < MIN_TIMEOUT_SECS {
+            self.llm_light.timeout_secs = MIN_TIMEOUT_SECS;
+        }
+        let (lo, hi) = TEMPERATURE_RANGE;
+        self.llm.temperature = self.llm.temperature.clamp(lo, hi);
+        self.llm_light.temperature = self.llm_light.temperature.clamp(lo, hi);
     }
 }
 
@@ -1203,7 +1303,10 @@ impl SettingsStore {
     ///
     /// 直接 `fs::write` 是原地截断写，进程在截断与写完之间崩溃会留下空文件，
     /// 下次启动整份配置归零。
-    pub fn save(&self, settings: &Settings) -> Result<(), String> {
+    ///
+    /// 返回**实际写盘的内容**（已归一化）——调用方必须用返回值更新内存状态，
+    /// 否则内存里留的是归一化前的旧值（例如采集间隔 0），与磁盘不一致。
+    pub fn save(&self, settings: &Settings) -> Result<Settings, String> {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1220,7 +1323,8 @@ impl SettingsStore {
         std::fs::rename(&tmp, &self.path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("替换设置文件失败 ({}): {e}", self.path.display())
-        })
+        })?;
+        Ok(normalized)
     }
 
     pub fn path(&self) -> &Path {
@@ -1356,6 +1460,48 @@ mod tests {
         let after = std::fs::read_to_string(&path).expect("读设置");
         assert!(after.contains("oops"), "不应擅自改写用户的配置文件");
     }
+
+    /// `normalize()` 的文档承诺"把越界字段拉回合法范围"——
+    /// 每个被承诺的字段都要真的被夹住。
+    #[test]
+    fn normalize_clamps_every_out_of_range_field() {
+        let mut s = Settings {
+            fetch_interval_secs: 0,
+            max_tokens_per_article: 0,
+            max_calls_per_day: 0,
+            ..Default::default()
+        };
+        s.llm.timeout_secs = 0;
+        s.llm_light.timeout_secs = 0;
+        s.llm.temperature = 5.0;
+        s.llm_light.temperature = -1.0;
+        s.normalize();
+        assert_eq!(s.fetch_interval_secs, MIN_FETCH_INTERVAL_SECS);
+        assert_eq!(s.max_tokens_per_article, MIN_TOKENS_PER_ARTICLE);
+        assert_eq!(s.max_calls_per_day, MIN_CALLS_PER_DAY);
+        assert_eq!(s.llm.timeout_secs, MIN_TIMEOUT_SECS);
+        assert_eq!(s.llm_light.timeout_secs, MIN_TIMEOUT_SECS);
+        assert_eq!(s.llm.temperature, 2.0);
+        assert_eq!(s.llm_light.temperature, 0.0);
+    }
+
+    /// `save()` 必须返回**实际写盘的那份**（已归一化），
+    /// 否则调用方手里的内存状态与磁盘不一致（界面显示 0、实际生效 2）。
+    #[test]
+    fn save_returns_the_normalized_content_it_wrote() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let store = SettingsStore::new(dir.path().join("settings.json"));
+        let s = Settings {
+            fetch_interval_secs: 0,
+            ..Default::default()
+        };
+        let written = store.save(&s).expect("保存设置");
+        assert_eq!(written.fetch_interval_secs, MIN_FETCH_INTERVAL_SECS);
+        // 磁盘上的内容必须与返回值一致
+        let loaded = store.load();
+        assert_eq!(loaded.fetch_interval_secs, MIN_FETCH_INTERVAL_SECS);
+        assert_eq!(loaded, written, "返回值必须与磁盘内容一致");
+    }
 }
 ```
 
@@ -1367,7 +1513,7 @@ Expected: FAIL —— `Settings` 未定义。
 - [x] **Step 3: 确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml infra::config -- --nocapture`
-Expected: PASS，9 个测试全绿（含字段规范化夹取、原子写、轻量模型独立配置）。
+Expected: PASS，11 个测试全绿（含字段规范化夹取、原子写、轻量模型独立配置、normalize 补齐越界字段、save 返回写盘内容）。
 
 - [x] **Step 4: 提交**
 
@@ -1780,12 +1926,14 @@ impl AppState {
     }
 
     pub fn save_settings(&self, settings: Settings) -> Result<(), String> {
-        self.settings_store.save(&settings)?;
+        // `save()` 返回**实际写盘的那份**（已归一化）——必须用返回值更新内存状态，
+        // 否则内存里留的是归一化前的旧值（例如采集间隔 0），与磁盘不一致。
+        let normalized = self.settings_store.save(&settings)?;
         let mut guard = self
             .settings
             .write()
             .map_err(|_| "设置锁已损坏".to_string())?;
-        *guard = settings;
+        *guard = normalized;
         Ok(())
     }
 }

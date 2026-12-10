@@ -352,6 +352,15 @@ CREATE TABLE IF NOT EXISTS schema_version (
 );
 ```
 
+**PRAGMA 施加位置的准确表述**（`001_init.sql` 开头的注释略过时，以本段为准）：
+
+> `001_init.sql` 第 4-5 行的注释写「运行时真正生效的是 `infra/db.rs` 的连接级 `configure()`（每条连接都要单独设置）」——**现在的准确表述是**：
+>
+> - `journal_mode = WAL` 是**库文件级**设置（写进库文件头，持久生效），由 `db::configure()` 设**一次**；
+> - `foreign_keys` 与 `busy_timeout` 是**连接级**设置，由 `db::open()` 里的 `SqliteConnectionManager::with_init` 在**每条新建连接**上施加。
+>
+> （`001_init.sql` 已定稿不改，其注释保留原文。）
+
 **三个要紧的设计点**（技术方案原文，保留）：
 
 - `material.fingerprint` 唯一索引（作用域 `(ip_id, fingerprint)`）做去重，比事后跑相似度便宜得多
