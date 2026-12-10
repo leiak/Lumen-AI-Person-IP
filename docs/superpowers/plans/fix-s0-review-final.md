@@ -509,7 +509,7 @@ pnpm build
 ```
 
 Expected：
-- Rust 测试数从 49 增至 **56**（新增 M2 ×1、M3 ×1、S4 ×1、S2 ×1；S3 是给已有测试加断言，不新增）。
+- Rust 测试数从 49 增至 **53**（新增 M2 ×1、M3 ×1、S4 ×1、S2 ×1；S3 是给已有测试加断言，不新增）。
 - Clippy 退出码 0，只剩已知的 4 条 manifest 级 `unused_dependencies`。
 - vitest 从 2 增至 **3**。
 - `pnpm build` 零错误。

@@ -16,18 +16,18 @@
 
 每个切片独立可验收，**切片跑通才开下一个**。详细计划文件在各自开工前写。
 
-| 切片 | 计划文件 | 内容 | 验收 |
-|---|---|---|---|
-| S0 | `2026-12-10-s0-foundation.md` | 脚手架、DB、迁移、IPC 骨架、设置页 | 重启不丢数据；`cargo test` + `vitest` 全绿 |
-| S1 | `2026-12-10-s1-ip-profile.md` | 人设配置 + 提示词实时预览 | 改人设即时看到四段提示词全文变化 |
-| S2 | `2026-12-10-s2-material-collect.md` | 素材录入 + RSS 采集 + 去重 + 打分 | 同一 RSS 重复采集不产生重复行 |
-| S3 | `2026-12-10-s3-generate-qc.md` | 生成 + 流式 + 质检五项 | 产出达标文并保存；禁用词拦截生效 |
-| S4 | `2026-12-10-s4-platform-rewrite.md` | 平台改写 + 导出 MD + 剪贴板 | 一稿四版，导出可直接发布 |
-| S5 | `2026-12-10-s5-publish-record.md` | 发布回填 + 状态流转 | draft→approved→published 全链路 |
-| S6 | `2026-12-10-s6-comments.md` | 评论导入 + 公开页抓取 + LLM 打标 | 评论带三组标签入库 |
-| S7 | `2026-12-10-s7-digest-prompt.md` | 复盘摘要 + 提示词版本 + 切换 | 反馈指令实际改变下一批文章写法，可回滚 |
-| S8 | `2026-12-10-s8-dashboard.md` | 数据看板 | 平台对比与趋势图正确 |
-| S9 | `2026-12-10-s9-backup-schedule.md` | 备份恢复 + 调度 + 更新器 | 备份可恢复；定时任务按频率跑 |
+| 切片 | 计划文件 | 内容 | 验收 | 状态 |
+|---|---|---|---|---|
+| S0 | `2026-12-10-s0-foundation.md` | 脚手架、DB、迁移、IPC 骨架、设置页 | 重启不丢数据；`cargo test` + `vitest` 全绿 | ✅ 已验收（53 Rust + 3 前端测试） |
+| S1 | `2026-12-10-s1-ip-profile.md` | 人设配置 + 提示词实时预览 | 改人设即时看到四段提示词全文变化 | 🔄 进行中 |
+| S2 | `2026-12-10-s2-material-collect.md` | 素材录入 + RSS 采集 + 去重 + 打分 | 同一 RSS 重复采集不产生重复行 | 未开始 |
+| S3 | `2026-12-10-s3-generate-qc.md` | 生成 + 流式 + 质检五项 | 产出达标文并保存；禁用词拦截生效 | 未开始 |
+| S4 | `2026-12-10-s4-platform-rewrite.md` | 平台改写 + 导出 MD + 剪贴板 | 一稿四版，导出可直接发布 | 未开始 |
+| S5 | `2026-12-10-s5-publish-record.md` | 发布回填 + 状态流转 | draft→approved→published 全链路 | 未开始 |
+| S6 | `2026-12-10-s6-comments.md` | 评论导入 + 公开页抓取 + LLM 打标 | 评论带三组标签入库 | 未开始 |
+| S7 | `2026-12-10-s7-digest-prompt.md` | 复盘摘要 + 提示词版本 + 切换 | 反馈指令实际改变下一批文章写法，可回滚 | 未开始 |
+| S8 | `2026-12-10-s8-dashboard.md` | 数据看板 | 平台对比与趋势图正确 | 未开始 |
+| S9 | `2026-12-10-s9-backup-schedule.md` | 备份恢复 + 调度 + 更新器 | 备份可恢复；定时任务按频率跑 | 未开始 |
 
 ---
 
@@ -140,6 +140,22 @@ pnpm build                                                 # vue-tsc 无错误
 
 ---
 
+## 推迟项登记（别忘）
+
+终审提出但**不在当前切片**处理的问题，各自挂在明确的切片上。开工对应切片时先看这一节。
+
+| 项 | 问题 | 挂在 | 处置要点 |
+|---|---|---|---|
+| 设置解析失败对用户不可见 | `settings.json` 写坏时整份配置静默归零，唯一线索是 release 版看不到的 `tracing::warn!` | **S9** | `SettingsStore::load()` 回传警告 → `AppState` 存警告 → 新增 IPC 命令 → 设置页用 `n-alert` 显示。S9 做落盘日志时一并做，届时有日志兜底 |
+| CSP 为空 | `tauri.conf.json` 的 `"csp": null`，而 S2 起会渲染远端 RSS 标题、S5 的评论、S3 的大模型输出 | **S2 开工前置** | 现在加 CSP 会打断 Vite dev server 的 HMR（需 `unsafe-inline` 与 `ws:`）。S2 开始渲染远端内容**前**必须落一条 `default-src 'self'` |
+| `keyring_service` 前端可写 | 配置里的 `keyring_service` 由前端可写，将来写 `set_api_key` 时若直接采用，webview 可把密钥写进任意 Windows 凭据条目 | **S3 硬约束** | `set_api_key` 的**服务名用 Rust 侧常量** `DEFAULT_KEYRING_SERVICE`，只让 `keyring_user` 可配 |
+| updater `pubkey` 为空串 | `""` 看起来像「已配置」，更新检查会报费解的 minisign 错误 | **S9** | 做应用内更新时配真实公钥；现在改 `null` 可能让配置反序列化失败 |
+| 前端 `@tauri-apps/plugin-fs` 未用 | Rust 侧插件已删，JS 包还在（从未 import） | **S9** | 删它要动 `pnpm-lock.yaml`，本机 pnpm 环境出过问题，为零收益不冒险 |
+| `material.hot_score` / `article.sim_score` / `source_config.weight` 可空化 | 三个字段当前是不可空的数值，但「还没打分」与「打了 0 分」不可区分 | **S2 / S3** | 属表结构变更，走新的 `002_*.sql` 迁移（`001_init.sql` 已定稿不可改） |
+| 文件系统插件何时加回 | S0 摘掉了 fs 插件与 `fs:allow-appdata-write` | **S3 / S5 / S9** | 真要用时加回，但 scope 必须收窄到具体子目录，**绝不能包含应用数据目录本身**（`$APPDATA/*` 恰好命中 `app_data_dir()` 一级，插件的 `remove` 对目录是递归删除） |
+
+---
+
 ## 已完成的前置工作
 
 - [x] 环境探明：pnpm 可用 / npm 损坏 / MSVC BuildTools 18 / WebView2 已装 / Rust 已切 MSVC 工具链
@@ -147,3 +163,6 @@ pnpm build                                                 # vue-tsc 无错误
 - [x] Tauri 2 + Vue 3 + TS 脚手架已生成并并入仓库根目录
 - [x] 前后端依赖安装完成（含 reqwest 0.13 feature 名修正为 `rustls`）
 - [x] 设计文档写完并提交（`6fed910`）
+- [x] S0 地基切片验收通过（`842620a`）：`cargo test` 53 全绿、`clippy` 退出码 0、`pnpm typecheck` 零错误、`pnpm test` 3 全绿、`pnpm build` 通过
+- [x] S0 整片终审（`agent-skills:code-reviewer`）→ REQUEST CHANGES，4 Must / 7 Should 逐条定夺并修完，见 `fix-s0-review-final.md`
+- [x] S1 计划写完（`2026-12-10-s1-ip-profile.md`）

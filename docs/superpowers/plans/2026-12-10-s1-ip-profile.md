@@ -1154,7 +1154,7 @@ describe('ip api', () => {
 pnpm test
 ```
 
-Expected: 原有 2 个 + 新增 3 个 = 5 个通过。
+Expected: S0 基线 3 个 + 新增 3 个 = 6 个通过。
 
 - [ ] **Step 5: 写 store**
 
@@ -1524,9 +1524,9 @@ pnpm build
 ```
 
 Expected:
-- Rust：**44 + 本切片新增 = 全绿**（`domain::prompt` 9 个 + `domain::ip_profile` 6 个 + `ip_profile_persistence` 1 个 + Task 1 的 1 个 = 至少 61）。
+- Rust：**53 + 本切片新增 17 = 全绿 70**（`domain::prompt` 9 个 + `domain::ip_profile` 6 个 + `ip_profile_persistence` 1 个 + Task 1 的 1 个 = 17）。
 - Clippy：退出码 0（只剩那 4 条 manifest 级 `unused_dependencies`）。
-- vitest：全绿（原 2 + api 3 + store 3 = 至少 8）。
+- vitest：全绿（S0 基线 3 + api 3 + store 3 = 9）。
 - `pnpm build`：零错误，产出 `dist/`。
 
 - [ ] **Step 2: 桌面端冒烟**
