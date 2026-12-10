@@ -108,6 +108,18 @@ pnpm build                                                 # vue-tsc 无错误
 
 > `001_init.sql` 已定稿，后续切片只能通过新增 `002_*.sql` 迁移改结构，**不能再改 001**。
 
+### 时间戳插入约定
+
+**插入语句一律不列 `created_at` / `updated_at` 两列。**
+
+显式写空串会覆盖掉 DB 的 `datetime('now','localtime')` 默认值，
+列表页会出现空的创建时间，且没有任何测试会红。
+
+> 实体模型（`src-tauri/src/models.rs`）的这两个字段是 `String` 且默认值为空串——
+> 用 `..Default::default()` 组装实体时**不要**把它们写进 INSERT 语句。
+> 护栏：`src-tauri/tests/model_defaults.rs::timestamps_are_filled_by_database_default`
+> 证明「不列时间列时 DB 默认值生效」。
+
 ### 环境约定（已实测，勿改）
 
 | 项 | 值 |
