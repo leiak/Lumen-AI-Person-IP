@@ -1486,7 +1486,7 @@ const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(3600);
 /// 正常路径下 `save` 会 `remove_file` 掉自己的临时文件；
 /// 但进程被强杀/断电时临时文件会残留，而唯一命名让残留只增不减。
 ///
-/// 只删「同目录 + 名字含 `.tmp.` + 修改时间早于 `max_age`」的，
+/// 只删「同目录 +（名字含 `.tmp.` **或**是旧版固定临时名 `{stem}.tmp`）+ 修改时间早于 `max_age`」的，
 /// 避免误删其它进程正在写的临时文件。
 ///
 /// `max_age` 以参数注入：生产传 1 小时，测试传 0（秒），
@@ -1501,9 +1501,15 @@ fn cleanup_stale_tmp_files(path: &Path, max_age: Duration) {
     let Some(cutoff) = std::time::SystemTime::now().checked_sub(max_age) else {
         return;
     };
+    // 老版本（唯一命名改造之前）用的是固定临时名 `{stem}.tmp`，没有 `.tmp.` 后缀。
+    // 它同样可能是崩溃残留，一并回收——但用精确相等判断，不放宽成 contains(".tmp")。
+    let legacy_tmp_name = path
+        .file_name()
+        .map(|s| format!("{}.tmp", s.to_string_lossy()))
+        .unwrap_or_default();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !name.contains(".tmp.") {
+        if name != legacy_tmp_name && !name.contains(".tmp.") {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
@@ -1667,6 +1673,19 @@ mod tests {
         assert!(path.exists(), "保存应成功");
     }
 
+    /// 旧版本（唯一命名改造之前）的固定临时名 `settings.json.tmp` 同样是崩溃残留，
+    /// 也必须被回收——它没有 `.tmp.` 后缀，只靠 contains(".tmp.") 匹配不到。
+    #[test]
+    fn legacy_fixed_name_tmp_file_is_cleaned_up() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("settings.json");
+        // 老版本写盘时用的固定临时名（无 `.tmp.` 后缀）。
+        let legacy = dir.path().join("settings.json.tmp");
+        std::fs::write(&legacy, "{}").expect("写旧版残留文件");
+        cleanup_stale_tmp_files(&path, std::time::Duration::from_secs(0));
+        assert!(!legacy.exists(), "旧版固定名残留的临时文件应被清理");
+    }
+
     /// 原子写：保存后不留临时文件，且内容是完整的一份 JSON。
     #[test]
     fn save_is_atomic_and_leaves_no_tmp_file() {
@@ -1763,7 +1782,7 @@ Expected: FAIL —— `Settings` 未定义。
 - [x] **Step 3: 确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml infra::config -- --nocapture`
-Expected: PASS，15 个测试全绿（含字段规范化夹取、原子写、轻量模型独立配置、normalize 补齐越界字段、save 返回写盘内容、LlmConfig 默认值可直接用、崩溃残留 tmp 回收）。
+Expected: PASS，16 个测试全绿（含字段规范化夹取、原子写、轻量模型独立配置、normalize 补齐越界字段、save 返回写盘内容、LlmConfig 默认值可直接用、崩溃残留 tmp 回收含旧版固定名）。
 
 - [x] **Step 4: 提交**
 
@@ -2401,10 +2420,12 @@ Expected: PASS，models.rs 的 6 个单元测试 + 集成测试 `model_defaults`
 >
 > 实测（Task 6 + Task 7 一起装配后）：
 > ```
-> running 43 tests ... test result: ok. 43 passed; 0 failed
+> running 44 tests ... test result: ok. 44 passed; 0 failed
 > running 4 tests  ... test result: ok. 4 passed; 0 failed
 > ```
-> 即 43 个单元测试（原有 38 + models 1 + config 2 + 本轮 comment/LlmConfig/tmp 3 个）+ 4 个集成测试 = 47 个，全绿。
+> 即 44 个单元测试（原有 38 + 第二轮 models 1 + config 2 + 第三轮 config 2 + 本轮 config 1）+ 4 个集成测试 = 48 个，全绿。
+>
+> 第三轮补的 comment 三列断言是加在**已有**测试 `defaulted_entities_use_check_valid_values` 里的，不新增测试数。
 
 - [ ] **Step 4: 提交**
 
@@ -2615,18 +2636,13 @@ pub async fn ping(state: tauri::State<'_, AppState>) -> Result<String, String> {
         let expected = crate::infra::db::expected_versions();
         if applied != expected {
             tracing::warn!("迁移版本不一致: 已应用 {applied:?}, 期望 {expected:?}");
+            // 版本号集合不含本机路径，可以安全地展示给用户。
             let msg = if applied.len() < expected.len() {
-                format!(
-                    "数据库迁移版本不完整（已应用 {} 个，期望 {} 个）",
-                    applied.len(),
-                    expected.len()
-                )
+                format!("数据库迁移版本不完整（已应用 {applied:?}，期望 {expected:?}）")
+            } else if applied.len() > expected.len() {
+                format!("数据库迁移版本超出预期（已应用 {applied:?}，期望 {expected:?}）")
             } else {
-                format!(
-                    "数据库迁移版本超出预期（已应用 {} 个，期望 {} 个）",
-                    applied.len(),
-                    expected.len()
-                )
+                format!("数据库迁移版本不匹配（已应用 {applied:?}，期望 {expected:?}）")
             };
             return Err(msg);
         }
@@ -2740,7 +2756,7 @@ Run:
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
-Expected: 测试全绿（43 单元 + 4 集成 = 47），clippy 无 error。
+Expected: 测试全绿（44 单元 + 4 集成 = 48），clippy 无 error。
 
 若报 `app.path()` 未找到，导入 `use tauri::Manager;`。
 
