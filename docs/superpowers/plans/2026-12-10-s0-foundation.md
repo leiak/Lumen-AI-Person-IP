@@ -373,7 +373,7 @@ git commit -m "feat(db): 迁移 001 全量表结构（10 张表：9 业务表 + 
 - Create: `src-tauri/src/infra/db.rs`
 - Modify: `src-tauri/src/lib.rs`
 
-- [ ] **Step 1: 写失败的测试**
+- [x] **Step 1: 写失败的测试**
 
 `src-tauri/src/infra/db.rs`：
 
@@ -789,12 +789,12 @@ pub mod db;
 pub mod keyring;
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml infra::db -- --nocapture`
 Expected: FAIL —— `mod config; mod keyring;` 尚不存在，或 `migrate` 未定义。
 
-- [ ] **Step 3: 补上 config 与 keyring 的空模块使其可编译**
+- [x] **Step 3: 补上 config 与 keyring 的空模块使其可编译**
 
 `src-tauri/src/infra/config.rs` 与 `keyring.rs` 本 Task 先建占位（内容见 Task 4、Task 5），此处先写：
 
@@ -806,12 +806,12 @@ Expected: FAIL —— `mod config; mod keyring;` 尚不存在，或 `migrate` �
 // keyring.rs 占位，Task 5 填充
 ```
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml infra::db -- --nocapture`
 Expected: PASS，11 个测试全绿（含 CHECK 约束、唯一约束、DDL 一致性、并发首启）。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add src-tauri/src/infra
@@ -878,7 +878,7 @@ git commit -m "feat(infra): SQLite 连接池、PRAGMA 配置与幂等迁移执�
 **Files:**
 - Create: `src-tauri/src/infra/config.rs`
 
-- [ ] **Step 1: 写失败的测试**
+- [x] **Step 1: 写失败的测试**
 
 ```rust
 use serde::{Deserialize, Serialize};
@@ -1044,17 +1044,17 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml infra::config -- --nocapture`
 Expected: FAIL —— `Settings` 未定义。
 
-- [ ] **Step 3: 确认通过**
+- [x] **Step 3: 确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml infra::config -- --nocapture`
 Expected: PASS，5 个测试全绿。
 
-- [ ] **Step 4: 提交**
+- [x] **Step 4: 提交**
 
 ```bash
 git add src-tauri/src/infra/config.rs
@@ -1068,7 +1068,7 @@ git commit -m "feat(infra): 设置文件读写与默认值兜底"
 **Files:**
 - Create: `src-tauri/src/infra/keyring.rs`
 
-- [ ] **Step 1: 写实现**
+- [x] **Step 1: 写实现**
 
 ```rust
 use keyring::Entry;
@@ -1110,12 +1110,12 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: 运行测试确认通过**
+- [x] **Step 2: 运行测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml infra::keyring -- --nocapture`
 Expected: PASS。
 
-- [ ] **Step 3: 提交**
+- [x] **Step 3: 提交**
 
 ```bash
 git add src-tauri/src/infra/keyring.rs
