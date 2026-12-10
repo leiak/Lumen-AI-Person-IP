@@ -1892,7 +1892,7 @@ git commit -m "feat(infra): 系统钥匙串存取 API Key"
 >
 > `Comment` 增加 `external_id: Option<String>` 字段（平台侧评论 id，手动录入为 `None`），与 `001_init.sql` 的 `comment` 表对齐。
 
-- [ ] **Step 1: 写模型**
+- [x] **Step 1: 写模型**
 
 ```rust
 use serde::{Deserialize, Serialize};
@@ -2257,7 +2257,7 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: 写集成测试：默认值必须真的能入库**
+- [x] **Step 2: 写集成测试：默认值必须真的能入库**
 
 `src-tauri/tests/model_defaults.rs`：
 
@@ -2410,7 +2410,7 @@ fn timestamps_are_filled_by_database_default() {
 > `ip_desk_lib::models` / `ip_desk_lib::infra` 要能 pub 访问——由 Task 7 的 `pub mod models;` 保证
 > （`infra` 在 Task 3 已经是 `pub mod infra;`）。
 
-- [ ] **Step 3: 运行测试确认通过**
+- [x] **Step 3: 运行测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml`
 Expected: PASS，models.rs 的 6 个单元测试 + 集成测试 `model_defaults`（4 个用例）全绿。
@@ -2427,7 +2427,7 @@ Expected: PASS，models.rs 的 6 个单元测试 + 集成测试 `model_defaults`
 >
 > 第三轮补的 comment 三列断言是加在**已有**测试 `defaulted_entities_use_check_valid_values` 里的，不新增测试数。
 
-- [ ] **Step 4: 提交**
+- [x] **Step 4: 提交**
 
 Task 6 与 Task 7 紧密耦合（集成测试要靠 Task 7 的 `pub mod models;`），
 实际实施时**合并为一次代码提交**：
@@ -2451,7 +2451,7 @@ git commit -m "feat(app): 实体模型、应用状态与设置命令"
 - Modify: `src-tauri/src/infra/config.rs`（`SettingsStore` 加 `#[derive(Clone)]`）
 - Modify: `src-tauri/tauri.conf.json`（加 `plugins.updater` 段，否则启动即 panic）
 
-- [ ] **Step 1: 写 AppState**
+- [x] **Step 1: 写 AppState**
 
 > **前置改动**：给 `src-tauri/src/infra/config.rs` 的 `SettingsStore` 加 `#[derive(Clone)]`
 > （它只含一个 `PathBuf`，可克隆）。命令层要把写盘动作移进 `spawn_blocking`，
@@ -2589,7 +2589,7 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: 写设置命令**
+- [x] **Step 2: 写设置命令**
 
 > **M1（务必照做）：凡是要碰数据库或文件的命令，必须是 `async fn` 且把阻塞部分
 > 放进 `tauri::async_runtime::spawn_blocking`。**
@@ -2660,7 +2660,7 @@ pub async fn ping(state: tauri::State<'_, AppState>) -> Result<String, String> {
 pub mod settings;
 ```
 
-- [ ] **Step 3: 重写 lib.rs 装配**
+- [x] **Step 3: 重写 lib.rs 装配**
 
 `src-tauri/src/lib.rs`：
 
@@ -2749,7 +2749,7 @@ pub fn run() {
 > `%APPDATA%\com.lumen.personip\ip.db` 被创建且含 9 张业务表 + `schema_version`（共 10 张表；
 > `sqlite_master` 里另有 AUTOINCREMENT 自动建的 `sqlite_sequence`，table 总数为 11）。
 
-- [ ] **Step 4: 编译、全量测试与真机启动验证**
+- [x] **Step 4: 编译、全量测试与真机启动验证**
 
 Run:
 ```bash
@@ -2774,7 +2774,7 @@ Expected: 测试全绿（44 单元 + 4 集成 = 48），clippy 无 error。
 > `-D warnings`（传给 clippy/rustc）不会把它变成 error，因此不阻塞。
 > 依赖保留不删——它们在 S1+ 的采集器 / 指纹 / 定时任务里会被真正用到。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 与 Task 6 合并为一次代码提交（见 Task 6 Step 4），文档另起一次提交。
 
@@ -2797,7 +2797,7 @@ Expected: 测试全绿（44 单元 + 4 集成 = 48），clippy 无 error。
 - Create: `src/api/client.ts`
 - Create: `src/api/settings.ts`
 
-- [ ] **Step 1: 写类型定义**
+- [x] **Step 1: 写类型定义**
 
 `src/types/models.ts`：
 
@@ -2948,13 +2948,34 @@ export interface SourceConfig {
 }
 ```
 
-- [ ] **Step 2: 写 api 客户端**
+- [x] **Step 2: 写 api 客户端**
 
 `src/api/client.ts`：
 
 ```ts
 import { invoke } from '@tauri-apps/api/core'
-import { message } from 'naive-ui'
+import { createDiscreteApi } from 'naive-ui'
+import type { MessageApi } from 'naive-ui'
+
+/**
+ * naive-ui 2.45.3 的根入口**没有**导出独立的 `message`——
+ * 它只导出 `useMessage`（必须在组件 setup 里调用）与 `createDiscreteApi`。
+ * `import { message } from 'naive-ui'` 在本版本编译不过（TS2614）。
+ *
+ * 这里用官方的 discrete API：它自己挂一个脱离组件树的 Provider，
+ * 于是 `withToast` 这种非组件里的函数也能弹提示。
+ *
+ * **懒创建**：模块被 import 时不产生副作用（不挂 DOM），
+ * 第一次真的需要弹提示时才创建。
+ */
+let discrete: { message: MessageApi } | null = null
+
+function messageApi(): MessageApi {
+  if (!discrete) {
+    discrete = createDiscreteApi(['message'])
+  }
+  return discrete.message
+}
 
 /**
  * 统一的 invoke 包装：成功返回结果，失败弹一次中文提示并返回 null。
@@ -2964,7 +2985,7 @@ export async function withToast<T>(p: Promise<T>, label: string): Promise<T | nu
   try {
     return await p
   } catch (e) {
-    message.error(`${label}失败：${String(e)}`)
+    messageApi().error(`${label}失败：${String(e)}`)
     return null
   }
 }
@@ -2982,13 +3003,17 @@ import type { Settings } from '../types/models'
 
 export const getSettings = () => invokeApi<Settings>('get_settings')
 
+/**
+ * 保存设置。后端会做归一化（夹紧非法值），返回的是**实际生效**的那份，
+ * 调用方必须用返回值回显，而不是把入参原样塞回表单。
+ */
 export const saveSettings = (settings: Settings) =>
   invokeApi<Settings>('save_settings', { settings })
 
 export const ping = () => invokeApi<string>('ping')
 ```
 
-- [ ] **Step 3: 写路由**
+- [x] **Step 3: 写路由**
 
 `src/router/index.ts`：
 
@@ -3015,7 +3040,7 @@ const router = createRouter({
 export default router
 ```
 
-- [ ] **Step 4: 写应用外壳**
+- [x] **Step 4: 写应用外壳**
 
 `src/layouts/AppShell.vue`：
 
@@ -3079,7 +3104,7 @@ function handleUpdateValue(key: string | number | null | undefined) {
 >    （`node_modules/naive-ui/es/menu/src/MenuOption.mjs` 里既不认 `path` 也不认 `href`），
 >    必须把路径放进 `key`，再在 `@update:value` 里 `router.push()`。
 
-- [ ] **Step 5: 写入口与根组件**
+- [x] **Step 5: 写入口与根组件**
 
 > **不要 import naive-ui 的 CSS**。naive-ui 2.45.3 已全面改用 CSS-in-JS——
 > `node_modules/naive-ui/es/` 下**没有任何 `.css` 文件**，`es/style/` 目录也不存在。
@@ -3120,7 +3145,7 @@ import AppShell from './layouts/AppShell.vue'
 </template>
 ```
 
-- [ ] **Step 6: 写六个占位页面**
+- [x] **Step 6: 写六个占位页面**
 
 > **Naive UI 不做全局注册**：模板里的 `<n-card>` / `<n-empty>` 若不在 `<script setup>` 里 import，
 > 会被当成未知元素（`vue-tsc` 报错，运行时也渲染不出）。每个页面都要显式 import 用到的组件。
@@ -3146,12 +3171,12 @@ import { NCard, NEmpty } from 'naive-ui'
 - 数据看板 / S8 切片实现：平台对比、趋势图、爆款扑街清单
 - 设置 / S0 实现 LLM 配置与调度开关，S7 追加提示词版本管理
 
-- [ ] **Step 7: 类型检查**
+- [x] **Step 7: 类型检查**
 
 Run: `pnpm typecheck`
 Expected: 无错误。
 
-- [ ] **Step 8: 提交**
+- [x] **Step 8: 提交**
 
 ```bash
 git add src
@@ -3167,7 +3192,7 @@ git commit -m "feat(web): 前端骨架、hash 路由、Naive UI 外壳与六页�
 - Create: `src/api/__tests__/client.test.ts`
 - Modify: `tsconfig.json`
 
-- [ ] **Step 1: 写 vitest 配置**
+- [x] **Step 1: 写 vitest 配置**
 
 `vitest.config.ts`：
 
@@ -3178,7 +3203,20 @@ import vue from '@vitejs/plugin-vue'
 export default defineConfig({
   plugins: [vue()],
   test: {
-    environment: 'jsdom',
+    /**
+     * 默认用 node 环境。
+     *
+     * 本机 Node 是 22.13.1，缺 `zlib.createZstdDecompress`（Node ≥ 22.15 才有），
+     * 而 jsdom 31 依赖的 undici 8 在 **import 阶段**就会解引用它并抛
+     * `Cannot read properties of undefined (reading 'bind')`——
+     * 也就是 jsdom 环境一加载就崩，与测试内容无关。
+     *
+     * S0 的测试（api 层的错误处理）不需要 DOM，所以先用 node 环境。
+     * 将来写 Vue 组件测试时，在该测试文件顶部加一行
+     * `// @vitest-environment jsdom`，并先把 Node 升到 ≥ 22.15
+     * （或把 jsdom 降到不依赖 undici 8 的版本）。
+     */
+    environment: 'node',
     globals: true,
     include: ['src/**/*.test.ts'],
   },
@@ -3201,23 +3239,25 @@ export default defineConfig({
 "include": ["vite.config.ts", "vitest.config.ts"]
 ```
 
-- [ ] **Step 2: 写失败测试**
+- [x] **Step 2: 写失败测试**
 
 `src/api/__tests__/client.test.ts`：
 
 ```ts
 import { describe, expect, it, vi } from 'vitest'
 
+const { errorMock } = vi.hoisted(() => ({ errorMock: vi.fn() }))
+
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
 }))
 
+// naive-ui 2.45.3 不导出独立的 `message`，client.ts 走的是 createDiscreteApi。
 vi.mock('naive-ui', () => ({
-  message: { error: vi.fn() },
+  createDiscreteApi: vi.fn(() => ({ message: { error: errorMock } })),
 }))
 
 import { invoke } from '@tauri-apps/api/core'
-import { message } from 'naive-ui'
 import { withToast } from '../client'
 
 describe('withToast', () => {
@@ -3225,24 +3265,28 @@ describe('withToast', () => {
     vi.mocked(invoke).mockResolvedValue({ ok: 1 })
     const r = await withToast(invoke('x'), '加载')
     expect(r).toEqual({ ok: 1 })
-    expect(message.error).not.toHaveBeenCalled()
+    expect(errorMock).not.toHaveBeenCalled()
   })
 
   it('失败时弹出中文提示并返回 null', async () => {
     vi.mocked(invoke).mockRejectedValue('连接失败')
     const r = await withToast(invoke('x'), '加载')
     expect(r).toBeNull()
-    expect(message.error).toHaveBeenCalledWith('加载失败：连接失败')
+    expect(errorMock).toHaveBeenCalledWith('加载失败：连接失败')
   })
 })
 ```
 
-- [ ] **Step 3: 运行测试确认通过**
+> `vi.hoisted` 的作用：`vi.mock` 的工厂函数会被**提升**到 import 之前执行，
+> 直接在工厂里引用模块级 `const errorMock` 会拿到 undefined（TDZ）。
+> `vi.hoisted` 声明的变量与 mock 工厂同在提升区，能被工厂闭包捕获。
+
+- [x] **Step 3: 运行测试确认通过**
 
 Run: `pnpm test`
 Expected: PASS，2 个测试。
 
-- [ ] **Step 4: 提交**
+- [x] **Step 4: 提交**
 
 ```bash
 git add vitest.config.ts src/api/__tests__ tsconfig.json tsconfig.node.json
