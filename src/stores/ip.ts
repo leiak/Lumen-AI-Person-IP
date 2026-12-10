@@ -87,5 +87,13 @@ export const useIpStore = defineStore('ip', () => {
     if (p) preview.value = p
   }
 
-  return { ips, draft, currentId, preview, loadIps, select, createNew, save, schedulePreview, refreshPreview }
+  /** 取消待触发的防抖预览。组件卸载时调用，避免离开页面后还打一次请求。 */
+  function cancelPreview(): void {
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+  }
+
+  return { ips, draft, currentId, preview, loadIps, select, createNew, save, schedulePreview, refreshPreview, cancelPreview }
 })

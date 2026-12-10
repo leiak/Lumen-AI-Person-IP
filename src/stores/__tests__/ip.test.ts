@@ -1,17 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 
-const { previewMock, saveMock, listMock } = vi.hoisted(() => ({
+const { previewMock, saveMock, listMock, getMock } = vi.hoisted(() => ({
   previewMock: vi.fn(),
   saveMock: vi.fn(),
   listMock: vi.fn(),
+  getMock: vi.fn(),
 }))
 
 vi.mock('../../api/ip', () => ({
   listIps: listMock,
   saveIpProfile: saveMock,
   previewPrompt: previewMock,
-  getIpProfile: vi.fn(),
+  getIpProfile: getMock,
 }))
 
 vi.mock('../../api/client', () => ({
@@ -27,6 +28,7 @@ describe('ip store', () => {
     previewMock.mockReset()
     saveMock.mockReset()
     listMock.mockReset()
+    getMock.mockReset()
   })
 
   it('schedulePreview 会防抖：连续调用只发一次请求', async () => {
@@ -59,5 +61,24 @@ describe('ip store', () => {
     expect(ok).toBe(true)
     expect(store.draft.id).toBe(7)
     expect(store.currentId).toBe(7)
+  })
+
+  it('select 会按 id 取回人设并载入草稿', async () => {
+    getMock.mockResolvedValue({ id: 5, name: '老李', domain: '前端', persona: '十年前端' })
+    const store = useIpStore()
+    await store.select(5)
+    expect(getMock).toHaveBeenCalledWith(5)
+    expect(store.currentId).toBe(5)
+    expect(store.draft.name).toBe('老李')
+  })
+
+  it('createNew 清空草稿与预览', async () => {
+    const store = useIpStore()
+    store.draft.name = '老王'
+    store.preview = { system: 's', constraint: 'c', history: 'h', current: 'c2', full: 'f' }
+    store.createNew()
+    expect(store.currentId).toBeNull()
+    expect(store.draft.name).toBe('')
+    expect(store.preview).toBeNull()
   })
 })
