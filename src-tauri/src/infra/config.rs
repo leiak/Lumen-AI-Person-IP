@@ -289,7 +289,7 @@ const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(3600);
 /// 正常路径下 `save` 会 `remove_file` 掉自己的临时文件；
 /// 但进程被强杀/断电时临时文件会残留，而唯一命名让残留只增不减。
 ///
-/// 只删「同目录 + 名字含 `.tmp.` + 修改时间早于 `max_age`」的，
+/// 只删「同目录 +（名字含 `.tmp.` **或**是旧版固定临时名 `{stem}.tmp`）+ 修改时间早于 `max_age`」的，
 /// 避免误删其它进程正在写的临时文件。
 ///
 /// `max_age` 以参数注入：生产传 1 小时，测试传 0（秒），
@@ -304,9 +304,15 @@ fn cleanup_stale_tmp_files(path: &Path, max_age: Duration) {
     let Some(cutoff) = std::time::SystemTime::now().checked_sub(max_age) else {
         return;
     };
+    // 老版本（唯一命名改造之前）用的是固定临时名 `{stem}.tmp`，没有 `.tmp.` 后缀。
+    // 它同样可能是崩溃残留，一并回收——但用精确相等判断，不放宽成 contains(".tmp")。
+    let legacy_tmp_name = path
+        .file_name()
+        .map(|s| format!("{}.tmp", s.to_string_lossy()))
+        .unwrap_or_default();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !name.contains(".tmp.") {
+        if name != legacy_tmp_name && !name.contains(".tmp.") {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
@@ -468,6 +474,19 @@ mod tests {
         // 正常保存路径不受影响：不会误删自己的临时文件，落盘后也不留残留。
         store.save(&Settings::default()).expect("保存设置");
         assert!(path.exists(), "保存应成功");
+    }
+
+    /// 旧版本（唯一命名改造之前）的固定临时名 `settings.json.tmp` 同样是崩溃残留，
+    /// 也必须被回收——它没有 `.tmp.` 后缀，只靠 contains(".tmp.") 匹配不到。
+    #[test]
+    fn legacy_fixed_name_tmp_file_is_cleaned_up() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("settings.json");
+        // 老版本写盘时用的固定临时名（无 `.tmp.` 后缀）。
+        let legacy = dir.path().join("settings.json.tmp");
+        std::fs::write(&legacy, "{}").expect("写旧版残留文件");
+        cleanup_stale_tmp_files(&path, std::time::Duration::from_secs(0));
+        assert!(!legacy.exists(), "旧版固定名残留的临时文件应被清理");
     }
 
     /// 原子写：保存后不留临时文件，且内容是完整的一份 JSON。
