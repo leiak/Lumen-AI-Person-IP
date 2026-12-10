@@ -9,7 +9,6 @@
     "core:default",
     "opener:default",
     "dialog:default",
-    "fs:allow-appdata-write",
     "updater:default"
   ]
 }

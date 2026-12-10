@@ -19,7 +19,14 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
+        // 这里刻意**不装**文件系统插件：S0–S1 没有任何代码需要文件读写，
+        // 而它的 `remove` 对目录走 `std::fs::remove_dir_all`（递归删除）。
+        // 配合曾经存在的「appdata 写权限」（scope `$APPDATA/*` 恰好匹配
+        // 应用自己的 `app_data_dir()` 一级），webview 里一行
+        // `invoke('plugin:fs|remove', { path: '$APPDATA/com.lumen.personip' })`
+        // 就能把 ip.db / settings.json 连同整个数据目录删掉。
+        // 将来真要用文件读写（S3 导入草稿 / S5 导出清单 / S9 备份）再加回来，
+        // 且 scope 必须收窄到具体子目录，**绝不能包含数据目录本身**。
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             // 日志：tracing-subscriber 必须装上，否则 infra 层的 tracing::warn!
