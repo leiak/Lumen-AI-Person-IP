@@ -142,7 +142,7 @@ src-tauri/gen/schemas/
 
 `index.html`：`<html lang="en">` 改为 `<html lang="zh-CN">`，`<title>Tauri + Vue + Typescript App</title>` 改为 `<title>个人IP内容闭环系统</title>`。
 
-`src-tauri/Cargo.toml`：加 `rust-version = "1.85"`（edition 2024 的最低要求）；加 `tauri-plugin-single-instance = "2"` 依赖（单实例锁，插件装配在 Task 7 落地，见 Task 3 计划缺陷 A）。
+`src-tauri/Cargo.toml`：加 `rust-version = "1.92"`（依赖树的实际最高要求：tauri 2.13 → 1.92、rusqlite 0.43 → 1.89、keyring 4.2 → 1.88；声明 1.85 是虚假承诺）；加 `tauri-plugin-single-instance = "2"` 依赖（单实例锁，插件装配在 Task 7 落地，见 Task 3 计划缺陷 A）。
 
 - [x] **Step 2: 验证编译通过**
 
@@ -380,8 +380,9 @@ git commit -m "feat(db): 迁移 001 全量表结构（10 张表：9 业务表 + 
 ```rust
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::path::Path;
+use std::time::Duration;
 
 /// 连接池：Tauri command 跑在 tokio 上，单 Mutex 连接会阻塞 worker。
 /// WAL 模式下读并发安全，写由 SQLite 自身串行化。
@@ -390,16 +391,47 @@ pub type DbConn = r2d2::PooledConnection<SqliteConnectionManager>;
 
 const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../../migrations/001_init.sql"))];
 
+/// `schema_version` 建表语句。
+///
+/// **必须与 `001_init.sql` 里的那份一致**——单元测试
+/// `schema_version_ddl_matches_migration_file` 会把两者归一化空白后逐字比对。
+/// 提成常量是为了让生产代码和测试引用**同一份**，避免"测试测的是副本、
+/// 跑的是另一份"的失效守卫。
+pub const SCHEMA_VERSION_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_version (
+           version    INTEGER PRIMARY KEY,
+           applied_at TEXT DEFAULT (datetime('now','localtime'))
+         );";
+
 /// 打开（或创建）数据库文件并应用全部未执行的迁移。
 pub fn open(path: &Path) -> Result<DbPool, String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    if let Some(parent) = path.parent()
+        // 相对路径（如 "ip.db"）的 parent 是空串，create_dir_all("") 会直接 Ok，
+        // 但显式跳过更清楚。
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建数据目录失败 ({}): {e}", parent.display()))?;
     }
-    let manager = SqliteConnectionManager::file(path);
+
+    // 先探测一次：r2d2 建池失败会一直重试到 connection_timeout 才报错，
+    // 数据路径不可用时不能让应用白等 30 秒。
+    Connection::open(path)
+        .map_err(|e| format!("打开数据库文件失败 ({}): {e}", path.display()))?;
+
+    // foreign_keys 与 busy_timeout 是**连接级**设置，必须每条新建连接都设；
+    // journal_mode=WAL 是**库文件级**设置，持久生效，只需设一次（在 configure 里）。
+    let manager = SqliteConnectionManager::file(path).with_init(|c| {
+        c.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )
+    });
+
     let pool = Pool::builder()
         .max_size(8)
+        .connection_timeout(Duration::from_secs(5))
         .build(manager)
-        .map_err(|e| format!("数据库连接池创建失败: {e}"))?;
+        .map_err(|e| format!("数据库连接池创建失败 ({}): {e}", path.display()))?;
     {
         let conn = pool.get().map_err(|e| format!("取数据库连接失败: {e}"))?;
         configure(&conn)?;
@@ -408,58 +440,44 @@ pub fn open(path: &Path) -> Result<DbPool, String> {
     Ok(pool)
 }
 
-/// 建库后立刻施加的 PRAGMA：WAL 提升并发，外键约束必须显式开启。
+/// 建库后立刻施加的 PRAGMA。
+///
+/// - `journal_mode = WAL` 是**库文件级**设置，写进库文件头，持久生效，设一次即可。
+/// - `foreign_keys` 与 `busy_timeout` 是**连接级**设置，由
+///   `SqliteConnectionManager::with_init` 在**每条新建连接**上施加（见 `open()`）。
+///   （此前只在 `open()` 里对取到的那一条连接设置，虽然 bundled SQLite 的
+///   `SQLITE_DEFAULT_FOREIGN_KEYS=1` 与 rusqlite 的默认 busy_timeout(5000)
+///   恰好兜住了，但那是编译期默认值兜底，不是显式保证——换系统 SQLite 就会静默失效。）
 fn configure(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
-    )
-    .map_err(|e| format!("设置 PRAGMA 失败: {e}"))
+    conn.execute_batch("PRAGMA journal_mode = WAL;")
+        .map_err(|e| format!("设置 WAL 模式失败: {e}"))
 }
 
 /// 按 schema_version 顺序执行未应用的迁移，可重复调用。
 ///
-/// **并发安全（计划缺陷 A）**：全程在 `BEGIN IMMEDIATE` 事务内。
+/// **并发安全**：全程在 `BEGIN IMMEDIATE` 事务内。
 /// IMMEDIATE 在事务开始时立刻取写锁（而不是等到第一次写入才升级），
 /// 两个进程同时首启时，后者会等前者提交后再读到已应用的版本，从而跳过该迁移。
 /// 若用默认的 DEFERRED，两个进程会同时读到空版本表并同时 CREATE TABLE，
 /// 后者报 `table ip_profile already exists`，应用起不来。
 ///
-/// 这里手动管理 `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`，而不是用
-/// `conn.transaction_with_behavior(TransactionBehavior::Immediate)`——
-/// 后者要 `&mut Connection`，而 `migrate` 的签名是 `&Connection`，
-/// 手动管理可保持签名不变，且与 `open()` 里的取连接方式兼容。
+/// 用 rusqlite 的 `Transaction` 而不是手写 `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`：
+///   1. `Transaction::new_unchecked` 接受 `&Connection`，`migrate` 的签名不用改；
+///   2. `commit()` 失败时 `tx` 被 drop → `Drop` → `finish_()` → 自动 `ROLLBACK`。
+///      手写版本在 `COMMIT` 失败时只 `?` 返回，会留下**悬空事务与未释放的写锁**，
+///      连接回池后带着别人的事务写数据，二次 `migrate()` 还会谎报成功。
 pub fn migrate(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_version (
-           version    INTEGER PRIMARY KEY,
-           applied_at TEXT DEFAULT (datetime('now','localtime'))
-         );",
-    )
-    .map_err(|e| format!("创建 schema_version 失败: {e}"))?;
-
-    let applied: Vec<i64> = {
-        let mut stmt = conn
-            .prepare("SELECT version FROM schema_version")
-            .map_err(|e| format!("准备查询失败: {e}"))?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, i64>(0))
-            .map_err(|e| format!("执行查询失败: {e}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("读取版本失败: {e}"))?
-    };
-
     for (version, sql) in MIGRATIONS {
-        if applied.contains(version) {
-            continue;
-        }
         // IMMEDIATE：事务一开始就拿写锁，避免并发首启时两进程同时建表。
-        conn.execute_batch("BEGIN IMMEDIATE")
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
             .map_err(|e| format!("开启 IMMEDIATE 事务失败: {e}"))?;
         let step = (|| -> Result<(), String> {
+            // 版本表也在同一把写锁内建：并发首启时不会在外层 CREATE 上撞
+            // "database is locked"，也不会出现两个进程同时建表。
+            tx.execute_batch(SCHEMA_VERSION_DDL)
+                .map_err(|e| format!("创建 schema_version 失败: {e}"))?;
             // 拿到写锁后重查一次：等锁期间可能已有别的进程应用了该版本。
-            let already: i64 = conn
+            let already: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM schema_version WHERE version = ?1",
                     rusqlite::params![version],
@@ -469,10 +487,10 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             if already > 0 {
                 return Ok(());
             }
-            conn.execute_batch(sql)
-                .map_err(|e| format!("迁移 {version} 执行失败: {e}"))?;
+            tx.execute_batch(sql)
+                .map_err(|e| format!("迁移 {version} 执行失败: {}", brief_error(&e)))?;
             // INSERT OR IGNORE：版本记录幂等，重复写入不报错。
-            conn.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
                 rusqlite::params![version],
             )
@@ -481,11 +499,12 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         })();
         match step {
             Ok(()) => {
-                conn.execute_batch("COMMIT")
-                    .map_err(|e| format!("提交迁移失败: {e}"))?;
+                // commit() 失败时 tx 被 drop → 自动 ROLLBACK，不留悬空事务。
+                tx.commit().map_err(|e| format!("提交迁移失败: {e}"))?;
             }
             Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
+                // 显式回滚（错误更完整），tx 随后被 drop（此时已 autocommit，drop 不再动作）。
+                let _ = tx.rollback();
                 return Err(e);
             }
         }
@@ -493,7 +512,25 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// SQLite 的错误信息会带上出错语句之后的全部 SQL 全文（实测可达 6000+ 字符），
+/// 真实原因只在第一行。这里截断，避免把大段文本跨 IPC 送到前端。
+fn brief_error(e: &rusqlite::Error) -> String {
+    let s = e.to_string();
+    let first = s.lines().next().unwrap_or("").trim().to_string();
+    if first.chars().count() > 200 {
+        let cut: String = first.chars().take(200).collect();
+        format!("{cut}…（已截断）")
+    } else {
+        first
+    }
+}
+
 /// 取一个连接；调用方负责归还（连接池自动回收）。
+///
+/// **注意（M1）**：`conn()` 是阻塞调用。Tauri command 跑在 tokio worker 上，
+/// 直接在 async fn 里调会阻塞 worker 线程。涉及数据库的命令必须写成 `async fn`，
+/// 并用 `tauri::async_runtime::spawn_blocking` 把同步的 rusqlite 调用挪出 worker。
+/// 这一条留到 W3（Task 7 命令层）落地。
 pub fn conn(pool: &DbPool) -> Result<DbConn, String> {
     pool.get().map_err(|e| format!("取数据库连接失败: {e}"))
 }
@@ -707,8 +744,11 @@ mod tests {
         assert_eq!(n, 2, "同文案不同用户的评论不应被误杀");
     }
 
-    /// 计划缺陷 B：`schema_version` 的 DDL 在 001_init.sql 与 db.rs 各有一份，
+    /// `schema_version` 的 DDL 在 001_init.sql 与 db.rs 各有一份，
     /// 两份必须逐字一致，否则结构漂移且不会报错。这里做归一化空白后的字符串比较。
+    ///
+    /// 比对的是**生产代码用的 `SCHEMA_VERSION_DDL` 常量**，不是测试体内的第三份副本——
+    /// 后者即使生产代码改了也会照样通过，是一道失效的守卫。
     #[test]
     fn schema_version_ddl_matches_migration_file() {
         /// 归一化：去掉注释行、压缩所有空白、转小写。
@@ -737,20 +777,24 @@ mod tests {
         let end = rest.find(';').expect("schema_version 建表语句应有结尾分号") + 1;
         let from_file = &rest[..end];
 
-        // db.rs 内联的那份
-        let inline = "CREATE TABLE IF NOT EXISTS schema_version (
-           version    INTEGER PRIMARY KEY,
-           applied_at TEXT DEFAULT (datetime('now','localtime'))
-         );";
-
         assert_eq!(
             normalize(from_file),
-            normalize(inline),
-            "schema_version 的 DDL 两份不一致：001_init.sql 与 db.rs 内联版本必须逐字相同"
+            normalize(SCHEMA_VERSION_DDL),
+            "schema_version 的 DDL 两份不一致：001_init.sql 与 db.rs 的 SCHEMA_VERSION_DDL 必须逐字相同"
         );
     }
 
-    /// 计划缺陷 A：并发首启不应让迁移失败。
+    /// `MIGRATIONS` 的数组顺序即执行顺序，必须按 version 升序。
+    /// 新增 `002_*.sql` 时写错位置会先执行 002。
+    #[test]
+    fn migrations_are_ordered_by_version() {
+        let versions: Vec<i64> = MIGRATIONS.iter().map(|(v, _)| *v).collect();
+        let mut sorted = versions.clone();
+        sorted.sort_unstable();
+        assert_eq!(versions, sorted, "MIGRATIONS 必须按 version 升序排列");
+    }
+
+    /// 并发首启不应让迁移失败。
     /// 4 个连接同时对同一个库文件跑 migrate()，全部应成功。
     /// 注意：这是时序敏感的测试，若 `migrate()` 退回 DEFERRED，
     /// 会偶发报 `table ip_profile already exists`（实测约 8 次里失败 1 次）。
@@ -776,6 +820,133 @@ mod tests {
 
         for h in handles {
             h.join().expect("线程不应 panic").expect("并发迁移不应失败");
+        }
+    }
+
+    /// 迁移失败必须整体回滚：不能留下半应用的表，也不能记版本号，事务也不能悬空。
+    #[test]
+    fn failed_migration_rolls_back_completely() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("fail.db");
+        {
+            // 预先占用 001 里的第二张表名，让迁移在该语句处失败。
+            let conn = Connection::open(&path).expect("打开连接");
+            conn.execute_batch("CREATE TABLE source_config (id INTEGER PRIMARY KEY);")
+                .expect("预建冲突表");
+        }
+        let conn = Connection::open(&path).expect("打开连接");
+        let err = migrate(&conn).expect_err("迁移应失败");
+        assert!(err.contains("迁移"), "错误信息应指出迁移失败，实际: {err}");
+        assert!(
+            conn.is_autocommit(),
+            "失败后必须已回滚，事务不得悬空（否则连接回池会带着写锁）"
+        );
+        let versions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        assert_eq!(versions, 0, "失败迁移不应记录版本号");
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ip_profile'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(tables, 0, "失败迁移应整体回滚，不留半应用的表");
+    }
+
+    /// 迁移失败后，同一条连接上再跑一次迁移必须仍然失败——
+    /// 不能因为悬空事务里"看得见"v1 就谎报成功。
+    #[test]
+    fn failed_migration_does_not_poison_later_attempts() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("fail2.db");
+        {
+            let conn = Connection::open(&path).expect("打开连接");
+            conn.execute_batch("CREATE TABLE source_config (id INTEGER PRIMARY KEY);")
+                .expect("预建冲突表");
+        }
+        let conn = Connection::open(&path).expect("打开连接");
+        assert!(migrate(&conn).is_err(), "首次迁移应失败");
+        assert!(migrate(&conn).is_err(), "二次迁移仍应失败，不能谎报成功");
+        assert!(conn.is_autocommit(), "两次失败后事务都必须已回滚");
+    }
+
+    /// COMMIT 失败时 rusqlite 的 `Transaction` 会在 drop 时自动 ROLLBACK，
+    /// 不留悬空事务与未释放的写锁。
+    ///
+    /// 这是审查复现「COMMIT 失败 → 事务悬空 → 二次 migrate() 谎报成功」的同一手法：
+    /// 用延迟外键把外键检查推迟到 COMMIT，制造 COMMIT 失败。
+    /// 手写 `BEGIN/COMMIT` 的旧实现在这里会留下 `is_autocommit() == false`。
+    #[test]
+    fn transaction_commit_failure_rolls_back_automatically() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("defer.db");
+        let conn = Connection::open(&path).expect("打开连接");
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id));",
+        )
+        .expect("建表");
+        // 外键检查推迟到 COMMIT，于是插入违规行不报错，COMMIT 才失败。
+        conn.execute_batch("PRAGMA defer_foreign_keys = ON;")
+            .expect("延迟外键检查");
+
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
+            .expect("开启 IMMEDIATE 事务");
+        tx.execute_batch("INSERT INTO child (id, pid) VALUES (1, 999);")
+            .expect("插入违规行（此时不报错）");
+        assert!(tx.commit().is_err(), "COMMIT 应因外键违规失败");
+
+        assert!(
+            conn.is_autocommit(),
+            "commit 失败后 tx 被 drop，应自动回滚，不得留下悬空事务"
+        );
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM child", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "回滚后不应留下数据");
+    }
+
+    /// 数据路径不可用时应快速失败，而不是让 r2d2 重试到 30 秒超时。
+    #[test]
+    fn open_fails_fast_on_unusable_path() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let as_dir = dir.path().join("not_a_file");
+        std::fs::create_dir_all(&as_dir).expect("建目录");
+        let start = std::time::Instant::now();
+        let result = open(&as_dir);
+        let elapsed = start.elapsed();
+        let err = result.expect_err("路径是目录时应报错");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "不可用路径应快速失败，实际耗时 {elapsed:?}"
+        );
+        assert!(
+            err.contains(&as_dir.display().to_string()),
+            "错误信息必须带路径，用户才知道是哪个目录出问题，实际: {err}"
+        );
+    }
+
+    /// foreign_keys 与 busy_timeout 是连接级设置，必须每条新建连接都生效。
+    ///
+    /// 必须**同时持有** 8 条连接，连接池才会真的建 8 条不同的连接；
+    /// 一条一条取（取完就还）池里始终只有一条连接，测不出问题。
+    #[test]
+    fn every_pooled_connection_has_pragmas_applied() {
+        let (_dir, pool) = temp_db();
+        let conns: Vec<DbConn> = (0..8).map(|_| conn(&pool).expect("取连接")).collect();
+        assert_eq!(conns.len(), 8);
+        for c in &conns {
+            let fk: i64 = c
+                .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+                .expect("读 foreign_keys");
+            let bt: i64 = c
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .expect("读 busy_timeout");
+            assert_eq!(fk, 1, "每条连接都应开启 foreign_keys");
+            assert_eq!(bt, 5000, "每条连接都应有 5 秒 busy_timeout");
         }
     }
 }
@@ -809,7 +980,7 @@ Expected: FAIL —— `mod config; mod keyring;` 尚不存在，或 `migrate` �
 - [x] **Step 4: 运行测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml infra::db -- --nocapture`
-Expected: PASS，11 个测试全绿（含 CHECK 约束、唯一约束、DDL 一致性、并发首启）。
+Expected: PASS，17 个测试全绿（含 CHECK 约束、唯一约束、DDL 一致性、并发首启、失败回滚、快速失败、每连接 PRAGMA）。
 
 - [x] **Step 5: 提交**
 
@@ -822,7 +993,9 @@ git commit -m "feat(infra): SQLite 连接池、PRAGMA 配置与幂等迁移执�
 
 `migrate()` 原本是「SELECT 已应用版本 → 执行 → INSERT schema_version」，全程无写锁。两个进程同时首次启动（用户双击两次、更新后重启窗口）会同时读到空版本表并同时 `CREATE TABLE`，后者报 `table ip_profile already exists`，应用起不来。
 
-**修正方案（已实测）**：`migrate()` 改用 `BEGIN IMMEDIATE` 立即取写锁，版本记录用 `INSERT OR IGNORE` 幂等写入，拿锁后重查一次版本。手动管理 `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`（不用 `transaction_with_behavior`，它要 `&mut Connection`，会破坏 `migrate(conn: &Connection)` 的签名）。
+**修正方案（已实测）**：`migrate()` 改用 `BEGIN IMMEDIATE` 立即取写锁，版本记录用 `INSERT OR IGNORE` 幂等写入，拿锁后重查一次版本。**实现上用 rusqlite 的 `Transaction::new_unchecked(&Connection, TransactionBehavior::Immediate)`**——它接受 `&Connection`（原注释说"`transaction_with_behavior` 要 `&mut Connection`"是错的），且 `commit()` 失败时 `tx` 被 drop → `Drop` → `finish_()` → 自动 `ROLLBACK`。
+
+> **为什么不能手写 `BEGIN`/`COMMIT`/`ROLLBACK`**：手写版在 `COMMIT` 失败时只 `?` 返回，会留下**悬空事务与未释放的写锁**。连接带着未提交事务回到连接池后，该连接后续所有写入都落进别人的事务；二次 `migrate()` 会因"在悬空事务里看得见 v1"而**谎报成功**，迁移却从未落盘。用延迟外键制造 COMMIT 失败即可复现。单元测试 `transaction_commit_failure_rolls_back_automatically` 守着这条不变量。
 
 实测对照（同一库文件 4 线程并发跑迁移）：
 - DEFERRED 版：8 次跑有 1 次出现 3/4 线程失败（`table ip_profile already exists`）
@@ -838,9 +1011,17 @@ git commit -m "feat(infra): SQLite 连接池、PRAGMA 配置与幂等迁移执�
 
 ### 计划缺陷 B：`schema_version` DDL 双份维护（已在 Task 1 定方案）
 
-`001_init.sql` 里有一份 `CREATE TABLE IF NOT EXISTS schema_version`，`infra/db.rs::migrate()` 里还要先建一份（因为必须先查版本号，存在鸡生蛋问题）。两份必须逐字一致，否则结构漂移且不会报错。
+`001_init.sql` 里有一份 `CREATE TABLE IF NOT EXISTS schema_version`，`infra/db.rs::migrate()` 里还要建一份（因为必须先查版本号，存在鸡生蛋问题）。两份必须逐字一致，否则结构漂移且不会报错。
 
-**修正方案（已实测）**：在 `infra/db.rs` 加单元测试 `schema_version_ddl_matches_migration_file`，读取 `migrations/001_init.sql`，抽出其中 `schema_version` 的 CREATE 语句，与 `db.rs` 内联的那份做归一化空白后的字符串比较，不一致就 fail。这比靠人记靠得住。归一化规则：去注释行、压缩所有空白、转小写。
+**修正方案（已实测）**：DDL 提成生产代码里的**共享常量** `db::SCHEMA_VERSION_DDL`，`migrate()` 与单元测试 `schema_version_ddl_matches_migration_file` 引用**同一份**；测试读取 `migrations/001_init.sql`，抽出其中 `schema_version` 的 CREATE 语句，与该常量做归一化空白后的字符串比较，不一致就 fail。归一化规则：去注释行、压缩所有空白、转小写。
+
+> **不要把 DDL 抄进测试体**：那样测试比的是"测试内的副本 vs 迁移文件"，而生产代码用的是另一份——改坏生产代码测试照样通过，是一道**失效的守卫**。
+
+### M1：`conn()` 是阻塞调用（W3 / Task 7 处理）
+
+`db::conn()` 内部是 `pool.get()`（阻塞等待连接）。Tauri command 跑在 tokio worker 上，直接在 `async fn` 里调会阻塞 worker 线程。
+
+**涉及数据库的命令必须写成 `async fn`，并用 `tauri::async_runtime::spawn_blocking` 把同步的 rusqlite 调用挪出 worker**（Task 7 命令层落地，本轮只在 `db::conn()` 上留注释提示）。
 
 ### 唯一约束与 upsert 约定（后续切片照此实现）
 
@@ -929,11 +1110,17 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             llm: LlmConfig::default(),
-            llm_light: LlmConfig::default(),
+            // 轻量模型用于评论打标/摘要：小模型 + 独立的钥匙串条目，
+            // 不能与主模型共用同一把密钥、同一 endpoint。
+            llm_light: LlmConfig {
+                model: "qwen2.5:7b-instruct".to_string(),
+                keyring_user: "llm-light".to_string(),
+                ..LlmConfig::default()
+            },
             show_reasoning: false,
             max_tokens_per_article: 4096,
             max_calls_per_day: 200,
-            fetch_interval_secs: 2,
+            fetch_interval_secs: MIN_FETCH_INTERVAL_SECS,
             schedule: ScheduleConfig::default(),
         }
     }
@@ -963,6 +1150,21 @@ impl Default for ScheduleConfig {
     }
 }
 
+/// 采集请求的最小间隔（秒）。低于此值就是对源站无限速抓取。
+pub const MIN_FETCH_INTERVAL_SECS: u64 = 2;
+
+impl Settings {
+    /// 把越界字段拉回合法范围。
+    ///
+    /// `fetch_interval_secs` 不得小于 2 秒——采集器按这个间隔节流，
+    /// 设成 0 会变成无限速抓取源站。
+    pub fn normalize(&mut self) {
+        if self.fetch_interval_secs < MIN_FETCH_INTERVAL_SECS {
+            self.fetch_interval_secs = MIN_FETCH_INTERVAL_SECS;
+        }
+    }
+}
+
 /// 设置文件读写。文件缺失或损坏时回落到默认值，不让应用起不来。
 pub struct SettingsStore {
     path: PathBuf,
@@ -973,20 +1175,52 @@ impl SettingsStore {
         Self { path }
     }
 
+    /// 读设置。文件不存在 → 默认值；读不动或解析失败 → 默认值 + 一条 warn 日志。
+    ///
+    /// 解析失败必须留痕：某个字段类型写错会让整份配置归零，
+    /// 用户改了设置却不知道它没生效，是最难排查的一类问题。
     pub fn load(&self) -> Settings {
-        match std::fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => Settings::default(),
-        }
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Settings::default(),
+            Err(e) => {
+                tracing::warn!("读取设置文件失败 ({}): {e}", self.path.display());
+                return Settings::default();
+            }
+        };
+        let mut settings = match serde_json::from_str::<Settings>(&text) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("设置文件解析失败 ({}): {e}", self.path.display());
+                Settings::default()
+            }
+        };
+        settings.normalize();
+        settings
     }
 
+    /// 写设置。**原子替换**：先写同目录临时文件，再 rename 覆盖。
+    ///
+    /// 直接 `fs::write` 是原地截断写，进程在截断与写完之间崩溃会留下空文件，
+    /// 下次启动整份配置归零。
     pub fn save(&self, settings: &Settings) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("创建设置目录失败: {e}"))?;
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建设置目录失败 ({}): {e}", parent.display()))?;
         }
-        let text = serde_json::to_string_pretty(settings)
+        let mut normalized = settings.clone();
+        normalized.normalize();
+        let text = serde_json::to_string_pretty(&normalized)
             .map_err(|e| format!("序列化设置失败: {e}"))?;
-        std::fs::write(&self.path, text).map_err(|e| format!("写入设置失败: {e}"))
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, text)
+            .map_err(|e| format!("写入临时设置文件失败 ({}): {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("替换设置文件失败 ({}): {e}", self.path.display())
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -1041,6 +1275,87 @@ mod tests {
         assert!(text.contains("maxTokensPerArticle"), "前端读 camelCase 字段");
         assert!(text.contains("llmLight"));
     }
+
+    /// 采集间隔不得被写成 0（等于无限速抓取源站）。
+    #[test]
+    fn fetch_interval_is_clamped_to_minimum() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let store = SettingsStore::new(dir.path().join("settings.json"));
+        let s = Settings {
+            fetch_interval_secs: 0,
+            ..Default::default()
+        };
+        store.save(&s).expect("保存设置");
+        let loaded = store.load();
+        assert_eq!(
+            loaded.fetch_interval_secs, MIN_FETCH_INTERVAL_SECS,
+            "保存时越界值应被夹到最小间隔"
+        );
+
+        // 直接手改文件写 0，读回来也必须被夹住。
+        let path = store.path().to_path_buf();
+        std::fs::write(&path, r#"{"fetchIntervalSecs":0}"#).expect("手写配置");
+        let loaded = store.load();
+        assert_eq!(
+            loaded.fetch_interval_secs, MIN_FETCH_INTERVAL_SECS,
+            "读取时越界值也必须被夹住"
+        );
+    }
+
+    /// 轻量模型与主模型必须分开：不同模型名，不同钥匙串条目。
+    #[test]
+    fn llm_light_is_separate_from_main_model() {
+        let s = Settings::default();
+        assert_eq!(s.llm.model, "qwen3:14b");
+        assert_eq!(s.llm_light.model, "qwen2.5:7b-instruct");
+        assert_ne!(s.llm.keyring_user, s.llm_light.keyring_user);
+        assert_eq!(s.llm.keyring_user, "llm-primary");
+        assert_eq!(s.llm_light.keyring_user, "llm-light");
+    }
+
+    /// 原子写：保存后不留临时文件，且内容是完整的一份 JSON。
+    #[test]
+    fn save_is_atomic_and_leaves_no_tmp_file() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        store.save(&Settings::default()).expect("保存设置");
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("读目录")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "不应留下临时文件，实际: {leftovers:?}");
+
+        let text = std::fs::read_to_string(&path).expect("读回设置文件");
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("应是完整 JSON");
+        assert!(parsed.get("llm").is_some(), "落盘内容应完整，实际: {text}");
+    }
+
+    /// 单个字段类型写错不应让整份配置静默归零——文件保持原样，
+    /// 读回时退回默认值并留下 warn 日志（这里只断言行为，不抓日志）。
+    #[test]
+    fn bad_single_field_falls_back_to_defaults_without_data_loss() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let mut s = Settings::default();
+        s.llm.model = "m1".to_string();
+        store.save(&s).expect("保存设置");
+
+        // 模拟用户手改出一个类型错误的字段。
+        let text = std::fs::read_to_string(&path).expect("读设置");
+        let broken = text.replace("\"maxTokensPerArticle\": 4096", "\"maxTokensPerArticle\": \"oops\"");
+        std::fs::write(&path, broken).expect("写坏字段");
+
+        let loaded = store.load();
+        assert_eq!(loaded.llm.model, "qwen3:14b", "解析失败应整体退回默认值");
+        // 坏文件不被自动改写，用户还能手工修复。
+        let after = std::fs::read_to_string(&path).expect("读设置");
+        assert!(after.contains("oops"), "不应擅自改写用户的配置文件");
+    }
 }
 ```
 
@@ -1052,7 +1367,7 @@ Expected: FAIL —— `Settings` 未定义。
 - [x] **Step 3: 确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml infra::config -- --nocapture`
-Expected: PASS，5 个测试全绿。
+Expected: PASS，9 个测试全绿（含字段规范化夹取、原子写、轻量模型独立配置）。
 
 - [x] **Step 4: 提交**
 
@@ -1107,13 +1422,28 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("钥匙串"), "错误文案须含「钥匙串」，实际: {err}");
     }
+
+    /// 钥匙串往返：写入 → 读出 → 删除 → 读不到。
+    /// 用专用测试条目名，不碰任何真实凭据。
+    #[test]
+    fn set_get_delete_round_trip() {
+        let service = "com.lumen.personip.test";
+        let user = "round-trip-test";
+        let secret = "test-secret-value";
+        let _ = delete_secret(service, user); // 清掉可能的残留
+        set_secret(service, user, secret).expect("写入钥匙串");
+        let got = get_secret(service, user).expect("读取钥匙串");
+        assert_eq!(got, secret, "读出的密钥应与写入一致");
+        delete_secret(service, user).expect("删除钥匙串");
+        assert!(get_secret(service, user).is_err(), "删除后应读不到");
+    }
 }
 ```
 
 - [x] **Step 2: 运行测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml infra::keyring -- --nocapture`
-Expected: PASS。
+Expected: PASS，2 个测试全绿（错误文案 + 真实 set/get/delete 往返）。
 
 - [x] **Step 3: 提交**
 
