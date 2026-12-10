@@ -9,7 +9,10 @@ use std::time::Duration;
 pub type DbPool = Pool<SqliteConnectionManager>;
 pub type DbConn = r2d2::PooledConnection<SqliteConnectionManager>;
 
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../../migrations/001_init.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../../migrations/001_init.sql")),
+    (2, include_str!("../../migrations/002_material_published_at.sql")),
+];
 
 /// `schema_version` 建表语句。
 ///
@@ -701,6 +704,29 @@ mod tests {
             assert_eq!(fk, 1, "每条连接都应开启 foreign_keys");
             assert_eq!(bt, 5000, "每条连接都应有 5 秒 busy_timeout");
         }
+    }
+
+    /// `material` 表必须有 `published_at` 列。
+    ///
+    /// 热度分按**发布时间**衰减，`created_at` 是入库时间，不能顶替。
+    /// 迁移漏了会怎样：`published_at` 读出来是 NULL，时效衰减退化成 0.5 常数，
+    /// 老文章和新文章热度一样——而且**不会报任何错**。
+    #[test]
+    fn material_has_published_at_column() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(material)")
+            .expect("准备 PRAGMA");
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("执行 PRAGMA")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("读取列名");
+        assert!(
+            cols.iter().any(|c| c == "published_at"),
+            "material 表缺少 published_at 列，实际列: {cols:?}"
+        );
     }
 
     /// 已经迁移完成的库，再跑 migrate() 不应取写锁——

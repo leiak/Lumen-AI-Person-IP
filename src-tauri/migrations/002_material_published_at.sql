@@ -1,0 +1,12 @@
+-- 002_material_published_at.sql
+-- 给 material 增加「原文发布时间」列。
+--
+-- 为什么不能复用 created_at：created_at 是**入库时间**，手动录入的素材
+-- 入库即「现在」，按它算热度等于永远新鲜；采集来的素材也会被误判成刚发布。
+-- 热度必须按原文发布时间衰减，所以单独存一列。
+--
+-- 为什么不用「重建表 + ALTER ADD CONSTRAINT」的方式：SQLite 不支持
+-- ALTER TABLE ... ADD CONSTRAINT，要加约束只能重建表，而 material 被
+-- article.material_id 外键引用、还带三个索引，重建会牵动一大片。
+-- 本次只需要加一列，ADD COLUMN 足够且零风险。
+ALTER TABLE material ADD COLUMN published_at TEXT;

@@ -45,8 +45,15 @@ pub struct Material {
     pub summary: Option<String>,
     pub content: Option<String>,
     pub category: Option<String>,
-    pub hot_score: f64,
+    /// 热度分。`None` = **未打分**（手动录入、或采集时无法确定发布时间）。
+    /// 与 `Some(0.0)` 语义不同：0 分是「打过分且得 0」，`None` 是「没打过」。
+    pub hot_score: Option<f64>,
     pub used_count: i64,
+    /// 原文发布时间（`%Y-%m-%d %H:%M:%S`）。
+    ///
+    /// 热度分按它衰减。手动录入通常为 `None`。
+    /// **注意**：这不是 `created_at`（那是入库时间）。
+    pub published_at: Option<String>,
     pub fingerprint: Option<String>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
@@ -71,8 +78,9 @@ impl Default for Material {
             summary: None,
             content: None,
             category: None,
-            hot_score: 0.0,
+            hot_score: None,
             used_count: 0,
+            published_at: None,
             fingerprint: None,
             created_at: None,
         }
@@ -375,6 +383,16 @@ mod tests {
             m.source, "rss",
             "Material::default() 的 source 必须是合法枚举值，否则入库撞 CHECK 约束"
         );
+    }
+
+    /// 手动录入、未经打分的素材，热度是「未打分」而不是「0 分」。
+    ///
+    /// 用 `f64` 的话这两者无法区分：`Some(0.0)` 与 `None` 语义完全不同。
+    #[test]
+    fn material_hot_score_is_optional() {
+        let m = Material::default();
+        assert!(m.hot_score.is_none(), "默认应是「未打分」");
+        assert!(m.published_at.is_none(), "默认应无发布时间");
     }
 
     /// `Comment` 的 `external_id` 必须是 `Option`——手动录入没有平台评论 id。
