@@ -26,6 +26,12 @@ serde_json = "1"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 r2d2 = "0.8.10"
 r2d2_sqlite = "0.38.0"
+# 以下依赖当前**尚未被引用**，是为后续切片预留的，先不删——
+# 删了再加会让每个切片都改一次 manifest。
+# reqwest：S2 采集 RSS / S3 调用模型端点（OpenAI 兼容接口）。
+# chrono：S2/S7 的时间戳格式化与调度周期计算。
+# thiserror / anyhow：S3 的 LLM 调用错误分类。
+# tokio：Tauri 的 async runtime 依赖，S3 起显式使用 spawn_blocking 之外的运行时能力。
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-cron-scheduler = "0.15.1"
 keyring = "4.2.0"
