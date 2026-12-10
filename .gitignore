@@ -2,8 +2,10 @@ node_modules/
 dist/
 target/
 *.db
-*.db-wal
 *.db-shm
+*.db-wal
 .DS_Store
 .vscode/
 .idea/
+src-tauri/target/
+src-tauri/gen/schemas/
