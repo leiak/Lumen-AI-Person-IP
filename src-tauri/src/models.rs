@@ -1,0 +1,270 @@
+use serde::{Deserialize, Serialize};
+
+/// 所有实体统一 camelCase 出参，前端 `types/models.ts` 与之一一对应。
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct IpProfile {
+    pub id: i64,
+    pub name: String,
+    pub domain: String,
+    pub persona: String,
+    pub tone: Option<String>,
+    pub audience: Option<String>,
+    pub fixed_views: Option<String>,
+    pub catchphrases: Option<String>,
+    pub ending_tpl: Option<String>,
+    pub banned_topics: Option<String>,
+    pub banned_words: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Material {
+    pub id: i64,
+    pub ip_id: i64,
+    pub source: String,
+    pub source_id: Option<i64>,
+    pub url: Option<String>,
+    pub title: String,
+    pub summary: Option<String>,
+    pub content: Option<String>,
+    pub category: Option<String>,
+    pub hot_score: f64,
+    pub used_count: i64,
+    pub fingerprint: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Article {
+    pub id: i64,
+    pub ip_id: i64,
+    pub material_id: Option<i64>,
+    pub prompt_id: Option<i64>,
+    pub title: String,
+    pub content_md: String,
+    pub variants: Option<String>,
+    pub status: String,
+    pub quality_note: Option<String>,
+    pub content_words: i64,
+    pub sim_score: f64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// `status` 有 CHECK 约束，不能用 derive(Default) 的空串。
+/// 注意：这里**不能**写 `..Default::default()`——那会无限递归。
+/// 全部字段显式列出，或用 `..fields::default()` 之类的独立基结构。
+impl Default for Article {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            ip_id: 0,
+            material_id: None,
+            prompt_id: None,
+            title: String::new(),
+            content_md: String::new(),
+            variants: None,
+            status: "draft".to_string(),
+            quality_note: None,
+            content_words: 0,
+            sim_score: 0.0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishRecord {
+    pub id: i64,
+    pub article_id: i64,
+    pub platform: String,
+    pub url: Option<String>,
+    pub published_at: Option<String>,
+    pub views: i64,
+    pub likes: i64,
+    pub saves: i64,
+    pub shares: i64,
+    pub fans: i64,
+    pub fetched_at: Option<String>,
+    pub created_at: String,
+}
+
+/// `platform` 有 CHECK 约束，不能用 derive(Default) 的空串。
+impl Default for PublishRecord {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            article_id: 0,
+            platform: "wechat".to_string(),
+            url: None,
+            published_at: None,
+            views: 0,
+            likes: 0,
+            saves: 0,
+            shares: 0,
+            fans: 0,
+            fetched_at: None,
+            created_at: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Comment {
+    pub id: i64,
+    pub record_id: i64,
+    /// 平台侧评论 id；手动录入为 None。去重靠它，不靠 content。
+    pub external_id: Option<String>,
+    pub content: String,
+    pub sentiment: Option<String>,
+    pub intent: Option<String>,
+    pub topic: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedbackDigest {
+    pub id: i64,
+    pub ip_id: i64,
+    pub period: String,
+    pub summary: String,
+    pub directives: String,
+    pub top_topics: Option<String>,
+    pub bad_topics: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptVersion {
+    pub id: i64,
+    pub ip_id: i64,
+    pub version: String,
+    pub body: String,
+    pub spec: Option<String>,
+    pub is_active: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRun {
+    pub id: i64,
+    pub job: String,
+    pub status: String,
+    pub message: Option<String>,
+    pub attempt: i64,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+}
+
+/// `status` 有 CHECK 约束，不能用 derive(Default) 的空串。
+impl Default for TaskRun {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            job: String::new(),
+            status: "queued".to_string(),
+            message: None,
+            attempt: 0,
+            started_at: String::new(),
+            ended_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceConfig {
+    pub id: i64,
+    pub kind: String,
+    pub name: String,
+    pub url: String,
+    pub category: Option<String>,
+    pub weight: f64,
+    pub enabled: bool,
+    pub created_at: String,
+}
+
+/// `kind` 有 CHECK 约束；`enabled` 的 derive 默认 false 不合语义，应为 true。
+impl Default for SourceConfig {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            kind: "rss".to_string(),
+            name: String::new(),
+            url: String::new(),
+            category: None,
+            weight: 1.0,
+            enabled: true,
+            created_at: String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn article_serializes_camel_case() {
+        let a = Article {
+            id: 1,
+            ip_id: 2,
+            material_id: Some(3),
+            title: "标题".into(),
+            content_md: "正文".into(),
+            content_words: 123,
+            status: "draft".into(),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&a).expect("序列化");
+        assert!(text.contains("\"contentMd\""), "实际: {text}");
+        assert!(text.contains("\"contentWords\""));
+        assert!(text.contains("\"materialId\""));
+    }
+
+    #[test]
+    fn prompt_version_is_active_is_bool() {
+        let p = PromptVersion { is_active: true, ..Default::default() };
+        let text = serde_json::to_string(&p).expect("序列化");
+        assert!(text.contains("\"isActive\":true"), "实际: {text}");
+    }
+
+    #[test]
+    fn article_round_trips() {
+        let a = Article { id: 7, title: "T".into(), content_words: 42, ..Default::default() };
+        let back: Article = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(back, a);
+    }
+
+    /// N11 的直接护栏：带 CHECK 约束的字段，其默认值必须**本身就是合法枚举值**。
+    /// 否则命令层用 `..Default::default()` 组装实体入库时，会抛一条难懂的 CHECK 错误。
+    #[test]
+    fn defaulted_entities_use_check_valid_values() {
+        assert_eq!(Article::default().status, "draft");
+        assert_eq!(PublishRecord::default().platform, "wechat");
+        assert_eq!(TaskRun::default().status, "queued");
+        assert_eq!(SourceConfig::default().kind, "rss");
+        assert!(SourceConfig::default().enabled);
+        assert!(!PromptVersion::default().is_active);
+    }
+
+    /// `Comment` 的 `external_id` 必须是 `Option`——手动录入没有平台评论 id。
+    #[test]
+    fn comment_external_id_is_optional() {
+        let c = Comment::default();
+        assert!(c.external_id.is_none());
+        let text = serde_json::to_string(&c).expect("序列化");
+        assert!(text.contains("\"externalId\""), "实际: {text}");
+    }
+}

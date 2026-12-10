@@ -128,6 +128,7 @@ impl Settings {
 }
 
 /// 设置文件读写。文件缺失或损坏时回落到默认值，不让应用起不来。
+#[derive(Clone)]
 pub struct SettingsStore {
     path: PathBuf,
 }
