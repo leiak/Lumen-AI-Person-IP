@@ -516,18 +516,21 @@ mod tests {
     #[test]
     fn every_migration_file_is_registered() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-        let mut on_disk: Vec<i64> = std::fs::read_dir(&dir)
-            .expect("读 migrations 目录")
-            .filter_map(Result::ok)
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                if !name.ends_with(".sql") {
-                    return None;
-                }
-                // 文件名约定：`NNN_描述.sql`，前缀即版本号。
-                name.split('_').next()?.parse().ok()
-            })
-            .collect();
+        let mut on_disk: Vec<i64> = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("读 migrations 目录").flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.ends_with(".sql") {
+                continue;
+            }
+            // 文件名约定：`NNN_描述.sql`，前缀即版本号。
+            // 前缀解析不出来**必须报错**而不是跳过——跳过的话，一个叫
+            // `v2_xxx.sql` 的文件会被静默忽略，这条护栏就漏掉了它。
+            let prefix = name.split('_').next().unwrap_or_default();
+            let version: i64 = prefix.parse().unwrap_or_else(|e| {
+                panic!("迁移文件名 {name} 的版本号前缀 {prefix:?} 不是数字: {e}")
+            });
+            on_disk.push(version);
+        }
         on_disk.sort_unstable();
         assert_eq!(
             on_disk,
