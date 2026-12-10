@@ -574,4 +574,49 @@ mod tests {
         assert_eq!(loaded.fetch_interval_secs, MIN_FETCH_INTERVAL_SECS);
         assert_eq!(loaded, written, "返回值必须与磁盘内容一致");
     }
+
+    /// `Settings` 的序列化键集是**钉死的**：只允许出现下面这 7 个键。
+    ///
+    /// 守的是头号硬约束：API Key 只能进系统钥匙串，绝不能落到前端或配置文件。
+    /// 若有人往 `Settings` 里加 `pub api_key: String`，这条会红——
+    /// 否则它会被 `get_settings` 原样送到前端，并被 `save` 明文写进 settings.json，
+    /// 而现有测试**全部不会红**。
+    #[test]
+    fn settings_serialized_keys_are_exactly_the_allowed_set() {
+        let v = serde_json::to_value(Settings::default()).expect("序列化");
+        let obj = v.as_object().expect("应是对象");
+        let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "fetchIntervalSecs",
+                "llm",
+                "llmLight",
+                "maxCallsPerDay",
+                "maxTokensPerArticle",
+                "schedule",
+                "showReasoning",
+            ],
+            "Settings 的字段集被改动：新增字段必须先确认它不是明文密钥"
+        );
+
+        // 嵌套的 LlmConfig 同样钉死：只能有钥匙串**引用名**，不能有明文密钥。
+        let llm = v.get("llm").expect("llm 字段");
+        let lobj = llm.as_object().expect("llm 应是对象");
+        let mut lkeys: Vec<&str> = lobj.keys().map(|k| k.as_str()).collect();
+        lkeys.sort_unstable();
+        assert_eq!(
+            lkeys,
+            [
+                "baseUrl",
+                "keyringService",
+                "keyringUser",
+                "model",
+                "temperature",
+                "timeoutSecs",
+            ],
+            "LlmConfig 只能有钥匙串引用名，不能有明文密钥"
+        );
+    }
 }
