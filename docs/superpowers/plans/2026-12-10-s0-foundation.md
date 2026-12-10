@@ -1515,10 +1515,16 @@ use infra::config::SettingsStore;
 use infra::db;
 use state::AppState;
 use std::path::PathBuf;
+use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // 单实例锁：用户双击两次 / 更新后重启窗口时，第二个进程聚焦已有窗口而不是再开一份。
+        // 与 `infra/db.rs::migrate()` 的 BEGIN IMMEDIATE 一起构成并发首启的双重保险。
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            let _ = app.get_webview_window("main").map(|w| { let _ = w.set_focus(); });
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
