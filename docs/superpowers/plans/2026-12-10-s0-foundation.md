@@ -2004,6 +2004,7 @@ git commit -m "feat(app): 实体模型、应用状态与设置命令"
 - Create: `src-tauri/src/commands/settings.rs`
 - Modify: `src-tauri/src/lib.rs`
 - Modify: `src-tauri/src/infra/config.rs`（`SettingsStore` 加 `#[derive(Clone)]`）
+- Modify: `src-tauri/tauri.conf.json`（加 `plugins.updater` 段，否则启动即 panic）
 
 - [ ] **Step 1: 写 AppState**
 
@@ -2224,16 +2225,33 @@ pub fn run() {
 > `models` 声明为 `pub mod`：`src-tauri/tests/` 下的集成测试要用
 > `ip_desk_lib::models::*` 验证实体默认值确实满足数据库 CHECK 约束。
 
-> 若 `tauri::generate_context!()` 因缺少 `tauri.conf.json` 中的 `plugins.updater` 段报错，在 `tauri.conf.json` 增加：
+> **必须给 `tauri.conf.json` 加 `plugins.updater` 段**，否则应用启动时插件初始化失败、
+> `lib.rs` 的 `.expect` 直接 panic，应用起不来。
+> 失败点**不在** `generate_context!()`（它只在编译期解析 `tauri.conf.json`，不初始化插件），
+> 而在**运行期插件初始化**——所以 `cargo check` / `cargo test` 全绿也发现不了，
+> **必须真跑一次 exe** 才能暴露。
+>
+> `tauri.conf.json` 加（`plugins` 是**顶层段**，与 `app` / `bundle` 同级）：
 > ```json
 > "plugins": { "updater": { "endpoints": [], "pubkey": "" } }
 > ```
-> 更新器配置留空即禁用，不影响 S0。
+> 更新器配置留空即禁用，不影响 S0。后续 S9 接更新器时再填真实 endpoints 与 minisign pubkey。
 >
-> 实测：本轮 `tauri_plugin_updater::Builder::new().build()` 在没有 `plugins.updater` 配置段的情况下
-> **没有**报错，`tauri.conf.json` 无需修改。
+> **实测复现（未加配置段时）**：
+> ```
+> thread 'main' panicked at src/lib.rs:46:10:
+> 启动 Tauri 应用失败: PluginInitialization("updater",
+> "Error deserializing 'plugins.updater' within your Tauri configuration: invalid type: null, expected struct Config")
+> EXITCODE=101
+> ```
+> 根因：tauri 2.13.0 `src/plugin.rs:1011` 用
+> `config.0.get(plugin.name()).cloned().unwrap_or_default()` 取插件配置，
+> 段缺失时传 `Value::Null`，插件初始化时 `serde_json::from_value::<Config>(Null)` 报错。
+>
+> **实测（加配置段后）**：`cargo build` 后启动 exe，进程存活、无 panic 输出，
+> `%APPDATA%\com.lumen.personip\ip.db` 被创建且 10 张业务表 + `schema_version` 全部就位。
 
-- [ ] **Step 4: 编译与全量测试验证**
+- [ ] **Step 4: 编译、全量测试与真机启动验证**
 
 Run:
 ```bash
@@ -2243,6 +2261,14 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 Expected: 测试全绿（38 单元 + 1 集成 = 39），clippy 无 error。
 
 若报 `app.path()` 未找到，导入 `use tauri::Manager;`。
+
+> **`cargo check` / `cargo test` 不足以验证插件初始化**——必须真跑一次 exe：
+> ```bash
+> cargo build --manifest-path src-tauri/Cargo.toml
+> ./src-tauri/target/debug/ip-desk.exe   # 应保持运行、不 panic
+> ```
+> 启动后确认进程存活（`tasklist | grep ip-desk`）、无 `panicked at` 输出，
+> 并确认 `%APPDATA%\com.lumen.personip\ip.db` 已创建。验证完 `taskkill //F //IM ip-desk.exe`。
 
 > **关于 `unused dependency` 警告**：`cargo` 会为后续切片才用到的依赖
 > （`feed-rs` / `scraper` / `sha2` / `tokio-cron-scheduler`）报
