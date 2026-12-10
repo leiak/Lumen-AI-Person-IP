@@ -97,7 +97,15 @@ fn main() {
         "resizable": true
       }
     ],
-    "security": { "csp": null }
+    "security": {
+      "csp": null
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [],
+      "pubkey": ""
+    }
   },
   "bundle": {
     "active": true,
@@ -2249,7 +2257,8 @@ pub fn run() {
 > 段缺失时传 `Value::Null`，插件初始化时 `serde_json::from_value::<Config>(Null)` 报错。
 >
 > **实测（加配置段后）**：`cargo build` 后启动 exe，进程存活、无 panic 输出，
-> `%APPDATA%\com.lumen.personip\ip.db` 被创建且 10 张业务表 + `schema_version` 全部就位。
+> `%APPDATA%\com.lumen.personip\ip.db` 被创建且含 9 张业务表 + `schema_version`（共 10 张表；
+> `sqlite_master` 里另有 AUTOINCREMENT 自动建的 `sqlite_sequence`，table 总数为 11）。
 
 - [ ] **Step 4: 编译、全量测试与真机启动验证**
 
