@@ -14,6 +14,8 @@ const router = createRouter({
     { path: '/publish', name: 'publish', component: () => import('../pages/Publish.vue'), meta: { title: '发布管理' } },
     { path: '/dashboard', name: 'dashboard', component: () => import('../pages/Dashboard.vue'), meta: { title: '数据看板' } },
     { path: '/settings', name: 'settings', component: () => import('../pages/Settings.vue'), meta: { title: '设置' } },
+    // 兜底：未知 hash 重定向到人设页，不渲染只有侧边栏的空壳。
+    { path: '/:pathMatch(.*)*', redirect: '/ip' },
   ],
 })
 

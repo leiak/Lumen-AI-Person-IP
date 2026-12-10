@@ -1,0 +1,38 @@
+import { describe, expect, it, vi } from 'vitest'
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+
+// client.ts 在模块顶层 import 了 naive-ui 的 createDiscreteApi。
+// 这里替换成空实现，避免把整个 naive-ui 拖进 node 环境。
+vi.mock('naive-ui', () => ({
+  createDiscreteApi: vi.fn(() => ({ message: { error: vi.fn() } })),
+}))
+
+import { invoke } from '@tauri-apps/api/core'
+import { getSettings, saveSettings, ping } from '../settings'
+
+/**
+ * IPC 契约护栏：命令名与参数键不得漂移。
+ *
+ * Rust 侧命令改名 / 参数改名时，前端单测全绿、运行时才报 "command not found"。
+ * 这条测试把契约钉死。
+ */
+describe('api/settings 命令契约', () => {
+  it('get_settings / ping / save_settings 的命令名与参数键不得漂移', async () => {
+    vi.mocked(invoke).mockResolvedValue({} as never)
+    await getSettings()
+    await ping()
+    await saveSettings({} as never)
+
+    // invokeApi(cmd, args?) 在 args 为 undefined 时调的是 invoke<T>(cmd, undefined)，
+    // 所以前两个调用的第二个实参是 undefined，而不是 {}。
+    expect(vi.mocked(invoke).mock.calls.map((c) => c[0])).toEqual([
+      'get_settings',
+      'ping',
+      'save_settings',
+    ])
+    expect(vi.mocked(invoke).mock.calls[0][1]).toBeUndefined()
+    expect(vi.mocked(invoke).mock.calls[1][1]).toBeUndefined()
+    expect(vi.mocked(invoke).mock.calls[2][1]).toEqual({ settings: {} })
+  })
+})

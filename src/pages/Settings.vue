@@ -13,10 +13,19 @@ import type { Settings } from '../types/models'
 const settings = ref<Settings | null>(null)
 const health = ref('')
 const loading = ref(false)
+/**
+ * 「读失败」与「还没读」要分开：`withToast` 失败时返回 `null`，
+ * 与「尚未读到后端配置」无法区分——用户看到的是同一句话，
+ * 既不知道是读失败了，还是根本没去读。
+ */
+const failed = ref(false)
 
 async function load() {
   loading.value = true
-  settings.value = await withToast(getSettings(), '读取设置')
+  failed.value = false
+  const r = await withToast(getSettings(), '读取设置')
+  settings.value = r
+  failed.value = r === null
   loading.value = false
 }
 
@@ -50,6 +59,7 @@ onMounted(load)
           <n-text depth="3">{{ settings.llm.keyringUser }} / {{ settings.llmLight.keyringUser }}</n-text>
         </n-descriptions-item>
       </n-descriptions>
+      <n-text v-else-if="failed" depth="3">读取后端配置失败，请看上方提示</n-text>
       <n-text v-else depth="3">尚未读到后端配置</n-text>
     </n-spin>
 

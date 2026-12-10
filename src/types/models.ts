@@ -47,7 +47,8 @@ export interface IpProfile {
 export interface Material {
   id: number
   ipId: number
-  source: string
+  /** SQL 的 CHECK 限定为 'rss' / 'manual' / 'api'。 */
+  source: 'rss' | 'manual' | 'api'
   sourceId: number | null
   url: string | null
   title: string
