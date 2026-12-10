@@ -47,12 +47,20 @@ pub struct Material {
     pub category: Option<String>,
     /// 热度分。`None` = **未打分**（手动录入、或采集时无法确定发布时间）。
     /// 与 `Some(0.0)` 语义不同：0 分是「打过分且得 0」，`None` 是「没打过」。
+    ///
+    /// **写入时必须显式列出这一列**，未打分就写 `NULL`。
+    /// 省略它会命中 `001_init.sql` 里的 `DEFAULT 0`，存成 `0.0`——
+    /// 读回来就成了「打了 0 分」，与「未打分」混为一谈，而且不报任何错。
+    /// 护栏见 `infra::db::tests::hot_score_default_zero_is_a_trap_for_omitted_columns`。
     pub hot_score: Option<f64>,
     pub used_count: i64,
     /// 原文发布时间（`%Y-%m-%d %H:%M:%S`）。
     ///
     /// 热度分按它衰减。手动录入通常为 `None`。
     /// **注意**：这不是 `created_at`（那是入库时间）。
+    ///
+    /// SQL 里这一列的**物理位置在表末尾**（`ALTER TABLE ADD COLUMN` 是追加的），
+    /// 与本结构体里的字段顺序不一致。按列名取值没问题，按下标取值会错位。
     pub published_at: Option<String>,
     pub fingerprint: Option<String>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
@@ -393,6 +401,30 @@ mod tests {
         let m = Material::default();
         assert!(m.hot_score.is_none(), "默认应是「未打分」");
         assert!(m.published_at.is_none(), "默认应无发布时间");
+    }
+
+    /// 「未打分」与「打了 0 分」必须在**序列化之后**仍然是两回事。
+    ///
+    /// 整个 `Option<f64>` 改动的意义就在这里：如果序列化之后两者都变成 `0`，
+    /// 前端就分不出「没打过」和「打了 0 分」，这个类型改动就白做了。
+    #[test]
+    fn unscored_and_zero_score_serialize_differently() {
+        // 用结构体更新语法而不是「先 default 再赋值」：
+        // 后者会触发 clippy::field_reassign_with_default，且读起来更像「事后改」。
+        let unscored = Material { hot_score: None, ..Default::default() };
+        let zero = Material { hot_score: Some(0.0), ..Default::default() };
+
+        let a = serde_json::to_value(&unscored).expect("序列化未打分");
+        let b = serde_json::to_value(&zero).expect("序列化 0 分");
+        assert!(
+            a["hotScore"].is_null(),
+            "未打分应序列化为 null，实际: {a}"
+        );
+        assert_eq!(
+            b["hotScore"],
+            serde_json::json!(0.0),
+            "0 分应序列化为 0，实际: {b}"
+        );
     }
 
     /// `Comment` 的 `external_id` 必须是 `Option`——手动录入没有平台评论 id。

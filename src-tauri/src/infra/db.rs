@@ -729,6 +729,147 @@ mod tests {
         );
     }
 
+    /// `material.hot_score` 的**默认值是 0**（见 `001_init.sql` 第 58 行），
+    /// 所以**省略这一列的 INSERT 会存成 0.0**——读回来是「打了 0 分」，
+    /// 而不是「未打分」。这两种状态在业务上完全不同，必须区分。
+    ///
+    /// 这条测试把两条路径都钉住：
+    /// - 显式写 `NULL` → 存成 NULL（「未打分」）——**目标行为**；
+    /// - 省略该列 → 存成 0.0（「打了 0 分」）——**这是坑，不是目标行为**。
+    ///
+    /// 写素材的路径（`domain::material::upsert`）必须**始终显式列出**这一列。
+    /// 这条测试就是那个约定的执行者：将来谁写了省略该列的 INSERT，
+    /// 看到这条测试的注释就会想起来。
+    ///
+    /// **为什么不去改 `001_init.sql` 把默认值改成 NULL**：
+    /// `001_init.sql` 已定稿，后续切片只能通过新增 `002_*.sql` 迁移改结构；
+    /// 而 SQLite 不支持 `ALTER COLUMN`，改默认值只能重建表，
+    /// 而 `material` 被 `article.material_id` 外键引用、还带三个索引。
+    /// 代价远大于收益——应用自己的写入路径总是显式列出这一列。
+    #[test]
+    fn hot_score_default_zero_is_a_trap_for_omitted_columns() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        conn.execute(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
+            [],
+        )
+        .expect("插入人设");
+        let ip_id = conn.last_insert_rowid();
+
+        // 路径一：显式写 NULL —— 目标行为
+        conn.execute(
+            "INSERT INTO material (ip_id, source, title, hot_score)
+             VALUES (?1, 'rss', '显式空', NULL)",
+            rusqlite::params![ip_id],
+        )
+        .expect("插入显式空");
+        // 路径二：省略该列 —— 坑
+        conn.execute(
+            "INSERT INTO material (ip_id, source, title) VALUES (?1, 'rss', '省略列')",
+            rusqlite::params![ip_id],
+        )
+        .expect("插入省略列");
+
+        let explicit: Option<f64> = conn
+            .query_row(
+                "SELECT hot_score FROM material WHERE title = '显式空'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("读显式空");
+        let omitted: Option<f64> = conn
+            .query_row(
+                "SELECT hot_score FROM material WHERE title = '省略列'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("读省略列");
+
+        assert!(
+            explicit.is_none(),
+            "显式写 NULL 应存成 NULL，实际: {explicit:?}"
+        );
+        assert_eq!(
+            omitted,
+            Some(0.0),
+            "省略该列会命中 DEFAULT 0——这正是插入路径必须显式列出它的原因"
+        );
+    }
+
+    /// 已有 v1 数据库升级到 v2 的路径必须走得通。
+    ///
+    /// 其它迁移测试都是从空库起步，把所有迁移一次性应用——
+    /// **增量升级路径一次都没被测过**。而每个真实用户升级时走的正是这条路径。
+    ///
+    /// 漏了这条测试的代价：将来某个迁移只在空库上能跑，
+    /// 测试全绿，而所有老用户升级即崩。
+    #[test]
+    fn existing_v1_database_upgrades_to_v2() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("ip.db");
+
+        // 造一个「只应用了 001」的 v1 库，并塞进一条真实数据
+        {
+            let raw = rusqlite::Connection::open(&path).expect("打开数据库");
+            raw.execute_batch(MIGRATIONS[0].1).expect("应用 v1");
+            raw.execute(
+                "INSERT OR IGNORE INTO schema_version (version) VALUES (1)",
+                [],
+            )
+            .expect("记版本 1");
+            raw.execute(
+                "INSERT INTO ip_profile (name, domain, persona) VALUES ('老用户', '技术', '人设')",
+                [],
+            )
+            .expect("插人设");
+            let ip_id = raw.last_insert_rowid();
+            raw.execute(
+                "INSERT INTO material (ip_id, source, title, fingerprint)
+                 VALUES (?1, 'rss', '老素材', 'fp-old')",
+                rusqlite::params![ip_id],
+            )
+            .expect("插素材");
+        }
+
+        // 再走正常路径打开：open() 会把没应用的 002 应用上
+        let pool = open(&path).expect("打开数据库");
+        let conn = conn(&pool).expect("取连接");
+
+        let versions = applied_versions(&conn).expect("读版本");
+        assert_eq!(versions, vec![1, 2], "应记录版本 1 与 2");
+
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(material)")
+            .expect("准备 PRAGMA");
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("执行 PRAGMA")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("读取列名");
+        assert!(
+            cols.iter().any(|c| c == "published_at"),
+            "升级后 material 表应有 published_at 列，实际列: {cols:?}"
+        );
+
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM material", [], |r| r.get(0))
+            .expect("计数");
+        assert_eq!(n, 1, "升级不能丢数据");
+
+        let published_at: Option<String> = conn
+            .query_row(
+                "SELECT published_at FROM material WHERE title = '老素材'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("读老素材");
+        assert!(
+            published_at.is_none(),
+            "老素材没有原文发布时间，应为 NULL，实际: {published_at:?}"
+        );
+    }
+
     /// 已经迁移完成的库，再跑 migrate() 不应取写锁——
     /// 别的连接正持写锁时也应立刻返回 Ok，而不是等满 busy_timeout。
     #[test]
