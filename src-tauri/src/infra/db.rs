@@ -169,6 +169,18 @@ fn all_applied(conn: &Connection) -> Result<bool, String> {
     Ok(MIGRATIONS.iter().all(|(v, _)| applied.contains(v)))
 }
 
+/// 期望的迁移版本号（升序）。与 `MIGRATIONS` 一一对应。
+pub fn expected_versions() -> Vec<i64> {
+    MIGRATIONS.iter().map(|(v, _)| *v).collect()
+}
+
+/// 已应用的迁移版本号（升序）。版本表还不存在时返回空 Vec。
+pub fn applied_versions_sorted(conn: &Connection) -> Result<Vec<i64>, String> {
+    let mut v = applied_versions(conn)?;
+    v.sort_unstable();
+    Ok(v)
+}
+
 /// SQLite 的错误信息会带上出错语句之后的全部 SQL 全文（实测可达 6000+ 字符），
 /// 真实原因只在第一行。这里截断，避免把大段文本跨 IPC 送到前端。
 fn brief_error(e: &rusqlite::Error) -> String {

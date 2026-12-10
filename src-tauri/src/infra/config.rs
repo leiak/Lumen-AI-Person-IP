@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 应用设置。API Key 不落此处，只存钥匙串里的引用名。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -180,7 +181,7 @@ impl SettingsStore {
         normalized.normalize();
         let text = serde_json::to_string_pretty(&normalized)
             .map_err(|e| format!("序列化设置失败: {e}"))?;
-        let tmp = self.path.with_extension("json.tmp");
+        let tmp = unique_tmp_path(&self.path);
         std::fs::write(&tmp, text)
             .map_err(|e| format!("写入临时设置文件失败 ({}): {e}", tmp.display()))?;
         std::fs::rename(&tmp, &self.path).map_err(|e| {
@@ -193,6 +194,23 @@ impl SettingsStore {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// 临时文件名的进程内计数器。与 pid + 纳秒时间戳一起保证临时文件名唯一——
+/// 固定文件名在并发保存时会互相踩（后写的截断先写的，先写的 rename 走的是后写的内容）。
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stem = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "settings".to_string());
+    path.with_file_name(format!("{stem}.tmp.{}.{nanos}.{seq}", std::process::id()))
 }
 
 #[cfg(test)]
@@ -292,7 +310,7 @@ mod tests {
             .expect("读目录")
             .filter_map(Result::ok)
             .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.ends_with(".tmp"))
+            .filter(|n| n.contains(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "不应留下临时文件，实际: {leftovers:?}");
 

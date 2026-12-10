@@ -1,32 +1,57 @@
 use crate::infra::config::{Settings, SettingsStore};
 use crate::infra::db::DbPool;
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock};
 
 /// 全局应用状态。数据库连接池无锁共享；设置用 RwLock 以便运行时热更新。
+///
+/// `AppState` 是 `Clone` 的：字段全是 `Arc` / 克隆即引用计数 +1，
+/// 命令层要把状态搬进 `spawn_blocking` 的 `'static` 闭包。
+#[derive(Clone)]
 pub struct AppState {
-    pub db: DbPool,
-    pub settings: RwLock<Settings>,
-    pub settings_store: SettingsStore,
+    db: DbPool,
+    settings: Arc<RwLock<Settings>>,
+    settings_store: SettingsStore,
+    /// 保存串行化锁：把「写盘 + 写内存」放进同一个临界区。
+    save_lock: Arc<Mutex<()>>,
 }
 
 impl AppState {
     pub fn new(db: DbPool, settings_store: SettingsStore) -> Self {
         let settings = settings_store.load();
-        Self { db, settings: RwLock::new(settings), settings_store }
+        Self {
+            db,
+            settings: Arc::new(RwLock::new(settings)),
+            settings_store,
+            save_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn db(&self) -> &DbPool {
+        &self.db
     }
 
     /// 读设置的快照，避免把 RwLock 借出命令边界。
-    pub fn settings(&self) -> Settings {
-        self.settings.read().map(|s| s.clone()).unwrap_or_default()
+    ///
+    /// 锁中毒（某个持写锁的调用 panic 了）时**返回错误**，不静默回落默认值——
+    /// 静默回落会让界面看起来"配置全丢了"，而用户重填保存时又会收到
+    /// "设置锁已损坏"而无法恢复。
+    pub fn settings(&self) -> Result<Settings, String> {
+        self.settings
+            .read()
+            .map(|s| s.clone())
+            .map_err(|_| "设置锁已损坏，无法读取配置".to_string())
     }
 
-    /// 落盘设置并更新内存状态。
+    /// 落盘设置并更新内存状态。**保存串行化**：并发保存会互相踩。
     ///
-    /// `save()` 返回**实际写盘的那份**（已归一化）——必须用返回值更新内存状态，
+    /// 返回**实际写盘的那份**（已归一化）——调用方据此更新内存状态，
     /// 否则内存里留的是归一化前的旧值（例如采集间隔 0），与磁盘不一致。
-    pub fn save_settings(&self, settings: Settings) -> Result<(), String> {
+    pub fn save_settings(&self, settings: Settings) -> Result<Settings, String> {
+        // 持锁到「写盘 + 写内存」都完成为止。
+        let _guard = self.save_lock.lock().map_err(|_| "保存锁已损坏".to_string())?;
         let normalized = self.settings_store.save(&settings)?;
-        self.replace_settings(normalized)
+        self.replace_settings(normalized.clone())?;
+        Ok(normalized)
     }
 
     /// 只更新内存状态（磁盘已写好的前提下）。
@@ -65,28 +90,31 @@ mod tests {
         };
         state.save_settings(s).expect("保存设置");
         assert_eq!(
-            state.settings().fetch_interval_secs,
+            state.settings().expect("读取设置").fetch_interval_secs,
             MIN_FETCH_INTERVAL_SECS,
             "内存里的设置必须是归一化后的值"
         );
         // 磁盘与内存必须一致
-        assert_eq!(state.settings(), state.settings_store.load());
+        assert_eq!(
+            state.settings().expect("读取设置"),
+            state.settings_store.load()
+        );
     }
 
     /// `settings()` 返回快照副本——改副本不影响内存状态。
     #[test]
     fn settings_returns_a_snapshot_copy() {
         let (_dir, state) = temp_state();
-        let mut snapshot = state.settings();
+        let mut snapshot = state.settings().expect("读取设置");
         snapshot.llm.model = "被篡改的模型".to_string();
         snapshot.fetch_interval_secs = 9999;
         assert_ne!(
-            state.settings().llm.model,
+            state.settings().expect("读取设置").llm.model,
             "被篡改的模型",
             "改快照不应影响内存状态"
         );
         assert_eq!(
-            state.settings().fetch_interval_secs,
+            state.settings().expect("读取设置").fetch_interval_secs,
             MIN_FETCH_INTERVAL_SECS,
             "改快照不应影响内存状态"
         );
