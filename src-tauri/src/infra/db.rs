@@ -1,0 +1,401 @@
+use r2d2::Pool;
+use r2d2_sqlite::SqliteConnectionManager;
+use rusqlite::Connection;
+use std::path::Path;
+
+/// 连接池：Tauri command 跑在 tokio 上，单 Mutex 连接会阻塞 worker。
+/// WAL 模式下读并发安全，写由 SQLite 自身串行化。
+pub type DbPool = Pool<SqliteConnectionManager>;
+pub type DbConn = r2d2::PooledConnection<SqliteConnectionManager>;
+
+const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../../migrations/001_init.sql"))];
+
+/// 打开（或创建）数据库文件并应用全部未执行的迁移。
+pub fn open(path: &Path) -> Result<DbPool, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    }
+    let manager = SqliteConnectionManager::file(path);
+    let pool = Pool::builder()
+        .max_size(8)
+        .build(manager)
+        .map_err(|e| format!("数据库连接池创建失败: {e}"))?;
+    {
+        let conn = pool.get().map_err(|e| format!("取数据库连接失败: {e}"))?;
+        configure(&conn)?;
+        migrate(&conn)?;
+    }
+    Ok(pool)
+}
+
+/// 建库后立刻施加的 PRAGMA：WAL 提升并发，外键约束必须显式开启。
+fn configure(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )
+    .map_err(|e| format!("设置 PRAGMA 失败: {e}"))
+}
+
+/// 按 schema_version 顺序执行未应用的迁移，可重复调用。
+///
+/// **并发安全**：全程在 `BEGIN IMMEDIATE` 事务内。
+/// IMMEDIATE 在事务开始时立刻取写锁（而不是等到第一次写入才升级），
+/// 两个进程同时首启时，后者会等前者提交后再读到已应用的版本，从而跳过该迁移。
+/// 若用默认的 DEFERRED，两个进程会同时读到空版本表并同时 CREATE TABLE，
+/// 后者报 `table ip_profile already exists`，应用起不来。
+///
+/// 这里手动管理 `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`，而不是用
+/// `conn.transaction_with_behavior(TransactionBehavior::Immediate)`——
+/// 后者要 `&mut Connection`，而 `migrate` 的签名是 `&Connection`，
+/// 手动管理可保持签名不变，且与 `open()` 里的取连接方式兼容。
+pub fn migrate(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_version (
+           version    INTEGER PRIMARY KEY,
+           applied_at TEXT DEFAULT (datetime('now','localtime'))
+         );",
+    )
+    .map_err(|e| format!("创建 schema_version 失败: {e}"))?;
+
+    let applied: Vec<i64> = {
+        let mut stmt = conn
+            .prepare("SELECT version FROM schema_version")
+            .map_err(|e| format!("准备查询失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, i64>(0))
+            .map_err(|e| format!("执行查询失败: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取版本失败: {e}"))?
+    };
+
+    for (version, sql) in MIGRATIONS {
+        if applied.contains(version) {
+            continue;
+        }
+        // IMMEDIATE：事务一开始就拿写锁，避免并发首启时两进程同时建表。
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("开启 IMMEDIATE 事务失败: {e}"))?;
+        let step = (|| -> Result<(), String> {
+            // 拿到写锁后重查一次：等锁期间可能已有别的进程应用了该版本。
+            let already: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM schema_version WHERE version = ?1",
+                    rusqlite::params![version],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("重查版本失败: {e}"))?;
+            if already > 0 {
+                return Ok(());
+            }
+            conn.execute_batch(sql)
+                .map_err(|e| format!("迁移 {version} 执行失败: {e}"))?;
+            // INSERT OR IGNORE：版本记录幂等，重复写入不报错。
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
+                rusqlite::params![version],
+            )
+            .map_err(|e| format!("记录迁移版本失败: {e}"))?;
+            Ok(())
+        })();
+        match step {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")
+                    .map_err(|e| format!("提交迁移失败: {e}"))?;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 取一个连接；调用方负责归还（连接池自动回收）。
+pub fn conn(pool: &DbPool) -> Result<DbConn, String> {
+    pool.get().map_err(|e| format!("取数据库连接失败: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("test.db");
+        let pool = open(&path).expect("打开数据库");
+        (dir, pool)
+    }
+
+    #[test]
+    fn open_creates_file_and_pool_usable() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        let v: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table'", [], |r| r.get(0))
+            .expect("统计表数量");
+        assert!(v > 0, "建库后应存在表");
+    }
+
+    #[test]
+    fn wal_mode_enabled() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .expect("读 journal_mode");
+        assert_eq!(mode.to_lowercase(), "wal");
+    }
+
+    #[test]
+    fn migrate_creates_all_business_tables() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        for table in [
+            "ip_profile", "material", "article", "publish_record", "comment",
+            "feedback_digest", "prompt_version", "task_run", "source_config",
+            "schema_version",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    rusqlite::params![table],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            assert_eq!(n, 1, "缺少表 {table}");
+        }
+    }
+
+    #[test]
+    fn migrate_is_idempotent() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("idem.db");
+        let pool = open(&path).expect("打开数据库");
+        let conn = conn(&pool).expect("取连接");
+        migrate(&conn).expect("重复迁移应成功");
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_version", [], |r| r.get(0))
+            .expect("统计版本");
+        assert_eq!(n, MIGRATIONS.len() as i64, "版本记录不应重复");
+    }
+
+    #[test]
+    fn material_fingerprint_is_unique_per_ip() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        conn.execute_batch(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设');
+             INSERT INTO ip_profile (name, domain, persona) VALUES ('测试2', '技术', '人设2');
+             INSERT INTO material (ip_id, source, title, fingerprint) VALUES (1, 'rss', '标题', 'fp1');",
+        )
+        .expect("插入测试数据");
+        // 同 IP 同 fingerprint → 拒绝
+        let err = conn.execute(
+            "INSERT INTO material (ip_id, source, title, fingerprint) VALUES (1, 'rss', '标题2', 'fp1')",
+            [],
+        );
+        assert!(err.is_err(), "同 IP 重复 fingerprint 应被唯一索引拒绝");
+        // 不同 IP 同 fingerprint → 允许（第二个 IP 复用同一 RSS 源是合法的）
+        conn.execute(
+            "INSERT INTO material (ip_id, source, title, fingerprint) VALUES (2, 'rss', '标题3', 'fp1')",
+            [],
+        )
+        .expect("不同 IP 同 fingerprint 应允许");
+    }
+
+    #[test]
+    fn foreign_keys_enforced() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        let err = conn.execute(
+            "INSERT INTO material (ip_id, source, title) VALUES (999, 'rss', '孤儿素材')",
+            [],
+        );
+        assert!(err.is_err(), "外键应生效，拒绝不存在的 ip_id");
+    }
+
+    #[test]
+    fn check_constraints_reject_invalid_enum() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        // task_run.status 非法值
+        let err = conn.execute(
+            "INSERT INTO task_run (job, status) VALUES ('collect', 'Bogus')",
+            [],
+        );
+        assert!(err.is_err(), "非法 status 应被 CHECK 拒绝");
+        // article.status 非法值
+        conn.execute_batch(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设');",
+        )
+        .unwrap();
+        let err = conn.execute(
+            "INSERT INTO article (ip_id, title, content_md, status) VALUES (1, 't', 'c', 'Bogus')",
+            [],
+        );
+        assert!(err.is_err(), "非法 article.status 应被 CHECK 拒绝");
+        // publish_record.platform 非法值
+        conn.execute_batch(
+            "INSERT INTO article (ip_id, title, content_md) VALUES (1, 't', 'c');",
+        )
+        .unwrap();
+        let err = conn.execute(
+            "INSERT INTO publish_record (article_id, platform) VALUES (1, 'Bogus')",
+            [],
+        );
+        assert!(err.is_err(), "非法 platform 应被 CHECK 拒绝");
+        // source_config.kind 非法值
+        let err = conn.execute(
+            "INSERT INTO source_config (kind, name, url) VALUES ('bogus', 'n', 'http://x')",
+            [],
+        );
+        assert!(err.is_err(), "非法 kind 应被 CHECK 拒绝");
+        // 合法值应通过
+        conn.execute(
+            "INSERT INTO task_run (job, status) VALUES ('collect', 'success')",
+            [],
+        )
+        .expect("合法 status 应通过");
+    }
+
+    #[test]
+    fn unique_indexes_prevent_duplicates() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        conn.execute_batch(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设');
+             INSERT INTO article (ip_id, title, content_md) VALUES (1, 't', 'c');
+             INSERT INTO publish_record (article_id, platform) VALUES (1, 'zhihu');
+             INSERT INTO feedback_digest (ip_id, period, summary, directives) VALUES (1, '2026-W49', 's', 'd');",
+        )
+        .unwrap();
+        // 同文章同平台 → 拒绝
+        let err = conn.execute(
+            "INSERT INTO publish_record (article_id, platform) VALUES (1, 'zhihu')",
+            [],
+        );
+        assert!(err.is_err(), "同文章同平台的重复发布记录应被拒绝");
+        // 同 IP 同周期 digest → 拒绝
+        let err = conn.execute(
+            "INSERT INTO feedback_digest (ip_id, period, summary, directives) VALUES (1, '2026-W49', 's2', 'd2')",
+            [],
+        );
+        assert!(err.is_err(), "同 IP 同周期的重复 digest 应被拒绝");
+        // 手动来源（external_id 为 NULL）同记录重复内容 → 拒绝
+        conn.execute_batch("INSERT INTO comment (record_id, content) VALUES (1, '评论');")
+            .unwrap();
+        let err = conn.execute(
+            "INSERT INTO comment (record_id, content) VALUES (1, '评论')",
+            [],
+        );
+        assert!(err.is_err(), "手动录入的重复评论应被部分唯一索引拒绝");
+        // 平台来源同 external_id → 拒绝
+        conn.execute_batch(
+            "INSERT INTO comment (record_id, external_id, content) VALUES (1, 'ext1', '求更新');",
+        )
+        .unwrap();
+        let err = conn.execute(
+            "INSERT INTO comment (record_id, external_id, content) VALUES (1, 'ext1', '求更新')",
+            [],
+        );
+        assert!(err.is_err(), "同 external_id 的重复评论应被拒绝");
+    }
+
+    /// 评论去重语义：平台来源靠 external_id，同文案不同用户互不影响。
+    #[test]
+    fn comment_dedup_by_external_id_keeps_same_text_from_different_users() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        conn.execute_batch(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设');
+             INSERT INTO article (ip_id, title, content_md) VALUES (1, 't', 'c');
+             INSERT INTO publish_record (article_id, platform) VALUES (1, 'zhihu');",
+        )
+        .unwrap();
+        // 同文案、不同用户 → 两行都应保留
+        conn.execute_batch(
+            "INSERT INTO comment (record_id, external_id, content) VALUES (1, 'u1', '求更新');
+             INSERT INTO comment (record_id, external_id, content) VALUES (1, 'u2', '求更新');",
+        )
+        .expect("不同 external_id 的同文案评论应都能入库");
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM comment", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2, "同文案不同用户的评论不应被误杀");
+    }
+
+    /// `schema_version` 的 DDL 在 001_init.sql 与 db.rs 各有一份，
+    /// 两份必须逐字一致，否则结构漂移且不会报错。这里做归一化空白后的字符串比较。
+    #[test]
+    fn schema_version_ddl_matches_migration_file() {
+        /// 归一化：去掉注释行、压缩所有空白、转小写。
+        fn normalize(s: &str) -> String {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("--"))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        }
+
+        let from_migration = MIGRATIONS
+            .iter()
+            .flat_map(|(_, sql)| sql.lines())
+            .collect::<Vec<_>>()
+            .join("\n");
+        // 抽出 001 里的 schema_version 建表语句
+        let start = from_migration
+            .find("CREATE TABLE IF NOT EXISTS schema_version")
+            .expect("001_init.sql 应含 schema_version 建表语句");
+        let rest = &from_migration[start..];
+        let end = rest.find(';').expect("schema_version 建表语句应有结尾分号") + 1;
+        let from_file = &rest[..end];
+
+        // db.rs 内联的那份
+        let inline = "CREATE TABLE IF NOT EXISTS schema_version (
+           version    INTEGER PRIMARY KEY,
+           applied_at TEXT DEFAULT (datetime('now','localtime'))
+         );";
+
+        assert_eq!(
+            normalize(from_file),
+            normalize(inline),
+            "schema_version 的 DDL 两份不一致：001_init.sql 与 db.rs 内联版本必须逐字相同"
+        );
+    }
+
+    /// 并发首启不应让迁移失败。
+    /// 4 个连接同时对同一个库文件跑 migrate()，全部应成功。
+    /// 注意：这是时序敏感的测试，若 `migrate()` 退回 DEFERRED，
+    /// 会偶发报 `table ip_profile already exists`（实测约 8 次里失败 1 次）。
+    #[test]
+    fn concurrent_first_start_does_not_fail() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("concurrent.db");
+        let url = format!("file:{}?mode=rwc", path.to_string_lossy().replace('\\', "/"));
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let url = url.clone();
+                std::thread::spawn(move || {
+                    let conn = Connection::open(&url).expect("打开并发连接");
+                    conn.execute_batch(
+                        "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+                    )
+                    .expect("设置 PRAGMA");
+                    migrate(&conn)
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("线程不应 panic").expect("并发迁移不应失败");
+        }
+    }
+}
