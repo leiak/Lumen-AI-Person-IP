@@ -1,5 +1,10 @@
 -- 001_init.sql · 个人IP内容闭环系统 全量表结构
 -- 建表顺序：被引用方先建（source_config → material，prompt_version → article）
+--
+-- 注意：`PRAGMA foreign_keys = ON` 保留，但运行时真正生效的是
+-- `infra/db.rs` 的连接级 `configure()`（每条连接都要单独设置）。
+-- SQLite 在事务内修改 foreign_keys 是空操作，故迁移脚本内的这一行
+-- 仅在用 sqlite3 CLI 单独执行迁移时起作用。
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE ip_profile (
@@ -20,12 +25,12 @@ CREATE TABLE ip_profile (
 
 CREATE TABLE source_config (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  kind       TEXT NOT NULL,
+  kind       TEXT NOT NULL CHECK (kind IN ('rss','comment_page')),
   name       TEXT NOT NULL,
   url        TEXT NOT NULL,
   category   TEXT,
   weight     REAL DEFAULT 1.0,
-  enabled    INTEGER DEFAULT 1,
+  enabled    INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
   created_at TEXT DEFAULT (datetime('now','localtime'))
 );
 
@@ -35,7 +40,7 @@ CREATE TABLE prompt_version (
   version    TEXT NOT NULL,
   body       TEXT NOT NULL,
   spec       TEXT,
-  is_active  INTEGER DEFAULT 0,
+  is_active  INTEGER NOT NULL DEFAULT 0 CHECK (is_active IN (0,1)),
   created_at TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX idx_prompt_ip ON prompt_version(ip_id);
@@ -52,11 +57,15 @@ CREATE TABLE material (
   category    TEXT,
   hot_score   REAL DEFAULT 0,
   used_count  INTEGER DEFAULT 0,
-  fingerprint TEXT UNIQUE,
+  fingerprint TEXT,
   created_at  TEXT DEFAULT (datetime('now','localtime'))
 );
+-- 素材归属某个 IP，唯一性作用域为 (ip_id, fingerprint)。
+-- fingerprint = sha256( source_id || '\x1f' || (url ?? '') || '\x1f' || title )
+-- source_id 为 NULL（手动录入）时按空串处理；不同来源的同名标题不会碰撞。
+CREATE UNIQUE INDEX idx_material_ip_fp ON material(ip_id, fingerprint);
 CREATE INDEX idx_material_ip_hot ON material(ip_id, hot_score DESC);
-CREATE INDEX idx_material_category ON material(category);
+CREATE INDEX idx_material_ip_category ON material(ip_id, category);
 
 CREATE TABLE article (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -66,7 +75,7 @@ CREATE TABLE article (
   title         TEXT NOT NULL,
   content_md    TEXT NOT NULL,
   variants      TEXT,
-  status        TEXT DEFAULT 'draft',
+  status        TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','approved','published','archived')),
   quality_note  TEXT,
   content_words INTEGER DEFAULT 0,
   sim_score     REAL DEFAULT 0,
@@ -78,7 +87,7 @@ CREATE INDEX idx_article_ip_status ON article(ip_id, status);
 CREATE TABLE publish_record (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   article_id   INTEGER NOT NULL REFERENCES article(id),
-  platform     TEXT NOT NULL,
+  platform     TEXT NOT NULL CHECK (platform IN ('wechat','xiaohongshu','zhihu','toutiao')),
   url          TEXT,
   published_at TEXT,
   views  INTEGER DEFAULT 0,
@@ -90,17 +99,23 @@ CREATE TABLE publish_record (
   created_at   TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX idx_publish_article ON publish_record(article_id);
+-- 一篇文章在同一平台只应有一条发布记录，防止数据重复累加
+CREATE UNIQUE INDEX idx_publish_article_platform ON publish_record(article_id, platform);
+-- 看板 S8 需要「按平台 + 时间段」统计
+CREATE INDEX idx_publish_platform_time ON publish_record(platform, published_at);
 
 CREATE TABLE comment (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   record_id  INTEGER NOT NULL REFERENCES publish_record(id),
   content    TEXT NOT NULL,
-  sentiment  TEXT,
-  intent     TEXT,
-  topic      TEXT,
+  sentiment  TEXT CHECK (sentiment IN ('positive','neutral','negative','question')),
+  intent     TEXT CHECK (intent IN ('求更新','质疑','纠错','催更','无')),
+  topic      TEXT CHECK (topic IN ('选题','深度','观点','干货','标题')),
   created_at TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX idx_comment_record ON comment(record_id);
+-- 同一发布记录下重复内容只入库一次，防止重复导入产生重复评论
+CREATE UNIQUE INDEX idx_comment_record_content ON comment(record_id, content);
 
 CREATE TABLE feedback_digest (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -112,12 +127,13 @@ CREATE TABLE feedback_digest (
   bad_topics TEXT,
   created_at TEXT DEFAULT (datetime('now','localtime'))
 );
-CREATE INDEX idx_digest_ip_period ON feedback_digest(ip_id, period);
+-- 同 IP 同周期只应有一条，重跑 digest 应覆盖而非追加
+CREATE UNIQUE INDEX idx_digest_ip_period ON feedback_digest(ip_id, period);
 
 CREATE TABLE task_run (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   job        TEXT NOT NULL,
-  status     TEXT NOT NULL,
+  status     TEXT NOT NULL CHECK (status IN ('queued','running','success','failed')),
   message    TEXT,
   attempt    INTEGER DEFAULT 0,
   started_at TEXT DEFAULT (datetime('now','localtime')),

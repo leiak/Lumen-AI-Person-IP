@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "个人IP内容闭环系统 · 桌面端"
 authors = ["lumen"]
 edition = "2024"
+rust-version = "1.85"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -39,6 +40,8 @@ tracing-subscriber = "0.3.23"
 tauri-plugin-dialog = "2.9.0"
 tauri-plugin-fs = "2.8.0"
 tauri-plugin-updater = "2.14.1"
+# 单实例锁：避免双击开两个进程同时写库。插件装配在 Task 7 落地，依赖先加上。
+tauri-plugin-single-instance = "2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "charset"] }
 
 
