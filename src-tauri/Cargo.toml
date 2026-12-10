@@ -60,3 +60,8 @@ strip = true
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# `tauri::test` 的 mock runtime：让测试能真的走一遍
+# invoke → 命令 → 领域层 → SQLite，而不是只测领域层函数。
+# 只在 dev 构建里启用（edition 2024 的 resolver v3 把 dev 依赖的 feature
+# 与正式构建隔离，不会把 test feature 带进发布包）。
+tauri = { version = "2", features = ["test"] }
