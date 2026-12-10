@@ -21,8 +21,9 @@
 - Modify: `src-tauri/tauri.conf.json`
 - Modify: `src-tauri/capabilities/default.json`
 - Modify: `.gitignore`
+- Modify: `index.html`
 
-- [ ] **Step 1: 写入身份配置**
+- [x] **Step 1: 写入身份配置**
 
 `package.json` 关键字段：
 
@@ -53,6 +54,7 @@ version = "0.1.0"
 description = "个人IP内容闭环系统 · 桌面端"
 authors = ["lumen"]
 edition = "2024"
+rust-version = "1.85"
 
 [lib]
 name = "ip_desk_lib"
@@ -138,12 +140,16 @@ src-tauri/gen/schemas/
 *.db-wal
 ```
 
-- [ ] **Step 2: 验证编译通过**
+`index.html`：`<html lang="en">` 改为 `<html lang="zh-CN">`，`<title>Tauri + Vue + Typescript App</title>` 改为 `<title>个人IP内容闭环系统</title>`。
+
+`src-tauri/Cargo.toml`：加 `rust-version = "1.85"`（edition 2024 的最低要求）；加 `tauri-plugin-single-instance = "2"` 依赖（单实例锁，插件装配在 Task 7 落地，见 Task 3 计划缺陷 A）。
+
+- [x] **Step 2: 验证编译通过**
 
 Run: `cargo check --manifest-path src-tauri/Cargo.toml --message-format short`
 Expected: `Finished` 无 error。
 
-- [ ] **Step 3: 提交**
+- [x] **Step 3: 提交**
 
 ```bash
 git add -A
@@ -161,6 +167,12 @@ git commit -m "chore: 项目身份与打包配置（ip-desk / com.lumen.personip
 
 ```sql
 -- 001_init.sql · 个人IP内容闭环系统 全量表结构
+-- 建表顺序：被引用方先建（source_config → material，prompt_version → article）
+--
+-- 注意：`PRAGMA foreign_keys = ON` 保留，但运行时真正生效的是
+-- `infra/db.rs` 的连接级 `configure()`（每条连接都要单独设置）。
+-- SQLite 在事务内修改 foreign_keys 是空操作，故迁移脚本内的这一行
+-- 仅在用 sqlite3 CLI 单独执行迁移时起作用。
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE ip_profile (
@@ -179,6 +191,28 @@ CREATE TABLE ip_profile (
   updated_at    TEXT DEFAULT (datetime('now','localtime'))
 );
 
+CREATE TABLE source_config (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind       TEXT NOT NULL CHECK (kind IN ('rss','comment_page')),
+  name       TEXT NOT NULL,
+  url        TEXT NOT NULL,
+  category   TEXT,
+  weight     REAL DEFAULT 1.0,
+  enabled    INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+  created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE prompt_version (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  ip_id      INTEGER NOT NULL REFERENCES ip_profile(id),
+  version    TEXT NOT NULL,
+  body       TEXT NOT NULL,
+  spec       TEXT,
+  is_active  INTEGER NOT NULL DEFAULT 0 CHECK (is_active IN (0,1)),
+  created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX idx_prompt_ip ON prompt_version(ip_id);
+
 CREATE TABLE material (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   ip_id       INTEGER NOT NULL REFERENCES ip_profile(id),
@@ -191,11 +225,15 @@ CREATE TABLE material (
   category    TEXT,
   hot_score   REAL DEFAULT 0,
   used_count  INTEGER DEFAULT 0,
-  fingerprint TEXT UNIQUE,
+  fingerprint TEXT,
   created_at  TEXT DEFAULT (datetime('now','localtime'))
 );
+-- 素材归属某个 IP，唯一性作用域为 (ip_id, fingerprint)。
+-- fingerprint = sha256( source_id || '\x1f' || (url ?? '') || '\x1f' || title )
+-- source_id 为 NULL（手动录入）时按空串处理；不同来源的同名标题不会碰撞。
+CREATE UNIQUE INDEX idx_material_ip_fp ON material(ip_id, fingerprint);
 CREATE INDEX idx_material_ip_hot ON material(ip_id, hot_score DESC);
-CREATE INDEX idx_material_category ON material(category);
+CREATE INDEX idx_material_ip_category ON material(ip_id, category);
 
 CREATE TABLE article (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -205,7 +243,7 @@ CREATE TABLE article (
   title         TEXT NOT NULL,
   content_md    TEXT NOT NULL,
   variants      TEXT,
-  status        TEXT DEFAULT 'draft',
+  status        TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','approved','published','archived')),
   quality_note  TEXT,
   content_words INTEGER DEFAULT 0,
   sim_score     REAL DEFAULT 0,
@@ -217,7 +255,7 @@ CREATE INDEX idx_article_ip_status ON article(ip_id, status);
 CREATE TABLE publish_record (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   article_id   INTEGER NOT NULL REFERENCES article(id),
-  platform     TEXT NOT NULL,
+  platform     TEXT NOT NULL CHECK (platform IN ('wechat','xiaohongshu','zhihu','toutiao')),
   url          TEXT,
   published_at TEXT,
   views  INTEGER DEFAULT 0,
@@ -229,17 +267,23 @@ CREATE TABLE publish_record (
   created_at   TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX idx_publish_article ON publish_record(article_id);
+-- 一篇文章在同一平台只应有一条发布记录，防止数据重复累加
+CREATE UNIQUE INDEX idx_publish_article_platform ON publish_record(article_id, platform);
+-- 看板 S8 需要「按平台 + 时间段」统计
+CREATE INDEX idx_publish_platform_time ON publish_record(platform, published_at);
 
 CREATE TABLE comment (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   record_id  INTEGER NOT NULL REFERENCES publish_record(id),
   content    TEXT NOT NULL,
-  sentiment  TEXT,
-  intent     TEXT,
-  topic      TEXT,
+  sentiment  TEXT CHECK (sentiment IN ('positive','neutral','negative','question')),
+  intent     TEXT CHECK (intent IN ('求更新','质疑','纠错','催更','无')),
+  topic      TEXT CHECK (topic IN ('选题','深度','观点','干货','标题')),
   created_at TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX idx_comment_record ON comment(record_id);
+-- 同一发布记录下重复内容只入库一次，防止重复导入产生重复评论
+CREATE UNIQUE INDEX idx_comment_record_content ON comment(record_id, content);
 
 CREATE TABLE feedback_digest (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -251,23 +295,13 @@ CREATE TABLE feedback_digest (
   bad_topics TEXT,
   created_at TEXT DEFAULT (datetime('now','localtime'))
 );
-CREATE INDEX idx_digest_ip_period ON feedback_digest(ip_id, period);
-
-CREATE TABLE prompt_version (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  ip_id      INTEGER NOT NULL REFERENCES ip_profile(id),
-  version    TEXT NOT NULL,
-  body       TEXT NOT NULL,
-  spec       TEXT,
-  is_active  INTEGER DEFAULT 0,
-  created_at TEXT DEFAULT (datetime('now','localtime'))
-);
-CREATE INDEX idx_prompt_ip ON prompt_version(ip_id);
+-- 同 IP 同周期只应有一条，重跑 digest 应覆盖而非追加
+CREATE UNIQUE INDEX idx_digest_ip_period ON feedback_digest(ip_id, period);
 
 CREATE TABLE task_run (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   job        TEXT NOT NULL,
-  status     TEXT NOT NULL,
+  status     TEXT NOT NULL CHECK (status IN ('queued','running','success','failed')),
   message    TEXT,
   attempt    INTEGER DEFAULT 0,
   started_at TEXT DEFAULT (datetime('now','localtime')),
@@ -275,31 +309,35 @@ CREATE TABLE task_run (
 );
 CREATE INDEX idx_taskrun_started ON task_run(started_at DESC);
 
-CREATE TABLE source_config (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  kind       TEXT NOT NULL,
-  name       TEXT NOT NULL,
-  url        TEXT NOT NULL,
-  category   TEXT,
-  weight     REAL DEFAULT 1.0,
-  enabled    INTEGER DEFAULT 1,
-  created_at TEXT DEFAULT (datetime('now','localtime'))
-);
-
-CREATE TABLE schema_version (
+-- schema_version 会被迁移执行器（infra/db.rs）在跑迁移前先行创建，
+-- 故此处用 IF NOT EXISTS，避免重复建表报错。
+CREATE TABLE IF NOT EXISTS schema_version (
   version    INTEGER PRIMARY KEY,
   applied_at TEXT DEFAULT (datetime('now','localtime'))
 );
 ```
 
-> 注意：`material.source_id` 引用 `source_config(id)`，而 `source_config` 建表在后。SQLite 在默认 deferred foreign key 下允许前向引用（外键检查发生在插入时而非建表时），但为稳妥，`source_config` 应先于 `material` 建表。**执行 Task 3 时把 `source_config` 的 CREATE 移到 `material` 之前。**
+> **为什么是 `IF NOT EXISTS`**：`infra/db.rs::migrate()` 必须先查询已应用的版本号，因此它会先用 `CREATE TABLE IF NOT EXISTS schema_version` 预建该表，再执行本迁移文件。若此处写成裸 `CREATE TABLE schema_version`，会报 `table schema_version already exists`，且因迁移在事务内执行，错误会导致事务回滚——**所有业务表都建不出来**，数据库永久性损坏。故此处必须用 `IF NOT EXISTS`。
+> 两处 DDL 必须保持逐字一致，防止结构漂移。**Task 3 要加一个单元测试比对这两份 DDL**（见 Task 3 计划缺陷 B）。
 
-- [ ] **Step 2: 提交**
+> 建表顺序：`source_config` 已移到 `material` 之前，`prompt_version` 已移到 `article` 之前（外键前向引用）。
+
+> **指纹计算规格（S2 实现时必须照此实现）**：
+> ```
+> fingerprint = sha256( source_id || '\x1f' || (url ?? '') || '\x1f' || title )
+> ```
+> `source_id` 为 NULL（手动录入）时按空串处理。唯一性作用域是 `(ip_id, fingerprint)`（`CREATE UNIQUE INDEX idx_material_ip_fp`），不是全局唯一——素材归属某个 IP，第二个 IP 复用同一 RSS 源是合法的。旧规格 `sha256(title + source)` 会让两个不同 RSS 源的同名标题碰撞，造成假去重、真实条目被静默丢弃。
+
+> **表数量**：9 张业务表 + `schema_version` = **10 张表**。`sqlite_master` 里另有 AUTOINCREMENT 自动创建的 `sqlite_sequence`，统计 table 总数时是 **11** 个。断言表结构按表名逐个查，不要用数量。
+
+- [x] **Step 2: 提交**
 
 ```bash
 git add src-tauri/migrations/001_init.sql
-git commit -m "feat(db): 迁移 001 全量表结构（11 张表）"
+git commit -m "feat(db): 迁移 001 全量表结构（10 张表：9 业务表 + 迁移版本表）"
 ```
+
+> 历史提交 `3e06998` 用的措辞是「11 张表」（当时把 `sqlite_sequence` 也算进去了），已推送，**不 rewrite**；后续提交用准确措辞。
 
 ---
 
@@ -356,6 +394,17 @@ fn configure(conn: &Connection) -> Result<(), String> {
 }
 
 /// 按 schema_version 顺序执行未应用的迁移，可重复调用。
+///
+/// **并发安全（计划缺陷 A）**：全程在 `BEGIN IMMEDIATE` 事务内。
+/// IMMEDIATE 在事务开始时立刻取写锁（而不是等到第一次写入才升级），
+/// 两个进程同时首启时，后者会等前者提交后再读到已应用的版本，从而跳过该迁移。
+/// 若用默认的 DEFERRED，两个进程会同时读到空版本表并同时 CREATE TABLE，
+/// 后者报 `table ip_profile already exists`，应用起不来。
+///
+/// 这里手动管理 `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`，而不是用
+/// `conn.transaction_with_behavior(TransactionBehavior::Immediate)`——
+/// 后者要 `&mut Connection`，而 `migrate` 的签名是 `&Connection`，
+/// 手动管理可保持签名不变，且与 `open()` 里的取连接方式兼容。
 pub fn migrate(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_version (
@@ -380,17 +429,41 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         if applied.contains(version) {
             continue;
         }
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| format!("开启事务失败: {e}"))?;
-        tx.execute_batch(sql)
-            .map_err(|e| format!("迁移 {version} 执行失败: {e}"))?;
-        tx.execute(
-            "INSERT INTO schema_version (version) VALUES (?1)",
-            rusqlite::params![version],
-        )
-        .map_err(|e| format!("记录迁移版本失败: {e}"))?;
-        tx.commit().map_err(|e| format!("提交迁移失败: {e}"))?;
+        // IMMEDIATE：事务一开始就拿写锁，避免并发首启时两进程同时建表。
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("开启 IMMEDIATE 事务失败: {e}"))?;
+        let step = (|| -> Result<(), String> {
+            // 拿到写锁后重查一次：等锁期间可能已有别的进程应用了该版本。
+            let already: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM schema_version WHERE version = ?1",
+                    rusqlite::params![version],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("重查版本失败: {e}"))?;
+            if already > 0 {
+                return Ok(());
+            }
+            conn.execute_batch(sql)
+                .map_err(|e| format!("迁移 {version} 执行失败: {e}"))?;
+            // INSERT OR IGNORE：版本记录幂等，重复写入不报错。
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
+                rusqlite::params![version],
+            )
+            .map_err(|e| format!("记录迁移版本失败: {e}"))?;
+            Ok(())
+        })();
+        match step {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")
+                    .map_err(|e| format!("提交迁移失败: {e}"))?;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
     }
     Ok(())
 }
@@ -465,19 +538,27 @@ mod tests {
     }
 
     #[test]
-    fn material_fingerprint_is_unique() {
+    fn material_fingerprint_is_unique_per_ip() {
         let (_dir, pool) = temp_db();
         let conn = conn(&pool).expect("取连接");
         conn.execute_batch(
             "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设');
+             INSERT INTO ip_profile (name, domain, persona) VALUES ('测试2', '技术', '人设2');
              INSERT INTO material (ip_id, source, title, fingerprint) VALUES (1, 'rss', '标题', 'fp1');",
         )
         .expect("插入测试数据");
+        // 同 IP 同 fingerprint → 拒绝
         let err = conn.execute(
             "INSERT INTO material (ip_id, source, title, fingerprint) VALUES (1, 'rss', '标题2', 'fp1')",
             [],
         );
-        assert!(err.is_err(), "重复 fingerprint 应被唯一索引拒绝");
+        assert!(err.is_err(), "同 IP 重复 fingerprint 应被唯一索引拒绝");
+        // 不同 IP 同 fingerprint → 允许（第二个 IP 复用同一 RSS 源是合法的）
+        conn.execute(
+            "INSERT INTO material (ip_id, source, title, fingerprint) VALUES (2, 'rss', '标题3', 'fp1')",
+            [],
+        )
+        .expect("不同 IP 同 fingerprint 应允许");
     }
 
     #[test]
@@ -489,6 +570,155 @@ mod tests {
             [],
         );
         assert!(err.is_err(), "外键应生效，拒绝不存在的 ip_id");
+    }
+
+    #[test]
+    fn check_constraints_reject_invalid_enum() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        // task_run.status 非法值
+        let err = conn.execute(
+            "INSERT INTO task_run (job, status) VALUES ('collect', 'Bogus')",
+            [],
+        );
+        assert!(err.is_err(), "非法 status 应被 CHECK 拒绝");
+        // article.status 非法值
+        conn.execute_batch(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设');",
+        )
+        .unwrap();
+        let err = conn.execute(
+            "INSERT INTO article (ip_id, title, content_md, status) VALUES (1, 't', 'c', 'Bogus')",
+            [],
+        );
+        assert!(err.is_err(), "非法 article.status 应被 CHECK 拒绝");
+        // publish_record.platform 非法值
+        conn.execute_batch(
+            "INSERT INTO article (ip_id, title, content_md) VALUES (1, 't', 'c');",
+        )
+        .unwrap();
+        let err = conn.execute(
+            "INSERT INTO publish_record (article_id, platform) VALUES (1, 'Bogus')",
+            [],
+        );
+        assert!(err.is_err(), "非法 platform 应被 CHECK 拒绝");
+        // source_config.kind 非法值
+        let err = conn.execute(
+            "INSERT INTO source_config (kind, name, url) VALUES ('bogus', 'n', 'http://x')",
+            [],
+        );
+        assert!(err.is_err(), "非法 kind 应被 CHECK 拒绝");
+        // 合法值应通过
+        conn.execute(
+            "INSERT INTO task_run (job, status) VALUES ('collect', 'success')",
+            [],
+        )
+        .expect("合法 status 应通过");
+    }
+
+    #[test]
+    fn unique_indexes_prevent_duplicates() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        conn.execute_batch(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设');
+             INSERT INTO article (ip_id, title, content_md) VALUES (1, 't', 'c');
+             INSERT INTO publish_record (article_id, platform) VALUES (1, 'zhihu');
+             INSERT INTO feedback_digest (ip_id, period, summary, directives) VALUES (1, '2026-W49', 's', 'd');",
+        )
+        .unwrap();
+        // 同文章同平台 → 拒绝
+        let err = conn.execute(
+            "INSERT INTO publish_record (article_id, platform) VALUES (1, 'zhihu')",
+            [],
+        );
+        assert!(err.is_err(), "同文章同平台的重复发布记录应被拒绝");
+        // 同 IP 同周期 digest → 拒绝
+        let err = conn.execute(
+            "INSERT INTO feedback_digest (ip_id, period, summary, directives) VALUES (1, '2026-W49', 's2', 'd2')",
+            [],
+        );
+        assert!(err.is_err(), "同 IP 同周期的重复 digest 应被拒绝");
+        // 同记录重复评论 → 拒绝
+        conn.execute_batch("INSERT INTO comment (record_id, content) VALUES (1, '评论');")
+            .unwrap();
+        let err = conn.execute(
+            "INSERT INTO comment (record_id, content) VALUES (1, '评论')",
+            [],
+        );
+        assert!(err.is_err(), "同一发布记录下的重复评论应被拒绝");
+    }
+
+    /// 计划缺陷 B：`schema_version` 的 DDL 在 001_init.sql 与 db.rs 各有一份，
+    /// 两份必须逐字一致，否则结构漂移且不会报错。这里做归一化空白后的字符串比较。
+    #[test]
+    fn schema_version_ddl_matches_migration_file() {
+        /// 归一化：去掉注释行、压缩所有空白、转小写。
+        fn normalize(s: &str) -> String {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("--"))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        }
+
+        let from_migration = MIGRATIONS
+            .iter()
+            .flat_map(|(_, sql)| sql.lines())
+            .collect::<Vec<_>>()
+            .join("\n");
+        // 抽出 001 里的 schema_version 建表语句
+        let start = from_migration
+            .find("CREATE TABLE IF NOT EXISTS schema_version")
+            .expect("001_init.sql 应含 schema_version 建表语句");
+        let rest = &from_migration[start..];
+        let end = rest.find(';').expect("schema_version 建表语句应有结尾分号") + 1;
+        let from_file = &rest[..end];
+
+        // db.rs 内联的那份
+        let inline = "CREATE TABLE IF NOT EXISTS schema_version (
+           version    INTEGER PRIMARY KEY,
+           applied_at TEXT DEFAULT (datetime('now','localtime'))
+         );";
+
+        assert_eq!(
+            normalize(from_file),
+            normalize(inline),
+            "schema_version 的 DDL 两份不一致：001_init.sql 与 db.rs 内联版本必须逐字相同"
+        );
+    }
+
+    /// 计划缺陷 A：并发首启不应让迁移失败。
+    /// 4 个连接同时对同一个库文件跑 migrate()，全部应成功。
+    /// 注意：这是时序敏感的测试，若 `migrate()` 退回 DEFERRED，
+    /// 会偶发报 `table ip_profile already exists`（实测约 8 次里失败 1 次）。
+    #[test]
+    fn concurrent_first_start_does_not_fail() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("concurrent.db");
+        let url = format!("file:{}?mode=rwc", path.to_string_lossy().replace('\\', "/"));
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let url = url.clone();
+                std::thread::spawn(move || {
+                    let conn = Connection::open(&url).expect("打开并发连接");
+                    conn.execute_batch(
+                        "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+                    )
+                    .expect("设置 PRAGMA");
+                    migrate(&conn)
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("线程不应 panic").expect("并发迁移不应失败");
+        }
     }
 }
 ```
@@ -521,7 +751,7 @@ Expected: FAIL —— `mod config; mod keyring;` 尚不存在，或 `migrate` �
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml infra::db -- --nocapture`
-Expected: PASS，6 个测试全绿。
+Expected: PASS，11 个测试全绿（含 CHECK 约束、唯一约束、DDL 一致性、并发首启）。
 
 - [ ] **Step 5: 提交**
 
@@ -529,6 +759,30 @@ Expected: PASS，6 个测试全绿。
 git add src-tauri/src/infra
 git commit -m "feat(infra): SQLite 连接池、PRAGMA 配置与幂等迁移执行器"
 ```
+
+### 计划缺陷 A：并发首启会让应用启动失败（已在 Task 1 加依赖，此处定方案）
+
+`migrate()` 原本是「SELECT 已应用版本 → 执行 → INSERT schema_version」，全程无写锁。两个进程同时首次启动（用户双击两次、更新后重启窗口）会同时读到空版本表并同时 `CREATE TABLE`，后者报 `table ip_profile already exists`，应用起不来。
+
+**修正方案（已实测）**：`migrate()` 改用 `BEGIN IMMEDIATE` 立即取写锁，版本记录用 `INSERT OR IGNORE` 幂等写入，拿锁后重查一次版本。手动管理 `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`（不用 `transaction_with_behavior`，它要 `&mut Connection`，会破坏 `migrate(conn: &Connection)` 的签名）。
+
+实测对照（同一库文件 4 线程并发跑迁移）：
+- DEFERRED 版：8 次跑有 1 次出现 3/4 线程失败（`table ip_profile already exists`）
+- IMMEDIATE 版：10 次跑全部通过
+
+**单实例锁**：`src-tauri/Cargo.toml` 已加 `tauri-plugin-single-instance = "2"` 依赖。插件装配在 Task 7 落地，在 `lib.rs` 的 `setup` 之前：
+
+```rust
+.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+    let _ = app.get_webview_window("main").map(|w| { let _ = w.set_focus(); });
+}))
+```
+
+### 计划缺陷 B：`schema_version` DDL 双份维护（已在 Task 1 定方案）
+
+`001_init.sql` 里有一份 `CREATE TABLE IF NOT EXISTS schema_version`，`infra/db.rs::migrate()` 里还要先建一份（因为必须先查版本号，存在鸡生蛋问题）。两份必须逐字一致，否则结构漂移且不会报错。
+
+**修正方案（已实测）**：在 `infra/db.rs` 加单元测试 `schema_version_ddl_matches_migration_file`，读取 `migrations/001_init.sql`，抽出其中 `schema_version` 的 CREATE 语句，与 `db.rs` 内联的那份做归一化空白后的字符串比较，不一致就 fail。这比靠人记靠得住。归一化规则：去注释行、压缩所有空白、转小写。
 
 ---
 
@@ -1578,7 +1832,7 @@ Expected: 窗口打开，侧边栏六个菜单可点击切换页面，「设置�
 
 - [ ] **Step 5: 落库验证**
 
-在 `pnpm tauri dev` 运行期间，检查 `%APPDATA%\com.lumen.personip\ip.db` 存在且含 10 张业务表 + `schema_version`；关闭应用重启后设置仍在。
+在 `pnpm tauri dev` 运行期间，检查 `%APPDATA%\com.lumen.personip\ip.db` 存在且含 9 张业务表 + `schema_version`（共 10 张表；`sqlite_master` 里另有 AUTOINCREMENT 自动建的 `sqlite_sequence`，table 总数为 11）；关闭应用重启后设置仍在。
 
 Run: `sqlite3` 不可用时，用一段一次性 Rust 测试或直接看 `%APPDATA%\com.lumen.personip\settings.json` 被写入。
 

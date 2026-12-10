@@ -109,15 +109,48 @@ D:\work-ai\0401-lumen-Person-IP\
 
 ### 3.4 依赖清单
 
-**Rust**：`tauri 2`、`tauri-plugin-dialog`、`tauri-plugin-fs`、`tauri-plugin-opener`、`tauri-plugin-updater`、`rusqlite`(bundled)、`r2d2`、`r2d2_sqlite`、`reqwest`(rustls-tls, json, stream)、`tokio`、`tokio-cron-scheduler`、`serde`/`serde_json`、`chrono`、`keyring`、`sha2`、`scraper`、`feed-rs`、`thiserror`、`anyhow`、`tracing`/`tracing-subscriber`。
+**Rust**：`tauri 2`、`tauri-plugin-dialog`、`tauri-plugin-fs`、`tauri-plugin-opener`、`tauri-plugin-updater`、`tauri-plugin-single-instance`、`rusqlite 0.43`(bundled)、`r2d2 0.8`、`r2d2_sqlite 0.38`、`reqwest 0.13`(rustls, json, stream)、`tokio`、`tokio-cron-scheduler`、`serde`/`serde_json`、`chrono`、`keyring 4`、`sha2`、`scraper`、`feed-rs`、`thiserror`、`anyhow`、`tracing`/`tracing-subscriber`。
 
-**前端**：`vue 3`、`vue-router 4`、`pinia`、`naive-ui`、`echarts`、`markdown-it`、`@tauri-apps/api`、`typescript`、`vite`、`vitest`。
+**前端**：`vue 3.5`、`vue-router 5`、`pinia 4`、`naive-ui 2.45`、`echarts 6`、`markdown-it 15`、`@tauri-apps/api 2`、`typescript 6`、`vite 8`、`vitest 5`。
+
+> 实测备注：`reqwest 0.13` 的 TLS feature 名是 `rustls`（不是 `rustls-tls`）；`vue-router` 必须是 **hash history**，Tauri 打包后以 `file://` 协议加载页面，history 模式在生产包中无法匹配路由。
 
 ---
 
 ## 4. 数据模型
 
-八张表照技术方案落地，补三处（标 ⬆ 为新增/修改）。
+九张业务表照技术方案落地，标 ⬆ 处为新增或修改，另加 `schema_version` 迁移版本表。
+
+**表数量表述**：9 张业务表 + `schema_version` = **10 张表**。`sqlite_master` 里另有 AUTOINCREMENT 自动创建的 `sqlite_sequence`，故统计 table 总数时是 **11** 个，但业务表只有 9 张。断言表结构时应按表名逐个查，不要用数量。
+
+**建表顺序约束**：`source_config` 必须在 `material` 之前，`prompt_version` 必须在 `article` 之前（外键前向引用）。
+
+**枚举列取值清单**（与 CHECK 约束一致，写入即校验，非法值直接被拒）：
+
+| 列 | 取值 |
+|---|---|
+| `article.status` | `draft` / `approved` / `published` / `archived` |
+| `publish_record.platform` | `wechat` / `xiaohongshu` / `zhihu` / `toutiao` |
+| `comment.sentiment` | `positive` / `neutral` / `negative` / `question`（可 NULL = 未打标） |
+| `comment.intent` | `求更新` / `质疑` / `纠错` / `催更` / `无`（可 NULL = 未打标） |
+| `comment.topic` | `选题` / `深度` / `观点` / `干货` / `标题`（可 NULL = 未打标） |
+| `task_run.status` | `queued` / `running` / `success` / `failed` |
+| `source_config.kind` | `rss` / `comment_page` |
+| `source_config.enabled` | `0` / `1` |
+| `prompt_version.is_active` | `0` / `1` |
+
+**指纹计算规格（S2 实现时必须照此实现）**：
+
+```
+fingerprint = sha256( source_id || '\x1f' || (url ?? '') || '\x1f' || title )
+```
+
+- `source_id` 为 NULL（手动录入）时该段按空串处理
+- 同一 IP 下同一来源的同一 URL 只入库一次
+- 不同来源的同名标题不会碰撞（旧规格 `sha256(title + source)` 会碰撞，造成假去重、真实条目被静默丢弃）
+- 手动录入的同名不同内容仍会碰撞——手动录入时前端应允许用户显式补充 url 或后缀来区分（由 S2 决定）
+
+唯一性作用域为 `(ip_id, fingerprint)`，不是全局唯一：素材归属某个 IP，第二个 IP 复用同一 RSS 源是合法的。
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -132,18 +165,40 @@ CREATE TABLE ip_profile (
   audience      TEXT,
   fixed_views   TEXT,          -- ⬆ JSON 数组：业务方案「固定观点」
   catchphrases  TEXT,          -- ⬆ JSON 数组：业务方案「专属口头禅」
-  ending_tpl    TEXT,          -- ⬆ 结尾互动模板
+  ending_tpl    TEXT,          -- 结尾互动模板
   banned_topics TEXT,          -- JSON 数组
   banned_words  TEXT,          -- JSON 数组
   created_at    TEXT DEFAULT (datetime('now','localtime')),
   updated_at    TEXT DEFAULT (datetime('now','localtime'))
 );
 
+CREATE TABLE source_config (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind       TEXT NOT NULL CHECK (kind IN ('rss','comment_page')),
+  name       TEXT NOT NULL,
+  url        TEXT NOT NULL,
+  category   TEXT,
+  weight     REAL DEFAULT 1.0,
+  enabled    INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+  created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE prompt_version (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  ip_id      INTEGER NOT NULL REFERENCES ip_profile(id),
+  version    TEXT NOT NULL,
+  body       TEXT NOT NULL,
+  spec       TEXT,
+  is_active  INTEGER NOT NULL DEFAULT 0 CHECK (is_active IN (0,1)),
+  created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX idx_prompt_ip ON prompt_version(ip_id);
+
 CREATE TABLE material (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   ip_id       INTEGER NOT NULL REFERENCES ip_profile(id),
   source      TEXT NOT NULL,          -- rss / manual / api
-  source_id   TEXT,                   -- ⬆ 来源配置 id
+  source_id   INTEGER REFERENCES source_config(id), -- ⬆ 来源配置 id
   url         TEXT,
   title       TEXT NOT NULL,
   summary     TEXT,
@@ -151,9 +206,13 @@ CREATE TABLE material (
   category    TEXT,                   -- ⬆ 五类：hot/dry/pain/dispute/avoid
   hot_score   REAL DEFAULT 0,
   used_count  INTEGER DEFAULT 0,
-  fingerprint TEXT UNIQUE,            -- sha256(title + source)，天然去重
+  fingerprint TEXT,                   -- sha256(source_id \x1f url \x1f title)，见上方指纹规格
   created_at  TEXT DEFAULT (datetime('now','localtime'))
 );
+-- 唯一性作用域按 IP
+CREATE UNIQUE INDEX idx_material_ip_fp ON material(ip_id, fingerprint);
+CREATE INDEX idx_material_ip_hot ON material(ip_id, hot_score DESC);
+CREATE INDEX idx_material_ip_category ON material(ip_id, category);
 
 CREATE TABLE article (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -163,18 +222,19 @@ CREATE TABLE article (
   title         TEXT NOT NULL,
   content_md    TEXT NOT NULL,
   variants      TEXT,                 -- JSON：四平台改写版本
-  status        TEXT DEFAULT 'draft', -- draft / approved / published / archived
+  status        TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','approved','published','archived')),
   quality_note  TEXT,                 -- 质检结论（JSON：各项检查结果）
   content_words INTEGER DEFAULT 0,    -- ⬆ 字数，质检与看板用
   sim_score     REAL DEFAULT 0,       -- ⬆ 与历史文章最大相似度
   created_at    TEXT DEFAULT (datetime('now','localtime')),
   updated_at    TEXT DEFAULT (datetime('now','localtime'))
 );
+CREATE INDEX idx_article_ip_status ON article(ip_id, status);
 
 CREATE TABLE publish_record (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   article_id   INTEGER NOT NULL REFERENCES article(id),
-  platform     TEXT NOT NULL,         -- wechat / xiaohongshu / zhihu / toutiao
+  platform     TEXT NOT NULL CHECK (platform IN ('wechat','xiaohongshu','zhihu','toutiao')),
   url          TEXT,
   published_at TEXT,
   views  INTEGER DEFAULT 0,
@@ -185,16 +245,21 @@ CREATE TABLE publish_record (
   fetched_at   TEXT,
   created_at   TEXT DEFAULT (datetime('now','localtime'))
 );
+CREATE INDEX idx_publish_article ON publish_record(article_id);
+CREATE UNIQUE INDEX idx_publish_article_platform ON publish_record(article_id, platform);
+CREATE INDEX idx_publish_platform_time ON publish_record(platform, published_at);
 
 CREATE TABLE comment (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   record_id  INTEGER NOT NULL REFERENCES publish_record(id),
   content    TEXT NOT NULL,
-  sentiment  TEXT,                    -- positive / neutral / negative / question
-  intent     TEXT,                    -- 求更新 / 质疑 / 纠错 / 催更 / 无
-  topic      TEXT,                    -- ⬆ 归因：选题/深度/观点/干货/标题
+  sentiment  TEXT CHECK (sentiment IN ('positive','neutral','negative','question')),
+  intent     TEXT CHECK (intent IN ('求更新','质疑','纠错','催更','无')),
+  topic      TEXT CHECK (topic IN ('选题','深度','观点','干货','标题')),
   created_at TEXT DEFAULT (datetime('now','localtime'))
 );
+CREATE INDEX idx_comment_record ON comment(record_id);
+CREATE UNIQUE INDEX idx_comment_record_content ON comment(record_id, content);
 
 CREATE TABLE feedback_digest (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -206,39 +271,20 @@ CREATE TABLE feedback_digest (
   bad_topics TEXT,                    -- JSON
   created_at TEXT DEFAULT (datetime('now','localtime'))
 );
-
-CREATE TABLE prompt_version (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  ip_id      INTEGER NOT NULL REFERENCES ip_profile(id),
-  version    TEXT NOT NULL,           -- v3
-  body       TEXT NOT NULL,
-  spec       TEXT,                    -- JSON：temperature、字数、结构要求
-  is_active  INTEGER DEFAULT 0,
-  created_at TEXT DEFAULT (datetime('now','localtime'))
-);
+CREATE UNIQUE INDEX idx_digest_ip_period ON feedback_digest(ip_id, period);
 
 CREATE TABLE task_run (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   job        TEXT NOT NULL,           -- collect / generate / fetch / digest / backup
-  status     TEXT NOT NULL,           -- queued / running / success / failed
+  status     TEXT NOT NULL CHECK (status IN ('queued','running','success','failed')),
   message    TEXT,
   attempt    INTEGER DEFAULT 0,
   started_at TEXT DEFAULT (datetime('now','localtime')),
   ended_at   TEXT
 );
+CREATE INDEX idx_taskrun_started ON task_run(started_at DESC);
 
-CREATE TABLE source_config (          -- ⬆ 采集源与公开评论页配置
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  kind       TEXT NOT NULL,           -- rss / comment_page
-  name       TEXT NOT NULL,
-  url        TEXT NOT NULL,
-  category   TEXT,                    -- 素材默认分类
-  weight     REAL DEFAULT 1.0,        -- 热度打分来源权重
-  enabled    INTEGER DEFAULT 1,
-  created_at TEXT DEFAULT (datetime('now','localtime'))
-);
-
-CREATE TABLE schema_version (         -- ⬆ 迁移版本表
+CREATE TABLE IF NOT EXISTS schema_version (  -- ⬆ 迁移版本表
   version    INTEGER PRIMARY KEY,
   applied_at TEXT DEFAULT (datetime('now','localtime'))
 );
@@ -246,7 +292,7 @@ CREATE TABLE schema_version (         -- ⬆ 迁移版本表
 
 **三个要紧的设计点**（技术方案原文，保留）：
 
-- `material.fingerprint` 唯一索引做去重，比事后跑相似度便宜得多
+- `material.fingerprint` 唯一索引（作用域 `(ip_id, fingerprint)`）做去重，比事后跑相似度便宜得多
 - `used_count` 防止同一素材反复喂给模型，产出一堆同质文章
 - `feedback_digest.directives` 是自然语言指令（如"开头直接给结论，别铺垫三段"），下一轮生成时拼进提示词。**整个"自我迭代"就落在这一个字段上，不需要动模型**
 
