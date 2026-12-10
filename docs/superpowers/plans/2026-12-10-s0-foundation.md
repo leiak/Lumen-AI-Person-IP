@@ -2294,8 +2294,8 @@ Expected: 测试全绿（38 单元 + 1 集成 = 39），clippy 无 error。
 ## Task 8: 前端骨架
 
 **Files:**
-- Create: `src/main.ts`（改）
-- Create: `src/App.vue`（改）
+- Modify: `src/main.ts`（整体替换：装 Pinia + router）
+- Modify: `src/App.vue`（整体替换：去掉 Tauri 脚手架样板与全局样式，改 Naive UI Provider）
 - Create: `src/router/index.ts`
 - Create: `src/layouts/AppShell.vue`
 - Create: `src/pages/IpProfile.vue`
@@ -2533,22 +2533,33 @@ export default router
 ```vue
 <script setup lang="ts">
 import { computed } from 'vue'
-import { RouterLink, RouterView, useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { NLayout, NLayoutHeader, NLayoutSider, NLayoutContent, NMenu, NText } from 'naive-ui'
 import type { MenuOption } from 'naive-ui'
 
 const route = useRoute()
+const router = useRouter()
 
+/**
+ * Naive UI 的 NMenu 不做路由跳转——必须在 update:value 里自己 push。
+ * 路径放进 key（不是 option 上写 path，那个字段无效）。
+ */
 const menuOptions: MenuOption[] = [
-  { label: '人设配置', key: 'ip', path: '/ip' },
-  { label: '素材库', key: 'materials', path: '/materials' },
-  { label: '创作台', key: 'studio', path: '/studio' },
-  { label: '发布管理', key: 'publish', path: '/publish' },
-  { label: '数据看板', key: 'dashboard', path: '/dashboard' },
-  { label: '设置', key: 'settings', path: '/settings' },
+  { label: '人设配置', key: '/ip' },
+  { label: '素材库', key: '/materials' },
+  { label: '创作台', key: '/studio' },
+  { label: '发布管理', key: '/publish' },
+  { label: '数据看板', key: '/dashboard' },
+  { label: '设置', key: '/settings' },
 ]
 
-const activeKey = computed(() => String(route.name ?? 'ip'))
+const activeKey = computed(() => route.path)
+
+function handleUpdateValue(key: string | number | null | undefined) {
+  if (typeof key === 'string') {
+    router.push(key)
+  }
+}
 </script>
 
 <template>
@@ -2559,7 +2570,7 @@ const activeKey = computed(() => String(route.name ?? 'ip'))
     </n-layout-header>
     <n-layout has-sider style="position: absolute; top: 64px; bottom: 0; left: 0; right: 0">
       <n-layout-sider bordered collapse-mode="width" :collapsed-width="48" :width="168" show-trigger>
-        <n-menu :options="menuOptions" :value="activeKey" />
+        <n-menu :options="menuOptions" :value="activeKey" @update:value="handleUpdateValue" />
       </n-layout-sider>
       <n-layout-content style="padding: 16px; overflow: auto">
         <router-view />
@@ -2569,7 +2580,21 @@ const activeKey = computed(() => String(route.name ?? 'ip'))
 </template>
 ```
 
+> **两处实测结论，别改回去**：
+>
+> 1. **不能 import `RouterLink` / `RouterView`**。`tsconfig.json` 开了 `noUnusedLocals`，
+>    而 vue-router 是通过 `GlobalComponents` 增强把 `<router-view>` 注册为**全局组件**的
+>    （见 `node_modules/vue-router/dist/createDataLoader-*.d.ts` 的 `GlobalComponents` 块），
+>    所以模板里的 `<router-view />` 不需要 import——import 了反而报 TS6133 未使用。
+> 2. **菜单项上的 `path` 字段是无效的**。naive-ui 2.45.3 的 `NMenu` 自己不做路由跳转
+>    （`node_modules/naive-ui/es/menu/src/MenuOption.mjs` 里既不认 `path` 也不认 `href`），
+>    必须把路径放进 `key`，再在 `@update:value` 里 `router.push()`。
+
 - [ ] **Step 5: 写入口与根组件**
+
+> **不要 import naive-ui 的 CSS**。naive-ui 2.45.3 已全面改用 CSS-in-JS——
+> `node_modules/naive-ui/es/` 下**没有任何 `.css` 文件**，`es/style/` 目录也不存在。
+> 旧版本教程里的 `import 'naive-ui/lib/styles/index.css'` 在本版本会直接构建失败。
 
 `src/main.ts`：
 
@@ -2608,9 +2633,16 @@ import AppShell from './layouts/AppShell.vue'
 
 - [ ] **Step 6: 写六个占位页面**
 
+> **Naive UI 不做全局注册**：模板里的 `<n-card>` / `<n-empty>` 若不在 `<script setup>` 里 import，
+> 会被当成未知元素（`vue-tsc` 报错，运行时也渲染不出）。每个页面都要显式 import 用到的组件。
+
 每个页面用统一模板。以 `src/pages/IpProfile.vue` 为例：
 
 ```vue
+<script setup lang="ts">
+import { NCard, NEmpty } from 'naive-ui'
+</script>
+
 <template>
   <n-card title="人设配置" :bordered="false">
     <n-empty description="S1 切片实现：人设表单 + 提示词实时预览" />
@@ -2670,6 +2702,16 @@ export default defineConfig({
 "types": ["vitest/globals"]
 ```
 
+> 注意：`types` 会**替换**默认的全局 types 列表（当前没有 `types` 字段，默认包含全部 `@types/*`）。
+> 本项目没装 `@types/node`，`vite.config.ts` 里 `process` 那行本来就带 `// @ts-expect-error`，所以不影响。
+> 以后装了 `@types/node` 要记得把它也列进来。
+
+`tsconfig.node.json` 的 `include` 也要加上 `vitest.config.ts`（否则它在 tsconfig 覆盖范围外）：
+
+```json
+"include": ["vite.config.ts", "vitest.config.ts"]
+```
+
 - [ ] **Step 2: 写失败测试**
 
 `src/api/__tests__/client.test.ts`：
@@ -2714,7 +2756,7 @@ Expected: PASS，2 个测试。
 - [ ] **Step 4: 提交**
 
 ```bash
-git add vitest.config.ts src/api/__tests__ tsconfig.json
+git add vitest.config.ts src/api/__tests__ tsconfig.json tsconfig.node.json
 git commit -m "test(web): vitest 基建与 api 层错误处理测试"
 ```
 
@@ -2739,8 +2781,27 @@ Expected: vitest 全绿；vite 构建成功产出 `dist/`。
 
 - [ ] **Step 4: 桌面端冒烟**
 
+> **`cargo test` 全绿不代表应用能起来。** Tauri 插件的配置错误只在**运行期**暴露——
+> W3 就因为 `tauri.conf.json` 缺 `plugins.updater` 段，导致插件初始化失败、
+> `lib.rs` 的 `.expect("启动 Tauri 应用失败")` 直接 panic（退出码 101）。
+> 而 `generate_context!()` 与 `cargo test` 都发现不了（前者只在编译期解析配置）。
+> 所以这一步**必须真跑一次**。
+
+先跑开发模式（能顺带验证前端热更与后端联通）：
+
 Run: `pnpm tauri dev`
 Expected: 窗口打开，侧边栏六个菜单可点击切换页面，「设置」页显示后端返回的默认配置（模型 `qwen3:14b`、超时 300 秒、采集间隔 2 秒）。
+
+再跑一次**独立 exe**，验证脱离 dev server 也能启动（这才是生产路径）：
+
+```bash
+cargo build --manifest-path src-tauri/Cargo.toml
+```
+
+启动 `src-tauri/target/debug/ip-desk.exe`，确认：
+- 进程存活（`tasklist | grep ip-desk` 能看到），**没有 `panicked at` 输出**
+- 窗口正常显示
+- 验证完 `taskkill //F //IM ip-desk.exe` 收尾
 
 - [ ] **Step 5: 落库验证**
 
