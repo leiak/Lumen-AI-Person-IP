@@ -344,6 +344,45 @@ mod tests {
             [],
         );
         assert!(err.is_err(), "非法 kind 应被 CHECK 拒绝");
+        // source_config.enabled 非法值（只允许 0/1）
+        let err = conn.execute(
+            "INSERT INTO source_config (kind, name, url, enabled) VALUES ('rss', 'n', 'http://x', 2)",
+            [],
+        );
+        assert!(err.is_err(), "非法 enabled 应被 CHECK 拒绝");
+        // material.source 非法值（外键父行 ip_profile 已就位）
+        let err = conn.execute(
+            "INSERT INTO material (ip_id, source, title) VALUES (1, 'Bogus', 't')",
+            [],
+        );
+        assert!(err.is_err(), "非法 material.source 应被 CHECK 拒绝");
+        // prompt_version.is_active 非法值（外键父行 ip_profile 已就位）
+        let err = conn.execute(
+            "INSERT INTO prompt_version (ip_id, version, body, is_active) VALUES (1, 'v1', 'b', 2)",
+            [],
+        );
+        assert!(err.is_err(), "非法 prompt_version.is_active 应被 CHECK 拒绝");
+        // comment 三列 CHECK（外键父行 publish_record 需要先有一行合法的）
+        conn.execute(
+            "INSERT INTO publish_record (article_id, platform) VALUES (1, 'zhihu')",
+            [],
+        )
+        .expect("插入 publish_record");
+        let err = conn.execute(
+            "INSERT INTO comment (record_id, content, sentiment) VALUES (1, 'c1', 'Bogus')",
+            [],
+        );
+        assert!(err.is_err(), "非法 comment.sentiment 应被 CHECK 拒绝");
+        let err = conn.execute(
+            "INSERT INTO comment (record_id, content, intent) VALUES (1, 'c2', 'Bogus')",
+            [],
+        );
+        assert!(err.is_err(), "非法 comment.intent 应被 CHECK 拒绝");
+        let err = conn.execute(
+            "INSERT INTO comment (record_id, content, topic) VALUES (1, 'c3', 'Bogus')",
+            [],
+        );
+        assert!(err.is_err(), "非法 comment.topic 应被 CHECK 拒绝");
         // 合法值应通过
         conn.execute(
             "INSERT INTO task_run (job, status) VALUES ('collect', 'success')",

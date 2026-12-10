@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-/// 所有实体统一 camelCase 出参，前端 `types/models.ts` 与之一一对应。
+/// 所有实体统一 camelCase 出参，前端 `src/types/models.ts` 与之一一对应
+/// （前端类型定义在 S0 Task 8 建立）。
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -221,6 +222,10 @@ pub struct TaskRun {
     pub status: String,
     pub message: Option<String>,
     pub attempt: i64,
+    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    ///
+    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
+    /// 任务列表的"开始时间"会变成空的。
     pub started_at: String,
     pub ended_at: Option<String>,
 }
@@ -320,6 +325,10 @@ mod tests {
         assert!(SourceConfig::default().enabled);
         assert!(!PromptVersion::default().is_active);
         assert_eq!(Material::default().source, "rss");
+        // comment 的三列 CHECK 约束：默认是 None（走 SQL NULL），必须是"未标注"而不是空串。
+        assert!(Comment::default().sentiment.is_none());
+        assert!(Comment::default().intent.is_none());
+        assert!(Comment::default().topic.is_none());
     }
 
     /// 采集器按 models.rs 注释推荐的写法组装素材：

@@ -4,7 +4,7 @@
 //! 这里断言这些默认值真的能被数据库接受。任一侧漂移都会红。
 
 use ip_desk_lib::infra::db;
-use ip_desk_lib::models::{Article, Material, PublishRecord, SourceConfig, TaskRun};
+use ip_desk_lib::models::{Article, Comment, Material, PublishRecord, SourceConfig, TaskRun};
 
 #[test]
 fn default_entities_pass_database_check_constraints() {
@@ -77,6 +77,46 @@ fn material_default_passes_database_check_constraint() {
         rusqlite::params![material.ip_id, material.source, material.title],
     )
     .expect("Material 默认值应能入库");
+}
+
+/// comment 的 sentiment / intent / topic 三列都有 CHECK 约束。
+/// 默认值是 None（走 SQL NULL），必须真跑一遍确认能入库——
+/// 将来若有人把 Option<String> 改成 String（derive 默认空串），这里会红。
+#[test]
+fn comment_defaults_pass_database_check_constraints() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let pool = db::open(&dir.path().join("comment_defaults.db")).expect("打开数据库");
+    let conn = db::conn(&pool).expect("取连接");
+
+    conn.execute_batch("INSERT INTO ip_profile (name, domain, persona) VALUES ('t','d','p');")
+        .expect("插入 ip_profile");
+    conn.execute(
+        "INSERT INTO article (ip_id, title, content_md) VALUES (1, 't', 'c')",
+        [],
+    )
+    .expect("插入 article");
+    conn.execute(
+        "INSERT INTO publish_record (article_id, platform) VALUES (1, 'wechat')",
+        [],
+    )
+    .expect("插入 publish_record");
+
+    let comment = Comment {
+        record_id: 1,
+        content: "评论".into(),
+        ..Default::default()
+    };
+    conn.execute(
+        "INSERT INTO comment (record_id, content, sentiment, intent, topic) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            comment.record_id,
+            comment.content,
+            comment.sentiment,
+            comment.intent,
+            comment.topic
+        ],
+    )
+    .expect("Comment 默认值应能入库");
 }
 
 /// 时间戳由数据库默认值填充：插入时**不列** created_at/updated_at 两列。
