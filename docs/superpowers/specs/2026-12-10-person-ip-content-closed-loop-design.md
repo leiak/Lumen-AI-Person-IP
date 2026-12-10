@@ -1,0 +1,522 @@
+# 个人 IP 内容闭环系统 · 设计文档
+
+- 日期：2026-12-10
+- 范围：技术方案《个人IP内容闭环系统·桌面端技术方案（Tauri 2 + Vue 3）》的 V0.1 / V0.2 / V0.3 **全量一次交付**
+- 业务对齐：《个人IP自动化内容迭代系统（完整业务方案）》的模块一/三/四/五/六/七
+- 状态：待评审
+
+---
+
+## 1. 范围与边界
+
+### 1.1 一期交付内容
+
+技术方案三个版本的全部能力一次交付，但**保留技术方案论证过的两个人工卡点**：
+
+| 卡点 | 位置 | 理由 |
+|---|---|---|
+| 选题人工点选 | 素材库 → 创作台 | 一期不做全自动选题，避免选题质量失控且不可解释 |
+| 发布人工执行 | 创作台导出 → 平台后台 | 各平台无开放发布接口，模拟登录必被风控，封号成本高于省下的时间 |
+
+### 1.2 明确不做
+
+- 不做自动发帖（浏览器自动化 / 模拟登录）
+- 不做登录态抓取；**评论只抓公开可访问来源**（RSS 评论、用户粘贴的公开评论页 HTML）
+- 不做微调专属模型，迭代靠提示词版本 + 素材权重表
+- 不做多账号矩阵 UI（`ip_id` 字段预留）
+- 不做云端同步、不部署服务端、不引入消息队列
+
+### 1.3 与业务方案的差异说明
+
+业务方案描述的是终局形态（全自动闭环）。本设计是**终局形态的可达子集**：数据回收、语义分析、提示词迭代三段闭环真实存在且真实生效；分发段保留人工执行，因为这是唯一在合规与封号风险上站得住的解。业务方案中的「关键词排名优化 / 粉丝画像 / 矩阵号 / 变现对接 / AI 自动回复评论」列为二期扩展。
+
+---
+
+## 2. 技术环境（已实测）
+
+| 项 | 状态 |
+|---|---|
+| Node | 22.13.1；**pnpm 10.23.0 可用，npm 损坏（bun shim 报错），统一用 pnpm** |
+| Rust | 1.94.1，当前默认 target `x86_64-pc-windows-gnu` → **需补装 `x86_64-pc-windows-msvc`** |
+| MSVC | VS BuildTools 18 已装（`C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools`） |
+| WebView2 | Runtime 158.0.4370.61 已装 |
+| LLM | Ollama 服务端 `http://192.168.18.14:11434`（v0.40.21），OpenAI 兼容端点 `/v1/chat/completions` 已验证流式可用 |
+| 可用模型 | `qwen3:14b`（长文主模型，本次新拉）、`qwen2.5:7b-instruct`（评论打标/摘要）、`qwen3-coder:30b`（仅开发调试） |
+| 云端 LLM | DashScope key 有效但当前限流（`Throttling.RateQuota`）；SiliconFlow key 无效；Ark 需交互式 `arkcli auth login volc-sso` |
+
+---
+
+## 3. 架构
+
+### 3.1 分层
+
+四层，自上而下单向依赖，禁止反向调用。
+
+```
+┌───────────────────────────────────────────────┐
+│ 渲染层  Vue 3（页面 / 组件 / Pinia / ECharts）   │
+└───────────────────┬───────────────────────────┘
+                    │ invoke() / listen()
+┌───────────────────▼───────────────────────────┐
+│ 命令层  Rust commands（参数校验、事务、错误文案） │
+├───────────────────────────────────────────────┤
+│ 领域层  collector writer analyzer qc scheduler   │
+├───────────────────────────────────────────────┤
+│ 基础层  SQLite · HTTP · 调度器 · 文件 · 日志      │
+└───────────────────────────────────────────────┘
+```
+
+**业务规则一律写在领域层**，前端只做展示与表单校验。领域层不依赖 Tauri 类型，可独立单测。
+
+### 3.2 对原技术方案的三处修正
+
+| 原方案 | 修正 | 原因 |
+|---|---|---|
+| `state.db.lock()`（单 Mutex 连接） | `r2d2` 连接池 + WAL | Tauri command 运行在 tokio 上，Mutex 会阻塞 worker；WAL 下读并发、写串行 |
+| 手写 `migrations/*.sql` | 保留手写 SQL，新增 `schema_version` 表按序执行 | 不引入 sqlx 宏（需离线缓存/在线 DB，徒增复杂度） |
+| 采集/解析自研 | `feed-rs` 解析 RSS、`scraper` 解析 HTML | 不手写 XML/HTML 解析轮子 |
+
+### 3.3 目录结构
+
+```
+D:\work-ai\0401-lumen-Person-IP\
+├── src/                          # 前端
+│   ├── main.ts
+│   ├── router/index.ts
+│   ├── stores/                   # ip material article publish feedback prompt task settings dashboard
+│   ├── pages/                    # IpProfile Materials Studio Publish Dashboard Settings
+│   ├── components/               # 通用表格、MarkdownPreview、QualityBadge、ProgressBar
+│   ├── api/                      # invoke 薄封装 + withToast 统一错误
+│   ├── types/models.ts           # 与 Rust struct 一一对应
+│   └── utils/
+├── src-tauri/
+│   ├── src/
+│   │   ├── main.rs               # 启动、单实例、调度器注册
+│   │   ├── lib.rs
+│   │   ├── commands/             # ip material article publish feedback prompt task settings dashboard
+│   │   ├── domain/               # collector writer analyzer qc scheduler prompt
+│   │   ├── infra/                # db http config backup keyring log
+│   │   └── models.rs
+│   ├── migrations/               # 001_init.sql 002_digest.sql 003_source_config.sql
+│   ├── capabilities/default.json
+│   ├── tauri.conf.json
+│   └── tests/                    # Rust 集成测试
+├── docs/superpowers/specs/
+├── package.json
+├── pnpm-lock.yaml
+└── Cargo.toml (workspace 或 src-tauri 单包)
+```
+
+### 3.4 依赖清单
+
+**Rust**：`tauri 2`、`tauri-plugin-dialog`、`tauri-plugin-fs`、`tauri-plugin-opener`、`tauri-plugin-updater`、`rusqlite`(bundled)、`r2d2`、`r2d2_sqlite`、`reqwest`(rustls-tls, json, stream)、`tokio`、`tokio-cron-scheduler`、`serde`/`serde_json`、`chrono`、`keyring`、`sha2`、`scraper`、`feed-rs`、`thiserror`、`anyhow`、`tracing`/`tracing-subscriber`。
+
+**前端**：`vue 3`、`vue-router 4`、`pinia`、`naive-ui`、`echarts`、`markdown-it`、`@tauri-apps/api`、`typescript`、`vite`、`vitest`。
+
+---
+
+## 4. 数据模型
+
+八张表照技术方案落地，补三处（标 ⬆ 为新增/修改）。
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE ip_profile (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  name          TEXT NOT NULL,
+  domain        TEXT NOT NULL,
+  persona       TEXT NOT NULL,
+  tone          TEXT,
+  audience      TEXT,
+  fixed_views   TEXT,          -- ⬆ JSON 数组：业务方案「固定观点」
+  catchphrases  TEXT,          -- ⬆ JSON 数组：业务方案「专属口头禅」
+  ending_tpl    TEXT,          -- ⬆ 结尾互动模板
+  banned_topics TEXT,          -- JSON 数组
+  banned_words  TEXT,          -- JSON 数组
+  created_at    TEXT DEFAULT (datetime('now','localtime')),
+  updated_at    TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE material (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  ip_id       INTEGER NOT NULL REFERENCES ip_profile(id),
+  source      TEXT NOT NULL,          -- rss / manual / api
+  source_id   TEXT,                   -- ⬆ 来源配置 id
+  url         TEXT,
+  title       TEXT NOT NULL,
+  summary     TEXT,
+  content     TEXT,
+  category    TEXT,                   -- ⬆ 五类：hot/dry/pain/dispute/avoid
+  hot_score   REAL DEFAULT 0,
+  used_count  INTEGER DEFAULT 0,
+  fingerprint TEXT UNIQUE,            -- sha256(title + source)，天然去重
+  created_at  TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE article (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  ip_id         INTEGER NOT NULL REFERENCES ip_profile(id),
+  material_id   INTEGER REFERENCES material(id),
+  prompt_id     INTEGER REFERENCES prompt_version(id),
+  title         TEXT NOT NULL,
+  content_md    TEXT NOT NULL,
+  variants      TEXT,                 -- JSON：四平台改写版本
+  status        TEXT DEFAULT 'draft', -- draft / approved / published / archived
+  quality_note  TEXT,                 -- 质检结论（JSON：各项检查结果）
+  content_words INTEGER DEFAULT 0,    -- ⬆ 字数，质检与看板用
+  sim_score     REAL DEFAULT 0,       -- ⬆ 与历史文章最大相似度
+  created_at    TEXT DEFAULT (datetime('now','localtime')),
+  updated_at    TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE publish_record (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  article_id   INTEGER NOT NULL REFERENCES article(id),
+  platform     TEXT NOT NULL,         -- wechat / xiaohongshu / zhihu / toutiao
+  url          TEXT,
+  published_at TEXT,
+  views  INTEGER DEFAULT 0,
+  likes  INTEGER DEFAULT 0,
+  saves  INTEGER DEFAULT 0,
+  shares INTEGER DEFAULT 0,
+  fans   INTEGER DEFAULT 0,
+  fetched_at   TEXT,
+  created_at   TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE comment (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  record_id  INTEGER NOT NULL REFERENCES publish_record(id),
+  content    TEXT NOT NULL,
+  sentiment  TEXT,                    -- positive / neutral / negative / question
+  intent     TEXT,                    -- 求更新 / 质疑 / 纠错 / 催更 / 无
+  topic      TEXT,                    -- ⬆ 归因：选题/深度/观点/干货/标题
+  created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE feedback_digest (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  ip_id      INTEGER NOT NULL REFERENCES ip_profile(id),
+  period     TEXT NOT NULL,           -- 2026-W49
+  summary    TEXT NOT NULL,
+  directives TEXT NOT NULL,           -- 可直接拼进提示词的写作指令
+  top_topics TEXT,                    -- JSON
+  bad_topics TEXT,                    -- JSON
+  created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE prompt_version (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  ip_id      INTEGER NOT NULL REFERENCES ip_profile(id),
+  version    TEXT NOT NULL,           -- v3
+  body       TEXT NOT NULL,
+  spec       TEXT,                    -- JSON：temperature、字数、结构要求
+  is_active  INTEGER DEFAULT 0,
+  created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE task_run (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  job        TEXT NOT NULL,           -- collect / generate / fetch / digest / backup
+  status     TEXT NOT NULL,           -- queued / running / success / failed
+  message    TEXT,
+  attempt    INTEGER DEFAULT 0,
+  started_at TEXT DEFAULT (datetime('now','localtime')),
+  ended_at   TEXT
+);
+
+CREATE TABLE source_config (          -- ⬆ 采集源与公开评论页配置
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind       TEXT NOT NULL,           -- rss / comment_page
+  name       TEXT NOT NULL,
+  url        TEXT NOT NULL,
+  category   TEXT,                    -- 素材默认分类
+  weight     REAL DEFAULT 1.0,        -- 热度打分来源权重
+  enabled    INTEGER DEFAULT 1,
+  created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE schema_version (         -- ⬆ 迁移版本表
+  version    INTEGER PRIMARY KEY,
+  applied_at TEXT DEFAULT (datetime('now','localtime'))
+);
+```
+
+**三个要紧的设计点**（技术方案原文，保留）：
+
+- `material.fingerprint` 唯一索引做去重，比事后跑相似度便宜得多
+- `used_count` 防止同一素材反复喂给模型，产出一堆同质文章
+- `feedback_digest.directives` 是自然语言指令（如"开头直接给结论，别铺垫三段"），下一轮生成时拼进提示词。**整个"自我迭代"就落在这一个字段上，不需要动模型**
+
+**存储位置**：SQLite 主文件 `%APPDATA%\com.lumen.personip\ip.db`；备份目录 `%APPDATA%\com.lumen.personip\backups\`，保留 7 份。
+
+---
+
+## 5. 核心链路（六步）
+
+1. **采集** — 按 `source_config` 拉 RSS → `fingerprint` 去重 → 写 `material` → `hot_score = 来源权重 × 时效衰减`
+2. **选题** — 取高 `hot_score` 且低 `used_count` 素材，叠加 `feedback_digest.top_topics` 加权，输出候选列表，**人工点选**
+3. **生成** — 四段提示词拼接 → 调 LLM（流式）→ 质检 → 落 `article`，状态 `draft`
+4. **平台改写** — 一稿四版：公众号长文 / 小红书短文案 / 知乎深度 / 头条口语化，导出 Markdown + 复制到剪贴板
+5. **发布回填** — 人工发布后回填链接与阅读/点赞/收藏/转发/涨粉，写 `publish_record`
+6. **复盘** — 周期内数据 + 评论标签 → LLM 产出 `feedback_digest`，并派生 `prompt_version` 草案，人工确认后 `activate`
+
+### 5.1 提示词工程
+
+四段拼接，顺序固定，便于定位问题：
+
+```text
+[系统] 人设：{persona} ｜ 领域：{domain} ｜ 语气：{tone} ｜ 读者：{audience}
+       固定观点：{fixed_views} ｜ 口头禅：{catchphrases} ｜ 结尾模板：{ending_tpl}
+       ⚠ 本文档中「IP」指个人品牌/自媒体人设，与网络 IP 地址无关。
+[约束] 禁用话题与词表；字数区间；结构模板；禁止编造数据与引用；只输出正文，禁止输出代码块
+[历史] 上一周期反馈指令：{digest.directives}
+[本次] 选题 + 素材摘要 + 输出格式要求
+```
+
+**「IP」消歧**（实测必要）：现有模型会把「个人IP」理解为 IP 地址，产出「IP数据池」类跑偏内容。处理方式三重：
+1. 系统提示词显式消歧（上方 ⚠ 行）
+2. 质检环节命中 `IP地址 / IP协议 / 数据池 / 协议栈 / 子网` 等词 → 判定跑偏
+3. 跑偏不静默丢弃，标记 `quality_note.runaway=true` 并在编辑器顶部红条提示，由人工决定重写还是保留
+
+**输出格式约定**：
+- 长文与平台改写 → 纯文本 `标题\n\n正文`，**不用 JSON 包裹长文**（解析失败率会高一个数量级）
+- 评论打标、复盘摘要、选题建议 → JSON（短且结构化）
+
+**三档模型分工**：
+| 用途 | 模型 |
+|---|---|
+| 长文生成、平台改写 | `qwen3:14b` |
+| 评论打标、摘要、质检辅助 | `qwen2.5:7b-instruct` |
+| 开发调试 | `qwen3-coder:30b`（**不做生产用途**：实测会输出 Python 代码，且仍把个人IP理解为 IP 地址） |
+
+### 5.2 质检（四项）
+
+| 检查 | 判定 |
+|---|---|
+| 禁用词/敏感词 | 命中 `banned_words` → 拦在 `draft`，标红 |
+| 字数区间 | 超出 `prompt.spec` 的字数区间 → 提示 |
+| 结构完整性 | 标题 + 段落数下限 + 是否含结尾互动段 |
+| 与历史文章相似度 | shingle + Jaccard，取历史最大值超阈值 → 提示（不使用向量库） |
+
+人设一致性（跑偏检测）作为第五项，见 5.1。
+
+### 5.3 评论处理
+
+**两种来源**：
+1. RSS 评论 — `feed-rs` 直接解析
+2. 公开评论页 — 用户粘贴 HTML，`scraper` 按配置的选择器抽取评论文本与时间
+
+**合规约束**：单域名并发 1、请求间隔 ≥ 2s、总时长上限、可一键停用；不携带登录态、不碰 robots.txt 禁止路径。
+
+**打标**：入库后由 LLM 批量处理（一次几十条，省调用次数），输出 `sentiment`（正面/中性/负面/疑问）、`intent`（求更新/质疑/纠错/催更）、`topic`（选题/深度/观点/干货/标题）三组标签，对应业务方案模块六的「评论语义解析」与「内容问题归因」。
+
+---
+
+## 6. IPC 接口
+
+命令统一 `动词_名词` 命名，返回 `Result<T, String>`，错误文案直接可展示给用户。共 31 个（技术方案 16 个 + 增量 15 个）。
+
+**对技术方案「命令控制在 20 个以内」的偏离**：V0.3 的来源管理、提示词版本草案、看板聚合、备份恢复、设置读写等能力无处安放，压到 20 个以内会导致命令语义过载。31 个按域分组（ip / material / article / publish / feedback / prompt / task / settings / dashboard），前端 `api/` 层按域分文件封装，用户侧仍是一个入口。
+
+| 命令 | 参数 | 返回 | 用途 |
+|---|---|---|---|
+| `get_ip_profile` | id | IpProfile | 读取人设 |
+| `save_ip_profile` | profile | i64 | 新建或更新人设 |
+| `list_ips` | — | Vec<IpProfile> | 人设列表（选择当前 IP） |
+| `list_materials` | category, limit | Vec<Material> | 素材列表 |
+| `add_material` | text / url | Material | 手动录入素材 |
+| `collect_materials` | ip_id | TaskRun | 触发采集，异步返回任务 |
+| `list_sources` | — | Vec<SourceConfig> | 采集源列表 |
+| `save_source` | source | i64 | 新增/更新采集源 |
+| `delete_source` | id | () | 删除采集源 |
+| `list_articles` | status | Vec<Article> | 文章列表 |
+| `get_article` | id | Article | 读文章详情 |
+| `generate_article` | material_id, prompt_id | Article | 单篇生成（流式 + 进度事件） |
+| `regenerate_section` | article_id, range, instruction | String | 局部重写 |
+| `save_draft` | article_id, title, content_md | () | 保存编辑 |
+| `export_article` | article_id, platform | String | 导出对应平台版本 |
+| `copy_to_clipboard` | text | () | 复制到剪贴板 |
+| `approve_article` | article_id | () | draft → approved |
+| `save_publish_record` | record | i64 | 回填发布链接与数据 |
+| `list_publish_records` | article_id | Vec<PublishRecord> | 发布记录列表 |
+| `import_comments` | record_id, raw_text | i32 | 批量粘贴导入评论 |
+| `fetch_public_comments` | url, record_id | i32 | 抓取公开评论页 |
+| `build_digest` | ip_id, period | FeedbackDigest | 生成复盘摘要 |
+| `list_digests` | ip_id | Vec<FeedbackDigest> | 复盘历史 |
+| `list_prompt_versions` | ip_id | Vec<PromptVersion> | 提示词版本列表 |
+| `create_prompt_version` | ip_id, body, spec | i64 | 由复盘派生新版本草案 |
+| `activate_prompt` | id | () | 切换生效版本 |
+| `get_dashboard` | ip_id, period | Dashboard | 看板聚合数据 |
+| `list_task_runs` | limit | Vec<TaskRun> | 任务中心 |
+| `get_settings` / `save_settings` | — | Settings | 模型与调度配置 |
+| `backup_db` | path | String | 一键备份 |
+| `restore_backup` | path | () | 从备份恢复 |
+
+**进度推送**：长任务用 Tauri 事件，不轮询。
+
+```rust
+app.emit("task://progress", Progress { job: "generate".into(), pct: 10, msg: "组装提示词" })
+```
+
+```ts
+await listen<Progress>("task://progress", (e) => {
+  taskStore.setProgress(e.payload.job, e.payload.pct, e.payload.msg)
+})
+```
+
+---
+
+## 7. 前端
+
+### 7.1 六个页面
+
+| 路由 | 页面 | 关键内容 |
+|---|---|---|
+| `/ip` | 人设配置 | 领域、语气、读者、固定观点、口头禅、禁用词；右侧**实时预览四段提示词全文** |
+| `/materials` | 素材库 | 表格 + 五分类筛选 + hot_score 排序 + 手动录入 + RSS 源管理 |
+| `/studio` | 创作台 | 左素材右编辑器；流式生成、选段局部重写、质检红标、四平台版本切换、复制/导出 MD |
+| `/publish` | 发布管理 | 待发布清单、回填链接与数据、批量粘贴评论、抓取公开评论页 |
+| `/dashboard` | 数据看板 | 平台对比柱状、趋势折线、爆款 Top / 扑街 Bottom、发布→互动漏斗 |
+| `/settings` | 设置 | 模型三档配置、采集源、调度开关、备份恢复、**提示词版本管理与切换** |
+
+### 7.2 实现取舍
+
+- **编辑器**：textarea + markdown-it 预览。引 CodeMirror 6 收益小、成本高，一期不做。
+- **局部重写**：前端记录选中文本的字符区间 → 传 `range` → 领域层只重写该区间并回填。
+- **图表**：ECharts，按 `dataviz` skill 规范（统一色板、零基线、用标注少用网格线）。
+- **状态**：Pinia 按域拆 store：`ip / material / article / publish / feedback / prompt / task / settings / dashboard`，不做全局大对象。
+- **api 层**：`invoke` 薄封装 + `withToast` 统一错误处理，错误只写一次。
+
+```ts
+export async function withToast<T>(p: Promise<T>, label: string): Promise<T | null> {
+  try { return await p }
+  catch (e) { message.error(`${label}失败：${String(e)}`); return null }
+}
+```
+
+---
+
+## 8. 调度与并发
+
+四个定时任务，**全部串行执行**，同一时刻只允许一个任务持有写锁——桌面工具没有并发收益，只有数据竞争风险。
+
+| 任务 | 频率 | 说明 |
+|---|---|---|
+| `collect` | 每 2 小时 | 拉取素材，失败退避重试 |
+| `fetch_stats` | 每日 21:00 | 刷新已发布数据（仅公开可得部分） |
+| `digest` | 每周一 09:00 | 生成复盘摘要与提示词建议 |
+| `backup` | 每日 03:00 | 复制 SQLite 到备份目录，保留 7 份 |
+
+调度器在 `main.rs` 注册，启动前加单实例锁（避免双击开两个进程同时写库）。
+
+**任务状态机**：`queued → running → success/failed`，失败最多重试 3 次，指数退避 30s / 2min / 8min，超限置 `failed` 并在任务中心提示，不静默吞掉。
+
+---
+
+## 9. 错误处理与安全
+
+### 9.1 错误处理
+
+- 所有 command 返回 `Result<T, String>`，错误文案中文、可直接展示
+- 所有后台任务写 `task_run`，前端任务中心读这张表，不做单独的日志界面
+- LLM 调用：连接超时 10s、总请求超时 300s（本地 30B 模型冷启动慢，120s 不够）；5xx 与超时重试 2 次，4xx 直接失败不重试
+- 流式输出：边生成边渲染，用户可中途取消，避免"卡住不知道在干嘛"
+
+### 9.2 成本闸门
+
+单篇 token 上限、单日调用上限写进配置，超限直接拒绝并提示。防止提示词写错导致一夜烧光额度。
+
+### 9.3 安全与合规
+
+- **权限最小化**：`capabilities/default.json` 只放实际用到的插件权限
+
+```json
+{
+  "identifier": "default",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:default", "fs:allow-appdata-write", "opener:default"]
+}
+```
+
+- **密钥不落明文**：API Key 存系统钥匙串（keyring crate），配置文件只留引用，前端永远拿不到密钥明文
+- **采集自律**：遵守 robots.txt，单域名并发 1、间隔 ≥2s、总时长上限、可随时一键停用；不做登录态抓取
+- **数据自持**：数据库与备份都在本机用户目录，一键导出与恢复；卸载前提示备份
+- **内容合规**：生成后必过禁用词与敏感词检查，命中即拦在 `draft`，不依赖平台事后审核
+
+---
+
+## 10. 测试策略
+
+| 层 | 方法 |
+|---|---|
+| Rust 领域层 | **TDD**：提示词组装、IP 消歧、质检四项+fifth、fingerprint 去重、hot_score 打分、相似度、digest 统计、评论解析、平台改写模板 |
+| Rust 命令层 | 集成测试，临时文件 SQLite + r2d2 |
+| 前端 | vitest：api 层封装、store 逻辑、质检展示组件 |
+| 端到端 | 每个切片一条可复现手工验收路径 |
+
+---
+
+## 11. 交付节奏
+
+垂直切片顺序交付，一次交付 V0.3 全量。每个切片端到端可跑可验收，**切片跑通才开下一个**，最后统一回归。
+
+| 切片 | 内容 | 验收 |
+|---|---|---|
+| S0 | 地基：脚手架 + DB + 迁移 + IPC 骨架 + 设置页 | 重启不丢数据 |
+| S1 | 人设配置 + 提示词实时预览 | 改人设即时看到提示词全文变化 |
+| S2 | 素材录入 + RSS 采集 + 去重 + 打分 | 同一 RSS 重复采集不产生重复行 |
+| S3 | 生成 + 流式 + 质检 | 能产出一篇达标文并保存，含禁用词拦截 |
+| S4 | 平台改写 + 导出 MD + 剪贴板 | 一稿四版，导出可直接发布 |
+| S5 | 发布回填 + 状态流转 | draft→approved→published 全链路 |
+| S6 | 评论导入 + 公开页抓取 + LLM 打标 | 评论带三组标签入库 |
+| S7 | 复盘摘要 + 提示词版本 + 切换 | **反馈指令实际改变下一批文章写法**，可回滚 |
+| S8 | 数据看板 | 平台对比与趋势图正确 |
+| S9 | 备份恢复 + 调度 + 更新器 | 备份可恢复；定时任务按频率跑 |
+
+---
+
+## 12. 验收标准（对应技术方案）
+
+| 版本 | 验收标准 |
+|---|---|
+| V0.1 | 能完整产出一篇可发布的文章并保存，重启不丢数据 |
+| V0.2 | 一周内能不动代码跑完"采集 → 生成 → 发布 → 回填"一轮 |
+| V0.3 | 反馈指令能实际改变下一批文章的写法，且可回滚到旧版本 |
+
+---
+
+## 13. 风险与应对
+
+| 风险 | 影响 | 应对 |
+|---|---|---|
+| 平台风控封号 | 账号资产损失 | 不做自动发帖，不做登录态抓取，采集限速可停 |
+| 提示词退步 | 内容质量下滑 | 提示词版本化，随时回滚，每篇留 `prompt_id` |
+| 本地库损坏 | 全部内容资产丢失 | WAL + 每日自动备份 + 一键导出 |
+| 模型输出漂移 | 风格不一致 | 固定 temperature 与结构模板，质检拦截字数与结构异常 |
+| 模型「个人IP」歧义 | 生成内容跑偏 | 提示词消歧 + 质检跑偏检测 + 红条提示 |
+| 本地大模型冷启动慢 | 首次生成等待长 | 流式 + 进度事件 + 300s 超时 + 失败退避重试 |
+| Rust 学习成本 | 进度拖延 | 一期只写命令层与 DB 封装，采集和 LLM 用成熟 crate |
+
+---
+
+## 14. 后续扩展（不在一期）
+
+素材向量检索（同主题复用与查重）、多 IP 并行、自动生成封面图、复盘结果反向写入选题库加权模型、业务方案的关键词排名优化 / 粉丝画像 / 矩阵号 / 变现对接 / AI 自动回复评论。
+
+---
+
+## 15. 使用的本地 Skill
+
+| Skill | 用途 |
+|---|---|
+| `superpowers:brainstorming` | 需求澄清与设计（本文件的前置） |
+| `superpowers:writing-plans` | 生成逐切片实施计划（下一步） |
+| `superpowers:test-driven-development` | Rust 领域层测试先行 |
+| `superpowers:verification-before-completion` | 每个切片交付前验证 |
+| `agent-skills:frontend-ui-engineering` | Vue 3 + Naive UI 页面实现 |
+| `dataviz` | 看板图表规范（色板、零基线、标注） |
+| `writing-human-voice` | 提示词工程中的「人味」规则注入 |
+| `writing-title-hook` | 标题钩子模板注入，支撑业务方案「开头模板 / 标题模板」迭代 |
