@@ -2,8 +2,12 @@ use crate::infra::config::Settings;
 use crate::state::AppState;
 
 /// 读取应用设置。API Key 不在此返回——它只在系统钥匙串里。
+///
+/// **async**：Tauri v2 里同步命令跑在**主线程**上。同文件的 `save_settings`/`ping`
+/// 是 async，这里保持一致——下一个给本命令加数据库查询的人不会踩到
+/// 「主线程上跑 rusqlite 阻塞调用」的坑（`infra/db.rs` 里明确警告过这一点）。
 #[tauri::command]
-pub fn get_settings(state: tauri::State<'_, AppState>) -> Result<Settings, String> {
+pub async fn get_settings(state: tauri::State<'_, AppState>) -> Result<Settings, String> {
     state.settings()
 }
 
