@@ -12,7 +12,25 @@ vi.mock('naive-ui', () => ({
   createDiscreteApi: vi.fn(() => ({ message: { error: vi.fn() } })),
 }))
 
-import { listIps, saveIpProfile, previewPrompt } from '../ip'
+import { getIpProfile, listIps, previewPrompt, saveIpProfile } from '../ip'
+import type { IpProfile } from '../../types/models'
+
+/** 完整的人设草稿。键名与 `src/stores/ip.ts::emptyProfile()` 逐字一致。 */
+const DRAFT: IpProfile = {
+  id: 0,
+  name: '老王',
+  domain: '后端架构',
+  persona: '十年后端',
+  tone: null,
+  audience: null,
+  fixedViews: null,
+  catchphrases: null,
+  endingTpl: null,
+  bannedTopics: null,
+  bannedWords: null,
+  createdAt: null,
+  updatedAt: null,
+}
 
 describe('ip api', () => {
   it('list_ips 调用 list_ips 命令且不带参数', async () => {
@@ -21,17 +39,21 @@ describe('ip api', () => {
     expect(invokeMock).toHaveBeenCalledWith('list_ips', undefined)
   })
 
+  it('get_ip_profile 把 id 放进具名参数', async () => {
+    invokeMock.mockResolvedValue({ id: 7 })
+    await getIpProfile(7)
+    expect(invokeMock).toHaveBeenCalledWith('get_ip_profile', { id: 7 })
+  })
+
   it('save_ip_profile 把 profile 放进具名参数', async () => {
     invokeMock.mockResolvedValue({ id: 1 })
-    const profile = { id: 0, name: '老王' } as never
-    await saveIpProfile(profile)
-    expect(invokeMock).toHaveBeenCalledWith('save_ip_profile', { profile })
+    await saveIpProfile(DRAFT)
+    expect(invokeMock).toHaveBeenCalledWith('save_ip_profile', { profile: DRAFT })
   })
 
   it('preview_prompt 把表单当前状态传过去', async () => {
     invokeMock.mockResolvedValue({ system: 's' })
-    const profile = { id: 0, name: '老王' } as never
-    await previewPrompt(profile)
-    expect(invokeMock).toHaveBeenCalledWith('preview_prompt', { profile })
+    await previewPrompt(DRAFT)
+    expect(invokeMock).toHaveBeenCalledWith('preview_prompt', { profile: DRAFT })
   })
 })

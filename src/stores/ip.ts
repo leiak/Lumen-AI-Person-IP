@@ -26,6 +26,22 @@ export function emptyProfile(): IpProfile {
 /** 预览的防抖间隔（毫秒）。 */
 const PREVIEW_DEBOUNCE_MS = 300
 
+/**
+ * 可空字段（Rust 侧是 `Option<String>`）的键集合。
+ *
+ * 其余字段（name / domain / persona）在 Rust 侧是 `String`，
+ * 空串就是空串，由后端的 `validate()` 拦下并给出中文错误。
+ */
+const OPTIONAL_FIELDS = new Set([
+  'tone',
+  'audience',
+  'fixedViews',
+  'catchphrases',
+  'endingTpl',
+  'bannedTopics',
+  'bannedWords',
+])
+
 export const useIpStore = defineStore('ip', () => {
   /** 已保存的人设列表 */
   const ips = ref<IpProfile[]>([])
@@ -38,15 +54,26 @@ export const useIpStore = defineStore('ip', () => {
 
   let timer: ReturnType<typeof setTimeout> | null = null
 
+  /** select 的请求序号：只有最后一次 select 的响应才允许写入草稿。 */
+  let selectSeq = 0
+
   /** 拉取人设列表。 */
   async function loadIps(): Promise<void> {
     const list = await withToast(listIps(), '读取人设列表')
     if (list) ips.value = list
   }
 
-  /** 选中一个人设并载入草稿。 */
+  /**
+   * 选中一个人设并载入草稿。
+   *
+   * **in-flight 保护**：连点两个人设时，先发的请求可能后到。
+   * 不看序号的话，界面会跳回上一次选中的那一条——
+   * 用户选了 B，屏幕却显示 A，且没有任何报错。
+   */
   async function select(id: number): Promise<void> {
+    const seq = ++selectSeq
     const p = await withToast(getIpProfile(id), '读取人设')
+    if (seq !== selectSeq) return
     if (p) {
       currentId.value = p.id
       draft.value = { ...p }
@@ -95,5 +122,38 @@ export const useIpStore = defineStore('ip', () => {
     }
   }
 
-  return { ips, draft, currentId, preview, loadIps, select, createNew, save, schedulePreview, refreshPreview, cancelPreview }
+  /**
+   * 读草稿里的某个字段值（统一成字符串，空值给空串）。
+   *
+   * `IpProfile` 是 `interface`，**没有索引签名**，直接 `as Record<string, unknown>`
+   * 会被 TS2352 拦下（"Conversion of type 'IpProfile' to type 'Record<string, unknown>'
+   * may be a mistake"）。必须经 `unknown` 过渡一次。
+   */
+  function fieldValue(key: string): string {
+    const v = (draft.value as unknown as Record<string, unknown>)[key]
+    return typeof v === 'string' ? v : ''
+  }
+
+  /**
+   * 写草稿里的某个字段。
+   *
+   * **空串 → null 只对可空字段成立**：必填三字段（name / domain / persona）
+   * 在 Rust 侧是 `String` 而不是 `Option<String>`，存 null 会让后端反序列化直接失败。
+   *
+   * 这条规则必须留在 store 里：写在页面里，迟早有人把必填字段也置成 null，
+   * 而那种错误要等到真机上发请求时才炸——而且报错信息是 serde 的「invalid type: null」，
+   * 没人看得出是哪个字段。
+   */
+  function setField(key: string, value: string): void {
+    const next = value === '' && OPTIONAL_FIELDS.has(key) ? null : value
+    ;(draft.value as unknown as Record<string, unknown>)[key] = next
+    schedulePreview()
+  }
+
+  return {
+    ips, draft, currentId, preview,
+    loadIps, select, createNew, save,
+    schedulePreview, refreshPreview, cancelPreview,
+    fieldValue, setField,
+  }
 })

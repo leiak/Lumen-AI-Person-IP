@@ -72,6 +72,43 @@ describe('ip store', () => {
     expect(store.draft.name).toBe('老李')
   })
 
+  it('setField：可空字段空串存成 null，必填字段留空串', () => {
+    const store = useIpStore()
+    store.setField('tone', '')
+    expect(store.draft.tone).toBeNull()
+    store.setField('name', '')
+    expect(store.draft.name).toBe('')
+  })
+
+  it('setField 会排期一次预览', async () => {
+    previewMock.mockResolvedValue({ system: 's', constraint: 'c', history: 'h', current: 'c2', full: 'f' })
+    const store = useIpStore()
+    store.setField('tone', '冷静')
+    expect(previewMock).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(300)
+    await Promise.resolve()
+    expect(previewMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('select：后发先至的响应会被丢弃，不会把草稿跳回旧的那条', async () => {
+    // 第一次请求慢、第二次请求快：让「旧」的响应最后才到
+    let resolveFirst: (v: unknown) => void = () => {}
+    const first = new Promise((r) => { resolveFirst = r })
+    getMock.mockImplementationOnce(() => first).mockResolvedValueOnce({ id: 9, name: '新的' })
+
+    const store = useIpStore()
+    const p1 = store.select(1)
+    const p2 = store.select(2)
+    // 第二次先返回
+    await p2
+    expect(store.draft.name).toBe('新的')
+    // 第一次这时才返回（过期）
+    resolveFirst({ id: 1, name: '旧的' })
+    await p1
+    expect(store.draft.name).toBe('新的')
+    expect(store.currentId).toBe(9)
+  })
+
   it('createNew 清空草稿与预览', async () => {
     const store = useIpStore()
     store.draft.name = '老王'
