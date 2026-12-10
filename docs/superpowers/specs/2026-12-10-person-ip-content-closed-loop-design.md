@@ -401,6 +401,11 @@ CREATE TABLE IF NOT EXISTS schema_version (
 [本次] 选题 + 素材摘要 + 输出格式要求
 ```
 
+**系统段的 7 个字段**：人设描述 `persona`、领域 `domain`、语气 `tone`、读者 `audience`、固定观点 `fixed_views`、口头禅 `catchphrases`、结尾模板 `ending_tpl`。
+**人设名称 `name` 不进系统段**——它是给用户看的人设标签（列表里显示「老王聊后端」），
+不是给模型看的人设描述（描述是 `persona`）。混进去会让模型把品牌名当成人设定义。
+（S1 已在 `src-tauri/src/domain/prompt.rs::system_segment_does_not_contain_profile_name` 钉住这条。）
+
 **「IP」消歧**（实测必要）：现有模型会把「个人IP」理解为 IP 地址，产出「IP数据池」类跑偏内容。处理方式三重：
 1. 系统提示词显式消歧（上方 ⚠ 行）
 2. 质检环节命中 `IP地址 / IP协议 / 数据池 / 协议栈 / 子网` 等词 → 判定跑偏
@@ -442,15 +447,16 @@ CREATE TABLE IF NOT EXISTS schema_version (
 
 ## 6. IPC 接口
 
-命令统一 `动词_名词` 命名，返回 `Result<T, String>`，错误文案直接可展示给用户。共 31 个（技术方案 16 个 + 增量 15 个）。
+命令统一 `动词_名词` 命名，返回 `Result<T, String>`，错误文案直接可展示给用户。共 32 个（技术方案 16 个 + 增量 16 个）。
 
-**对技术方案「命令控制在 20 个以内」的偏离**：V0.3 的来源管理、提示词版本草案、看板聚合、备份恢复、设置读写等能力无处安放，压到 20 个以内会导致命令语义过载。31 个按域分组（ip / material / article / publish / feedback / prompt / task / settings / dashboard），前端 `api/` 层按域分文件封装，用户侧仍是一个入口。
+**对技术方案「命令控制在 20 个以内」的偏离**：V0.3 的来源管理、提示词版本草案、看板聚合、备份恢复、设置读写等能力无处安放，压到 20 个以内会导致命令语义过载。32 个按域分组（ip / material / article / publish / feedback / prompt / task / settings / dashboard），前端 `api/` 层按域分文件封装，用户侧仍是一个入口。
 
 | 命令 | 参数 | 返回 | 用途 |
 |---|---|---|---|
 | `get_ip_profile` | id | IpProfile | 读取人设 |
-| `save_ip_profile` | profile | i64 | 新建或更新人设 |
+| `save_ip_profile` | profile | IpProfile | 新建或更新人设（返回**落库后**的那一份，含 id 与时间戳） |
 | `list_ips` | — | Vec<IpProfile> | 人设列表（选择当前 IP） |
+| `preview_prompt` | profile, directives | PromptPreview | 预览四段提示词（profile 可传**未保存的草稿**） |
 | `list_materials` | category, limit | Vec<Material> | 素材列表 |
 | `add_material` | text / url | Material | 手动录入素材 |
 | `collect_materials` | ip_id | TaskRun | 触发采集，异步返回任务 |
@@ -479,6 +485,19 @@ CREATE TABLE IF NOT EXISTS schema_version (
 | `get_settings` / `save_settings` | — | Settings | 模型与调度配置 |
 | `backup_db` | path | String | 一键备份 |
 | `restore_backup` | path | () | 从备份恢复 |
+
+**参数名说明（写新命令前必读）**：上表列的是 **Rust 侧的 snake_case 字段名**。
+前端 `invoke` 用的键是 **camelCase**——tauri-macros 默认 `argument_case = ArgumentCase::Camel`，
+实体字段本身也由 serde `rename_all = "camelCase"` 转成 camelCase。
+对应关系：`ip_id → ipId`、`article_id → articleId`、`material_id → materialId`、
+`prompt_id → promptId`、`record_id → recordId`、`id` / `profile` 不变。
+
+> **写错的后果是静默的**：键名对不上时，后端要么报 “missing required key …”，
+> 要么（字段名拼错但类型对得上）**把值丢成 None**——用户填的内容没了，
+> 而前后端各自的单测都还是绿的。S1 已在
+> `src-tauri/tests/ip_profile_persistence.rs`（camelCase JSON → 后端字段 → 落库）
+> 与 `src-tauri/tests/ip_commands.rs`（Tauri mock runtime 走通 invoke 链路）加了护栏，
+> 新增命令照着这两条测试的形状写。
 
 **进度推送**：长任务用 Tauri 事件，不轮询。
 
