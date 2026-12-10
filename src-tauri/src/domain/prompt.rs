@@ -298,7 +298,6 @@ mod tests {
                 directives: Some("多用反例，少用口号"),
                 topic: Some("为什么我不推荐微服务"),
                 material_summary: Some("某公司拆分失败的复盘"),
-                ..Default::default()
             },
         );
         assert!(preview.history.contains("多用反例，少用口号"));

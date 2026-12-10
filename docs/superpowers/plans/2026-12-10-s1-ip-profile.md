@@ -671,6 +671,22 @@ mod tests {
         (dir, pool)
     }
 
+    /// 值形如 `2026-12-10 18:22:33`（DB 的 `datetime('now','localtime')`）。
+    ///
+    /// 断言「非空」**不够**：代码在 INSERT 里写 `created_at = ''` 会读回
+    /// `Some("")`，`is_some()` 照样成立——于是「INSERT 不列时间列」这条约定
+    /// 根本没被守住。直接比对形状，才能区分「DB 填的真时间」与「代码自己写的」。
+    fn is_db_datetime(s: Option<&str>) -> bool {
+        let Some(v) = s else { return false };
+        let b = v.as_bytes();
+        b.len() == 19
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && b[10] == b' '
+            && b[13] == b':'
+            && b[16] == b':'
+    }
+
     /// 必填字段为空要拦住，且文案要说清是哪个字段。
     #[test]
     fn validate_rejects_missing_required_fields() {
@@ -696,8 +712,16 @@ mod tests {
         let (_dir, pool) = temp_pool();
         let saved = save(&pool, &profile()).expect("保存人设");
         assert!(saved.id > 0, "新建应拿到自增 id");
-        assert!(saved.created_at.is_some(), "created_at 应由数据库默认值填充");
-        assert!(saved.updated_at.is_some(), "updated_at 应由数据库默认值填充");
+        assert!(
+            is_db_datetime(saved.created_at.as_deref()),
+            "created_at 应由数据库默认值填充出真时间，实际: {:?}",
+            saved.created_at
+        );
+        assert!(
+            is_db_datetime(saved.updated_at.as_deref()),
+            "updated_at 应由数据库默认值填充出真时间，实际: {:?}",
+            saved.updated_at
+        );
 
         let got = get(&pool, saved.id).expect("读取人设");
         assert_eq!(got.name, "老王");
@@ -1047,10 +1071,25 @@ fn profile_round_trips_through_real_database() {
 
     let saved = ip_profile::save(&pool, &profile).expect("保存人设");
     assert!(saved.id > 0);
-    assert!(saved.created_at.is_some(), "created_at 应由 DB 默认值填充");
-    assert!(saved.updated_at.is_some(), "updated_at 应由 DB 默认值填充");
+    assert!(is_db_datetime(saved.created_at.as_deref()), "created_at 应由 DB 默认值填出真时间，实际: {:?}", saved.created_at);
+    assert!(is_db_datetime(saved.updated_at.as_deref()), "updated_at 应由 DB 默认值填出真时间，实际: {:?}", saved.updated_at);
     assert_eq!(saved.tone.as_deref(), Some("冷静"));
     assert_eq!(saved.audience, None, "未填字段应读回 None 而不是空串");
+}
+
+/// 值形如 `2026-12-10 18:22:33`（DB 的 `datetime('now','localtime')`）。
+///
+/// 断言「非空」不够：代码在 INSERT 里写 `created_at = ''` 会读回 `Some("")`，
+/// `is_some()` 照样成立——「插入不列时间列」这条约定就守不住了。
+fn is_db_datetime(s: Option<&str>) -> bool {
+    let Some(v) = s else { return false };
+    let b = v.as_bytes();
+    b.len() == 19
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b' '
+        && b[13] == b':'
+        && b[16] == b':'
 }
 ```
 
