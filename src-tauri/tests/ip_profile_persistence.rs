@@ -8,6 +8,81 @@ use ip_desk_lib::domain::ip_profile;
 use ip_desk_lib::infra::db;
 use ip_desk_lib::models::IpProfile;
 
+/// IPC 契约护栏：前端发的 JSON（camelCase）必须能被后端反序列化。
+///
+/// 这是整条链路上**唯一**没被任何测试覆盖的接缝：
+/// 前端 `src/stores/ip.ts` 把 `IpProfile` 对象直接丢给 `invoke('save_ip_profile', { profile })`，
+/// Tauri 用 serde 把它反序列化成 Rust 结构体。
+///
+/// 一旦某边改了字段名（比如 `fixedViews` 写成 `fixed_views`），
+/// 后端不会报「字段缺失」，而是**静默丢成 None**——
+/// 用户填的「固定观点」就没了，而两端单测都还是绿的。
+///
+/// 所以这里钉死：前端实际发送的 JSON 形状 → Rust 字段 → 再存回 DB 一路不丢。
+#[test]
+fn frontend_camel_case_json_maps_onto_backend_fields() {
+    // 与 src/stores/ip.ts::emptyProfile() 的键名逐字一致
+    let payload = r#"{
+        "id": 0,
+        "name": "老王聊后端",
+        "domain": "后端架构",
+        "persona": "十年后端",
+        "tone": "冷静",
+        "audience": "工作 3-8 年的后端工程师",
+        "fixedViews": "不为了追求新而重写老系统",
+        "catchphrases": "先说结论",
+        "endingTpl": "评论区聊聊你踩过的坑",
+        "bannedTopics": "政治, 娱乐八卦",
+        "bannedWords": "最, 第一",
+        "createdAt": null,
+        "updatedAt": null
+    }"#;
+
+    let profile: IpProfile =
+        serde_json::from_str(payload).expect("前端 camelCase JSON 应能反序列化为 IpProfile");
+
+    assert_eq!(profile.name, "老王聊后端");
+    assert_eq!(profile.domain, "后端架构");
+    assert_eq!(profile.persona, "十年后端");
+    assert_eq!(profile.tone.as_deref(), Some("冷静"));
+    assert_eq!(profile.audience.as_deref(), Some("工作 3-8 年的后端工程师"));
+    assert_eq!(profile.fixed_views.as_deref(), Some("不为了追求新而重写老系统"));
+    assert_eq!(profile.catchphrases.as_deref(), Some("先说结论"));
+    assert_eq!(profile.ending_tpl.as_deref(), Some("评论区聊聊你踩过的坑"));
+    assert_eq!(profile.banned_topics.as_deref(), Some("政治, 娱乐八卦"));
+    assert_eq!(profile.banned_words.as_deref(), Some("最, 第一"));
+    assert_eq!(profile.created_at, None);
+    assert_eq!(profile.updated_at, None);
+
+    // 反过来：Rust 出参也必须是 camelCase，前端按 camelCase 取字段
+    let out = serde_json::to_value(&profile).expect("IpProfile 应能序列化为 JSON");
+    for key in [
+        "id",
+        "name",
+        "domain",
+        "persona",
+        "tone",
+        "audience",
+        "fixedViews",
+        "catchphrases",
+        "endingTpl",
+        "bannedTopics",
+        "bannedWords",
+        "createdAt",
+        "updatedAt",
+    ] {
+        assert!(out.get(key).is_some(), "出参缺少 camelCase 键 {key}：{out}");
+    }
+    assert!(out.get("fixed_views").is_none(), "出参不该出现 snake_case 键：{out}");
+
+    // 再走一遍真实落库，确认这批值真的存得进去（不是只过了序列化这一关）
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let pool = db::open(&dir.path().join("ip.db")).expect("打开数据库");
+    let saved = ip_profile::save(&pool, &profile).expect("保存人设");
+    assert_eq!(saved.fixed_views.as_deref(), Some("不为了追求新而重写老系统"));
+    assert_eq!(saved.ending_tpl.as_deref(), Some("评论区聊聊你踩过的坑"));
+}
+
 #[test]
 fn profile_round_trips_through_real_database() {
     let dir = tempfile::tempdir().expect("创建临时目录");
