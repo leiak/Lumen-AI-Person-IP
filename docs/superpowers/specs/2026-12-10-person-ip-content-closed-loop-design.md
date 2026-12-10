@@ -109,11 +109,19 @@ D:\work-ai\0401-lumen-Person-IP\
 
 ### 3.4 依赖清单
 
-**Rust**：`tauri 2`、`tauri-plugin-dialog`、`tauri-plugin-fs`、`tauri-plugin-opener`、`tauri-plugin-updater`、`tauri-plugin-single-instance`、`rusqlite 0.43`(bundled)、`r2d2 0.8`、`r2d2_sqlite 0.38`、`reqwest 0.13`(rustls, json, stream)、`tokio`、`tokio-cron-scheduler`、`serde`/`serde_json`、`chrono`、`keyring 4`、`sha2`、`scraper`、`feed-rs`、`thiserror`、`anyhow`、`tracing`/`tracing-subscriber`。
+**Rust**：`tauri 2`、`tauri-plugin-dialog`、`tauri-plugin-opener`、`tauri-plugin-updater`、`tauri-plugin-single-instance`、`rusqlite 0.43`(bundled)、`r2d2 0.8`、`r2d2_sqlite 0.38`、`reqwest 0.13`(rustls, json, stream)、`tokio`、`tokio-cron-scheduler`、`serde`/`serde_json`、`chrono`、`keyring 4`、`sha2`、`scraper`、`feed-rs`、`thiserror`、`anyhow`、`tracing`/`tracing-subscriber`。
 
 **前端**：`vue 3.5`、`vue-router 5`、`pinia 4`、`naive-ui 2.45`、`echarts 6`、`markdown-it 15`、`@tauri-apps/api 2`、`typescript 6`、`vite 8`、`vitest 5`。
 
 > 实测备注：`reqwest 0.13` 的 TLS feature 名是 `rustls`（不是 `rustls-tls`）；`vue-router` 必须是 **hash history**，Tauri 打包后以 `file://` 协议加载页面，history 模式在生产包中无法匹配路由。
+
+> **实现注记（2026-12-10）**：Rust 侧的 `tauri-plugin-fs` 已从 `Cargo.toml` 删除并**不安装插件**。
+> S0–S1 没有一行代码需要文件读写，而 fs 插件的 `remove` 对目录走
+> `std::fs::remove_dir_all`（递归删除），配合旧的 appdata 写权限会构成
+> 「webview 一行 `invoke` 删掉整个数据目录」的攻击面。
+> 将来真要用 fs（S3 导入草稿 / S5 导出清单 / S9 备份）再加回 Rust 插件，
+> 且 scope 必须收窄到具体子目录，**绝不能包含数据目录本身**。
+> （前端 `package.json` 里的 `@tauri-apps/plugin-fs` 暂留未用，是给后续切片预留的。）
 
 ---
 
@@ -552,11 +560,34 @@ export async function withToast<T>(p: Promise<T>, label: string): Promise<T | nu
 
 ```json
 {
+  "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "windows": ["main"],
-  "permissions": ["core:default", "dialog:default", "fs:allow-appdata-write", "opener:default"]
+  "description": "Capability for the main window",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "opener:default",
+    "dialog:default",
+    "updater:default"
+  ]
 }
 ```
+
+> **实现注记（2026-12-10）**：`fs:allow-appdata-write` 已从 capabilities 中移除。
+> 它给 webview 了对应用自身数据目录的**递归删除**权（`$APPDATA/*` 恰好匹配
+> `app_data_dir()` 一级），而 S0–S1 没有任何代码需要 fs 插件。
+> 将来真要用 fs（S3 导入草稿 / S5 导出清单 / S9 备份），scope 必须收窄到
+> 具体子目录，**绝不能包含数据目录本身**。
+>
+> **与原始输入文档的偏差（记录于此，原始文档不改）**：根目录
+> `个人IP内容闭环系统·桌面端技术方案（Tauri 2 + Vue 3）.md` 第 379 行的
+> capabilities 示例仍写着 `"permissions": ["core:default", "dialog:default",
+> "fs:allow-appdata-write", "http:default"]`，且带 `http:default`。
+> 该文件是**用户原始输入**，按约定不修改；实现以本节及
+> `src-tauri/capabilities/default.json` 为准：`fs:allow-appdata-write` 已删，
+> `http:default` 也从未落地（无 `tauri-plugin-http` 依赖）。
 
 - **密钥不落明文**：API Key 存系统钥匙串（keyring crate），配置文件只留引用，前端永远拿不到密钥明文
 - **采集自律**：遵守 robots.txt，单域名并发 1、间隔 ≥2s、总时长上限、可随时一键停用；不做登录态抓取

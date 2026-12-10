@@ -30,8 +30,8 @@
 ```json
 {
   "name": "ip-desk",
-  "version": "0.1.0",
   "private": true,
+  "version": "0.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -45,7 +45,7 @@
 }
 ```
 
-`src-tauri/Cargo.toml` 头部：
+`src-tauri/Cargo.toml`（完整内容）：
 
 ```toml
 [package]
@@ -54,11 +54,62 @@ version = "0.1.0"
 description = "个人IP内容闭环系统 · 桌面端"
 authors = ["lumen"]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.92"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "ip_desk_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+r2d2 = "0.8.10"
+r2d2_sqlite = "0.38.0"
+# 以下依赖当前**尚未被引用**，是为后续切片预留的，先不删——
+# 删了再加会让每个切片都改一次 manifest。
+# reqwest：S2 采集 RSS / S3 调用模型端点（OpenAI 兼容接口）。
+# chrono：S2/S7 的时间戳格式化与调度周期计算。
+# thiserror / anyhow：S3 的 LLM 调用错误分类。
+# tokio：Tauri 的 async runtime 依赖，S3 起显式使用 spawn_blocking 之外的运行时能力。
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-cron-scheduler = "0.15.1"
+keyring = "4.2.0"
+sha2 = "0.11.3"
+scraper = "0.29.0"
+feed-rs = "3.1.0"
+chrono = "0.4.45"
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-updater = "2.14.1"
+# 单实例锁：避免双击开两个进程同时写库。插件装配在 Task 7 落地，依赖先加上。
+tauri-plugin-single-instance = "2"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "charset"] }
+
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
 ```
 
 `src-tauri/src/main.rs`：
@@ -128,12 +179,13 @@ fn main() {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capability for the main window",
-  "windows": ["main"],
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:default",
     "opener:default",
     "dialog:default",
-    "fs:allow-appdata-write",
     "updater:default"
   ]
 }
@@ -242,10 +294,13 @@ CREATE TABLE material (
 --   source_id=12, url='https://a.com/p', title='标题' → "12\x1fhttps://a.com/p\x1f标题"
 --   source_id=NULL, url='https://a.com/p', title='标题' → "\x1fhttps://a.com/p\x1f标题"
 --   source_id=NULL, url=NULL, title='标题'             → "\x1f\x1f标题"
--- 即：source_id 与 url 的 NULL 一律按空串处理（Rust 侧用 unwrap_or_default()，
--- 不要把 Option 直接交给 format!——format!("{:?}", opt) 会得到 "None"，
--- 而 format!("{}", opt) 根本编译不过（Option 未实现 Display）；
--- 更不要让 None 参与 + 拼接（会得到 None））。
+-- 即：source_id 与 url 的 NULL 一律按空串处理。Rust 侧写法：
+--   let sid = source_id.map(|v| v.to_string()).unwrap_or_default();  // Option<i64> 先转字符串
+--   let u   = url.as_deref().unwrap_or_default();                     // Option<&str> 直接用
+-- 注意：source_id 是 Option<i64>，直接写 source_id.unwrap_or_default() 会得到 "0"
+-- 而非空串，与上表不符；也不要把 Option 直接交给 format!——
+-- format!("{:?}", opt) 会得到 "None"，而 format!("{}", opt) 根本编译不过
+-- （Option 未实现 Display）；更不要让 None 参与 + 拼接（会得到 None）。
 CREATE UNIQUE INDEX idx_material_ip_fp ON material(ip_id, fingerprint);
 CREATE INDEX idx_material_ip_hot ON material(ip_id, hot_score DESC);
 CREATE INDEX idx_material_ip_category ON material(ip_id, category);
@@ -895,6 +950,38 @@ mod tests {
         assert_eq!(versions, sorted, "MIGRATIONS 必须按 version 升序排列");
     }
 
+    /// `migrations/` 目录下的每个 .sql 文件都必须在 `MIGRATIONS` 里注册。
+    ///
+    /// 漏注册的后果是**静默**的：迁移不执行、`ping` 依然报 `ok, schema=v1`，
+    /// 直到业务代码第一次查那张表才炸 "no such table"，且报错点在业务代码里，
+    /// 排查成本极高。已有的 `migrations_are_ordered_by_version` 只保证
+    /// 「已注册的按版本升序」，完全不覆盖「磁盘上的文件都注册了」。
+    #[test]
+    fn every_migration_file_is_registered() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut on_disk: Vec<i64> = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("读 migrations 目录").flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.ends_with(".sql") {
+                continue;
+            }
+            // 文件名约定：`NNN_描述.sql`，前缀即版本号。
+            // 前缀解析不出来**必须报错**而不是跳过——跳过的话，一个叫
+            // `v2_xxx.sql` 的文件会被静默忽略，这条护栏就漏掉了它。
+            let prefix = name.split('_').next().unwrap_or_default();
+            let version: i64 = prefix.parse().unwrap_or_else(|e| {
+                panic!("迁移文件名 {name} 的版本号前缀 {prefix:?} 不是数字: {e}")
+            });
+            on_disk.push(version);
+        }
+        on_disk.sort_unstable();
+        assert_eq!(
+            on_disk,
+            expected_versions(),
+            "migrations/ 目录里的文件与 MIGRATIONS 注册表不一致：有文件没注册，或注册了没文件"
+        );
+    }
+
     /// 并发首启不应让迁移失败。
     /// 4 个连接同时对同一个库文件跑 migrate()，全部应成功。
     /// 注意：这是时序敏感的测试，若 `migrate()` 退回 DEFERRED，
@@ -1113,7 +1200,7 @@ Expected: FAIL —— `mod config; mod keyring;` 尚不存在，或 `migrate` �
 - [x] **Step 4: 运行测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml infra::db -- --nocapture`
-Expected: PASS，18 个测试全绿（含 CHECK 约束、唯一约束、DDL 一致性、并发首启、失败回滚、快速失败、每连接 PRAGMA、空跑不取写锁）。
+Expected: PASS，19 个测试全绿（含 CHECK 约束、唯一约束、DDL 一致性、并发首启、失败回滚、快速失败、每连接 PRAGMA、空跑不取写锁、迁移文件必须全部注册进 MIGRATIONS）。
 
 - [x] **Step 5: 提交**
 
@@ -1686,6 +1773,24 @@ mod tests {
         assert!(!legacy.exists(), "旧版固定名残留的临时文件应被清理");
     }
 
+    /// 未过期的临时文件**不能**被删——它可能是另一个进程正在写的。
+    ///
+    /// 现有三个相关测试全部用 `max_age = 0`（删光），也就是说：
+    /// 把年龄判断整段删掉，所有测试依然全绿，而生产行为退化成
+    /// 「每次保存都删掉同目录所有 `.tmp.` 文件」，包括别人正在写的那个。
+    #[test]
+    fn fresh_tmp_files_are_kept() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("settings.json");
+        let fresh = dir.path().join("settings.json.tmp.123.1.0");
+        std::fs::write(&fresh, "{}").expect("写临时文件");
+        cleanup_stale_tmp_files(&path, std::time::Duration::from_secs(3600));
+        assert!(
+            fresh.exists(),
+            "未过期的临时文件可能是别的进程正在写的，不能删"
+        );
+    }
+
     /// 原子写：保存后不留临时文件，且内容是完整的一份 JSON。
     #[test]
     fn save_is_atomic_and_leaves_no_tmp_file() {
@@ -1771,6 +1876,51 @@ mod tests {
         assert_eq!(loaded.fetch_interval_secs, MIN_FETCH_INTERVAL_SECS);
         assert_eq!(loaded, written, "返回值必须与磁盘内容一致");
     }
+
+    /// `Settings` 的序列化键集是**钉死的**：只允许出现下面这 7 个键。
+    ///
+    /// 守的是头号硬约束：API Key 只能进系统钥匙串，绝不能落到前端或配置文件。
+    /// 若有人往 `Settings` 里加 `pub api_key: String`，这条会红——
+    /// 否则它会被 `get_settings` 原样送到前端，并被 `save` 明文写进 settings.json，
+    /// 而现有测试**全部不会红**。
+    #[test]
+    fn settings_serialized_keys_are_exactly_the_allowed_set() {
+        let v = serde_json::to_value(Settings::default()).expect("序列化");
+        let obj = v.as_object().expect("应是对象");
+        let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "fetchIntervalSecs",
+                "llm",
+                "llmLight",
+                "maxCallsPerDay",
+                "maxTokensPerArticle",
+                "schedule",
+                "showReasoning",
+            ],
+            "Settings 的字段集被改动：新增字段必须先确认它不是明文密钥"
+        );
+
+        // 嵌套的 LlmConfig 同样钉死：只能有钥匙串**引用名**，不能有明文密钥。
+        let llm = v.get("llm").expect("llm 字段");
+        let lobj = llm.as_object().expect("llm 应是对象");
+        let mut lkeys: Vec<&str> = lobj.keys().map(|k| k.as_str()).collect();
+        lkeys.sort_unstable();
+        assert_eq!(
+            lkeys,
+            [
+                "baseUrl",
+                "keyringService",
+                "keyringUser",
+                "model",
+                "temperature",
+                "timeoutSecs",
+            ],
+            "LlmConfig 只能有钥匙串引用名，不能有明文密钥"
+        );
+    }
 }
 ```
 
@@ -1782,7 +1932,7 @@ Expected: FAIL —— `Settings` 未定义。
 - [x] **Step 3: 确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml infra::config -- --nocapture`
-Expected: PASS，16 个测试全绿（含字段规范化夹取、原子写、轻量模型独立配置、normalize 补齐越界字段、save 返回写盘内容、LlmConfig 默认值可直接用、崩溃残留 tmp 回收含旧版固定名）。
+Expected: PASS，18 个测试全绿（含字段规范化夹取、原子写、轻量模型独立配置、normalize 补齐越界字段、save 返回写盘内容、LlmConfig 默认值可直接用、崩溃残留 tmp 回收含旧版固定名、未过期的临时文件不能被删、Settings 序列化键集钉死）。
 
 - [x] **Step 4: 提交**
 
@@ -2462,17 +2612,23 @@ fn timestamps_are_filled_by_database_default() {
 - [x] **Step 3: 运行测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml`
-Expected: PASS，models.rs 的 6 个单元测试 + 集成测试 `model_defaults`（4 个用例）全绿。
+Expected: PASS，models.rs 的 7 个单元测试 + 集成测试 `model_defaults`（4 个用例）全绿。
 
 > 集成测试需要 `pub mod models;`（Task 7 才有）。所以本 Task 先只写文件，
 > Task 7 装配完 `lib.rs` 后再回来跑集成测试。**顺序：Task 6 写代码 → Task 7 装配 → 一起跑测试。**
 >
 > 实测（Task 6 + Task 7 一起装配后）：
 > ```
-> running 45 tests ... test result: ok. 45 passed; 0 failed
+> running 49 tests ... test result: ok. 49 passed; 0 failed
 > running 4 tests  ... test result: ok. 4 passed; 0 failed
 > ```
-> 即 45 个单元测试（原有 38 + 第二轮 models 1 + config 2 + 第三轮 config 2 + 本轮 config 1 + 时间字段 Option 化 1）+ 4 个集成测试 = 49 个，全绿。
+> 即 49 个单元测试（原有 38 + 第二轮 models 1 + config 2 + 第三轮 config 2 + 本轮 config 1 + 时间字段 Option 化 1 + S0 终审批次 A 护栏 4）+ 4 个集成测试 = 53 个，全绿。
+>
+> 批次 A 新增的 4 条护栏测试：
+> - `db::tests::every_migration_file_is_registered` —— `migrations/` 里的文件必须都注册进 `MIGRATIONS`，漏一个就是静默不执行
+> - `config::tests::fresh_tmp_files_are_kept` —— 未过期的临时文件不能被当残留回收掉
+> - `config::tests::settings_serialized_keys_are_exactly_the_allowed_set` —— 序列化出去的键集钉死，防明文密钥混入 `settings.json`
+> - `state::tests::concurrent_saves_keep_memory_and_disk_in_sync` —— 并发保存串行化，内存与磁盘保持一致
 >
 > 第三轮补的 comment 三列断言是加在**已有**测试 `defaulted_entities_use_check_valid_values` 里的，不新增测试数。
 
@@ -2604,7 +2760,13 @@ mod tests {
             fetch_interval_secs: 0,
             ..Default::default()
         };
-        state.save_settings(s).expect("保存设置");
+        let returned = state.save_settings(s).expect("保存设置");
+        assert_eq!(
+            returned.fetch_interval_secs,
+            MIN_FETCH_INTERVAL_SECS,
+            "返回值必须是归一化后的值——命令层把它原样回传给前端，\
+             否则界面显示 0 而实际按 2 秒跑"
+        );
         assert_eq!(
             state.settings().expect("读取设置").fetch_interval_secs,
             MIN_FETCH_INTERVAL_SECS,
@@ -2615,6 +2777,44 @@ mod tests {
             state.settings().expect("读取设置"),
             state.settings_store.load()
         );
+    }
+
+    /// 并发保存必须串行化：内存里的最终内容与磁盘上的最终内容必须来自**同一次**保存。
+    ///
+    /// `save_lock` 的存在理由就是「并发保存会互相踩」。若把它删掉（或把
+    /// `replace_settings` 挪到临界区外），可能出现「内存被 A 更新、磁盘被 B 覆盖」的分叉——
+    /// 而这条断言在单线程下**测不出来**，删掉锁也不会让任何现有测试变红。
+    ///
+    /// **为什么跑 20 轮**：单轮并发是有**竞态**的——实测删掉锁后单轮只有约 7 成
+    /// 概率暴露分叉，也就是说这条护栏本身会「时灵时不灵」，给出虚假的安心感。
+    /// 跑满 20 轮后，删锁几乎必红；而**有锁时每轮都必然一致**（写盘与写内存
+    /// 在同一临界区内串行），所以这条测试是确定性的，不会 flaky。
+    #[test]
+    fn concurrent_saves_keep_memory_and_disk_in_sync() {
+        const ROUNDS: usize = 20;
+        const THREADS: usize = 8;
+        let (_dir, state) = temp_state();
+        for round in 0..ROUNDS {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|i| {
+                    let state = state.clone();
+                    std::thread::spawn(move || {
+                        let mut s = Settings::default();
+                        s.llm.model = format!("model-{i}");
+                        state.save_settings(s).expect("保存设置");
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().expect("线程不应 panic");
+            }
+            let mem = state.settings().expect("读设置");
+            let disk = state.settings_store.load();
+            assert_eq!(
+                mem, disk,
+                "第 {round} 轮：内存与磁盘必须来自同一次保存（并发保存未被串行化）"
+            );
+        }
     }
 
     /// `settings()` 返回快照副本——改副本不影响内存状态。
@@ -2652,8 +2852,12 @@ use crate::infra::config::Settings;
 use crate::state::AppState;
 
 /// 读取应用设置。API Key 不在此返回——它只在系统钥匙串里。
+///
+/// **async**：Tauri v2 里同步命令跑在**主线程**上。同文件的 `save_settings`/`ping`
+/// 是 async，这里保持一致——下一个给本命令加数据库查询的人不会踩到
+/// 「主线程上跑 rusqlite 阻塞调用」的坑（`infra/db.rs` 里明确警告过这一点）。
 #[tauri::command]
-pub fn get_settings(state: tauri::State<'_, AppState>) -> Result<Settings, String> {
+pub async fn get_settings(state: tauri::State<'_, AppState>) -> Result<Settings, String> {
     state.settings()
 }
 
@@ -2706,6 +2910,11 @@ pub async fn ping(state: tauri::State<'_, AppState>) -> Result<String, String> {
 `src-tauri/src/commands/mod.rs`：
 
 ```rust
+/// 命令层：**只做参数校验与事务编排**，不写业务规则。
+///
+/// **SQL 只允许出现在 `domain/<实体>.rs`**；
+/// `infra/db.rs` 只留连接池与迁移，不放一行业务查询。
+/// 这样切 S1–S9 时分层不会腐化：查询语句有了唯一的落点。
 pub mod settings;
 ```
 
@@ -2735,7 +2944,14 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
+        // 这里刻意**不装**文件系统插件：S0–S1 没有任何代码需要文件读写，
+        // 而它的 `remove` 对目录走 `std::fs::remove_dir_all`（递归删除）。
+        // 配合曾经存在的「appdata 写权限」（scope `$APPDATA/*` 恰好匹配
+        // 应用自己的 `app_data_dir()` 一级），webview 里一行
+        // `invoke('plugin:fs|remove', { path: '$APPDATA/com.lumen.personip' })`
+        // 就能把 ip.db / settings.json 连同整个数据目录删掉。
+        // 将来真要用文件读写（S3 导入草稿 / S5 导出清单 / S9 备份）再加回来，
+        // 且 scope 必须收窄到具体子目录，**绝不能包含数据目录本身**。
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             // 日志：tracing-subscriber 必须装上，否则 infra 层的 tracing::warn!
@@ -2805,7 +3021,7 @@ Run:
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
-Expected: 测试全绿（45 单元 + 4 集成 = 49），clippy 无 error。
+Expected: 测试全绿（49 单元 + 4 集成 = 53），clippy 无 error。
 
 若报 `app.path()` 未找到，导入 `use tauri::Manager;`。
 
@@ -2900,7 +3116,8 @@ export interface IpProfile {
 export interface Material {
   id: number
   ipId: number
-  source: string
+  /** SQL 的 CHECK 限定为 'rss' / 'manual' / 'api'。 */
+  source: 'rss' | 'manual' | 'api'
   sourceId: number | null
   url: string | null
   title: string
@@ -3085,6 +3302,8 @@ const router = createRouter({
     { path: '/publish', name: 'publish', component: () => import('../pages/Publish.vue'), meta: { title: '发布管理' } },
     { path: '/dashboard', name: 'dashboard', component: () => import('../pages/Dashboard.vue'), meta: { title: '数据看板' } },
     { path: '/settings', name: 'settings', component: () => import('../pages/Settings.vue'), meta: { title: '设置' } },
+    // 兜底：未知 hash 重定向到人设页，不渲染只有侧边栏的空壳。
+    { path: '/:pathMatch(.*)*', redirect: '/ip' },
   ],
 })
 
@@ -3186,6 +3405,13 @@ import AppShell from './layouts/AppShell.vue'
 <template>
   <n-config-provider :locale="zhCN" :date-locale="dateZhCN">
     <n-dialog-provider>
+      <!--
+        这里的 NMessageProvider 目前**没有调用方**：
+        全项目唯一的提示通道是 `src/api/client.ts` 里的 `createDiscreteApi`
+        （离树 provider，与树内 provider 不是同一个实例）。
+        保留它是为了将来在组件里用 `useMessage()`；
+        但请注意两者状态不共享，页面里要用 `useMessage()` 时不要再依赖 client.ts 的提示。
+      -->
       <n-message-provider>
         <n-notification-provider>
           <app-shell />
@@ -3244,10 +3470,19 @@ import type { Settings } from '../types/models'
 const settings = ref<Settings | null>(null)
 const health = ref('')
 const loading = ref(false)
+/**
+ * 「读失败」与「还没读」要分开：`withToast` 失败时返回 `null`，
+ * 与「尚未读到后端配置」无法区分——用户看到的是同一句话，
+ * 既不知道是读失败了，还是根本没去读。
+ */
+const failed = ref(false)
 
 async function load() {
   loading.value = true
-  settings.value = await withToast(getSettings(), '读取设置')
+  failed.value = false
+  const r = await withToast(getSettings(), '读取设置')
+  settings.value = r
+  failed.value = r === null
   loading.value = false
 }
 
@@ -3281,6 +3516,7 @@ onMounted(load)
           <n-text depth="3">{{ settings.llm.keyringUser }} / {{ settings.llmLight.keyringUser }}</n-text>
         </n-descriptions-item>
       </n-descriptions>
+      <n-text v-else-if="failed" depth="3">读取后端配置失败，请看上方提示</n-text>
       <n-text v-else depth="3">尚未读到后端配置</n-text>
     </n-spin>
 
@@ -3312,6 +3548,7 @@ git commit -m "feat(web): 前端骨架、hash 路由、Naive UI 外壳与六页�
 **Files:**
 - Create: `vitest.config.ts`
 - Create: `src/api/__tests__/client.test.ts`
+- Create: `src/api/__tests__/settings.test.ts`（S0 终审批次 B 新增，见本 Task 末尾「补充：api 命令契约测试」）
 - Modify: `tsconfig.json`
 
 - [x] **Step 1: 写 vitest 配置**
@@ -3406,7 +3643,7 @@ describe('withToast', () => {
 - [x] **Step 3: 运行测试确认通过**
 
 Run: `pnpm test`
-Expected: PASS，2 个测试。
+Expected: PASS，3 个测试（`client.test.ts` 2 个 + `settings.test.ts` 1 个）。
 
 - [x] **Step 4: 提交**
 
@@ -3414,6 +3651,58 @@ Expected: PASS，2 个测试。
 git add vitest.config.ts src/api/__tests__ tsconfig.json tsconfig.node.json
 git commit -m "test(web): vitest 基建与 api 层错误处理测试"
 ```
+
+#### 补充：api 命令契约测试（S0 终审批次 B 新增）
+
+`client.test.ts` 测的是**错误处理**（`withToast` 的成功/失败分支），
+但没人钉住「前端调的命令名」和「参数键名」——Rust 侧一改名，
+前端单测全绿、运行时才报 `command not found`。补一条契约测试：
+
+`src/api/__tests__/settings.test.ts`：
+
+```ts
+import { describe, expect, it, vi } from 'vitest'
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+
+// client.ts 在模块顶层 import 了 naive-ui 的 createDiscreteApi。
+// 这里替换成空实现，避免把整个 naive-ui 拖进 node 环境。
+vi.mock('naive-ui', () => ({
+  createDiscreteApi: vi.fn(() => ({ message: { error: vi.fn() } })),
+}))
+
+import { invoke } from '@tauri-apps/api/core'
+import { getSettings, saveSettings, ping } from '../settings'
+
+/**
+ * IPC 契约护栏：命令名与参数键不得漂移。
+ *
+ * Rust 侧命令改名 / 参数改名时，前端单测全绿、运行时才报 "command not found"。
+ * 这条测试把契约钉死。
+ */
+describe('api/settings 命令契约', () => {
+  it('get_settings / ping / save_settings 的命令名与参数键不得漂移', async () => {
+    vi.mocked(invoke).mockResolvedValue({} as never)
+    await getSettings()
+    await ping()
+    await saveSettings({} as never)
+
+    // invokeApi(cmd, args?) 在 args 为 undefined 时调的是 invoke<T>(cmd, undefined)，
+    // 所以前两个调用的第二个实参是 undefined，而不是 {}。
+    expect(vi.mocked(invoke).mock.calls.map((c) => c[0])).toEqual([
+      'get_settings',
+      'ping',
+      'save_settings',
+    ])
+    expect(vi.mocked(invoke).mock.calls[0][1]).toBeUndefined()
+    expect(vi.mocked(invoke).mock.calls[1][1]).toBeUndefined()
+    expect(vi.mocked(invoke).mock.calls[2][1]).toEqual({ settings: {} })
+  })
+})
+```
+
+> `invokeApi(cmd, args?)` 在 `args` 为 `undefined` 时调的是 `invoke<T>(cmd, undefined)`，
+> 不是 `invoke<T>(cmd, {})`——断言要按实际调用形态写。
 
 ---
 
@@ -3475,9 +3764,9 @@ git commit -m "chore(s0): 地基切片验收通过"
 
 | 项 | 实测 |
 |---|---|
-| `cargo test` | **45 单测 + 4 集成 = 49 全绿**（0 failed / 0 ignored） |
+| `cargo test` | **49 单测 + 4 集成 = 53 全绿**（0 failed / 0 ignored） |
 | `cargo clippy --all-targets -- -D warnings` | 退出码 **0**；只剩 4 条 manifest 级 `unused_dependencies`（feed-rs / scraper / sha2 / tokio-cron-scheduler，留给后续切片用） |
-| `pnpm test` | vitest **2 passed** |
+| `pnpm test` | vitest **3 passed**（2 个测试文件） |
 | `pnpm build` | `vue-tsc --noEmit` 零错误；vite 产出 `dist/`（6 个页面 chunk + index 405 kB / gzip 125 kB） |
 | `pnpm tauri dev` | vite dev server `HTTP 200`，`ip-desk.exe` 进程存活，无 panic |
 | 独立 exe | `cargo build` 后启动，进程存活（PID 35444），**stdout/stderr 无 `panicked at`**，退出前 `taskkill` 干净 |
