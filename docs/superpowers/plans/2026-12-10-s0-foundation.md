@@ -1969,17 +1969,29 @@ fn default_entities_pass_database_check_constraints() {
 
 - [ ] **Step 3: 运行测试确认通过**
 
-Run: `cargo test --manifest-path src-tauri/Cargo.toml models -- --nocapture`
+Run: `cargo test --manifest-path src-tauri/Cargo.toml`
 Expected: PASS，models.rs 的 5 个单元测试 + 集成测试 `model_defaults` 全绿。
 
 > 集成测试需要 `pub mod models;`（Task 7 才有）。所以本 Task 先只写文件，
 > Task 7 装配完 `lib.rs` 后再回来跑集成测试。**顺序：Task 6 写代码 → Task 7 装配 → 一起跑测试。**
+>
+> 实测（Task 6 + Task 7 一起装配后）：
+> ```
+> running 38 tests ... test result: ok. 38 passed; 0 failed
+> running 1 test   ... test result: ok. 1 passed; 0 failed
+> ```
+> 即 38 个单元测试（原有 31 + models 5 + state 2）+ 1 个集成测试 = 39 个，全绿。
 
 - [ ] **Step 4: 提交**
 
+Task 6 与 Task 7 紧密耦合（集成测试要靠 Task 7 的 `pub mod models;`），
+实际实施时**合并为一次代码提交**：
+
 ```bash
-git add src-tauri/src/models.rs src-tauri/tests/model_defaults.rs
-git commit -m "feat(models): 实体结构体定义与 camelCase 序列化"
+git add src-tauri/src/models.rs src-tauri/tests/model_defaults.rs \
+        src-tauri/src/state.rs src-tauri/src/commands \
+        src-tauri/src/lib.rs src-tauri/src/infra/config.rs
+git commit -m "feat(app): 实体模型、应用状态与设置命令"
 ```
 
 ---
@@ -1991,6 +2003,7 @@ git commit -m "feat(models): 实体结构体定义与 camelCase 序列化"
 - Create: `src-tauri/src/commands/mod.rs`
 - Create: `src-tauri/src/commands/settings.rs`
 - Modify: `src-tauri/src/lib.rs`
+- Modify: `src-tauri/src/infra/config.rs`（`SettingsStore` 加 `#[derive(Clone)]`）
 
 - [ ] **Step 1: 写 AppState**
 
@@ -2040,6 +2053,59 @@ impl AppState {
             .map_err(|_| "设置锁已损坏".to_string())?;
         *guard = settings;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infra::config::MIN_FETCH_INTERVAL_SECS;
+
+    /// 造一个带真实数据库池与设置文件的 AppState。
+    fn temp_state() -> (tempfile::TempDir, AppState) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let pool = crate::infra::db::open(&dir.path().join("state.db")).expect("打开数据库");
+        let store = SettingsStore::new(dir.path().join("settings.json"));
+        (dir, AppState::new(pool, store))
+    }
+
+    /// `save_settings()` 必须把**归一化后**的值写进内存状态。
+    ///
+    /// 若内存里留的是归一化前的 0（无限速抓取源站的间隔），界面显示与实际生效值不一致。
+    #[test]
+    fn save_settings_updates_memory_with_normalized_value() {
+        let (_dir, state) = temp_state();
+        let s = Settings {
+            fetch_interval_secs: 0,
+            ..Default::default()
+        };
+        state.save_settings(s).expect("保存设置");
+        assert_eq!(
+            state.settings().fetch_interval_secs,
+            MIN_FETCH_INTERVAL_SECS,
+            "内存里的设置必须是归一化后的值"
+        );
+        // 磁盘与内存必须一致
+        assert_eq!(state.settings(), state.settings_store.load());
+    }
+
+    /// `settings()` 返回快照副本——改副本不影响内存状态。
+    #[test]
+    fn settings_returns_a_snapshot_copy() {
+        let (_dir, state) = temp_state();
+        let mut snapshot = state.settings();
+        snapshot.llm.model = "被篡改的模型".to_string();
+        snapshot.fetch_interval_secs = 9999;
+        assert_ne!(
+            state.settings().llm.model,
+            "被篡改的模型",
+            "改快照不应影响内存状态"
+        );
+        assert_eq!(
+            state.settings().fetch_interval_secs,
+            MIN_FETCH_INTERVAL_SECS,
+            "改快照不应影响内存状态"
+        );
     }
 }
 ```
@@ -2163,18 +2229,30 @@ pub fn run() {
 > "plugins": { "updater": { "endpoints": [], "pubkey": "" } }
 > ```
 > 更新器配置留空即禁用，不影响 S0。
+>
+> 实测：本轮 `tauri_plugin_updater::Builder::new().build()` 在没有 `plugins.updater` 配置段的情况下
+> **没有**报错，`tauri.conf.json` 无需修改。
 
-- [ ] **Step 4: 编译验证**
+- [ ] **Step 4: 编译与全量测试验证**
 
-Run: `cargo check --manifest-path src-tauri/Cargo.toml --message-format short`
-Expected: 无 error。若报 `app.path()` 未找到，导入 `use tauri::Manager;`。
+Run:
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
+Expected: 测试全绿（38 单元 + 1 集成 = 39），clippy 无 error。
+
+若报 `app.path()` 未找到，导入 `use tauri::Manager;`。
+
+> **关于 `unused dependency` 警告**：`cargo` 会为后续切片才用到的依赖
+> （`feed-rs` / `scraper` / `sha2` / `tokio-cron-scheduler`）报
+> `warning: unused dependency`。这是 **cargo 的 manifest 级警告**，不是 rustc lint，
+> `-D warnings`（传给 clippy/rustc）不会把它变成 error，因此不阻塞。
+> 依赖保留不删——它们在 S1+ 的采集器 / 指纹 / 定时任务里会被真正用到。
 
 - [ ] **Step 5: 提交**
 
-```bash
-git add src-tauri/src/state.rs src-tauri/src/commands src-tauri/src/lib.rs src-tauri/src/infra/config.rs
-git commit -m "feat(app): AppState、设置命令与 Tauri 装配"
-```
+与 Task 6 合并为一次代码提交（见 Task 6 Step 4），文档另起一次提交。
 
 ---
 
