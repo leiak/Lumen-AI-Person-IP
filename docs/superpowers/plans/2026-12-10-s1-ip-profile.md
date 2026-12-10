@@ -1148,6 +1148,10 @@ export const saveIpProfile = (profile: IpProfile) =>
 
 /**
  * 预览四段提示词。入参是表单当前状态，可以还没保存。
+ *
+ * 后端的 `directives` 参数是 `Option<String>`——Tauri v2 对缺失的 `Option` 键
+ * 直接给 `None`（`CommandItem::deserialize_option` → `visit_none`），
+ * 所以这里**不传** `directives` 不会报错。
  */
 export const previewPrompt = (profile: IpProfile) =>
   invokeApi<PromptPreview>('preview_prompt', { profile })
@@ -1164,6 +1168,12 @@ const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }))
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
+}))
+
+// client.ts 在模块顶层 import 了 naive-ui 的 createDiscreteApi。
+// 与 settings.test.ts 同样替换成空实现，避免把整个 naive-ui 拖进 node 环境。
+vi.mock('naive-ui', () => ({
+  createDiscreteApi: vi.fn(() => ({ message: { error: vi.fn() } })),
 }))
 
 import { listIps, saveIpProfile, previewPrompt } from '../ip'
@@ -1191,8 +1201,10 @@ describe('ip api', () => {
 })
 ```
 
-> `invokeApi(cmd, args?)` 在 `args` 为 `undefined` 时调的是 `invoke<T>(cmd, undefined)`。
-> **实现者要核对实际调用形态**：`invoke` 的第二参省略与传 `undefined` 在 mock 记录里可能不同。
+> `invokeApi(cmd, args?)` 在 `args` 为 `undefined` 时调的是 `invoke<T>(cmd, undefined)`
+> ——与 `src/api/__tests__/settings.test.ts` 里已固化的形态一致（那里断言的是
+> `mock.calls[0][1]` 为 `undefined`）。**实现者要核对实际调用形态**：
+> `invoke` 的第二参省略与传 `undefined` 在 mock 记录里可能不同。
 > 断言按实际形态写，别照抄。
 
 - [ ] **Step 4: 运行测试确认通过**
@@ -1201,7 +1213,7 @@ describe('ip api', () => {
 pnpm test
 ```
 
-Expected: S0 基线 3 个 + 新增 3 个 = 6 个通过。
+Expected: S0 基线 3 个 + api 层 3 个 = 6 个通过（store 的 3 个在 Step 7 加）。
 
 - [ ] **Step 5: 写 store**
 
@@ -1210,7 +1222,7 @@ Expected: S0 基线 3 个 + 新增 3 个 = 6 个通过。
 ```ts
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { listIps, saveIpProfile, previewPrompt } from '../api/ip'
+import { getIpProfile, listIps, saveIpProfile, previewPrompt } from '../api/ip'
 import { withToast } from '../api/client'
 import type { IpProfile, PromptPreview } from '../types/models'
 
@@ -1256,7 +1268,7 @@ export const useIpStore = defineStore('ip', () => {
 
   /** 选中一个人设并载入草稿。 */
   async function select(id: number): Promise<void> {
-    const p = await withToast(listIps().then((l) => l.find((x) => x.id === id)), '读取人设')
+    const p = await withToast(getIpProfile(id), '读取人设')
     if (p) {
       currentId.value = p.id
       draft.value = { ...p }
@@ -1345,7 +1357,10 @@ describe('ip store', () => {
     store.schedulePreview()
     expect(previewMock).not.toHaveBeenCalled()
     vi.advanceTimersByTime(300)
-    await vi.waitFor(() => expect(previewMock).toHaveBeenCalledTimes(1))
+    // 定时器回调里同步调用 previewPrompt，所以推进时间后立刻能断言。
+    // （若这里的 await 让断言跑在微任务之前，改为 await Promise.resolve() 若干次。）
+    await Promise.resolve()
+    expect(previewMock).toHaveBeenCalledTimes(1)
   })
 
   it('预览用的是草稿当前状态', async () => {
@@ -1403,7 +1418,7 @@ git commit -m "feat(web): 人设 api 层与 store，预览防抖刷新"
 <script setup lang="ts">
 import { computed, onMounted, watch } from 'vue'
 import {
-  NButton, NCard, NDescriptions, NDescriptionsItem, NForm, NFormItem,
+  NButton, NCard, NForm, NFormItem,
   NInput, NSelect, NSpace, NSpin, NTag, NText,
 } from 'naive-ui'
 import { useIpStore } from '../stores/ip'
@@ -1415,25 +1430,48 @@ const options = computed(() =>
   store.ips.map((p) => ({ label: p.name || `未命名 #${p.id}`, value: p.id })),
 )
 
-/** 表单字段 → 草稿字段的映射。null 表示「清空」。 */
+/**
+ * 表单字段 → 草稿字段的映射。
+ *
+ * `optional: true` 的字段在 Rust 侧是 `Option<String>`，
+ * 空串要存成 `null`（读回来时才能区分「没填」和「填了空」）。
+ *
+ * **必填三字段（name / domain / persona）在 Rust 侧是 `String` 而不是 `Option<String>`**——
+ * 存 `null` 会让后端反序列化直接失败。所以必填字段的空串就是空串，
+ * 由后端的 `validate()` 拦下并给出中文错误。
+ */
 const FIELDS = [
-  { key: 'name', label: '人设名称', type: 'input', placeholder: '例：老王聊后端' },
-  { key: 'domain', label: '领域', type: 'input', placeholder: '例：后端架构与工程效率' },
-  { key: 'persona', label: '人设描述', type: 'textarea', placeholder: '你是谁、做过什么、读者为什么信你' },
-  { key: 'tone', label: '语气', type: 'input', placeholder: '例：冷静、克制、爱举反例' },
-  { key: 'audience', label: '读者', type: 'input', placeholder: '例：工作 3-8 年的后端工程师' },
-  { key: 'fixedViews', label: '固定观点', type: 'textarea', placeholder: '例：不为了追求新而重写老系统' },
-  { key: 'catchphrases', label: '口头禅', type: 'input', placeholder: '例：先说结论' },
-  { key: 'endingTpl', label: '结尾模板', type: 'input', placeholder: '例：评论区聊聊你踩过的坑' },
-  { key: 'bannedTopics', label: '禁用话题', type: 'input', placeholder: '逗号分隔，例：政治, 娱乐八卦' },
-  { key: 'bannedWords', label: '禁用词', type: 'input', placeholder: '逗号分隔，例：最, 第一' },
+  { key: 'name', label: '人设名称', type: 'input', optional: false, placeholder: '例：老王聊后端' },
+  { key: 'domain', label: '领域', type: 'input', optional: false, placeholder: '例：后端架构与工程效率' },
+  { key: 'persona', label: '人设描述', type: 'textarea', optional: false, placeholder: '你是谁、做过什么、读者为什么信你' },
+  { key: 'tone', label: '语气', type: 'input', optional: true, placeholder: '例：冷静、克制、爱举反例' },
+  { key: 'audience', label: '读者', type: 'input', optional: true, placeholder: '例：工作 3-8 年的后端工程师' },
+  { key: 'fixedViews', label: '固定观点', type: 'textarea', optional: true, placeholder: '例：不为了追求新而重写老系统' },
+  { key: 'catchphrases', label: '口头禅', type: 'input', optional: true, placeholder: '例：先说结论' },
+  { key: 'endingTpl', label: '结尾模板', type: 'input', optional: true, placeholder: '例：评论区聊聊你踩过的坑' },
+  { key: 'bannedTopics', label: '禁用话题', type: 'input', optional: true, placeholder: '逗号分隔，例：政治, 娱乐八卦' },
+  { key: 'bannedWords', label: '禁用词', type: 'input', optional: true, placeholder: '逗号分隔，例：最, 第一' },
 ] as const
 
-type FieldKey = (typeof FIELDS)[number]['key']
+type Field = (typeof FIELDS)[number]
+type FieldKey = Field['key']
 
-function onFieldInput(key: FieldKey, value: string) {
-  // 空串存成 null，读回来时才能区分「没填」和「填了空」
-  ;(store.draft as Record<string, unknown>)[key] = value === '' ? null : value
+/**
+ * 读草稿里的某个字段值（统一成字符串，空值给空串）。
+ *
+ * `IpProfile` 是 `interface`，**没有索引签名**，直接 `as Record<string, unknown>`
+ * 会被 TS2352 拦下（"Conversion of type 'IpProfile' to type 'Record<string, unknown>'
+ * may be a mistake"）。必须经 `unknown` 过渡一次。
+ */
+function fieldValue(key: FieldKey): string {
+  const v = (store.draft as unknown as Record<string, unknown>)[key]
+  return typeof v === 'string' ? v : ''
+}
+
+function onFieldInput(f: Field, value: string) {
+  // 只有可选字段才把空串转成 null；必填字段是 String，存 null 会让后端反序列化失败
+  const next = value === '' && f.optional ? null : value
+  ;(store.draft as unknown as Record<string, unknown>)[f.key] = next
   store.schedulePreview()
 }
 
@@ -1485,16 +1523,16 @@ watch(() => store.draft.id, () => store.schedulePreview())
           <n-form-item v-for="f in FIELDS" :key="f.key" :label="f.label">
             <n-input
               v-if="f.type === 'input'"
-              :value="(store.draft as Record<string, unknown>)[f.key] as string | null ?? ''"
+              :value="fieldValue(f.key)"
               :placeholder="f.placeholder"
-              @update:value="(v: string) => onFieldInput(f.key, v)"
+              @update:value="(v: string) => onFieldInput(f, v)"
             />
             <n-input
               v-else
               type="textarea"
-              :value="((store.draft as Record<string, unknown>)[f.key] as string | null) ?? ''"
+              :value="fieldValue(f.key)"
               :placeholder="f.placeholder"
-              @update:value="(v: string) => onFieldInput(f.key, v)"
+              @update:value="(v: string) => onFieldInput(f, v)"
             />
           </n-form-item>
         </div>
@@ -1534,9 +1572,9 @@ watch(() => store.draft.id, () => store.schedulePreview())
 </template>
 ```
 
-> 模板里 `store.draft` 的动态键访问用 `(store.draft as Record<string, unknown>)[f.key]` 绕开 TS 的字面量键收窄。
-> `vue-tsc` 对 `v-for` 里的 `f.key` 联合类型推断如果报错，
-> 实现者可以改用一个显式的 `Record<FieldKey, string | null>` 映射表来替代，**但不要用 `any`**。
+> 模板里 `store.draft` 的动态键访问统一走 `fieldValue(key)` 辅助函数——
+> `IpProfile` 是 `interface`（无索引签名），直接 `as Record<string, unknown>` 会被 TS2352 拦下，
+> 必须经 `unknown` 过渡一次。**不要用 `any`**。
 
 - [ ] **Step 2: 类型检查与构建**
 
@@ -1547,7 +1585,6 @@ pnpm build
 
 Expected: 零错误。
 
-> 若 `noUnusedLocals` 报 `NDescriptions` / `NDescriptionsItem` 未使用，把它们从 import 里去掉。
 > **不要**为了过检查而加 `// @ts-ignore`。
 
 - [ ] **Step 3: 提交**
@@ -1571,7 +1608,7 @@ pnpm build
 ```
 
 Expected:
-- Rust：**53 + 本切片新增 18 = 全绿 71**（`domain::prompt` 10 个 + `domain::ip_profile` 6 个 + `ip_profile_persistence` 1 个 + Task 1 的 1 个 = 18）。
+- Rust：**全绿 70**（实测基线：S0 收官 69 → Task 4 加 `ip_profile_persistence` 1 个 = 70）。
 - Clippy：退出码 0（只剩那 4 条 manifest 级 `unused_dependencies`）。
 - vitest：全绿（S0 基线 3 + api 3 + store 3 = 9）。
 - `pnpm build`：零错误，产出 `dist/`。
