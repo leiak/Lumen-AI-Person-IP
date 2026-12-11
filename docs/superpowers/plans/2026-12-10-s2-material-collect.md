@@ -3851,7 +3851,7 @@ use feed_rs::model::Link;
 use feed_rs::parser;
 
 use crate::domain::{classify, fingerprint, material, score, source_config};
-use crate::infra::db::{conn, DbPool};
+use crate::infra::db::{brief_error, conn, DbPool};
 use crate::infra::{http, robots};
 use crate::models::{CollectReport, Material, SourceConfig};
 
@@ -3971,18 +3971,33 @@ pub fn build_materials(
 /// 把素材写入数据库（**同步**，调用方负责放进 blocking 线程）。
 ///
 /// 返回 `(新增数, 更新数)`。
+///
+/// **整批放在一个事务里**，三个理由：
+/// - 只 fsync 一次，而不是每条一次（几十条素材的差别很明显）；
+/// - 批要么全进要么全不进，不会留下「采了一半」的库；
+/// - 「是否新增」的判定与写入在**同一个事务**里，与别的写入者不会打架
+///   （SQLite 的写事务是串行的，`IMMEDIATE` 一上来就拿写锁，
+///   不会出现「判定时不存在、写入时已被别人插进去」的竞态）。
+///
+/// 用 `Transaction::new_unchecked`（而不是 `conn.transaction()`）：
+/// 它收 `&Connection`，不必把连接借成 `&mut`，而 `material::upsert`
+/// 收的正是 `&rusqlite::Connection`——`&Transaction` 靠 deref 转换过去。
 pub fn persist(pool: &DbPool, materials: &[Material]) -> Result<(usize, usize), String> {
     let conn = conn(pool)?;
+    let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("开启写入事务失败: {}", brief_error(&e)))?;
     let mut inserted = 0usize;
     let mut updated = 0usize;
     for m in materials {
-        let (_stored, is_new) = material::upsert(&conn, m)?;
+        let (_stored, is_new) = material::upsert(&tx, m)?;
         if is_new {
             inserted += 1;
         } else {
             updated += 1;
         }
     }
+    tx.commit()
+        .map_err(|e| format!("提交写入事务失败: {}", brief_error(&e)))?;
     Ok((inserted, updated))
 }
 
@@ -4035,7 +4050,13 @@ where
         }
     };
 
-    let total = sources.len().max(1);
+    // 百分比分母只算 **RSS 源**：非 RSS 源直接 `continue`，从不占 `done`，
+    // 算进分母会让进度永远走不到 100%（最后靠兜底那条 100% 收尾）。
+    let total = sources
+        .iter()
+        .filter(|s| s.kind == source_config::KIND_RSS)
+        .count()
+        .max(1);
     let mut done = 0usize;
 
     for source in sources {
@@ -4048,6 +4069,8 @@ where
             ));
             break;
         }
+        // 「处理过的源」——被停用而跳过的也算处理过（`skipped` 另计）。
+        report.sources += 1;
 
         // 复查状态：用户在采集过程中把源停用了，就跳过它。
         let live: Option<SourceConfig> = {
@@ -4165,7 +4188,9 @@ mod tests {
 
     #[test]
     fn parse_feed_rejects_garbage() {
-        assert!(parse_feed(b"这不是 xml").is_err());
+        // 注意：不能用 `b"这不是 xml"`——字节串字面量只允许 ASCII，
+        // 非 ASCII 会直接编译报错（`non-ASCII character in byte string literal`）。
+        assert!(parse_feed("这不是 xml".as_bytes()).is_err());
     }
 
     /// 没有标题时退到链接，再没有就退到「(无标题)」。
