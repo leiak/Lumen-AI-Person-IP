@@ -9182,6 +9182,1066 @@ git commit -m "fix(test): robots 假服务 accept 出来的连接改回阻塞模
 
 ---
 
+## Task 9g: 代码质量复审的修复轮之二 —— 任务状态机的三个洞
+
+**背景**：代码质量复审（范围 `a36a760..HEAD`）报出 4 条 Important。
+其中三条是同一类：**任务状态机在异常路径上留洞**——
+正常路径都走通了，一到异常就留下「永远停在 running 的任务」或者「永远转圈的进度条」。
+
+| 编号 | 问题 | 后果 |
+|---|---|---|
+| **I-2** | panic 时只写了任务行，**没发终态进度事件** | 前端只等 `done = true`，不发的话采集页的进度条**永远转圈**——用户看到的是「界面卡住」而不是「任务失败」 |
+| **I-3** | 「panic → 标 failed」这条路径**零测试覆盖** | 把它改回去照样全绿，「任务行永远停在 running」静悄悄复活 |
+| **I-4** | `write_task_result` 写库失败时**没再把任务标成失败** | 任务行永远停在 `running`，用户没有任何手段清掉它 |
+| **m-1** | `task_run::finish` **没有终态守卫** | panic 处理器能把一条**已经写完 success** 的任务改回 failed，还用 `COALESCE` 抹掉原来的采集汇总文案 |
+
+**本轮有意不改**：`mark_task_running` 失败后仍然继续跑（m-5）——
+它的失败要连续两次都失败（`write_with_retry` 已经重试过一次），
+影响只是那条任务「成功但没有开始时间、尝试次数 0」，属外观不一致，
+不值得在这轮里动 `finish` 的 SQL。记到「本切片明确不做的事」表里。
+
+**Files:**
+- Modify: `src-tauri/src/commands/material.rs`
+- Modify: `src-tauri/src/domain/task_run.rs`
+
+### Step 1: `domain/task_run.rs` —— 加一个带守卫的终态写入
+
+在 `finish` **之后**加：
+
+```rust
+/// 只有**还没结束**的任务才允许被标成终态。
+///
+/// **为什么要守卫**：panic 处理器会把任务标成 failed——
+/// 可它跑在 `tokio::spawn` 里，panic 可能发生在任务**已经写完 success 之后**
+/// （比如最后那次进度发送里炸了）。没有守卫的话，那条已经成功的任务
+/// 会被改回 failed，而且 `COALESCE(?3, message)` 会把原来那条
+/// 采集汇总文案（抓到多少条）**整个抹掉**。
+///
+/// 返回**是否真的改了**——`false` 表示这条任务已经是终态了，什么都没动。
+pub fn finish_if_not_finished(
+    conn: &DbConn,
+    id: i64,
+    status: &str,
+    message: Option<&str>,
+) -> Result<bool, String> {
+    if !TERMINAL_STATUSES.contains(&status) {
+        return Err(format!("未知的任务终态：{status}"));
+    }
+    let n = conn
+        .execute(
+            "UPDATE task_run SET status = ?2, message = COALESCE(?3, message),
+             ended_at = datetime('now','localtime')
+             WHERE id = ?1 AND status IN ('queued', 'running')",
+            params![id, status, message],
+        )
+        .map_err(|e| format!("更新任务状态失败: {}", brief_db_error(&e)))?;
+    Ok(n > 0)
+}
+```
+
+同时在 `ALL_STATUSES` 旁边加：
+
+```rust
+/// 任务的**终态**（跑完了）。`finish_if_not_finished` 只接受这两种。
+const TERMINAL_STATUSES: [&str; 2] = [STATUS_SUCCESS, STATUS_FAILED];
+```
+
+> `finish` **保持原样**（不带守卫）：它是正常路径用的，
+> 现有的 `finish_without_message_keeps_previous_message` 等用例依赖它的语义。
+
+### Step 2: `domain/task_run.rs` —— 加守卫的测试
+
+在 `mod tests` 里加：
+
+```rust
+    /// 已经结束的任务**不能再被改回失败**。
+    ///
+    /// 守的是 `finish_if_not_finished` 的 `AND status IN ('queued','running')`：
+    /// 没有这个守卫时，panic 处理器会把一条已经写完 success 的任务
+    /// 改回 failed，还把原来那条采集汇总文案覆盖掉。
+    #[test]
+    fn finish_if_not_finished_does_not_overwrite_a_finished_task() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "collect").expect("创建任务");
+        mark_running(&conn, t.id).expect("标记运行");
+        finish(&conn, t.id, STATUS_SUCCESS, Some("采到 3 条")).expect("标记完成");
+
+        let changed = finish_if_not_finished(&conn, t.id, STATUS_FAILED, Some("任务异常中断"))
+            .expect("尝试改写");
+        assert!(!changed, "已经结束的任务不该被改回失败");
+        let rows = list(&conn, Some(10)).expect("列出");
+        assert_eq!(rows[0].status, STATUS_SUCCESS, "状态不该被改");
+        assert_eq!(
+            rows[0].message.as_deref(),
+            Some("采到 3 条"),
+            "原来的采集汇总文案不该被覆盖"
+        );
+    }
+```
+
+再加一条「还在跑的任务**应该**被标成失败」：
+
+```rust
+    /// 还在跑的任务**应该**能被标成失败（守卫不能挡掉正常用法）。
+    #[test]
+    fn finish_if_not_finished_marks_a_running_task_failed() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "collect").expect("创建任务");
+        mark_running(&conn, t.id).expect("标记运行");
+
+        let changed = finish_if_not_finished(&conn, t.id, STATUS_FAILED, Some("任务异常中断"))
+            .expect("标失败");
+        assert!(changed, "还在跑的任务应该被标成失败");
+        let rows = list(&conn, Some(10)).expect("列出");
+        assert_eq!(rows[0].status, STATUS_FAILED);
+        assert_eq!(rows[0].message.as_deref(), Some("任务异常中断"));
+        assert!(rows[0].ended_at.is_some(), "失败的任务应有结束时间");
+    }
+```
+
+### Step 3: `commands/material.rs` —— 抽出一个**能测**的守卫函数
+
+在 `run_collect_job` **之前**加：
+
+```rust
+/// 跑一个后台任务，**并保证任务行一定落到终态**。
+///
+/// **为什么要单独抽出来**：panic → 标 failed 这条路径没法在
+/// `collect_materials` 里驱动（那个命令要 `AppHandle`）。
+/// 把「接 panic + 标终态 + 发终态进度」抽成一个**能注入 job 体**的函数，
+/// 测试就能塞一个 `panic!()` 的 job 进去——否则这条路径**零覆盖**，
+/// 谁把 `tokio::spawn` 改回去都没人拦得住。
+///
+/// **job 体自己不发终态进度**（那是 `run_collect_job` 的事）；
+/// 这里发的是「异常中断」那一条。
+async fn run_guarded(
+    pool: DbPool,
+    task_id: i64,
+    job: impl std::future::Future<Output = ()> + Send + 'static,
+    sink: ProgressSink,
+) {
+    let handle = tokio::spawn(job);
+    if let Err(e) = handle.await {
+        tracing::error!(error = %e, "采集任务异常中断");
+        // **必须补发终态进度**：前端只等 `done = true`，
+        // 不发的话采集页的进度条会永远转圈——
+        // 用户看到的是「界面卡住」，而不是「任务失败」。
+        sink(Progress {
+            job: JOB_COLLECT.to_string(),
+            task_id,
+            pct: 100,
+            msg: "任务异常中断".to_string(),
+            done: true,
+        });
+        // 标终态。**用带守卫的那版**：panic 可能发生在任务已经写完
+        // success 之后（最后那次进度发送里炸了），
+        // 无守卫的 finish 会把那条成功的任务改回 failed，还把采集汇总文案抹掉。
+        let _ = write_with_retry(
+            pool.clone(),
+            "标记任务失败",
+            Arc::new(move |c: &DbConn| {
+                task_run::finish_if_not_finished(
+                    c,
+                    task_id,
+                    task_run::STATUS_FAILED,
+                    Some("任务异常中断"),
+                )
+                .map(|_| ())
+            }),
+        )
+        .await;
+    }
+}
+```
+
+### Step 4: `commands/material.rs` —— `collect_materials` 改用它
+
+把原来那段 `tauri::async_runtime::spawn(async move { … })` 换成：
+
+```rust
+    tauri::async_runtime::spawn(async move {
+        // 后台任务的**主体**放在 `run_collect_job` 里——它不依赖 Tauri，
+        // 所以能被单测直接驱动（这里只把 `AppHandle::emit` 适配成 sink）。
+        //
+        // **外面再套一层 `tokio::spawn`**（在 `run_guarded` 里）：
+        // tokio 会把任务体的 panic 接成 `JoinError`，
+        // 外层据此把任务标成失败——否则任务体一 panic，任务行就永远停在 `running`，
+        // 前端也永远收不到 `done = true`。
+        let sink: ProgressSink = Arc::new(move |p: Progress| {
+            let _ = emit_app.emit(PROGRESS_EVENT, p);
+        });
+        // 同一个出口克隆一份给守卫用：`ProgressSink` 是 `Arc`，
+        // 克隆的是指针，两边发的是同一条通道。
+        let panic_sink = sink.clone();
+        let guard_pool = work_pool.clone();
+        run_guarded(
+            guard_pool,
+            task_id,
+            run_collect_job(work_pool, ip_id, task_id, sink),
+            panic_sink,
+        )
+        .await;
+    });
+```
+
+> 原来的 `pool_for_failure` 变量**删掉**——失败标记的库连接现在由
+> `run_guarded` 自己从 `pool` 拿，不再从外层传。
+
+### Step 5: `commands/material.rs` —— 写库失败时**再标一次失败`
+
+`finish_collect_job` 里那个 `Err(msg)` 分支改成：
+
+```rust
+        Err(msg) => {
+            tracing::error!(error = %msg, "写入采集任务结果失败");
+            // 状态写不进去 → 这条任务会永远停在 running。
+            // **再尽力把它标成失败**：这一次写也可能失败（库真的坏了），
+            // 但至少不会留下一条永远「执行中」的行。
+            let _ = write_with_retry(
+                pool.clone(),
+                "标记任务失败",
+                Arc::new(move |c: &DbConn| {
+                    task_run::finish_if_not_finished(
+                        c,
+                        task_id,
+                        task_run::STATUS_FAILED,
+                        Some("任务结果未能写入数据库"),
+                    )
+                    .map(|_| ())
+                }),
+            )
+            .await;
+            // 至少要让用户从文案里知道「结果没记上」，不能还报喜。
+            format!("{message}（任务结果未能写入数据库: {msg}）")
+        }
+```
+
+> 两条失败路径标的都是**终态**，所以用带守卫的那版——
+> 万一 `write_task_result` 其实写进去了（只是回执丢了），
+> 也不该把一条成功任务改回失败。
+
+### Step 6: `commands/material.rs` —— 加那条**零覆盖**的测试
+
+在 `mod tests` 里加：
+
+```rust
+    /// panic 的任务体 → 任务行必须落到 `failed`，且必须发出终态进度。
+    ///
+    /// **这条守的是「panic → 标失败」这条路径**：
+    /// 它在 `collect_materials` 里没法驱动（那个命令要 `AppHandle`），
+    /// 所以被抽成了 `run_guarded`——这里塞一个 `panic!()` 的 job 进去。
+    /// 没有这条的话，把 `tokio::spawn` 改回直接 `.await` 也照样全绿，
+    /// 而「任务行永远停在 running」就静悄悄复活了。
+    ///
+    /// **断言两件事**：
+    /// 1. 任务行落到了 `failed`（且有结束时间）；
+    /// 2. **发过一条 `done = true` 的进度**——不发的话前端进度条永远转圈。
+    #[tokio::test]
+    async fn panicking_job_marks_task_failed_and_emits_terminal_progress() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+        task_run::mark_running(&c, task.id).expect("标记运行");
+
+        let seen: Arc<Mutex<Vec<Progress>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_sink = seen.clone();
+        let sink: ProgressSink = Arc::new(move |p: Progress| {
+            seen_sink.lock().expect("取锁").push(p);
+        });
+
+        run_guarded(pool.clone(), task.id, async { panic!("采集任务炸了") }, sink).await;
+
+        let rows = task_run::list(&c, Some(10)).expect("列出任务");
+        assert_eq!(rows[0].status, task_run::STATUS_FAILED, "panic 的任务应标成失败");
+        assert!(rows[0].ended_at.is_some(), "失败的任务应有结束时间");
+
+        let seen = seen.lock().expect("取锁");
+        assert!(
+            seen.iter().any(|p| p.done),
+            "panic 后必须发出 done = true 的终态进度，否则前端进度条永远转圈"
+        );
+    }
+```
+
+> **`#[tokio::test]` 用的是当前线程运行时**：被 `tokio::spawn` 出去的任务体
+> 在测试自己的线程上跑，panic 被 tokio 接成 `JoinError`——
+> **stderr 上会多一行 panic 打印，那是预期的噪音，不是测试失败**。
+
+### Step 7: 跑测试与 clippy
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
+
+Expected: 全绿，**286 条**（Task 9f 之后的 283 条 + 本轮**新增** 3 条：
+`finish_if_not_finished_does_not_overwrite_a_finished_task`、
+`finish_if_not_finished_marks_a_running_task_failed`、
+`panicking_job_marks_task_failed_and_emits_terminal_progress`）。
+
+**变异验证**（必须做，做完还原）：
+
+| 变异 | 期望变红的用例 |
+|---|---|
+| 把 `run_guarded` 里的 `sink(Progress { … done: true … })` 删掉 | `panicking_job_marks_task_failed_and_emits_terminal_progress` |
+| 把 `finish_if_not_finished` 的 SQL 里的 `AND status IN ('queued', 'running')` 删掉 | `finish_if_not_finished_does_not_overwrite_a_finished_task` |
+| 把 `run_guarded` 里的 `task_run::finish_if_not_finished` 改回 `task_run::finish` | `finish_if_not_finished_does_not_overwrite_a_finished_task`（**间接**：靠 `run_guarded` 走的那条路；这条可能杀不掉，若杀不掉就如实说明） |
+
+### Step 8: 提交
+
+```bash
+git add src-tauri/src/commands/material.rs src-tauri/src/domain/task_run.rs
+git commit -m "fix(app): panic 与写库失败都要落到任务终态，并补上终态进度事件"
+```
+
+---
+
+## Task 9h: 代码质量复审的修复轮之三 —— 错误文案口径与静态守卫
+
+**背景**：同一轮复审的 Minor 里，有三条是**同一个根因的两面**：
+「用户看得见的文案」和「守着这条规矩的静态守卫」都不够严。
+
+| 编号 | 问题 |
+|---|---|
+| **m-2** | `infra/http.rs` 的错误文案仍是**全角「：」**，而这些文案会**原样**进用户的采集汇总 → 一条文案里半角与全角冒号混用（M10 只改了一半） |
+| **m-3** | `infra/db.rs` 与 `infra/http.rs` **各有一个叫 `brief_error` 的函数**，一个产出**英文**、一个产出**中文**——同名反义，后来者挑错就会把英文漏给用户 |
+| **m-4** | 静态守卫只查 `{e}` 三个字符（`{err}` / `{error}` 漏网），而且**不扫** `src/state.rs`（那里也会返回用户可见错误） |
+
+**Files:**
+- Modify: `src-tauri/src/infra/http.rs`
+- Modify: `src-tauri/src/infra/db.rs`
+
+### Step 1: `infra/http.rs` —— 冒号统一成半角
+
+**规则**（Task 9c 定的）：**错误文案**用半角「: 」，**进度文案**用全角「：」。
+
+`infra/http.rs` 里有 4 处错误文案要改：
+
+```rust
+        format!("地址格式不正确: {url}")
+```
+
+```rust
+                    "创建 HTTP 客户端失败: 无法初始化网络组件".to_string()
+```
+
+```rust
+        format!("请求 {url} 失败: {}", brief_http_error(&e))
+```
+
+```rust
+                format!("读取响应体失败: {}", brief_http_error(&e))
+```
+
+> 「仅支持 http:// 或 https:// 地址」这句没有冒号，**不用动**。
+
+### Step 2: `infra/http.rs` —— 把 `brief_error` 改名成 `brief_http_error`
+
+**为什么必须改**：现在 `infra/db.rs::brief_error`（产出**英文** SQLite 原文）
+和 `infra/http.rs::brief_error`（产出**中文**）**同名反义**。
+`infra/db.rs` 里那条静态守卫按**标识符** `brief_error` 扫描 `domain/` 与 `commands/`——
+于是 `use crate::infra::http::brief_error;` 会被**误判成违规**，
+后来者为了绕开误报，很可能改成自己写 `format!("{e}")`——**那才是真的漏英文**。
+
+改法：**只改 `http.rs` 这个**（它产出中文，是安全的那个），
+`db.rs` 里那个英文的**保持叫 `brief_error`**——
+改名之后 `brief_error` 这个名字就**只**指向英文那个，
+静态守卫扫它依然准确，不需要动守卫本身。
+
+```rust
+/// 把底层库的错误翻译成可读中文。
+///
+/// **不把底层英文原文抛给用户**：这些 `Err` 会被 `domain/collector.rs`
+/// 原样写进 `task_run.message` 推给前端，用户一定看得见。
+///
+/// **名字里带 `http`**：仓库里还有另一个 `brief_error`
+/// （`infra/db.rs` 的，产出**英文** SQLite 原文）。
+/// 同名反义最容易挑错——所以这个叫 `brief_http_error`。
+pub fn brief_http_error(e: &reqwest::Error) -> String {
+```
+
+两处调用点（`get()` 里的两处 `map_err`）跟着改名。
+
+### Step 3: `infra/db.rs` —— 静态守卫盯住更多变量名 + 扫 `src/state.rs`
+
+现在那条守卫只认 `{e}`。要扩成认一组**常见的错误变量名**：
+
+| 变量名 | 为什么也要盯 |
+|---|---|
+| `e` | 现在的规则 |
+| `err` | 最常见的另一个写法——`map_err(|err| …)` |
+| `error` | 同样常见 |
+| `cause` | `std::error::Error::source()` 那一族 |
+
+**但有个坑**：仓库里**大量** `{err}` 出现在**测试的断言消息**里
+（`assert!(err.contains("名称"), "实际: {err}")`）——
+那些**不是**用户可见文案（是断言失败时的说明），
+把它们一起判成违规就成了误报，守卫会被稀释。
+
+所以守卫要**只扫生产代码**：扫之前**掐掉每个文件的测试模块**。
+本仓库的约定是测试模块一律长这样：
+
+```rust
+#[cfg(test)]
+mod tests {
+```
+
+所以规则是：**遇到第一个 `mod tests {` 就截断这个文件**（它后面全是测试代码）。
+`strip_comments` 已经在做类似的事（剥注释但**保持行号不变**），
+截断也要**保持行号不变**——只把截断点之后的行**内容清空**，
+行号照旧，这样报出来的行号仍然对得上。
+
+守卫要扫的目录从 `src/domain` + `src/commands` 扩到
+**再加 `src/state.rs`**（它也会返回用户可见的错误文案）。
+
+改完之后，守卫的**自检**也要跟着扩（它现在自带一批合成样本，
+用来证明「代码里的必被抓住、注释里的不算」）：
+
+- `format!("读取失败: {err}")` → **必须**被判违规
+- `format!("读取失败: {error}")` → **必须**被判违规
+- `format!("读取失败: {cause}")` → **必须**被判违规
+- `assert!(x, "实际: {err}")` **写在 `mod tests {` 之后** → **必须**不算违规
+- `assert!(x, "实际: {err}")` **写在 `mod tests {` 之前**（即生产代码里） → **必须**被判违规
+
+### Step 4: 跑测试与 clippy
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
+
+Expected: 全绿，条数**不变**（Task 9g 之后的 286 条——本轮只改文案与守卫，
+不加新用例；守卫的自检样本是**同一条用例**里的断言，不是新用例）。
+
+> **注意**：改 `infra/http.rs` 的文案后，**要检查有没有别的测试断言了旧文案**
+> （比如「请求 … 失败：」这种带全角冒号的）。
+> 有的话**一并改成半角**——断言的是文案，改文案就得改断言。
+
+**变异验证**（必须做，做完还原）：
+
+| 变异 | 期望变红的用例 |
+|---|---|
+| 在 `src/domain/` 某个文件里加一行 `format!("读取失败: {err}")` | 守卫测试 |
+| 把守卫里的 `mod tests {` 截断规则去掉 | 守卫测试（因为仓库里已有的断言消息会变成误报 → 守卫报违规 → 用例红） |
+
+### Step 5: 提交
+
+```bash
+git add src-tauri/src/infra/http.rs src-tauri/src/infra/db.rs
+git commit -m "fix(app): 网络错误文案统一半角冒号，brief_error 改名避免同名反义"
+```
+
+---
+
+## Task 9i: 代码质量复审的修复轮之四 —— 采集源的静默字段重置 + 并发采集守卫
+
+**背景**：复审的 Important I-1 与 Minor m-6。
+
+| 编号 | 问题 | 后果 |
+|---|---|---|
+| **I-1** | `SourceConfig` 上有**容器级** `#[serde(default)]`，反序列化时**缺的字段一律走 `Default`** | 前端发 `{ id, name, url }`（编辑表单的形状）更新一个**已停用**的源 → `enabled` 被**默默重置成 `true`**（用户刚停用的源又活过来了）、`weight` 被重置成 `1.0`。这是**静默的数据损坏**，没有任何报错 |
+| **m-6** | 没有并发采集守卫 | 用户连点两次「采集」→ 两个任务同时抓同一批 RSS，请求量翻倍；而限速器 `http::set_min_interval` 是**全局**的，两个任务互相抢配额 |
+
+**为什么不能只在 `save` 里补默认值**：问题不在「默认值是什么」，
+而在**「缺字段」与「显式传了这个值」被 serde 混成了一件事**。
+`enabled: false`（显式停用）与「压根没传 `enabled`」（不改它）
+在 `SourceConfig` 的形状里**长得一模一样**——
+因为 `Default::default()` 给出的是 `enabled: true`，
+而 serde 分不清「用户传的 true」和「补出来的 true」。
+
+所以本轮的做法是**拆出一个输入类型**：
+「没传」用 `Option` 表示，**缺哪个字段就是不改它**。
+
+**Files:**
+- Modify: `src-tauri/src/models.rs`
+- Modify: `src-tauri/src/domain/source_config.rs`
+- Modify: `src-tauri/src/commands/material.rs`
+
+### Step 1: `models.rs` —— 加输入类型 `SourceConfigInput`
+
+在 `SourceConfig` **之后**加：
+
+```rust
+/// 采集源的**输入形状**（前端发来的那份）。
+///
+/// **与 `SourceConfig` 分开，是因为两者的语义不同**：
+/// - `SourceConfig` 是**落库后的实体**：每个字段**都有值**。
+/// - `SourceConfigInput` 是**输入**：字段是 `Option`，`None` = **没传 = 不改它**。
+///
+/// **为什么不能拿 `SourceConfig` 直接反序列化**：
+/// 它上面有容器级 `#[serde(default)]`（为了让 `{ id, name, url }`
+/// 这种残缺表单不报 serde 的英文原文）。可同一个 `default` 会让
+/// **缺的字段被默默重置成默认值**——前端发 `{ id, name, url }`
+/// 去编辑一个已停用的源，`enabled` 会被重置回 `true`（用户刚停用的源
+/// 又活过来了）、`weight` 会被重置回 `1.0`。
+/// 那是**静默的数据损坏**：不报错、不留痕，用户事后才发现。
+///
+/// `Option` 把「没传」和「传了」区分开：
+/// - `enabled: Some(false)` → 停用；
+/// - `enabled: None` → 保持原样。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SourceConfigInput {
+    /// `None` = 没传 id。**新建也必须传 `0`**——
+    /// 「没传 id」分不清是「新建」还是「更新」，由 domain 层给中文错误。
+    pub id: Option<i64>,
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    pub url: Option<String>,
+    /// **两层 `Option`**：外层 `None` = 没传（不改）；内层 `None` = 显式置空。
+    ///
+    /// 单层 `Option<String>` 分不清这两种情况：
+    /// 「没传 `category`」和「传了 `category: null`（清空分类）」
+    /// 都是 `None`，而它们的**意图相反**。
+    #[serde(deserialize_with = "double_option")]
+    pub category: Option<Option<String>>,
+    pub weight: Option<f64>,
+    pub enabled: Option<bool>,
+}
+
+/// 把「字段在不在」和「字段的值是不是 null」分成两层。
+///
+/// `Option<Option<T>>` 直接用 serde 派生时，**显式的 `null` 也会得到外层 `None`**
+/// （serde 看到 `null` 就把整个 `Option` 变成 `None`），
+/// 于是「显式置空」和「没传」分不开。
+/// 这个函数把结果**再包一层**：
+/// - 字段缺失 → 走 `#[serde(default)]` → `None`（没传）
+/// - 字段是 `null` → `Some(None)`（显式置空）
+/// - 字段有值 → `Some(Some(v))`
+fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+```
+
+### Step 2: `models.rs` —— `SourceConfig` 不再能反序列化
+
+**把 `Deserialize` 从 `SourceConfig` 的 derive 里去掉**：
+
+```rust
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceConfig {
+```
+
+> **为什么要摘掉 `Deserialize`**：留着它，就等于留着「容器级 `default`」
+> 这颗地雷——哪天有人图省事把命令参数改回 `SourceConfig`，
+> 静默重置的 bug 原地复活。摘掉之后，**这个 bug 在类型上就不可能发生**。
+> `SourceConfig` 现在只做两件事：从库里读出来（`Deserialize` 用不上了）
+> 与往库里写（`Serialize` 留给前端看）。
+>
+> 容器级的 `default` 属性**一并删掉**——
+> 只有 `Serialize` 时它是多余的，留着容易误导下一个人。
+
+### Step 3: `models.rs` —— 输入类型的测试
+
+在 `models.rs` 的 `mod tests` 里加：
+
+```rust
+    /// 缺的字段 = `None`（= 不改它），**不是**被补成默认值。
+    ///
+    /// 这条守的正是 I-1：`{ id, name, url }` 这种形状
+    /// **不许**把 `enabled` 补成 `true`、`weight` 补成 `1.0`。
+    #[test]
+    fn source_config_input_keeps_missing_fields_as_none() {
+        let input: SourceConfigInput =
+            serde_json::from_str(r#"{"id": 3, "name": "源", "url": "https://a.com/rss"}"#)
+                .expect("残缺表单不该反序列化失败");
+        assert_eq!(input.id, Some(3));
+        assert_eq!(input.name.as_deref(), Some("源"));
+        assert_eq!(input.enabled, None, "没传 enabled 不该被补成 true");
+        assert_eq!(input.weight, None, "没传 weight 不该被补成 1.0");
+        assert_eq!(input.kind, None, "没传 kind 不该被补成 rss");
+    }
+
+    /// 「没传 `category`」与「显式传 `category: null`」**必须分得开**。
+    ///
+    /// 两者的意图相反：前者是「别动它」，后者是「把它清空」。
+    /// 单层 `Option` 分不开，所以输入类型用了 `Option<Option<String>>`。
+    #[test]
+    fn source_config_input_distinguishes_absent_category_from_null() {
+        let absent: SourceConfigInput = serde_json::from_str(r#"{"id": 3}"#).expect("应成功");
+        assert_eq!(absent.category, None, "没传 category 应是「不改它」");
+
+        let nulled: SourceConfigInput =
+            serde_json::from_str(r#"{"id": 3, "category": null}"#).expect("应成功");
+        assert_eq!(
+            nulled.category,
+            Some(None),
+            "显式 null 应是「清空它」"
+        );
+
+        let filled: SourceConfigInput =
+            serde_json::from_str(r#"{"id": 3, "category": "干货"}"#).expect("应成功");
+        assert_eq!(filled.category, Some(Some("干货".to_string())));
+    }
+```
+
+### Step 4: `domain/source_config.rs` —— 加 `save_input`
+
+在 `save` **之前**加：
+
+```rust
+/// 保存采集源：**缺哪个字段就不改哪个字段**。
+///
+/// 与 `save`（全量覆盖）的区别：
+/// - `save` 收的是**完整实体**——每个字段都会被写进去。
+/// - `save_input` 收的是**前端发来的形状**——它可能只带 `id` + `name`。
+///   这时 `enabled` / `weight` / `category` / `kind` / `url`
+///   **沿用库里原来的值**，而不是被默认值覆盖。
+///
+/// **新建**（`id == 0`）：缺的字段才用默认值——
+/// `kind` 用 `rss`、`weight` 用 `1.0`、`enabled` 用 `true`。
+///
+/// **更新**（`id > 0`）：先读出库里那一行，逐字段用输入覆盖。
+///
+/// **`id` 没传 → 报错**：分不清是「新建」还是「更新」。
+/// 以前这里会静默新建一条——用户以为在编辑，系统给他**复制**了一个源。
+pub fn save_input(pool: &DbPool, input: &SourceConfigInput) -> Result<SourceConfig, String> {
+    let id = input
+        .id
+        .ok_or_else(|| "缺少采集源 id，无法确定是新建还是更新".to_string())?;
+    if id < 0 {
+        return Err("采集源 id 非法".to_string());
+    }
+    if id == 0 {
+        let src = SourceConfig {
+            id: 0,
+            kind: input.kind.clone().unwrap_or_else(|| KIND_RSS.to_string()),
+            name: input.name.clone().unwrap_or_default(),
+            url: input.url.clone().unwrap_or_default(),
+            category: input.category.clone().flatten(),
+            weight: input.weight.unwrap_or(1.0),
+            enabled: input.enabled.unwrap_or(true),
+            created_at: None,
+        };
+        return save(pool, &src);
+    }
+    // 更新：先把库里那一行读出来，**缺的字段沿用旧值**。
+    let current = match get(pool, id) {
+        Ok(c) => c,
+        Err(msg) if msg.contains("不存在") => {
+            return Err("采集源不存在，可能已被删除".to_string());
+        }
+        Err(msg) => return Err(msg),
+    };
+    let src = SourceConfig {
+        id,
+        kind: input.kind.clone().unwrap_or(current.kind),
+        name: input.name.clone().unwrap_or(current.name),
+        url: input.url.clone().unwrap_or(current.url),
+        // `category` 是两层：外层 `None` = 没传（沿用旧值），
+        // `Some(None)` = 显式清空，`Some(Some(v))` = 设成 v。
+        category: match &input.category {
+            Some(v) => v.clone(),
+            None => current.category,
+        },
+        weight: input.weight.unwrap_or(current.weight),
+        enabled: input.enabled.unwrap_or(current.enabled),
+        created_at: current.created_at,
+    };
+    save(pool, &src)
+}
+```
+
+### Step 5: `domain/source_config.rs` —— `save` 改成转调 `save_input`
+
+**不是为了少写代码，是为了不写两套合并逻辑**。
+把 `save` 改成：
+
+```rust
+pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
+    let input = SourceConfigInput {
+        id: Some(src.id),
+        kind: Some(src.kind.clone()),
+        name: Some(src.name.clone()),
+        url: Some(src.url.clone()),
+        // `Some(None)` = 显式把分类清空——
+        // 全量保存的语义就是「这个字段就是空」。
+        category: Some(src.category.clone()),
+        weight: Some(src.weight),
+        enabled: Some(src.enabled),
+    };
+    save_input(pool, &input)
+}
+```
+
+> **注意**：`save` 原本的 `src.id < 0` 检查、`validate` 调用、
+> UPDATE / INSERT 的分支现在都在 `save_input` 里。
+> `save` 的**对外语义不变**：全量覆盖、校验照旧、负 id 照旧报错。
+>
+> `save` 的 `impl` 里原有的注释（「`id == 0` 表示新建」等）保留即可。
+
+把 `use` 改成：
+
+```rust
+use crate::models::{SourceConfig, SourceConfigInput};
+```
+
+### Step 6: `domain/source_config.rs` —— 测试
+
+在 `mod tests` 里加：
+
+```rust
+    /// **只改名字，不许动别的字段**。
+    ///
+    /// 这是 I-1 的正面测试：前端编辑表单常常只发 `{ id, name, url }`。
+    /// 以前 `enabled` 会被重置成 `true`（用户刚停用的源又活过来）、
+    /// `weight` 会被重置成 `1.0`——**静默的**数据损坏。
+    ///
+    /// 样本刻意先把源**停用**并把权重改成 `2.5`：
+    /// 用了默认值的话，`enabled` 会变 `true`、`weight` 会变 `1.0`，
+    /// 两个都跟期望不一样，测试红。
+    #[test]
+    fn save_input_partial_update_keeps_enabled_and_weight() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.enabled = false;
+        s.weight = 2.5;
+        s.category = Some("干货".into());
+        let saved = save(&pool, &s).expect("保存");
+
+        // 只改名字，其他字段一个都不传。
+        let input = SourceConfigInput {
+            id: Some(saved.id),
+            name: Some("新名字".into()),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("更新");
+
+        assert_eq!(got.name, "新名字");
+        assert!(
+            !got.enabled,
+            "没传 enabled 不该把它改回启用——这正是 I-1 的静默重置，实际: {}",
+            got.enabled
+        );
+        assert!(
+            (got.weight - 2.5).abs() < 1e-9,
+            "没传 weight 不该被重置成 1.0，实际: {}",
+            got.weight
+        );
+        assert_eq!(
+            got.category.as_deref(),
+            Some("干货"),
+            "没传 category 不该把它清空，实际: {:?}",
+            got.category
+        );
+    }
+
+    /// **显式传 `enabled: false` 必须真的停用**。
+    ///
+    /// 这是上一条的反面：`Some(false)` 与 `None` 意思相反，
+    /// 改错任一个都会红。
+    #[test]
+    fn save_input_can_disable_a_source_explicitly() {
+        let (_dir, pool) = temp_pool();
+        let saved = save(&pool, &source()).expect("保存");
+        assert!(saved.enabled);
+
+        let input = SourceConfigInput {
+            id: Some(saved.id),
+            enabled: Some(false),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("更新");
+        assert!(!got.enabled, "显式传 false 应停用该源");
+    }
+
+    /// **显式传 `category: null` 必须真的清空分类**。
+    ///
+    /// 与「没传 category」方向相反，两条都要测。
+    #[test]
+    fn save_input_can_clear_the_category_explicitly() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.category = Some("干货".into());
+        let saved = save(&pool, &s).expect("保存");
+
+        let input = SourceConfigInput {
+            id: Some(saved.id),
+            category: Some(None),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("更新");
+        assert_eq!(got.category, None, "显式传 null 应清空分类");
+    }
+
+    /// **没传 `id` 必须报错，而且不许偷偷新建一条**。
+    ///
+    /// 「没传 id」分不清是新建还是更新。以前 `id == 0` 走新建分支，
+    /// 用户以为在编辑、系统给他**复制**了一个源。
+    /// 报错必须是**中文**（不许漏 serde 的英文原文）。
+    #[test]
+    fn save_input_without_id_is_refused_in_chinese() {
+        let (_dir, pool) = temp_pool();
+        let input = SourceConfigInput {
+            name: Some("源".into()),
+            url: Some("https://a.com/rss".into()),
+            ..Default::default()
+        };
+        let err = save_input(&pool, &input).expect_err("没传 id 应报错");
+        assert!(err.contains("id"), "应说明缺的是 id，实际: {err}");
+        assert!(
+            !err.contains("missing field") && !err.contains("serde"),
+            "不该漏出 serde 的英文原文，实际: {err}"
+        );
+        assert!(
+            list(&pool).expect("列出").is_empty(),
+            "没传 id 时不许偷偷新建一条"
+        );
+    }
+
+    /// **新建时缺的字段走默认值**——这才是默认值该用的地方。
+    #[test]
+    fn save_input_creates_with_defaults() {
+        let (_dir, pool) = temp_pool();
+        let input = SourceConfigInput {
+            id: Some(0),
+            name: Some("源".into()),
+            url: Some("https://a.com/rss".into()),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("新建");
+        assert!(got.id > 0);
+        assert_eq!(got.kind, KIND_RSS, "没传 kind 应默认 rss");
+        assert!((got.weight - 1.0).abs() < 1e-9, "没传 weight 应默认 1.0");
+        assert!(got.enabled, "没传 enabled 应默认启用");
+        assert_eq!(list(&pool).expect("列出").len(), 1);
+    }
+```
+
+### Step 7: `commands/material.rs` —— `save_source` 改收输入类型
+
+```rust
+/// 新建或更新采集源，返回**落库后**的那份。
+///
+/// **收的是 `SourceConfigInput` 而不是 `SourceConfig`**：
+/// 前端编辑表单常常只发 `{ id, name, url }`——
+/// 若按「实体」反序列化，缺的字段会被**默默重置成默认值**
+/// （`enabled` 变回 `true`、`weight` 变回 `1.0`）。
+/// 输入类型的 `Option` 表达「没传 = 不改它」。
+#[tauri::command]
+pub async fn save_source(
+    state: tauri::State<'_, AppState>,
+    source: SourceConfigInput,
+) -> Result<SourceConfig, String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || source_config::save_input(&pool, &source))
+        .await
+        .map_err(|e| crate::error::blocked_task_failed("保存采集源", &e))?
+}
+```
+
+把 `use` 改成：
+
+```rust
+use crate::models::{CollectReport, Material, Progress, SourceConfig, SourceConfigInput, TaskRun};
+```
+
+### Step 8: `commands/material.rs` —— 并发采集守卫
+
+在文件**顶部**（`PROGRESS_EVENT` 之后）加：
+
+```rust
+/// **正在进行中的采集**（按人设 id 记）。
+///
+/// 用来挡住「用户连点两次采集」——两个任务同时抓同一批 RSS，
+/// 白白翻倍的网络请求；而且限速器 `http::set_min_interval` 是**全局**的，
+/// 两个任务会互相抢配额。
+///
+/// **只存在内存里**：进程重启后集合自然清空——这正是我们要的。
+/// 若把「正在跑」记进数据库，进程被杀留下的那条 `running` 记录
+/// 会**永久挡住**这个人的所有后续采集，而用户根本没有清理它的入口
+/// （那属于 S3 的任务中心）。
+static RUNNING_COLLECTS: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+
+/// 取全局的「正在采集」集合。
+fn running_collects() -> &'static Mutex<HashSet<i64>> {
+    RUNNING_COLLECTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// 采集占用标记。**Drop 时自动释放**——
+/// 任务体 panic 时也会被释放（栈展开会跑 `Drop`）。
+struct CollectSlot(i64);
+
+impl Drop for CollectSlot {
+    fn drop(&mut self) {
+        if let Ok(mut set) = running_collects().lock() {
+            set.remove(&self.0);
+        }
+    }
+}
+
+/// 占用「这个人设的采集位」。**成功返回守卫对象，Drop 时自动释放。**
+///
+/// **为什么要单独抽出来**：占用逻辑写在 `collect_materials` 里就没法测
+/// （那个命令要 `AppHandle`）。抽出来之后，
+/// 「同一个人设不能同时采两次」这条就能直接测。
+fn acquire_collect_slot(ip_id: i64) -> Result<CollectSlot, String> {
+    let mut set = running_collects()
+        .lock()
+        .map_err(|_| "采集状态锁已损坏，无法继续采集".to_string())?;
+    if !set.insert(ip_id) {
+        return Err("已有一个采集任务在运行，请等它结束后再试".to_string());
+    }
+    Ok(CollectSlot(ip_id))
+}
+```
+
+把 `use` 改成：
+
+```rust
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
+```
+
+### Step 9: `commands/material.rs` —— 在命令里接上守卫
+
+`collect_materials` 里，**在 `ensure_persona_exists` 之后、创建任务之前**插入：
+
+```rust
+    // **占住这个人的采集位**：连点两次时，第二次要立刻被拒，
+    // 而不是开两个任务去抓同一批源。
+    // 守卫对象一路搬进后台任务，任务结束（**含 panic**）时自动释放。
+    let slot = acquire_collect_slot(ip_id)?;
+```
+
+然后把 `tauri::async_runtime::spawn(async move { ... })` 改成：
+
+```rust
+    tauri::async_runtime::spawn(async move {
+        // **这个守卫活到后台任务结束**：任务体 panic 时栈展开会跑 `Drop`，
+        // 于是采集位照样被释放——不会因为一次崩溃就把这个人的采集永久锁死。
+        let _slot = slot;
+        // 后台任务的**主体**放在 `run_collect_job` 里——它不依赖 Tauri，
+        // 所以能被单测直接驱动（这里只把 `AppHandle::emit` 适配成 sink）。
+        //
+        // **外面再套一层 `tokio::spawn`**：tokio 会把任务体的 panic 接成 `JoinError`，
+        // 外层据此把任务标成失败——否则任务体一 panic，任务行就永远停在 `running`，
+        // 前端也永远收不到 `done = true`。
+        let handle = tokio::spawn(run_collect_job(work_pool, ip_id, task_id, Arc::new(move |p: Progress| {
+            let _ = emit_app.emit(PROGRESS_EVENT, p);
+        })));
+        if let Err(e) = handle.await {
+            tracing::error!(error = %e, "采集任务异常中断");
+            let _ = write_with_retry(
+                pool_for_failure.clone(),
+                "标记任务失败",
+                Arc::new(move |c: &DbConn| {
+                    task_run::finish(c, task_id, task_run::STATUS_FAILED, Some("任务异常中断"))
+                }),
+            )
+            .await;
+        }
+    });
+```
+
+> **Task 9g 会把上面那段 panic 处理换成 `run_guarded`**，并补发终态进度。
+> 本轮**只加守卫**，不改 panic 处理——两个改动放在同一个 diff 里
+> 会让「这一轮到底改了什么」变得难读。
+
+### Step 10: `commands/material.rs` —— 守卫的测试
+
+在 `mod tests` 里加：
+
+```rust
+    /// **同一个人设不能同时采两次**。
+    ///
+    /// 这条守的是「连点两次采集」：以前两个任务会一起跑，
+    /// 白白翻倍的网络请求，还互相抢全局限速器的配额。
+    ///
+    /// **用专门的 id**（9001/9002/…）：这些用例在同一个进程里
+    /// **并行**跑，共用一个全局集合——共用 id 会互相干扰。
+    #[test]
+    fn a_second_collect_for_the_same_persona_is_refused() {
+        let _slot = acquire_collect_slot(9001).expect("第一次占用应成功");
+        let err = acquire_collect_slot(9001).expect_err("同一个人设不该能同时采两次");
+        assert!(
+            err.contains("采集任务在运行"),
+            "应说明已有一个任务在跑，实际: {err}"
+        );
+    }
+
+    /// **不同的人设可以同时采**。
+    ///
+    /// 守卫挡的是「同一个人设重复采」，不是「全局只能采一个」——
+    /// 方向反了就会把用户完全堵死。
+    #[test]
+    fn different_personas_can_collect_at_the_same_time() {
+        let _a = acquire_collect_slot(9002).expect("人设甲应成功");
+        let _b = acquire_collect_slot(9003).expect("人设乙应成功");
+    }
+
+    /// **释放之后要能再占**。
+    ///
+    /// 释放靠 `Drop`——而 `Drop` 在**任务体 panic** 时也会跑（栈展开）。
+    /// 这条不测 panic，只测「守卫析构后能重新占用」；
+    /// 守的是「占用位不会泄漏」——
+    /// 泄漏一次，这个人的采集就**永久**被挡住了。
+    #[test]
+    fn the_collect_slot_is_released_when_the_guard_is_dropped() {
+        {
+            let _slot = acquire_collect_slot(9004).expect("占用");
+            assert!(
+                acquire_collect_slot(9004).is_err(),
+                "占用期间不该能再占"
+            );
+        }
+        assert!(
+            acquire_collect_slot(9004).is_ok(),
+            "守卫析构后应能重新占用"
+        );
+    }
+```
+
+### Step 11: 跑测试与 clippy
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
+
+Expected: 全绿，**296 条**（Task 9g 之后的 286 条 + 本轮**新增** 10 条：
+`source_config_input_keeps_missing_fields_as_none`、
+`source_config_input_distinguishes_absent_category_from_null`、
+`save_input_partial_update_keeps_enabled_and_weight`、
+`save_input_can_disable_a_source_explicitly`、
+`save_input_can_clear_the_category_explicitly`、
+`save_input_without_id_is_refused_in_chinese`、
+`save_input_creates_with_defaults`、
+`a_second_collect_for_the_same_persona_is_refused`、
+`different_personas_can_collect_at_the_same_time`、
+`the_collect_slot_is_released_when_the_guard_is_dropped`）。
+
+> **以实际跑出来的数量为准，但必须数条数**，不能只看退出码
+> （本仓库的坑：未注册的 `.rs` 文件不参与编译，
+> `cargo test <过滤词>` 会匹配到 0 条用例还打印 `ok`）。
+
+**变异验证**（必须做，做完还原）：
+
+| 变异 | 期望变红的用例 |
+|---|---|
+| 把 `save_input` 更新分支的 `input.enabled.unwrap_or(current.enabled)` 改成 `input.enabled.unwrap_or(true)` | `save_input_partial_update_keeps_enabled_and_weight` |
+| 把 `save_input` 更新分支的 `input.weight.unwrap_or(current.weight)` 改成 `unwrap_or(1.0)` | `save_input_partial_update_keeps_enabled_and_weight` |
+| 把 `save_input` 更新分支的 `category` 合并改成 `None => None`（缺省就清空） | `save_input_partial_update_keeps_enabled_and_weight` |
+| 把 `acquire_collect_slot` 的 `if !set.insert(ip_id)` 改成 `set.insert(ip_id);` （即总是成功） | `a_second_collect_for_the_same_persona_is_refused` |
+| 删掉 `impl Drop for CollectSlot` | `the_collect_slot_is_released_when_the_guard_is_dropped` |
+| 把 `save_input` 的 `input.id.ok_or_else(...)` 改成 `input.id.unwrap_or(0)` | `save_input_without_id_is_refused_in_chinese` |
+
+### Step 12: 提交
+
+```bash
+git add src-tauri/src/models.rs src-tauri/src/domain/source_config.rs src-tauri/src/commands/material.rs
+git commit -m "fix(app): 采集源改成部分更新语义，加并发采集守卫"
+```
+
+---
+
 ## Task 10: 前端类型 + API 封装
 
 **Files:**
@@ -10253,6 +11313,14 @@ git commit -m "feat(ui): 素材库页面；落 CSP 防线"
 **只钉一头等于没钉**：前端单测 mock 掉了 invoke，后端单测直接调函数，
 两边各自都能绿，而真机上会报 "command not found" / "missing required key"。
 
+**本轮必须钉住的两条新契约**（Task 9i 引入）：
+1. `save_source` 收的是 **`SourceConfigInput`**（不是 `SourceConfig`）——
+   它的字段全是 `Option`，**没传 = 不改它**。
+2. **部分更新不许静默重置字段**——发 `{ id, name }` 过去，
+   `enabled` / `weight` / `category` 必须**原样保留**。
+   这条要有**契约测试**：Task 9i 只在 domain 层测过，
+   IPC 这一层（`{ "source": { ... } }` 的嵌套形状）还没钉过。
+
 **Files:**
 - Create: `src-tauri/tests/material_commands.rs`
 - Create: `src/api/__tests__/material.test.ts`
@@ -10349,6 +11417,61 @@ fn source_json(name: &str, url: &str) -> Value {
         "enabled": true,
         "createdAt": null,
     })
+}
+
+/// **部分更新**的形状：只带 `id` 与 `name`，其余字段一个都不传。
+///
+/// 前端编辑表单常常就是这么发的——而 `SourceConfigInput` 的语义是
+/// 「没传 = 不改它」。
+fn partial_source_json(id: i64, name: &str) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+    })
+}
+
+/// **部分更新不许静默重置字段**（IPC 层的契约）。
+///
+/// 先建一个**已停用**、权重 `2.5` 的源，再只发 `{ id, name }`：
+/// - `enabled` 必须仍是 `false`（用户刚停用的源不许又活过来）；
+/// - `weight` 必须仍是 `2.5`（不许被重置成 `1.0`）。
+///
+/// 以前 `save_source` 收的是 `SourceConfig`，容器级 `#[serde(default)]`
+/// 会把缺的字段补成默认值——于是这两个字段**被静默改掉**，用户毫无察觉。
+///
+/// **Task 9i 只在 domain 层测过这一条**；IPC 这一层
+/// （`{ "source": { ... } }` 的嵌套形状）还没钉过——这里补上。
+#[test]
+fn partial_source_update_over_ipc_keeps_enabled_and_weight() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+
+    // 先建一个**已停用**、权重 2.5 的源。
+    let mut src = source_json("源", "https://a.com/rss");
+    src["enabled"] = json!(false);
+    src["weight"] = json!(2.5);
+    let saved = invoke(&app, "save_source", json!({ "source": src })).expect("新建应成功");
+    let id = saved["id"].as_i64().expect("应返回 id");
+
+    // 只发 `{ id, name }`——其余字段一个都不传。
+    let updated = invoke(
+        &app,
+        "save_source",
+        json!({ "source": partial_source_json(id, "新名字") }),
+    )
+    .expect("部分更新应成功");
+
+    assert_eq!(updated["name"], "新名字");
+    assert_eq!(
+        updated["enabled"], false,
+        "没传 enabled 不该把它改回启用，实际: {}",
+        updated["enabled"]
+    );
+    assert!(
+        (updated["weight"].as_f64().expect("权重应是数字") - 2.5).abs() < 1e-9,
+        "没传 weight 不该被重置成 1.0，实际: {}",
+        updated["weight"]
+    );
 }
 
 /// 录入 → 列表全链路跑通。
@@ -11121,10 +12244,14 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 | 采集源名称里含「；」「，」导致汇总文案有歧义 | 文案是「；」分隔的纯文本，源名带分隔符会读起来断句。改成结构化展示会动到整个文案层 | 与「任务中心」一起重做文案层 |
 | 命令层直接调 `infra::db::conn` | 分层洁癖：`commands/**` 理论上该调 `domain/**` 的函数。但 `conn()` 只是取连接、不是 SQL，Task 9 的命令都是「取连接 → 调 domain 函数」的形状，再包一层收益不大 | 分层规则统一调整时 |
 | ~~静态守卫抓不住裸插值~~ | **Task 9d 已解决**：办法不是去猜 `e` 是什么类型，而是改一条约定——`domain/**` 与 `commands/**` 里**不许出现 `{e}`**（已翻好的错误改名成 `msg` / `reason` 再插值）。新守卫 `domain_and_command_layers_do_not_interpolate_bare_error_variables` 把这个洞补上了 | 已完成 |
-| **`SourceConfig` 的 `#[serde(default)]` 把缺省的 `id` 补成 0** | `source_config::save` 里 `id == 0` 表示「新建」。前端若发来一个**漏了 `id`** 的编辑表单，后端会**新建一条**而不是更新，旧的那条还在——用户看到采集源被复制了一份。以前 serde 会直接拒掉整个请求。修它要么给 `id` 单独保留「必填」（改成手写 `Deserialize` 或拆一个 wire 类型），要么让 `save_source` 区分「显式新建」与「缺 id」。前端 `SourceConfig` 的 `id` 是必填字段，正常路径不会触发 | Task 13 的 IPC 契约测试补上「漏 id 的编辑请求」这一条时一起改 |
+| ~~`SourceConfig` 的 `#[serde(default)]` 把缺省的 `id` 补成 0~~ | **Task 9i 已解决**：输入类型 `SourceConfigInput.id` 是 `Option<i64>`，**没传 id 直接报中文错**（「缺少采集源 id，无法确定是新建还是更新」），不再静默新建一条；`id == 0` 才是明确的「新建」 | 已完成 |
 | `cargo fmt` 没跑 | 仓库**整体**不是 fmt-clean 的（19 个文件有偏差，多是本切片没碰过的），说明本仓库不把 fmt 当门禁。只格式化本切片碰过的文件会让 diff 变噪、掩盖实质改动 | 单独一条「全仓库 fmt」清理 |
 | 「`errors` 非空 ⇒ 任务失败」这条业务规则该放哪一层 | 现在放在命令层（`finish_collect_job` 里判 `report.errors.is_empty()`），规则本身没错，只是「判定成功/失败属于业务规则还是编排细节」可以再讨论 | 做任务中心时统一 |
 | `Progress` 加 `Deserialize` | 进度事件只从后端**发**给前端，前端不会反序列化它。`Deserialize` 目前只是为了让 `Progress` 与其他模型形状一致 | 无 |
+| ~~`SourceConfig` 的容器级 `#[serde(default)]` 会静默重置字段~~（代码质量复审 I-1） | **Task 9i 已解决**：做法不是去猜「默认值该是什么」，而是**拆出一个输入类型** `SourceConfigInput`——字段用 `Option`，`None` = **没传 = 不改它**。`SourceConfig` 本身**摘掉了 `Deserialize`**，于是「静默重置」这个 bug 在类型上不可能再发生 | 已完成 |
+| ~~同一个源可以被并发采集~~（代码质量复审 m-6） | **Task 9i 已解决**：`acquire_collect_slot` 按人设 id 占位，**同一个人设**不能同时采两次，不同的人设可以。守卫**只存在内存里**——进程重启自然清空；记进数据库反而会让「进程被杀留下的 `running` 行」**永久挡住**这个人的所有采集（那属于 S3 的任务中心） | 已完成 |
+| **`mark_task_running` 失败后仍然继续跑**（代码质量复审 m-5） | 失败要连续两次都失败才会走到这里（`write_with_retry` 已经重试过一次），实际影响只是那条任务「显示成功，但 `started_at` 为空、`attempt` 是 0」——纯外观不一致。为它改 `mark_running` 的 SQL 语义不值当 | S3 做任务中心时 |
+| **`tokio-cron-scheduler` 是未使用的依赖**（代码质量复审 m-7） | 这是**本切片之前就存在**的（本切片没碰 `Cargo.toml` 的依赖列表），从 manifest 里删它要重新解析依赖树，可能带出别的编译问题 | 单独一条依赖清理 |
 
 ---
 
@@ -11175,6 +12302,16 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] `collect_materials` 的人设预检**区分**「人设不存在」与「数据库出错」——数据库正忙不会被报成「人设不存在」
 - [ ] 「任务结果未能写入数据库」这条分支**有测试**覆盖，断言文案是中文、不含 SQLite 英文原文
 - [ ] 后台任务体 panic 时，任务行会被标成 `failed`（不会永远停在 `running`）
+- [ ] 后台任务体 panic 时，**还补发了 `done = true` 的终态进度**——前端只等 `done = true`，不发的话采集页的进度条**永远转圈**（用户看到的是「界面卡住」而不是「任务失败」）；这条路径有**确定性回归测试**（`run_guarded` 注入一个 panic 的 job）
+- [ ] 任务行**不会**被 panic 处理器从 `success` **改回** `failed`——`finish_if_not_finished` 带 `AND status IN ('queued','running')` 守卫，已经写完的采集汇总文案也不被覆盖
+- [ ] 写任务结果失败时，**再尽力把任务行标成 failed**——不会留下一条永远停在 `running` 的行
+- [ ] `infra/http.rs` 的错误文案冒号是**半角**「: 」，与全仓库「错误文案用半角、进度文案用全角」的口径一致
+- [ ] `infra/http.rs::brief_error` 已改名为 `brief_http_error`——`brief_error` 这个名字**只**指向 `infra/db.rs` 那个（产出英文的），静态守卫按名字扫时不会再误判中文那个
+- [ ] 静态守卫认得的错误变量名不止 `{e}`（还有 `err` / `error` / `cause`），且**只扫生产代码**——`mod tests {` 之后的内容不算（那里大量 `{err}` 是断言消息，不是用户可见文案）
+- [ ] `SourceConfig` **不能**被反序列化（摘掉了 `Deserialize`），输入走 `SourceConfigInput`——「**没传 = 不改它**」
+- [ ] 采集源**部分更新**不静默重置 `enabled` / `weight` / `category`；`category: null`（显式清空）与「没传 category」**分得开**（`Option<Option<String>>`）
+- [ ] 采集源**没传 id** 时报中文错（「缺少采集源 id，无法确定是新建还是更新」），**不**静默新建一条
+- [ ] **同一个人设**不能同时采两次（并发采集守卫），**不同的人设**可以；守卫占位**只存在内存里**，进程重启后自然清空（记进数据库反而会让「进程被杀留下的 `running` 行」永久挡住这个人的所有采集）
 - [ ] 用户可见文案的冒号分两类且不混：**错误文案**（「出了什么问题」）用半角「: 」，**进度文案**（「具体是什么」）保持全角「：」
 - [ ] **没有**自动发布、**没有**登录态抓取、**没有**携带 Cookie
 - [ ] API key 仍然只走 keyring，配置里只有 `keyring_service` / `keyring_user`
