@@ -10329,6 +10329,37 @@ export interface Progress {
   /** 最后一条进度。`done = false` 的事件后面可能还有。 */
   done: boolean
 }
+
+/**
+ * 采集源的**输入形状**（发给后端的）。
+ *
+ * **与 `SourceConfig` 的区别**：`SourceConfig` 是「现在是什么样」——
+ * 每个字段都有值，还带着服务端自己填的 `createdAt`。
+ * 这个是「要改什么」——**字段可以不传**，不传 = **不改它**。
+ *
+ * **为什么不能直接发 `SourceConfig`**：那样缺字段会被后端补成默认值，
+ * 用户刚停用的源（`enabled = false`）会**默默变回启用**——
+ * 那是静默的数据损坏（Task 9i 修的就是它）。
+ *
+ * `id` **必填**：`0` 表示新建。后端分不清「没传 id」是新建还是更新，
+ * 所以没传会直接报中文错。
+ */
+export interface SourceConfigInput {
+  /** `0` = 新建，`> 0` = 更新那一条。**新建也必须传 0**。 */
+  id: number
+  kind?: string | null
+  name?: string | null
+  url?: string | null
+  /**
+   * `null` = **显式清空分类**；**不传这个键** = 不动它。
+   *
+   * 两者意思相反，别用 `category: undefined` 糊弄——
+   * `undefined` 的键在 `JSON.stringify` 里会被丢掉，等于「不传」。
+   */
+  category?: string | null
+  weight?: number | null
+  enabled?: boolean | null
+}
 ```
 
 - [ ] **Step 2: 建 `src/api/events.ts`**
@@ -10358,6 +10389,7 @@ import type {
   Material,
   Progress,
   SourceConfig,
+  SourceConfigInput,
   TaskRun,
 } from '../types/models'
 
@@ -10401,7 +10433,16 @@ export const collectMaterials = (ipId: number) => invokeApi<TaskRun>('collect_ma
 
 export const listSources = () => invokeApi<SourceConfig[]>('list_sources')
 
-export const saveSource = (source: SourceConfig) => invokeApi<SourceConfig>('save_source', { source })
+/**
+ * 新建或更新采集源。
+ *
+ * **收的是 `SourceConfigInput`（不是 `SourceConfig`）**：
+ * 后端的输入类型字段全是可选的，**没传 = 不改它**。
+ * 若直接发 `SourceConfig`，缺字段会被后端补成默认值——
+ * 用户刚停用的源会**默默变回启用**（静默的数据损坏）。
+ */
+export const saveSource = (source: SourceConfigInput) =>
+  invokeApi<SourceConfig>('save_source', { source })
 
 /**
  * 删除采集源。
@@ -10426,7 +10467,7 @@ export type { CollectReport, Progress }
 
 `src/api/client.ts` 现在是 `messageApi().error(\`${label}失败：${String(e)}\`)`——
 **原文一字不改**弹给用户。后端的业务错误已经是中文，但 Tauri 框架自己产生的错误
-（`invalid args \`source\` for command \`save_source\`: missing field \`kind\``）
+（`invalid args \`source\` for command \`save_source\`: invalid type: string "x", expected i64`）
 是英文，会直接糊在用户脸上。
 
 改 `src/api/client.ts`：
@@ -10465,7 +10506,7 @@ export async function withToast<T>(p: Promise<T>, label: string): Promise<T | nu
 
 ```ts
   it('英文错误不原样弹给用户', async () => {
-    vi.mocked(invoke).mockRejectedValue('invalid args `source` for command `save_source`: missing field `kind`')
+    vi.mocked(invoke).mockRejectedValue('invalid args `source` for command `save_source`: invalid type: string "x", expected i64')
     const r = await withToast(invoke('x'), '保存采集源')
     expect(r).toBeNull()
     expect(errorMock).toHaveBeenCalledWith('保存采集源失败：未知原因')
@@ -10534,7 +10575,7 @@ import {
 } from '../api/material'
 import { onEvent } from '../api/events'
 import { withToast } from '../api/client'
-import type { Material, Progress, SourceConfig, TaskRun } from '../types/models'
+import type { Material, Progress, SourceConfig, SourceConfigInput, TaskRun } from '../types/models'
 
 export const useMaterialStore = defineStore('material', () => {
   /** 素材列表 */
@@ -10688,8 +10729,15 @@ export const useMaterialStore = defineStore('material', () => {
     if (list) sources.value = list
   }
 
-  /** 新建或更新采集源。返回是否成功。 */
-  async function saveSource(source: SourceConfig): Promise<boolean> {
+  /**
+   * 新建或更新采集源。返回是否成功。
+   *
+   * **收 `SourceConfigInput` 而不是 `SourceConfig`**：
+   * 输入类型里**没传的字段 = 不改它**。
+   * 若拿列表里的完整实体去改名字，缺字段会被后端补成默认值——
+   * 用户刚停用的源会**默默变回启用**。
+   */
+  async function saveSource(source: SourceConfigInput): Promise<boolean> {
     const saved = await withToast(saveSourceApi(source), '保存采集源')
     if (!saved) return false
     await loadSources()
@@ -10888,7 +10936,9 @@ describe('素材 store', () => {
    */
   it('保存采集源会调到底层 API 并刷新列表', async () => {
     const store = useMaterialStore()
-    const src = { id: 0, kind: 'rss' as const, name: '本地源', url: 'https://example.com/feed.xml', category: null, weight: 1, enabled: true, createdAt: null }
+    // **输入形状**（`SourceConfigInput`）：没有 `createdAt`——
+    // 那是服务端自己填的，不该由前端发过去。
+    const src = { id: 0, kind: 'rss', name: '本地源', url: 'https://example.com/feed.xml', category: null, weight: 1, enabled: true }
     const ok = await store.saveSource(src)
     expect(api.saveSource).toHaveBeenCalledWith(src)
     expect(ok).toBe(true)
@@ -11128,16 +11178,21 @@ async function onAddSource() {
     category: null,
     weight: sourceDraft.value.weight ?? 1.0,
     enabled: true,
-    createdAt: null,
   })
   if (ok) {
     sourceDraft.value = { name: '', url: '', weight: 1.0 }
   }
 }
 
-/** 切换采集源的启用状态（= 一键停用）。 */
+/**
+ * 切换采集源的启用状态（= 一键停用）。
+ *
+ * **只发 `id` 与 `enabled`**——后端的输入类型是「没传的字段 = 不改它」。
+ * 若把列表里的整行实体发过去（`{ ...row, enabled }`），
+ * 后端会把**缺省字段补成默认值**——用户刚停用的源会默默变回启用。
+ */
 async function onToggleSource(row: SourceConfig, enabled: boolean) {
-  await mat.saveSource({ ...row, enabled })
+  await mat.saveSource({ id: row.id, enabled })
 }
 
 /** 删除采集源。 */
