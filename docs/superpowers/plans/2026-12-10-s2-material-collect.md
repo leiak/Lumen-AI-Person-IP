@@ -3384,6 +3384,28 @@ mod tests {
         let rows = list(&conn, Some(10)).expect("列出");
         assert_eq!(rows[0].attempt, 0, "NULL 应回落到 0");
     }
+
+    /// `attempt` 为 NULL 时，`mark_running` 必须把它当成 **0 次**再自增，
+    /// 而不是让 `NULL + 1` 永远等于 NULL。
+    ///
+    /// **这条测试守的是写端的 `COALESCE`**：库里 `attempt = 0` 的行上，
+    /// `attempt + 1` 与 `COALESCE(attempt, 0) + 1` 结果都是 1，
+    /// 改掉 `COALESCE` 测试照样绿——只有先把 `attempt` 置成 NULL，
+    /// 两者的差别才显现出来。
+    #[test]
+    fn mark_running_counts_a_null_attempt_as_zero() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "collect").expect("创建");
+        conn.execute(
+            "UPDATE task_run SET attempt = NULL WHERE id = ?1",
+            params![t.id],
+        )
+        .expect("把尝试次数置空");
+        mark_running(&conn, t.id).expect("标记运行");
+        let rows = list(&conn, Some(10)).expect("列出");
+        assert_eq!(rows[0].attempt, 1, "NULL 应按 0 次起算，自增后是 1");
+    }
 }
 ```
 
@@ -3408,7 +3430,7 @@ pub mod task_run;
 cargo test --manifest-path src-tauri/Cargo.toml domain::source_config domain::task_run
 ```
 
-Expected: PASS（source_config 14 条 + task_run 11 条）
+Expected: PASS（source_config 14 条 + task_run 12 条）
 
 > `cargo test` 只接受一个过滤串。跑两个过滤器要分两次，或者用 `cargo test --manifest-path src-tauri/Cargo.toml domain::` 一次跑全部 domain 测试。
 >
@@ -3425,7 +3447,7 @@ git add src-tauri/src/domain/source_config.rs src-tauri/src/domain/task_run.rs s
 git commit -m "feat(domain): 采集源与任务记录的 SQL"
 ```
 
-Expected: 全绿（基线 155 + 本任务 25 = **180 条**）
+Expected: 全绿（基线 155 + 本任务 26 = **181 条**）
 
 ---
 
@@ -3761,7 +3783,7 @@ git add src-tauri/src/infra/http.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): HTTP 客户端 + 单域名限速（并发 1、间隔 2 秒）"
 ```
 
-Expected: 全绿（基线 180 + 本任务 7 = **187 条**）
+Expected: 全绿（基线 181 + 本任务 7 = **188 条**）
 
 ---
 
@@ -4072,7 +4094,7 @@ git add src-tauri/src/infra/robots.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): robots.txt 解析与判定"
 ```
 
-Expected: 全绿（基线 187 + 本任务 11 = **198 条**）
+Expected: 全绿（基线 188 + 本任务 11 = **199 条**）
 
 ---
 
@@ -4627,7 +4649,7 @@ git add src-tauri/src/domain/collector.rs src-tauri/src/domain/mod.rs src-tauri/
 git commit -m "feat(domain): 采集编排（robots 判定、限速、限长、幂等落库）"
 ```
 
-Expected: 全绿（基线 198 + 本任务 8 = **206 条**）
+Expected: 全绿（基线 199 + 本任务 8 = **207 条**）
 
 ---
 
