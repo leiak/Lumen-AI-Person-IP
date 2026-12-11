@@ -1,0 +1,214 @@
+use scraper::{Html, Node};
+
+/// 五个分类桶。取值即写进 `material.category` 列。
+pub const CATEGORY_HOT: &str = "热点选题";
+pub const CATEGORY_DRY: &str = "干货素材";
+pub const CATEGORY_PAIN: &str = "用户痛点";
+pub const CATEGORY_CONTROVERSY: &str = "争议话题";
+pub const CATEGORY_AVOID: &str = "避雷内容";
+
+/// 避雷词。排在优先级第一位。
+const WORDS_AVOID: &[&str] = &[
+    "避雷", "踩坑", "翻车", "千万别", "不要买", "后悔", "坑位", "血泪", "教训", "警惕",
+];
+
+/// 用户痛点词。
+const WORDS_PAIN: &[&str] = &[
+    "怎么办", "求助", "卡住", "解决不了", "不会用", "报错", "异常", "求教", "疑难",
+];
+
+/// 争议话题词。
+const WORDS_CONTROVERSY: &[&str] = &[
+    "争议", "反对", "质疑", "到底是", "反驳", "不认同", "对立", "扯淡", "打脸",
+];
+
+/// 热点选题词。
+const WORDS_HOT: &[&str] = &[
+    "热点", "最新", "发布", "上线", "首发", "官宣", "新版本", "重磅", "突发", "刷屏", "爆火",
+];
+
+/// 整棵摘掉的子树：这些标签里的文字不是正文。
+const SKIP_TAGS: &[&str] = &["script", "style"];
+
+/// 把 HTML 摘要转成纯文本。
+///
+/// **用 scraper 而不是自己剥标签**：手写标签剥离器会漏掉 `<script>` 里的内容、
+/// 实体（`&amp;`）也不会解码，RSS 摘要里这两样都不罕见。
+///
+/// **必须摘掉 script / style 子树**：scraper 的 `ElementRef::text()` 遍历**所有**后代文本节点，
+/// 而 html5ever 把 `<script>` 的内容也存成文本节点——不摘掉的话，
+/// `<script>var x = '避雷';</script>` 会把「避雷」算进正文，直接误判分类。
+/// （scraper 0.29 的 `Text` 迭代器只判断 `Node::Text`，不做 script/style 过滤——
+/// 见 `scraper-0.29.0/src/element_ref/mod.rs` 的 `impl Iterator for Text`。）
+///
+/// **中文之间不插空格**：标签边界经常落在词中间（`<b>怎么</b>办`），
+/// 插空格会把「怎么办」切成「怎么 办」，分类就漏判了。
+/// 但两边都是 ASCII 字母数字时必须插空格，否则 "hello" + "world" 会粘成 "helloworld"。
+pub fn plain_text(html: &str) -> String {
+    let mut doc = Html::parse_document(html);
+
+    // 摘掉 script / style 子树
+    let skip_ids: Vec<_> = doc
+        .tree
+        .nodes()
+        .filter(|n| match n.value() {
+            Node::Element(el) => SKIP_TAGS.contains(&el.name()),
+            _ => false,
+        })
+        .map(|n| n.id())
+        .collect();
+    for id in skip_ids {
+        if let Some(mut node) = doc.tree.get_mut(id) {
+            node.detach();
+        }
+    }
+
+    // 逐个文本节点拼接（各自折叠连续空白，去掉纯空白的节点）
+    let chunks: Vec<String> = doc
+        .root_element()
+        .text()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut out = String::new();
+    for (i, chunk) in chunks.iter().enumerate() {
+        if i > 0 && needs_space(&chunks[i - 1], chunk) {
+            out.push(' ');
+        }
+        out.push_str(chunk);
+    }
+    out
+}
+
+/// 两个相邻文本块之间要不要插空格。
+fn needs_space(prev: &str, next: &str) -> bool {
+    match (prev.chars().last(), next.chars().next()) {
+        (Some(a), Some(b)) => a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric(),
+        _ => false,
+    }
+}
+
+/// 判定素材分类。
+///
+/// 入参可以是 HTML（内部会先转纯文本），但调用方最好直接传纯文本。
+/// 返回值是 `'static str`——桶是编译期固定的五个常量。
+pub fn classify(title: &str, summary: &str) -> &'static str {
+    let text = format!("{} {}", plain_text(title), plain_text(summary));
+
+    if WORDS_AVOID.iter().any(|w| text.contains(w)) {
+        return CATEGORY_AVOID;
+    }
+    if WORDS_PAIN.iter().any(|w| text.contains(w)) {
+        return CATEGORY_PAIN;
+    }
+    if WORDS_CONTROVERSY.iter().any(|w| text.contains(w)) {
+        return CATEGORY_CONTROVERSY;
+    }
+    if WORDS_HOT.iter().any(|w| text.contains(w)) {
+        return CATEGORY_HOT;
+    }
+    CATEGORY_DRY
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avoid_wins_over_everything() {
+        assert_eq!(classify("最新发布，但千万别买这款", ""), CATEGORY_AVOID);
+    }
+
+    #[test]
+    fn pain_beats_controversy_and_hot() {
+        assert_eq!(classify("求助：报错怎么办", ""), CATEGORY_PAIN);
+        assert_eq!(classify("新版本上线，用户卡住求助", ""), CATEGORY_PAIN);
+    }
+
+    #[test]
+    fn controversy_beats_hot() {
+        assert_eq!(classify("最新发布被质疑，到底是炒作吗", ""), CATEGORY_CONTROVERSY);
+    }
+
+    #[test]
+    fn hot_is_detected() {
+        assert_eq!(classify("官方重磅发布新版本", ""), CATEGORY_HOT);
+    }
+
+    #[test]
+    fn dry_is_the_fallback_bucket() {
+        assert_eq!(classify("如何写好一篇技术文章", ""), CATEGORY_DRY);
+        assert_eq!(classify("", ""), CATEGORY_DRY);
+    }
+
+    /// 摘要也要参与判定——很多信号只出现在摘要里。
+    #[test]
+    fn summary_participates_in_classification() {
+        assert_eq!(classify("标题很普通", "正文提到了踩坑"), CATEGORY_AVOID);
+    }
+
+    /// 五张词表必须**两两不相交**。
+    ///
+    /// 相交的话同一条素材可能被两个桶命中，分类结果取决于词表顺序——
+    /// 而词表顺序是没有业务含义的，改一次词表就会静默改变一批老素材的分类。
+    #[test]
+    fn word_lists_are_pairwise_disjoint() {
+        let lists: [(&str, &[&str]); 4] = [
+            ("avoid", WORDS_AVOID),
+            ("pain", WORDS_PAIN),
+            ("controversy", WORDS_CONTROVERSY),
+            ("hot", WORDS_HOT),
+        ];
+        for i in 0..lists.len() {
+            for j in (i + 1)..lists.len() {
+                for a in lists[i].1 {
+                    for b in lists[j].1 {
+                        assert!(
+                            !a.contains(b) && !b.contains(a),
+                            "词表 {} 与 {} 的词互相包含: {a:?} / {b:?}",
+                            lists[i].0,
+                            lists[j].0
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_text_strips_tags_and_decodes_entities() {
+        let html = "<p>踩坑<br/>指南 &amp; 避雷</p>";
+        let text = plain_text(html);
+        assert!(text.contains("踩坑"), "实际: {text}");
+        assert!(text.contains("&"), "实体应被解码，实际: {text}");
+        assert!(!text.contains("<p>"), "标签应被剥掉，实际: {text}");
+    }
+
+    /// 标签里的文字不算内容——否则 `<b>避雷</b>` 这种装饰性用法会误判。
+    #[test]
+    fn plain_text_ignores_script_content() {
+        let html = "<div><script>var x = '避雷';</script>正文</div>";
+        let text = plain_text(html);
+        assert!(!text.contains("避雷"), "script 内容不应进入正文，实际: {text}");
+    }
+
+    /// 标签边界落在词中间时，中文**不能**被切开。
+    ///
+    /// `<b>怎么</b>办` 若被拼成「怎么 办」，「怎么办」这个词就匹配不到了——
+    /// 用户痛点桶会漏判。而英文相反：`hello` + `world` 必须留空格，
+    /// 否则粘成 "helloworld"。
+    #[test]
+    fn tag_boundaries_do_not_split_chinese_words() {
+        assert_eq!(
+            plain_text("<b>怎么</b>办"),
+            "怎么办",
+            "中文词不应被标签边界切开"
+        );
+        assert_eq!(
+            plain_text("<b>hello</b>world"),
+            "hello world",
+            "英文单词之间应留空格"
+        );
+    }
+}
