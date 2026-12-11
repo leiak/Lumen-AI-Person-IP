@@ -51,7 +51,8 @@ pub struct Material {
     /// **写入时必须显式列出这一列**，未打分就写 `NULL`。
     /// 省略它会命中 `001_init.sql` 里的 `DEFAULT 0`，存成 `0.0`——
     /// 读回来就成了「打了 0 分」，与「未打分」混为一谈，而且不报任何错。
-    /// 护栏见 `infra::db::tests::hot_score_default_zero_is_a_trap_for_omitted_columns`。
+    /// 护栏见 `crate::infra::db` 里的 `hot_score_default_zero_is_a_trap_for_omitted_columns`
+    /// （钉 schema 的坑），写入路径由 Task 4 的 `upsert_keeps_unscored_hot_score_as_null` 守。
     pub hot_score: Option<f64>,
     pub used_count: i64,
     /// 原文发布时间（`%Y-%m-%d %H:%M:%S`）。
@@ -61,6 +62,8 @@ pub struct Material {
     ///
     /// SQL 里这一列的**物理位置在表末尾**（`ALTER TABLE ADD COLUMN` 是追加的），
     /// 与本结构体里的字段顺序不一致。按列名取值没问题，按下标取值会错位。
+    /// 后续迁移再加列会往后排，届时需同步更新这条注释与
+    /// `infra::db` 里 `material_has_published_at_column` 的「末尾」断言。
     pub published_at: Option<String>,
     pub fingerprint: Option<String>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
@@ -416,9 +419,16 @@ mod tests {
 
         let a = serde_json::to_value(&unscored).expect("序列化未打分");
         let b = serde_json::to_value(&zero).expect("序列化 0 分");
-        assert!(
-            a["hotScore"].is_null(),
-            "未打分应序列化为 null，实际: {a}"
+        // 用 `get` 而不是 `a["hotScore"]`：`Value` 的 `Index<&str>` 对**不存在的键**
+        // 返回 `&Value::Null`（不 panic），所以 `a["hotScore"].is_null()` 在
+        // 「键存在且值为 null」和「键整个不存在」两种情况下都判绿——
+        // 将来有人为减小 payload 加 `#[serde(skip_serializing_if = "Option::is_none")]`
+        // （前端拿到的是 `undefined` 而非 `null`，TS 侧 `=== null` 与 `=== undefined`
+        // 不等价），这个回归会静默溜过去。
+        assert_eq!(
+            a.as_object().expect("应是对象").get("hotScore"),
+            Some(&serde_json::Value::Null),
+            "未打分应序列化为显式的 null（键必须存在），实际: {a}"
         );
         assert_eq!(
             b["hotScore"],

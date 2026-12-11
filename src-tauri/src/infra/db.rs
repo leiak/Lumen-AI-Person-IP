@@ -223,6 +223,17 @@ mod tests {
         (dir, pool)
     }
 
+    /// 读 `material` 表的列名（按物理顺序）。
+    fn material_columns(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(material)")
+            .expect("准备 PRAGMA");
+        stmt.query_map([], |r| r.get::<_, String>(1))
+            .expect("执行 PRAGMA")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("读取列名")
+    }
+
     #[test]
     fn open_creates_file_and_pool_usable() {
         let (_dir, pool) = temp_db();
@@ -706,26 +717,29 @@ mod tests {
         }
     }
 
-    /// `material` 表必须有 `published_at` 列。
+    /// `material` 表必须有 `published_at` 列，且它在**物理表末尾**。
     ///
     /// 热度分按**发布时间**衰减，`created_at` 是入库时间，不能顶替。
     /// 迁移漏了会怎样：`published_at` 读出来是 NULL，时效衰减退化成 0.5 常数，
     /// 老文章和新文章热度一样——而且**不会报任何错**。
+    ///
+    /// 「在末尾」这条性质是被 `models.rs` 的 `Material.published_at` 文档承重的
+    /// （`ALTER TABLE ADD COLUMN` 只能追加，列的物理顺序与结构体字段顺序不一致）。
+    /// 只断言「列存在」钉不住它：将来 003 重建表、或有人改成 `CREATE TABLE ... AS SELECT`，
+    /// 文档会静默过期。所以这里显式钉住物理顺序。
     #[test]
     fn material_has_published_at_column() {
         let (_dir, pool) = temp_db();
         let conn = conn(&pool).expect("取连接");
-        let mut stmt = conn
-            .prepare("PRAGMA table_info(material)")
-            .expect("准备 PRAGMA");
-        let cols: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(1))
-            .expect("执行 PRAGMA")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("读取列名");
+        let cols = material_columns(&conn);
         assert!(
             cols.iter().any(|c| c == "published_at"),
             "material 表缺少 published_at 列，实际列: {cols:?}"
+        );
+        assert_eq!(
+            cols.last().map(String::as_str),
+            Some("published_at"),
+            "published_at 应在表末尾（后续迁移再加列会往后排，届时需同步更新此断言）"
         );
     }
 
@@ -738,8 +752,8 @@ mod tests {
     /// - 省略该列 → 存成 0.0（「打了 0 分」）——**这是坑，不是目标行为**。
     ///
     /// 写素材的路径（`domain::material::upsert`）必须**始终显式列出**这一列。
-    /// 这条测试就是那个约定的执行者：将来谁写了省略该列的 INSERT，
-    /// 看到这条测试的注释就会想起来。
+    /// 这条测试只钉住**schema 的坑**，它不检查应用的写入路径——
+    /// 真正守写入路径的是 Task 4 的 `upsert_keeps_unscored_hot_score_as_null`。
     ///
     /// **为什么不去改 `001_init.sql` 把默认值改成 NULL**：
     /// `001_init.sql` 已定稿，后续切片只能通过新增 `002_*.sql` 迁移改结构；
@@ -825,8 +839,8 @@ mod tests {
             .expect("插人设");
             let ip_id = raw.last_insert_rowid();
             raw.execute(
-                "INSERT INTO material (ip_id, source, title, fingerprint)
-                 VALUES (?1, 'rss', '老素材', 'fp-old')",
+                "INSERT INTO material (ip_id, source, title, fingerprint, hot_score, used_count)
+                 VALUES (?1, 'rss', '老素材', 'fp-old', 12.5, 3)",
                 rusqlite::params![ip_id],
             )
             .expect("插素材");
@@ -836,17 +850,10 @@ mod tests {
         let pool = open(&path).expect("打开数据库");
         let conn = conn(&pool).expect("取连接");
 
-        let versions = applied_versions(&conn).expect("读版本");
+        let versions = applied_versions_sorted(&conn).expect("读版本");
         assert_eq!(versions, vec![1, 2], "应记录版本 1 与 2");
 
-        let mut stmt = conn
-            .prepare("PRAGMA table_info(material)")
-            .expect("准备 PRAGMA");
-        let cols: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(1))
-            .expect("执行 PRAGMA")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("读取列名");
+        let cols = material_columns(&conn);
         assert!(
             cols.iter().any(|c| c == "published_at"),
             "升级后 material 表应有 published_at 列，实际列: {cols:?}"
@@ -855,7 +862,27 @@ mod tests {
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM material", [], |r| r.get(0))
             .expect("计数");
-        assert_eq!(n, 1, "升级不能丢数据");
+        assert_eq!(n, 1, "升级不能丢行：老素材这一行必须还在");
+
+        // 只查行数不够：迁移可能改写字段值而不改行数。
+        // fingerprint 是去重键（001_init.sql 上有唯一索引 idx_material_ip_fp），
+        // 被静默清空会让老素材集体失去去重保护，而行数断言照样是 1。
+        // fingerprint 用 Option<String> 读：被改写成 NULL 时 rusqlite 会抛
+        // InvalidColumnType，读不到值，断言也就无从谈起。
+        let (fp, hs, uc): (Option<String>, Option<f64>, i64) = conn
+            .query_row(
+                "SELECT fingerprint, hot_score, used_count FROM material WHERE title = '老素材'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("读老素材字段");
+        assert_eq!(
+            fp.as_deref(),
+            Some("fp-old"),
+            "升级不能改写老素材的 fingerprint"
+        );
+        assert_eq!(hs, Some(12.5), "升级不能改写老素材的 hot_score");
+        assert_eq!(uc, 3, "升级不能改写老素材的 used_count");
 
         let published_at: Option<String> = conn
             .query_row(
