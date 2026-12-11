@@ -2729,8 +2729,19 @@ pub fn list_enabled_rss(conn: &DbConn) -> Result<Vec<SourceConfig>, String> {
 /// 所以 UPDATE 里不能写 `updated_at`（会报 "no such column"）。
 pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
     validate(src)?;
+    // 负 id 既不是「新建」（0）也不是「更新」（>0），落到 else 分支会静默新建一条。
+    if src.id < 0 {
+        return Err("采集源 id 非法".to_string());
+    }
     let conn = conn(pool)?;
     let weight = src.weight.clamp(MIN_WEIGHT, MAX_WEIGHT);
+    // 与 ip_profile 的 `opt()` 同口径：去首尾空白，全空当「没填」。
+    let category = src
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let id = if src.id > 0 {
         let n = conn
             .execute(
@@ -2740,7 +2751,7 @@ pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
                     src.kind.trim(),
                     src.name.trim(),
                     src.url.trim(),
-                    src.category,
+                    category,
                     weight,
                     src.enabled,
                     src.id,
@@ -2759,7 +2770,7 @@ pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
                 src.kind.trim(),
                 src.name.trim(),
                 src.url.trim(),
-                src.category,
+                category,
                 weight,
                 src.enabled,
             ],
@@ -2800,7 +2811,20 @@ pub fn delete(pool: &DbPool, id: i64) -> Result<(), String> {
     }
     let affected = conn
         .execute("DELETE FROM source_config WHERE id = ?1", params![id])
-        .map_err(|e| format!("删除采集源失败: {}", brief_error(&e)))?;
+        .map_err(|e| {
+            // 竞态窗口：查完之后、删之前，采集器给这个源插了素材。
+            // 外键是最终裁决——DELETE 必然撞约束。这时再回查条数给人话，
+            // 而不是把 SQLite 原文抛给用户。
+            if matches!(e, rusqlite::Error::SqliteFailure(_, _))
+                && let Ok(m) = crate::domain::material::count_by_source(&conn, id)
+                && m > 0
+            {
+                return format!(
+                    "该采集源下还有 {m} 条素材，请把它停用（enabled = 0）而不是删除"
+                );
+            }
+            format!("删除采集源失败: {}", brief_error(&e))
+        })?;
     if affected == 0 {
         return Err("采集源不存在，可能已被删除".to_string());
     }
@@ -2815,7 +2839,9 @@ fn row_to_source(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceConfig> {
         name: row.get("name")?,
         url: row.get("url")?,
         category: row.get("category")?,
-        weight: row.get("weight")?,
+        // `weight` 列可空，而模型里是 f64：库里一行 NULL 就能让 row.get::<f64>
+        // 整表报错。用 Option 读并回落列的默认值 1.0。
+        weight: row.get::<_, Option<f64>>("weight")?.unwrap_or(1.0),
         enabled: row.get("enabled")?,
         created_at: row.get("created_at")?,
     })
@@ -2842,6 +2868,22 @@ mod tests {
             enabled: true,
             created_at: None,
         }
+    }
+
+    /// 值形如 `2026-12-10 18:22:33`（DB 的 `datetime('now','localtime')`）。
+    ///
+    /// 断言「非空」**不够**：代码在 INSERT 里写 `created_at = ''` 会读回
+    /// `Some("")`，`is_some()` 照样成立——于是「INSERT 不列时间列」这条约定
+    /// 根本没被守住。直接比对形状，才能区分「DB 填的真时间」与「代码自己写的」。
+    fn is_db_datetime(s: Option<&str>) -> bool {
+        let Some(v) = s else { return false };
+        let b = v.as_bytes();
+        b.len() == 19
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && b[10] == b' '
+            && b[13] == b':'
+            && b[16] == b':'
     }
 
     #[test]
@@ -2871,7 +2913,11 @@ mod tests {
         let saved = save(&pool, &source()).expect("保存");
         assert!(saved.id > 0);
         assert_eq!(saved.name, "阮一峰周刊");
-        assert!(saved.created_at.is_some(), "created_at 应由数据库填");
+        assert!(
+            is_db_datetime(saved.created_at.as_deref()),
+            "created_at 应由数据库默认值填充出真时间，实际: {:?}",
+            saved.created_at
+        );
         assert_eq!(list(&pool).expect("列出").len(), 1);
     }
 
@@ -2933,7 +2979,8 @@ mod tests {
     #[test]
     fn delete_of_missing_source_fails() {
         let (_dir, pool) = temp_pool();
-        assert!(delete(&pool, 999).is_err());
+        let err = delete(&pool, 999).expect_err("删不存在的源应报错");
+        assert!(err.contains("不存在"), "实际: {err}");
     }
 
     /// 更新不存在的 id 要报错，不能静默成功。
@@ -2943,6 +2990,50 @@ mod tests {
         let mut s = source();
         s.id = 999;
         assert!(save(&pool, &s).unwrap_err().contains("不存在"));
+    }
+
+    /// 启用中的 RSS 源必须能被查出来。
+    ///
+    /// 光断言「停用的源不在列表里」是不够的：如果 `list_enabled_rss`
+    /// 的 SQL 写错（比如把 `enabled = 1` 写成 `enabled = 0`），
+    /// 它会**永远返回空**，而那条测试照样绿。
+    #[test]
+    fn enabled_rss_sources_are_returned() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let saved = save(&pool, &source()).expect("保存启用源");
+        let rows = list_enabled_rss(&conn).expect("列出启用源");
+        assert_eq!(rows.len(), 1, "启用的 RSS 源必须能被查到");
+        assert_eq!(rows[0].id, saved.id);
+    }
+
+    /// 更新走 UPDATE 分支：字段改了、行数不变。
+    #[test]
+    fn update_changes_fields_without_adding_rows() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.name = "旧名字".into();
+        let saved = save(&pool, &s).expect("保存");
+        let mut upd = saved.clone();
+        upd.name = "新名字".into();
+        upd.weight = 2.5;
+        upd.enabled = false;
+        let got = save(&pool, &upd).expect("更新");
+        assert_eq!(got.id, saved.id, "更新不应换 id");
+        assert_eq!(got.name, "新名字");
+        assert_eq!(got.weight, 2.5);
+        assert!(!got.enabled);
+        assert_eq!(list(&pool).expect("列出").len(), 1, "更新不应新增行");
+    }
+
+    /// 校验没过就不该写库。
+    #[test]
+    fn rejected_source_is_not_written() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.name = "  ".into();
+        assert!(save(&pool, &s).is_err(), "空名称应被拒绝");
+        assert!(list(&pool).expect("列出").is_empty(), "被拒的源不该落库");
     }
 }
 ```
@@ -2967,6 +3058,15 @@ pub const STATUS_SUCCESS: &str = "success";
 /// 任务状态：失败。
 pub const STATUS_FAILED: &str = "failed";
 
+/// 列出的默认条数。
+pub const DEFAULT_LIMIT: i64 = 20;
+
+/// 列出的条数上限。
+///
+/// 上限存在的理由：`limit` 是前端传进来的，一个 `limit = 1000000`
+/// 会把整库任务记录拉进内存——任务记录是随每次采集不断增长的单表。
+pub const MAX_LIMIT: i64 = 200;
+
 /// 新建一条任务记录，返回**落库后**的那份。
 ///
 /// **插入时不填 `started_at`**——它有 DEFAULT，会在 INSERT 的瞬间就写入，
@@ -2986,23 +3086,42 @@ pub fn start(conn: &DbConn, job: &str) -> Result<TaskRun, String> {
 
 /// 标记任务开始执行。
 pub fn mark_running(conn: &DbConn, id: i64) -> Result<(), String> {
-    conn.execute(
-        "UPDATE task_run SET status = ?2, started_at = datetime('now','localtime'),
-         attempt = attempt + 1 WHERE id = ?1",
-        params![id, STATUS_RUNNING],
-    )
-    .map_err(|e| format!("更新任务状态失败: {}", brief_error(&e)))?;
+    let n = conn
+        .execute(
+            "UPDATE task_run SET status = ?2, started_at = datetime('now','localtime'),
+             attempt = attempt + 1 WHERE id = ?1",
+            params![id, STATUS_RUNNING],
+        )
+        .map_err(|e| format!("更新任务状态失败: {}", brief_error(&e)))?;
+    if n == 0 {
+        return Err("任务不存在，可能已被删除".to_string());
+    }
     Ok(())
 }
 
+/// 全部合法状态。`finish` 的 status 必须是其中之一。
+const ALL_STATUSES: [&str; 4] = [
+    STATUS_QUEUED,
+    STATUS_RUNNING,
+    STATUS_SUCCESS,
+    STATUS_FAILED,
+];
+
 /// 标记任务结束。
 pub fn finish(conn: &DbConn, id: i64, status: &str, message: Option<&str>) -> Result<(), String> {
-    conn.execute(
-        "UPDATE task_run SET status = ?2, message = ?3, ended_at = datetime('now','localtime')
-         WHERE id = ?1",
-        params![id, status, message],
-    )
-    .map_err(|e| format!("更新任务状态失败: {}", brief_error(&e)))?;
+    if !ALL_STATUSES.contains(&status) {
+        return Err(format!("未知的任务状态：{status}"));
+    }
+    let n = conn
+        .execute(
+            "UPDATE task_run SET status = ?2, message = COALESCE(?3, message),
+             ended_at = datetime('now','localtime') WHERE id = ?1",
+            params![id, status, message],
+        )
+        .map_err(|e| format!("更新任务状态失败: {}", brief_error(&e)))?;
+    if n == 0 {
+        return Err("任务不存在，可能已被删除".to_string());
+    }
     Ok(())
 }
 
@@ -3013,7 +3132,7 @@ pub fn list(conn: &DbConn, limit: i64) -> Result<Vec<TaskRun>, String> {
         .prepare(&sql)
         .map_err(|e| format!("准备任务查询失败: {}", brief_error(&e)))?;
     let rows = stmt
-        .query_map(params![limit.max(1)], row_to_task)
+        .query_map(params![limit.clamp(1, MAX_LIMIT)], row_to_task)
         .map_err(|e| format!("查询任务失败: {}", brief_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
@@ -3044,7 +3163,8 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRun> {
         job: row.get("job")?,
         status: row.get("status")?,
         message: row.get("message")?,
-        attempt: row.get("attempt")?,
+        // `attempt` 列可空，而模型里是 i64：NULL 会让读回整行报错。
+        attempt: row.get::<_, Option<i64>>("attempt")?.unwrap_or(0),
         started_at: row.get("started_at")?,
         ended_at: row.get("ended_at")?,
     })
@@ -3110,6 +3230,50 @@ mod tests {
         }
         assert_eq!(list(&conn, 2).expect("列出").len(), 2);
     }
+
+    /// 标记不存在的任务必须报错，不能静默返回 Ok。
+    #[test]
+    fn mark_running_of_missing_task_fails() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let err = mark_running(&conn, 999).expect_err("不存在的任务应报错");
+        assert!(err.contains("不存在"), "实际: {err}");
+    }
+
+    /// 同上，finish 也不能静默成功。
+    #[test]
+    fn finish_of_missing_task_fails() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let err = finish(&conn, 999, STATUS_SUCCESS, None).expect_err("不存在的任务应报错");
+        assert!(err.contains("不存在"), "实际: {err}");
+    }
+
+    /// 非法状态必须在进 SQL 之前就被挡掉——
+    /// 否则用户看到的是一段英文 SQL 约束报错。
+    #[test]
+    fn finish_rejects_unknown_status() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "collect").expect("创建");
+        let err = finish(&conn, t.id, "bogus", None).expect_err("非法状态应被拒绝");
+        assert!(err.contains("状态"), "实际: {err}");
+        // 状态没被改坏
+        let rows = list(&conn, 10).expect("列出");
+        assert_eq!(rows[0].status, STATUS_QUEUED);
+    }
+
+    /// `finish` 传 None 不该抹掉上一次的 message。
+    #[test]
+    fn finish_without_message_keeps_previous_message() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "collect").expect("创建");
+        finish(&conn, t.id, STATUS_SUCCESS, Some("采到 3 条")).expect("第一次");
+        finish(&conn, t.id, STATUS_SUCCESS, None).expect("第二次");
+        let rows = list(&conn, 10).expect("列出");
+        assert_eq!(rows[0].message.as_deref(), Some("采到 3 条"));
+    }
 }
 ```
 
@@ -3134,7 +3298,7 @@ pub mod task_run;
 cargo test --manifest-path src-tauri/Cargo.toml domain::source_config domain::task_run
 ```
 
-Expected: PASS（source_config 8 条 + task_run 4 条）
+Expected: PASS（source_config 11 条 + task_run 8 条）
 
 > `cargo test` 只接受一个过滤串。跑两个过滤器要分两次，或者用 `cargo test --manifest-path src-tauri/Cargo.toml domain::` 一次跑全部 domain 测试。
 >
@@ -3151,7 +3315,7 @@ git add src-tauri/src/domain/source_config.rs src-tauri/src/domain/task_run.rs s
 git commit -m "feat(domain): 采集源与任务记录的 SQL"
 ```
 
-Expected: 全绿（基线 155 + 本任务 12 = **167 条**）
+Expected: 全绿（基线 155 + 本任务 19 = **174 条**）
 
 ---
 
@@ -3487,7 +3651,7 @@ git add src-tauri/src/infra/http.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): HTTP 客户端 + 单域名限速（并发 1、间隔 2 秒）"
 ```
 
-Expected: 全绿（基线 167 + 本任务 7 = **174 条**）
+Expected: 全绿（基线 174 + 本任务 7 = **181 条**）
 
 ---
 
@@ -3798,7 +3962,7 @@ git add src-tauri/src/infra/robots.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): robots.txt 解析与判定"
 ```
 
-Expected: 全绿（基线 174 + 本任务 11 = **185 条**）
+Expected: 全绿（基线 181 + 本任务 11 = **192 条**）
 
 ---
 
@@ -4353,7 +4517,7 @@ git add src-tauri/src/domain/collector.rs src-tauri/src/domain/mod.rs src-tauri/
 git commit -m "feat(domain): 采集编排（robots 判定、限速、限长、幂等落库）"
 ```
 
-Expected: 全绿（基线 185 + 本任务 8 = **193 条**）
+Expected: 全绿（基线 192 + 本任务 8 = **200 条**）
 
 ---
 
