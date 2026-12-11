@@ -74,15 +74,26 @@ sha256(source_id || '\x1f' || (url ?? '') || '\x1f' || title)
 ```sql
 INSERT INTO material (...) VALUES (...)
 ON CONFLICT(ip_id, fingerprint) DO UPDATE SET
-  summary = excluded.summary,
-  content = excluded.content,
-  category = excluded.category,
-  hot_score = excluded.hot_score,
-  published_at = excluded.published_at
+  summary      = COALESCE(excluded.summary, summary),
+  content      = COALESCE(excluded.content, content),
+  category     = excluded.category,
+  hot_score    = COALESCE(excluded.hot_score, hot_score),
+  published_at = COALESCE(excluded.published_at, published_at)
 ```
 
 - **不要**更新 `used_count`——那是 S3 选题消费时累加的，采集器碰它就是越权。
 - `ON CONFLICT` 依赖 `001_init.sql` 里的 `CREATE UNIQUE INDEX idx_material_ip_fp ON material(ip_id, fingerprint)`。
+- **`excluded.x` 必须包一层 `COALESCE(excluded.x, x)`**（last-non-null wins）。
+  直接写 `excluded.x` 是「last-write-wins」：**NULL 会把已有值抹成空**。
+  手动录入（`add_manual`）的 `summary` 与 `hot_score` 恒为 `None`，
+  所以用户第二次录入同一个 url+标题、这次没填正文时，
+  第一次存的正文会被静默清空——用户存了两条内容不同的素材，只剩一条空壳。
+  采集路径不受影响：采集器每轮都带 `Some(hot_score)` 与内容摘要，`COALESCE` 取新值。
+- upsert 里**不写 `title` / `url` / `source`**：它们是行的身份，不是可更新字段。
+- 「是否新增」标志位是**尽力而为**：它来自写库**前**的一次预读 SELECT，
+  与随后的 INSERT 之间没有事务，极端并发下可能把「更新」报成「新增」。
+  它只用来填采集报表的计数，**不影响数据正确性**（去重靠 `ON CONFLICT` 保证）。
+  要精确得把预读与写入放进同一个 `BEGIN IMMEDIATE` 事务，代价与收益不成比例。
 
 ### 5. `domain/**` 不得 `use tauri::`
 
@@ -1789,7 +1800,7 @@ git commit -m "feat(domain): 关键词分类 + 时效衰减热度分"
 
 ```rust
 use crate::domain::{classify, fingerprint};
-use crate::infra::db::{conn, DbConn, DbPool};
+use crate::infra::db::{brief_error, conn, DbPool};
 use crate::models::Material;
 use rusqlite::params;
 
@@ -1817,21 +1828,31 @@ pub fn list(
     limit: Option<i64>,
 ) -> Result<Vec<Material>, String> {
     let conn = conn(pool)?;
-    let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let limit = effective_limit(limit);
     let sql = format!(
         "SELECT {COLUMNS} FROM material \
          WHERE ip_id = ?1 AND (?2 IS NULL OR category = ?2) \
          ORDER BY hot_score DESC, id DESC LIMIT ?3"
     );
-    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备素材列表查询失败: {e}"))?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备素材列表查询失败: {}", brief_error(&e)))?;
     let rows = stmt
         .query_map(params![ip_id, category, limit], row_to_material)
-        .map_err(|e| format!("查询素材列表失败: {e}"))?;
+        .map_err(|e| format!("查询素材列表失败: {}", brief_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r.map_err(|e| format!("读取素材列表出错: {e}"))?);
+        out.push(r.map_err(|e| format!("读取素材列表出错: {}", brief_error(&e)))?);
     }
     Ok(out)
+}
+
+/// 把传入的 limit 夹到 `[1, MAX_LIMIT]`；`None` 用默认条数。
+///
+/// 抽成纯函数是为了能**直接测这张表**——在 SQL 层只看得到「返回了几行」，
+/// 「夹到 1」和「夹到 2」不造够数据区分不出来。
+fn effective_limit(limit: Option<i64>) -> i64 {
+    limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
 
 /// 写入或更新一条素材。
@@ -1840,10 +1861,25 @@ pub fn list(
 /// 后者是 TOCTOU 竞态：两个采集任务同时处理同一条目时，
 /// 两次 SELECT 都没查到，各自 INSERT，插出两行。
 ///
+/// **DO UPDATE 是 last-non-null wins**：`summary` / `content` / `hot_score` /
+/// `published_at` 都写成 `COALESCE(excluded.x, x)`——新值为 NULL 时**保留原值**。
+/// 直接写 `excluded.x` 是 last-write-wins，NULL 会把已有值抹成空：
+/// `add_manual` 的 `summary` 与 `hot_score` 恒为 `None`、`content` 在用户没填时
+/// 为 `None`，用户第二次录入同一个素材、这次没填正文时，第一次存的正文会被静默清空。
+///
 /// **DO UPDATE 不碰 `used_count`**：那是 S3 选题消费时累加的，采集器碰它是越权。
+/// 同理不碰 `title` / `url` / `source`：这三列是素材的身份标识，
+/// 同一个指纹只应代表同一条素材。
+///
+/// **调用方必须先 trim 标题再算指纹**：`upsert` 存进库里的是 trim 过的标题，
+/// 若指纹按未 trim 的标题算，同一条素材两轮采集的空白差异会算出两个指纹、插出两行。
+///
+/// **「是否新增」标志位是尽力而为**：它来自写库**前**的一次预读 SELECT，
+/// 与随后的 INSERT 之间没有事务，极端并发下可能把「更新」报成「新增」。
+/// 它只用来填采集报表的计数，**不影响数据正确性**（去重靠 `ON CONFLICT` 保证）。
 ///
 /// 返回 `(落库后的行, 是否新增)`。
-pub fn upsert(conn: &DbConn, m: &Material) -> Result<(Material, bool), String> {
+pub fn upsert(conn: &rusqlite::Connection, m: &Material) -> Result<(Material, bool), String> {
     let fp = m
         .fingerprint
         .as_deref()
@@ -1872,18 +1908,18 @@ pub fn upsert(conn: &DbConn, m: &Material) -> Result<(Material, bool), String> {
     ) {
         Ok(()) => true,
         Err(rusqlite::Error::QueryReturnedNoRows) => false,
-        Err(e) => return Err(format!("查询素材是否已存在失败: {e}")),
+        Err(e) => return Err(format!("查询素材是否已存在失败: {}", brief_error(&e))),
     };
     conn.execute(
         "INSERT INTO material (ip_id, source, source_id, url, title, summary, content,
                                category, hot_score, published_at, fingerprint)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(ip_id, fingerprint) DO UPDATE SET
-           summary     = excluded.summary,
-           content     = excluded.content,
-           category    = excluded.category,
-           hot_score   = excluded.hot_score,
-           published_at = excluded.published_at",
+           summary      = COALESCE(excluded.summary, summary),
+           content      = COALESCE(excluded.content, content),
+           category     = excluded.category,
+           hot_score    = COALESCE(excluded.hot_score, hot_score),
+           published_at = COALESCE(excluded.published_at, published_at)",
         params![
             m.ip_id,
             m.source,
@@ -1898,43 +1934,49 @@ pub fn upsert(conn: &DbConn, m: &Material) -> Result<(Material, bool), String> {
             fp,
         ],
     )
-    .map_err(|e| format!("写入素材失败: {e}"))?;
+    .map_err(|e| format!("写入素材失败: {}", brief_error(&e)))?;
 
     let stored = get_by_fingerprint(conn, m.ip_id, fp)?;
     Ok((stored, !existed))
 }
 
 /// 按 (ip_id, fingerprint) 读一条素材（复用传入的连接）。
-fn get_by_fingerprint(conn: &DbConn, ip_id: i64, fp: &str) -> Result<Material, String> {
+fn get_by_fingerprint(
+    conn: &rusqlite::Connection,
+    ip_id: i64,
+    fp: &str,
+) -> Result<Material, String> {
     let sql = format!("SELECT {COLUMNS} FROM material WHERE ip_id = ?1 AND fingerprint = ?2");
-    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备素材查询失败: {e}"))?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备素材查询失败: {}", brief_error(&e)))?;
     let row = stmt
         .query_row(params![ip_id, fp], row_to_material)
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => "素材不存在".to_string(),
-            other => format!("读取素材失败: {other}"),
+            other => format!("读取素材失败: {}", brief_error(&other)),
         })?;
     Ok(row)
 }
 
 /// 统计某人设下的素材条数。
-pub fn count(conn: &DbConn, ip_id: i64) -> Result<i64, String> {
+pub fn count(conn: &rusqlite::Connection, ip_id: i64) -> Result<i64, String> {
     conn.query_row(
         "SELECT COUNT(*) FROM material WHERE ip_id = ?1",
         params![ip_id],
         |r| r.get(0),
     )
-    .map_err(|e| format!("统计素材失败: {e}"))
+    .map_err(|e| format!("统计素材失败: {}", brief_error(&e)))
 }
 
 /// 统计某个采集源下的素材条数（删源前的守卫用）。
-pub fn count_by_source(conn: &DbConn, source_id: i64) -> Result<i64, String> {
+pub fn count_by_source(conn: &rusqlite::Connection, source_id: i64) -> Result<i64, String> {
     conn.query_row(
         "SELECT COUNT(*) FROM material WHERE source_id = ?1",
         params![source_id],
         |r| r.get(0),
     )
-    .map_err(|e| format!("统计源下素材失败: {e}"))
+    .map_err(|e| format!("统计源下素材失败: {}", brief_error(&e)))
 }
 
 /// 手动录入一条素材。
@@ -1946,7 +1988,15 @@ pub fn count_by_source(conn: &DbConn, source_id: i64) -> Result<i64, String> {
 ///
 /// 所以：**有 url 的**手动素材照规格公式算（url 不同则指纹不同）；
 /// **没有 url 的**手动素材改用 `sha256("manual\x1f{title}\x1f{content}")`。
-/// 存的 `url` 列仍然是 NULL——偏离只发生在指纹计算，不污染数据。
+///
+/// 偏离只发生在指纹的**计算口径**：存进 `fingerprint` 列的值与规格公式不同
+/// （`url` 列仍是 NULL，数据本身没被污染），但任何按规格公式重算指纹来去重的
+/// 后续功能都对不上手动素材。
+///
+/// 另外：带 url 的手动素材指纹是 `sha256("\x1f{url}\x1f{title}")`，
+/// 与将来 `source_id` 为 NULL 的 `api` 源素材**共用同一命名空间**——
+/// 两者撞上时，手动录入会把那条 api 素材的打分与正文覆盖掉。
+/// S2 只产 RSS（`source_id` 恒为 `Some`），撞不上；引入 api 源时必须重新设计指纹口径。
 ///
 /// 分类：用户指定就用用户指定的，没指定就按关键词自动分类。
 pub fn add_manual(
@@ -2054,7 +2104,7 @@ mod tests {
     }
 
     /// 建一个 ip_profile，返回它的 id。
-    fn seed_ip(conn: &DbConn) -> i64 {
+    fn seed_ip(conn: &rusqlite::Connection) -> i64 {
         conn.execute(
             "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
             [],
@@ -2272,6 +2322,143 @@ mod tests {
         );
     }
 
+    /// `effective_limit` 这张表必须钉死——
+    /// 夹取逻辑一旦被改写，SQL 层只看得见「返回了几行」，很难发现。
+    #[test]
+    fn effective_limit_clamps_into_range() {
+        assert_eq!(effective_limit(None), DEFAULT_LIMIT);
+        assert_eq!(effective_limit(Some(0)), 1, "limit=0 必须夹到 1");
+        assert_eq!(effective_limit(Some(-5)), 1, "负数必须夹到 1");
+        assert_eq!(effective_limit(Some(1000)), 1000);
+        assert_eq!(effective_limit(Some(1001)), MAX_LIMIT, "超上限必须夹到 1000");
+        assert_eq!(effective_limit(Some(999_999)), MAX_LIMIT);
+    }
+
+    /// DB 层确实应用了夹取：`limit=0` 必须只回 **1 行**，不是 0 行、也不是全部行。
+    ///
+    /// 造 2 行数据是必要的：库里只有 1 行时，「夹到 1」和「夹到 2」返回的行数一样，
+    /// 区分不出来。
+    #[test]
+    fn list_limit_zero_returns_exactly_one_of_two_rows() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let mut a = rss_material(ip_id, "甲", 1.0);
+        a.fingerprint = Some("fp-lim-a".into());
+        let mut b = rss_material(ip_id, "乙", 2.0);
+        b.fingerprint = Some("fp-lim-b".into());
+        upsert(&conn, &a).expect("写入甲");
+        upsert(&conn, &b).expect("写入乙");
+        assert_eq!(count(&conn, ip_id).unwrap(), 2, "库里应有 2 行");
+
+        let rows = list(&pool, ip_id, None, Some(0)).expect("列出");
+        assert_eq!(rows.len(), 1, "limit=0 必须被夹到 1，只回一行");
+    }
+
+    /// 素材没有指纹就必须拒绝入库，且**失败不落库**。
+    ///
+    /// 指纹是去重键：`material` 上有 `UNIQUE(ip_id, fingerprint)` 索引，
+    /// 没有指纹的行一旦插进去，任何按指纹去重的后续逻辑都会漏掉它。
+    #[test]
+    fn upsert_rejects_a_material_without_fingerprint() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let mut m = rss_material(ip_id, "标题", 1.0);
+        m.fingerprint = None;
+
+        let err = upsert(&conn, &m).expect_err("没有指纹的素材应被拒绝");
+        assert!(err.contains("指纹"), "错误信息应指出指纹缺失，实际: {err}");
+        assert_eq!(count(&conn, ip_id).unwrap(), 0, "被拒绝的素材不应留在库里");
+    }
+
+    /// 列表必须按人设隔离：不同人设的素材不能混在一起返回。
+    ///
+    /// 两个 `ip_profile` 行都要**真实插入**——`material.ip_id` 有外键指向
+    /// `ip_profile(id)`，不插父行素材根本写不进去。
+    #[test]
+    fn list_only_returns_materials_of_the_given_ip() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip1 = seed_ip(&conn);
+        conn.execute(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试2', '技术', '人设2')",
+            [],
+        )
+        .expect("插入人设2");
+        let ip2 = conn.last_insert_rowid();
+
+        let mut a = rss_material(ip1, "人设一的素材", 1.0);
+        a.fingerprint = Some("fp-of-ip1".into());
+        let mut b = rss_material(ip2, "人设二的素材", 2.0);
+        b.fingerprint = Some("fp-of-ip2".into());
+        upsert(&conn, &a).expect("写入人设一");
+        upsert(&conn, &b).expect("写入人设二");
+
+        let rows = list(&pool, ip1, None, None).expect("列出");
+        assert_eq!(rows.len(), 1, "只应返回指定人设的素材");
+        assert_eq!(rows[0].title, "人设一的素材");
+        assert_eq!(rows[0].ip_id, ip1);
+    }
+
+    /// 同指纹二次写入**不能**改掉 `title` / `url` / `source`。
+    ///
+    /// 这三列不在 `DO UPDATE` 的 SET 子句里，是有意为之：它们是素材的**身份标识**，
+    /// 同一个指纹只应代表同一条素材。采集器每轮带来的标题/url 与首轮一致，
+    /// 改它们只会把「同一素材的两次观测」变成「两个不同的东西共用一个指纹」。
+    #[test]
+    fn upsert_does_not_overwrite_title_url_or_source() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let m = rss_material(ip_id, "第一次的标题", 1.0);
+        let (first, _) = upsert(&conn, &m).expect("首次写入");
+
+        let mut m2 = m.clone();
+        m2.title = "第二次的标题".into();
+        m2.url = Some("https://b.com/other".into());
+        m2.source = "manual".into();
+        let (second, _) = upsert(&conn, &m2).expect("二次写入");
+
+        assert_eq!(first.id, second.id, "同指纹应是同一行");
+        assert_eq!(second.title, "第一次的标题", "title 不该被覆盖");
+        assert_eq!(second.url.as_deref(), Some("https://a.com/p"), "url 不该被覆盖");
+        assert_eq!(second.source, "rss", "source 不该被覆盖");
+    }
+
+    /// 重复录入同一个手动素材、这次没填正文时，**第一次的正文必须还在**。
+    ///
+    /// 指纹是 `sha256("\x1f{url}\x1f{title}")`——同 url 同标题必然同指纹，
+    /// 于是第二次走 `DO UPDATE` 分支。若 SET 子句直接写 `excluded.content`，
+    /// 用户没填的正文（NULL）会把已存的正文**静默清空**：用户存了两条内容不同的素材，
+    /// 库里只剩一条空壳。`COALESCE(excluded.content, content)` 修掉了这个。
+    #[test]
+    fn re_adding_the_same_manual_material_keeps_existing_content() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+
+        let first = add_manual(
+            &pool,
+            ip_id,
+            "同一个标题",
+            Some("重要正文"),
+            Some("https://a.com/p"),
+            None,
+        )
+        .expect("首次录入");
+        let second = add_manual(&pool, ip_id, "同一个标题", None, Some("https://a.com/p"), None)
+            .expect("二次录入");
+
+        assert_eq!(first.id, second.id, "同 url 同标题应是同一行");
+        assert_eq!(
+            second.content.as_deref(),
+            Some("重要正文"),
+            "第二次没填正文不应把已存的正文清空"
+        );
+        assert_eq!(count(&conn, ip_id).unwrap(), 1, "行数不应增加");
+    }
+
     /// 手动录入：标题空要报错，且失败不落库。
     #[test]
     fn add_manual_rejects_empty_title() {
@@ -2403,7 +2590,7 @@ pub mod score;
 cargo test --manifest-path src-tauri/Cargo.toml domain::material
 ```
 
-Expected: PASS（15 条）
+Expected: PASS（21 条）
 
 > **必须先注册再跑测试**：没在 `mod.rs` 里 `pub mod` 声明的 `.rs` 文件
 > **根本不会被 rustc 编译**，测试命令会匹配到 **0 条测试**、打印 `ok`——
@@ -2416,7 +2603,7 @@ Expected: PASS（15 条）
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Expected: 全绿（基线 134 + 本任务 15 = **149 条**）
+Expected: 全绿（基线 134 + 本任务 21 = **155 条**）
 
 - [ ] **Step 5: 提交**
 
@@ -2938,7 +3125,7 @@ git add src-tauri/src/domain/source_config.rs src-tauri/src/domain/task_run.rs s
 git commit -m "feat(domain): 采集源与任务记录的 SQL"
 ```
 
-Expected: 全绿（基线 149 + 本任务 12 = **161 条**）
+Expected: 全绿（基线 155 + 本任务 12 = **167 条**）
 
 ---
 
@@ -3274,7 +3461,7 @@ git add src-tauri/src/infra/http.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): HTTP 客户端 + 单域名限速（并发 1、间隔 2 秒）"
 ```
 
-Expected: 全绿（基线 161 + 本任务 7 = **168 条**）
+Expected: 全绿（基线 167 + 本任务 7 = **174 条**）
 
 ---
 
@@ -3585,7 +3772,7 @@ git add src-tauri/src/infra/robots.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): robots.txt 解析与判定"
 ```
 
-Expected: 全绿（基线 168 + 本任务 11 = **179 条**）
+Expected: 全绿（基线 174 + 本任务 11 = **185 条**）
 
 ---
 
@@ -4115,7 +4302,7 @@ git add src-tauri/src/domain/collector.rs src-tauri/src/domain/mod.rs src-tauri/
 git commit -m "feat(domain): 采集编排（robots 判定、限速、限长、幂等落库）"
 ```
 
-Expected: 全绿（基线 179 + 本任务 8 = **187 条**）
+Expected: 全绿（基线 185 + 本任务 8 = **193 条**）
 
 ---
 
