@@ -281,4 +281,26 @@ mod tests {
         let rows = list(&conn, Some(10)).expect("列出");
         assert_eq!(rows[0].attempt, 0, "NULL 应回落到 0");
     }
+
+    /// `attempt` 为 NULL 时，`mark_running` 必须把它当成 **0 次**再自增，
+    /// 而不是让 `NULL + 1` 永远等于 NULL。
+    ///
+    /// **这条测试守的是写端的 `COALESCE`**：库里 `attempt = 0` 的行上，
+    /// `attempt + 1` 与 `COALESCE(attempt, 0) + 1` 结果都是 1，
+    /// 改掉 `COALESCE` 测试照样绿——只有先把 `attempt` 置成 NULL，
+    /// 两者的差别才显现出来。
+    #[test]
+    fn mark_running_counts_a_null_attempt_as_zero() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "collect").expect("创建");
+        conn.execute(
+            "UPDATE task_run SET attempt = NULL WHERE id = ?1",
+            params![t.id],
+        )
+        .expect("把尝试次数置空");
+        mark_running(&conn, t.id).expect("标记运行");
+        let rows = list(&conn, Some(10)).expect("列出");
+        assert_eq!(rows[0].attempt, 1, "NULL 应按 0 次起算，自增后是 1");
+    }
 }
