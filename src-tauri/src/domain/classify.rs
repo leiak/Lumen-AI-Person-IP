@@ -75,9 +75,12 @@ pub struct Markup<'a>(pub &'a str);
 ///
 /// **只按 ASCII 空白切分**（`split_ascii_whitespace` 而不是 `split_whitespace`）：
 /// `&nbsp;`（U+00A0）也算 Unicode 空白，`split_whitespace` 会把它当分隔符——
-/// 「不要&nbsp;买这款」被切成「不要 买这款」，正文里凭空多个空格，
-/// 「不要买」这个词也就此对不上（词表匹配那侧另有去空白兜底）。
+/// 「不要&nbsp;买这款」被切成「不要 买这款」，正文里凭空多个空格。
 /// U+00A0 是**不换行空格**，语义上属于词内部，不该被切。
+///
+/// 注意：**关键词匹配**那侧另有 `bucket_of` 里的去空白兜底，与这里无关——
+/// 这里影响的是**落库正文的空白保真度**（`material.summary` / `content`
+/// 原样展示给用户）：`&nbsp;` 会被保留成 NBSP，而不是被换成普通空格。
 pub fn plain_text(html: &str) -> String {
     let mut doc = Html::parse_document(html);
 
@@ -127,19 +130,39 @@ pub fn plain_text(html: &str) -> String {
 /// 词内标点——`well-` + `known` 是 `well-known`，切成 `well- known`
 /// 会把词改坏。
 ///
-/// **闭合类标点（`)` `]` `}` `"` `'`）也在内**：它们同样只出现在词的**末尾**，
-/// 不会出现在词内部（`don't` 的撇号在中间，收尾的是 `t`），
-/// 所以 `<span>(note)</span><span>hello</span>` 该是 "(note) hello" 而不是 "(note)hello"。
+/// **闭合类标点（`)` `]` `}` `"` `'`）也在内**：规则是「**以该标点收尾的块**」
+/// 与下一块之间视为词边界，所以 `<span>(note)</span><span>hello</span>`
+/// 该是 "(note) hello" 而不是 "(note)hello"。
+///
+/// **代价**：撇号 `'` 其实可以出现在词**内部**，所以标签边界正好落在撇号后面时
+/// 会被切开（`don'` + `t` → `don' t`）。这与既有的「英文词在标签边界处被切开」
+/// （`hello` + `world` → `hello world`）是同一类行为，不是新缺陷；
+/// 撤掉 `'` 只会把 `James'` + `book` 粘成 `James'book`，更糟。
 const SENTENCE_PUNCT: &[char] = &['.', '!', '?', ';', ':', ',', ')', ']', '}', '"', '\''];
 
-/// 前一块是不是「裸数字字面量」（只有数字、小数点、千分位逗号）。
+/// 前一块是不是「裸数字字面量」（只有数字、小数点、千分位逗号，且**至少有一位数字**）。
 ///
 /// **这是「小数」与「句末」的分界**：同样是「以 `.` 结尾」，
 /// `3.` + `14` 是小数 `3.14`，而 `Buy now.` + `50% off` 是两句之间。
 /// 只看「下一段是不是数字开头」分不开这两种情形——
 /// 那会把句子粘成 "Buy now.50% off"，正文被改坏还要落库展示。
+///
+/// **要求至少一位数字**：只由标点组成的块（`.` / `,` / `..`）不是数字字面量，
+/// 否则 `<span>.</span><span>5</span>` 会被拼成 ".5"。
+///
+/// **取舍（有意为之）**：整块是裸数字时按小数续写，所以 `<p>1.</p><p>5 reasons</p>`
+/// 会得到 "1.5 reasons"（有序列表编号与后文粘连）。「小数」与「句末」在这类输入上
+/// 本来就是二选一的歧义，选「小数」是因为 `3.14` 这类真实小数比列表编号常见得多。
 fn is_numeric_literal(s: &str) -> bool {
-    s.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+    let mut has_digit = false;
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            has_digit = true;
+        } else if c != '.' && c != ',' {
+            return false;
+        }
+    }
+    has_digit
 }
 
 /// 两个相邻文本块之间要不要插空格。
@@ -405,6 +428,12 @@ mod tests {
             "1,000",
             "千分位逗号不应被切开"
         );
+        // 只由标点组成的块**不是**数字字面量——「数字字面量」至少要有一位数字。
+        assert_eq!(
+            plain_text("<span>.</span><span>5</span>"),
+            ". 5",
+            "单独的标点不该被当数字字面量"
+        );
     }
 
     /// 闭合类标点后面要留空格。
@@ -422,6 +451,14 @@ mod tests {
             plain_text("<span>\"Hello\"</span><span>world</span>"),
             "\"Hello\" world",
             "引号后应留空格"
+        );
+        // **取舍**：撇号可以出现在词内部，标签边界正好落在它后面时会被切开。
+        // 这与「英文词在标签边界处被切开」（`hello` + `world`）是同一类行为，
+        // 不是新缺陷——撤掉 `'` 只会把 `James'` + `book` 粘成 `James'book`。
+        assert_eq!(
+            plain_text("<span>don'</span><span>t</span>"),
+            "don' t",
+            "词内撇号在标签边界处会被切开（已知取舍）"
         );
     }
 

@@ -850,9 +850,12 @@ pub struct Markup<'a>(pub &'a str);
 ///
 /// **只按 ASCII 空白切分**（`split_ascii_whitespace` 而不是 `split_whitespace`）：
 /// `&nbsp;`（U+00A0）也算 Unicode 空白，`split_whitespace` 会把它当分隔符——
-/// 「不要&nbsp;买这款」被切成「不要 买这款」，正文里凭空多个空格，
-/// 「不要买」这个词也就此对不上（词表匹配那侧另有去空白兜底）。
+/// 「不要&nbsp;买这款」被切成「不要 买这款」，正文里凭空多个空格。
 /// U+00A0 是**不换行空格**，语义上属于词内部，不该被切。
+///
+/// 注意：**关键词匹配**那侧另有 `bucket_of` 里的去空白兜底，与这里无关——
+/// 这里影响的是**落库正文的空白保真度**（`material.summary` / `content`
+/// 原样展示给用户）：`&nbsp;` 会被保留成 NBSP，而不是被换成普通空格。
 pub fn plain_text(html: &str) -> String {
     let mut doc = Html::parse_document(html);
 
@@ -902,19 +905,39 @@ pub fn plain_text(html: &str) -> String {
 /// 词内标点——`well-` + `known` 是 `well-known`，切成 `well- known`
 /// 会把词改坏。
 ///
-/// **闭合类标点（`)` `]` `}` `"` `'`）也在内**：它们同样只出现在词的**末尾**，
-/// 不会出现在词内部（`don't` 的撇号在中间，收尾的是 `t`），
-/// 所以 `<span>(note)</span><span>hello</span>` 该是 "(note) hello" 而不是 "(note)hello"。
+/// **闭合类标点（`)` `]` `}` `"` `'`）也在内**：规则是「**以该标点收尾的块**」
+/// 与下一块之间视为词边界，所以 `<span>(note)</span><span>hello</span>`
+/// 该是 "(note) hello" 而不是 "(note)hello"。
+///
+/// **代价**：撇号 `'` 其实可以出现在词**内部**，所以标签边界正好落在撇号后面时
+/// 会被切开（`don'` + `t` → `don' t`）。这与既有的「英文词在标签边界处被切开」
+/// （`hello` + `world` → `hello world`）是同一类行为，不是新缺陷；
+/// 撤掉 `'` 只会把 `James'` + `book` 粘成 `James'book`，更糟。
 const SENTENCE_PUNCT: &[char] = &['.', '!', '?', ';', ':', ',', ')', ']', '}', '"', '\''];
 
-/// 前一块是不是「裸数字字面量」（只有数字、小数点、千分位逗号）。
+/// 前一块是不是「裸数字字面量」（只有数字、小数点、千分位逗号，且**至少有一位数字**）。
 ///
 /// **这是「小数」与「句末」的分界**：同样是「以 `.` 结尾」，
 /// `3.` + `14` 是小数 `3.14`，而 `Buy now.` + `50% off` 是两句之间。
 /// 只看「下一段是不是数字开头」分不开这两种情形——
 /// 那会把句子粘成 "Buy now.50% off"，正文被改坏还要落库展示。
+///
+/// **要求至少一位数字**：只由标点组成的块（`.` / `,` / `..`）不是数字字面量，
+/// 否则 `<span>.</span><span>5</span>` 会被拼成 ".5"。
+///
+/// **取舍（有意为之）**：整块是裸数字时按小数续写，所以 `<p>1.</p><p>5 reasons</p>`
+/// 会得到 "1.5 reasons"（有序列表编号与后文粘连）。「小数」与「句末」在这类输入上
+/// 本来就是二选一的歧义，选「小数」是因为 `3.14` 这类真实小数比列表编号常见得多。
 fn is_numeric_literal(s: &str) -> bool {
-    s.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+    let mut has_digit = false;
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            has_digit = true;
+        } else if c != '.' && c != ',' {
+            return false;
+        }
+    }
+    has_digit
 }
 
 /// 两个相邻文本块之间要不要插空格。
@@ -1180,6 +1203,12 @@ mod tests {
             "1,000",
             "千分位逗号不应被切开"
         );
+        // 只由标点组成的块**不是**数字字面量——「数字字面量」至少要有一位数字。
+        assert_eq!(
+            plain_text("<span>.</span><span>5</span>"),
+            ". 5",
+            "单独的标点不该被当数字字面量"
+        );
     }
 
     /// 闭合类标点后面要留空格。
@@ -1197,6 +1226,14 @@ mod tests {
             plain_text("<span>\"Hello\"</span><span>world</span>"),
             "\"Hello\" world",
             "引号后应留空格"
+        );
+        // **取舍**：撇号可以出现在词内部，标签边界正好落在它后面时会被切开。
+        // 这与「英文词在标签边界处被切开」（`hello` + `world`）是同一类行为，
+        // 不是新缺陷——撤掉 `'` 只会把 `James'` + `book` 粘成 `James'book`。
+        assert_eq!(
+            plain_text("<span>don'</span><span>t</span>"),
+            "don' t",
+            "词内撇号在标签边界处会被切开（已知取舍）"
         );
     }
 
@@ -1994,9 +2031,25 @@ fn row_to_material(row: &rusqlite::Row<'_>) -> rusqlite::Result<Material> {
 mod tests {
     use super::*;
 
+    /// 建一个空库 + 连接池。
+    ///
+    /// **必须先插一行 `source_config`**：`material.source_id` 有外键指向
+    /// `source_config(id)`，而 `infra/db.rs` 给**每条连接**都开了
+    /// `PRAGMA foreign_keys = ON`——引用一个不存在的 source_id 会直接报
+    /// "FOREIGN KEY constraint failed"，所有写素材的测试都会挂。
+    ///
+    /// 这个库是刚建的，`source_config` 是空的，所以插入的这行 id 必然是 1，
+    /// 与 `rss_material` 里用的 `source_id: Some(1)` 对得上。
     fn temp_pool() -> (tempfile::TempDir, DbPool) {
         let dir = tempfile::tempdir().expect("创建临时目录");
         let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        let c = conn(&pool).expect("取连接");
+        c.execute(
+            "INSERT INTO source_config (kind, name, url) VALUES ('rss', '测试源', 'https://a.com/feed')",
+            [],
+        )
+        .expect("插入采集源");
+        assert_eq!(c.last_insert_rowid(), 1, "source_config 的首行 id 应为 1");
         (dir, pool)
     }
 
@@ -6032,4 +6085,5 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] `cargo clippy --all-targets -- -D warnings` 退出码 0
 - [ ] `pnpm test` / `pnpm typecheck` / `pnpm build` 全过
 - [ ] 没有新增被 `#[ignore]` 的测试
+- [ ] 计划里的代码块与仓库文件**逐字一致**：`python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s2-material-collect.md --check` 退出码 0
 
