@@ -3726,8 +3726,12 @@ pub async fn get(url: &str) -> Result<HttpResponse, String> {
     Ok(HttpResponse { status, bytes })
 }
 
+/// 本模块的测试。
+///
+/// **`pub(crate)` 是给 `infra/robots.rs` 用的**：它那边也有会改动全局限速器
+/// 的用例（要访问网络），两边共用同一把 `GLOBAL_LOCK` 才不会互相干扰。
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::io::{Read, Write};
@@ -3738,7 +3742,7 @@ mod tests {
     ///
     /// `get()` 走的是全局限速器，两个用例并发跑会互相改间隔，
     /// 让「许可是否活到响应结束」的断言变得不确定。
-    static GLOBAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static GLOBAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn split_url_extracts_origin_host_and_path() {
@@ -4194,9 +4198,32 @@ Expected: 全绿（基线 181 + 本任务 12 = **193 条**）
 
 - 按 `User-agent:` 分组，连续多个 `User-agent:` 属于同一组；
 - 优先用**精确匹配** `LumenPersonIP` 的组；没有就用 `*` 组；都没有 → 允许；
+- **一条规则都没有的组不算「匹配到精确组」**——否则 `*` 组的 `Disallow` 会被整条漏掉，
+  那是实打实的违反 robots.txt；宁可按 `*` 多禁一点，也不要漏抓被禁的路径；
+  但**空值 `Disallow:` 不算「没有规则」**：那是站点明说「对这个 agent 没有限制」
+  （放行全部路径的标准写法，RFC 9309 / Google 同款），匹配到精确组就只看它，`*` 组不适用；
 - 组内**最长匹配优先**，长度相同时 **Allow 优先**；
 - `Disallow:`（值为空）= 不限制任何路径 → 跳过该条；
-- `Allow:` / `Disallow:` 支持 `*` 通配与 `$` 结尾锚。
+- `Allow:` / `Disallow:` 支持 `*` 通配与 `$` 结尾锚；
+- **规则模式要按 WHATWG path 编码集做百分号编码归一化后再比较**——
+  URL 侧的 path 一定是编码过的（`/私密` → `/%E7%A7%81%E5%AF%86`），
+  规则侧不归一化就**永远匹配不上**，等于没禁。
+
+**状态码口径**（`check()` 拿 robots.txt 时的判定）：
+
+| 响应 | 判定 | 理由 |
+|---|---|---|
+| `2xx` | 按规则判定 | 正常拿到 robots.txt |
+| `404` / `410` / 其它 `4xx` | 允许 | 没有 robots.txt = 没有限制 |
+| `401` / `403` | **拒绝** | 服务器明确拒绝 |
+| `429` / `5xx` | **拒绝** | RFC 9309 §2.3.1.4：robots.txt 不可达时按完全禁止处理 |
+| `3xx` | 允许 | reqwest 默认已跟随跳转 |
+| 网络错误 | 允许 + `warn` | **有意偏离 RFC**：是自己这边断网，fail-closed 会让整轮采集颗粒无收 |
+
+**缓存**：robots.txt **按 origin 缓存 1 小时**（同一 origin 的多个源只取一次）。
+否则 50 个同域名的源会发出 50 次 robots 请求，光限速就吃掉 100 秒，
+把 Task 8 的 180 秒总时长上限吃光。只缓存「确定的答案」（`2xx` 与 `404`），
+错误状态不缓存——一次临时 403 不该把整个域名封禁一小时。
 
 **Files:**
 - Create: `src-tauri/src/infra/robots.rs`
@@ -4209,6 +4236,10 @@ Expected: 全绿（基线 181 + 本任务 12 = **193 条**）
 ```rust
 use crate::infra::http;
 
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
 /// 一组 robots 规则。
 struct Group {
     agents: Vec<String>,
@@ -4216,7 +4247,25 @@ struct Group {
     rules: Vec<(bool, String)>,
 }
 
+/// robots.txt 缓存的有效期（1 小时）。
+const ROBOTS_CACHE_TTL: Duration = Duration::from_secs(3600);
+
+/// robots.txt 缓存：同一 origin 只取一次。
+///
+/// key = origin（`scheme://host[:port]`），value = `(规则正文, 抓取时刻)`。
+///
+/// **为什么必须有**：限速器按 host 分桶（同 host 串行、相邻两次至少隔 2 秒），
+/// 用户配 50 个**同域名**的源 → 50 次 robots 请求 → 光限速就 100 秒，
+/// 把整轮采集的时长上限吃光。RFC 9309 §2.4 也建议缓存。
+static CACHE: OnceLock<RwLock<HashMap<String, (String, Instant)>>> = OnceLock::new();
+
 /// 拆解 robots.txt 文本为分组。
+///
+/// **空行不结束分组**（RFC 9309 §2.1：group 由下一个 user-agent 行或 EOF 终止）——
+/// 很容易被后人「顺手改成空行分段」而悄悄破坏。
+///
+/// **出现在任何 user-agent 行之前的 `allow` / `disallow` 按 RFC 应被忽略**
+/// （group 必须以 user-agent 行开头）：这类规则没有归属，直接丢掉。
 fn parse_groups(text: &str) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
     let mut agents: Vec<String> = Vec::new();
@@ -4237,10 +4286,16 @@ fn parse_groups(text: &str) -> Vec<Group> {
             "user-agent" => {
                 // 遇到新的 UA 行时，如果已经攒了规则，说明上一组结束了
                 if !rules.is_empty() {
-                    groups.push(Group {
-                        agents: std::mem::take(&mut agents),
-                        rules: std::mem::take(&mut rules),
-                    });
+                    if agents.is_empty() {
+                        // 规则出现在任何 user-agent 行之前 → 没有归属，
+                        // 按 RFC 9309 §2.1 忽略掉（不留一个 agents 为空的空组）。
+                        rules.clear();
+                    } else {
+                        groups.push(Group {
+                            agents: std::mem::take(&mut agents),
+                            rules: std::mem::take(&mut rules),
+                        });
+                    }
                 }
                 agents.push(value.to_lowercase());
             }
@@ -4255,25 +4310,103 @@ fn parse_groups(text: &str) -> Vec<Group> {
     groups
 }
 
+/// C0 控制符与全部非 ASCII —— WHATWG 的 C0 control percent-encode set。
+fn needs_c0_encode(c: char) -> bool {
+    let v = c as u32;
+    // U+0000–U+001F 是 C0 控制符；U+007F 及以上（含全部非 ASCII）也要编码。
+    // 可打印 ASCII（U+0020–U+007E）不编码。
+    !(0x20..=0x7E).contains(&v)
+}
+
+/// WHATWG 的 **path** percent-encode set。
+fn in_path_encode_set(c: char) -> bool {
+    needs_c0_encode(c) || matches!(c, ' ' | '"' | '#' | '<' | '>' | '?' | '`' | '{' | '}')
+}
+
+/// WHATWG 的 **query** percent-encode set（http/https 属特殊 URL，
+/// 用的是 special-query 集，比普通 query 集多一个 `'`）。
+fn in_query_encode_set(c: char) -> bool {
+    needs_c0_encode(c) || matches!(c, ' ' | '"' | '#' | '<' | '>' | '\'')
+}
+
+/// 按给定的编码集做百分号编码。
+///
+/// **`*` / `$` / `%` 一律原样保留**：
+/// - `*` 与 `$` 是 glob 元字符，编码了就永远匹配不上；
+/// - `%` 不在编码集里，已有的百分号编码要原样保留。
+fn percent_encode(s: &str, in_set: fn(char) -> bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch == '*' || ch == '$' || ch == '%' {
+            out.push(ch);
+        } else if in_set(ch) {
+            let mut buf = [0u8; 4];
+            for byte in ch.encode_utf8(&mut buf).as_bytes() {
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// 把 robots.txt 里的规则模式归一化成 URL 侧的形式。
+///
+/// **为什么必须做**：URL 侧的 path 一定是百分号编码过的
+/// （`https://a.com/私密` → `/%E7%A7%81%E5%AF%86`，裸空格 → `%20`），
+/// 而 robots.txt 里的规则是原始 UTF-8（`Disallow: /私密`）。
+/// 两边不归一就**永远匹配不上** → 该禁的路径被判为允许，
+/// 等于没遵守 robots.txt。
+///
+/// 规则里的第一个 `?` 是「路径 / 查询串」的分界：
+/// 路径部分按 path 编码集处理，查询部分按 query 编码集处理
+/// （两者只差 `?` `` ` `` `{` `}` 与 `'`）。
+fn normalize_pattern(pattern: &str) -> String {
+    let (head, tail) = match pattern.split_once('?') {
+        Some((h, t)) => (h, Some(t)),
+        None => (pattern, None),
+    };
+    // `url` crate 对 http/https 会把路径里的 `\` 归一成 `/`（WHATWG 规则），
+    // 规则侧要跟着归一，否则两边永远对不上。
+    let head: String = head
+        .chars()
+        .map(|c| if c == '\\' { '/' } else { c })
+        .collect();
+    let mut out = percent_encode(&head, in_path_encode_set);
+    if let Some(t) = tail {
+        out.push('?');
+        out.push_str(&percent_encode(t, in_query_encode_set));
+    }
+    out
+}
+
 /// 路径模式匹配（支持 `*` 与结尾的 `$`）。
 fn glob_match(pattern: &str, path: &str) -> bool {
-    let anchored = pattern.ends_with('$');
-    let core = if anchored {
-        &pattern[..pattern.len() - 1]
-    } else {
-        pattern
+    // 用 `strip_suffix` 剥 `$` 而不是 `&pattern[..pattern.len()-1]`：
+    // 后者要靠「`$` 是 ASCII 单字节、末字节必为 `$`」才敢切，
+    // 换成多字节锚点就会切在字符中间而 panic。`strip_suffix` 没这个坑。
+    let (raw_core, anchored) = match pattern.strip_suffix('$') {
+        Some(core) => (core, true),
+        None => (pattern, false),
     };
+    let core = normalize_pattern(raw_core);
     let segs: Vec<&str> = core.split('*').collect();
     if segs.len() == 1 {
         return if anchored {
             path == core
         } else {
-            path.starts_with(core)
+            path.starts_with(&core)
         };
     }
     if !path.starts_with(segs[0]) {
         return false;
     }
+    // `segs[0]` 已被上面的 `starts_with` 证明是 path 的前缀，
+    // 所以 `segs[0].len()` 必落在 path 的字符边界上，切片安全。
     let mut rest = &path[segs[0].len()..];
     for seg in &segs[1..segs.len() - 1] {
         match rest.find(seg) {
@@ -4309,7 +4442,18 @@ pub fn is_allowed(rules: &str, path: &str) -> bool {
     let mut matched: Vec<&(bool, String)> = Vec::new();
     let mut has_exact = false;
     for g in &groups {
-        if g.agents.iter().any(|a| a.as_str().eq_ignore_ascii_case(http::UA_TOKEN)) {
+        // 一条规则都没有的组不算「匹配到精确组」——它没有针对我们说过任何话，
+        // 不该把 `*` 组的 `Disallow` 整条吞掉（那是实打实的违反 robots.txt）。
+        //
+        // 但**空值 `Disallow:` 不算「没有规则」**：那是站点明说「对这个 agent 没有限制」，
+        // 匹配到了就只看这个组，`*` 组不适用（RFC 9309 §2.2.2）。
+        if g.rules.is_empty() {
+            continue;
+        }
+        if g.agents
+            .iter()
+            .any(|a| a.as_str().eq_ignore_ascii_case(http::UA_TOKEN))
+        {
             has_exact = true;
             matched.extend(g.rules.iter());
         }
@@ -4317,6 +4461,8 @@ pub fn is_allowed(rules: &str, path: &str) -> bool {
     // 有精确组就**完全忽略** `*` 组（RFC 9309 §2.2.2）。
     if !has_exact {
         for g in &groups {
+            // `*` 是通配符、不是产品 token，所以这里是**精确比较**，
+            // 不像上面的 UA 名那样做大小写折叠。
             if g.agents.iter().any(|a| a == "*") {
                 matched.extend(g.rules.iter());
             }
@@ -4333,6 +4479,11 @@ pub fn is_allowed(rules: &str, path: &str) -> bool {
         if !glob_match(pattern, path) {
             continue;
         }
+        // 规则长度按**原始模式**的字符数算，不按编码后的：
+        // 按 Google 口径，`*` 与 `$` 各算 1 个字符；
+        // RFC 9309 的「most octets」口径只在规则含非 ASCII 时才与之有差异，
+        // 这里保持 Google 口径。别改成 `len()`（字节数）——
+        // 那会让含中文的规则长度虚高，最长匹配的排序结果就变了。
         let len = pattern.chars().count();
         match best {
             None => best = Some((len, *allow)),
@@ -4349,23 +4500,99 @@ pub fn is_allowed(rules: &str, path: &str) -> bool {
     }
 }
 
+/// 按状态码与正文决定某个路径是否允许抓取。
+///
+/// 抽成**纯函数**是为了让整张状态码矩阵**不用开网络**就能测。
+fn decide(status: u16, body: &str, path: &str) -> bool {
+    match status {
+        // 正常拿到 robots.txt → 按规则判定。
+        200..=299 => is_allowed(body, path),
+        // 服务器明确拒绝（`401` / `403`）与被限流（`429`）→ 不允许。
+        401 | 403 | 429 => false,
+        // 服务端错误 → RFC 9309 §2.3.1.4：robots.txt 因服务端错误不可达时
+        // 按完全禁止处理。`5xx` / `429` 恰恰是「对方在限流或封禁」的时刻，
+        // 继续抓是最不该发生的行为。
+        500..=599 => false,
+        // `404` / `410`（没有 robots.txt）与其它 `4xx`（资源不存在）→ 没有限制。
+        400..=499 => true,
+        // 重定向：reqwest 默认已跟随跳转，落到这里说明没有规则可依。
+        300..=399 => true,
+        // `1xx` 等没见过的状态码：不据此拒绝。
+        _ => true,
+    }
+}
+
+/// 取缓存。
+fn cache() -> &'static RwLock<HashMap<String, (String, Instant)>> {
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// 取缓存里的 robots.txt 正文（未命中或已过期返回 `None`）。
+fn cache_get(origin: &str) -> Option<String> {
+    let map = cache().read().unwrap_or_else(|e| e.into_inner());
+    let (rules, at) = map.get(origin)?;
+    if at.elapsed() < ROBOTS_CACHE_TTL {
+        return Some(rules.clone());
+    }
+    None
+}
+
+/// 写回缓存。
+fn cache_put(origin: &str, rules: &str) {
+    let mut map = cache().write().unwrap_or_else(|e| e.into_inner());
+    map.insert(origin.to_string(), (rules.to_string(), Instant::now()));
+}
+
+/// 清空 robots.txt 缓存。**仅测试用**。
+#[cfg(test)]
+pub(crate) fn clear_cache() {
+    cache().write().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 /// 取某个地址的 robots.txt 并判定路径是否被允许。
 ///
-/// - `2xx` → 按规则判定；
-/// - `404` / `410` → 没有 robots.txt → 允许；
-/// - `401` / `403` → 服务器明确拒绝 → **不允许**；
-/// - 其它状态码或网络错误 → 允许，但记一条 `warn` 日志
-///   （宁可少抓一条，也不要因为对方站点挂了就整个采集失败）。
+/// **状态码口径**：
+///
+/// | 响应 | 判定 | 理由 |
+/// |---|---|---|
+/// | `2xx` | 按规则判定 | 正常拿到 robots.txt |
+/// | `404` / `410` | 允许 | 没有 robots.txt = 没有限制 |
+/// | 其它 `4xx` | 允许 | 资源不存在 = 无限制 |
+/// | `401` / `403` | **拒绝** | 服务器明确拒绝 |
+/// | `429` | **拒绝** | 被限流 |
+/// | `5xx` | **拒绝** | 服务端错误 → RFC 9309 §2.3.1.4「完全禁止」 |
+/// | `3xx` | 允许 | reqwest 默认已跟随跳转，没有规则可依 |
+/// | 网络错误 | 允许 + `warn` | 见下 |
+///
+/// **网络错误时放行是有意偏离 RFC 9309 §2.3.1.4**（那里要求不可达时完全禁止）：
+/// 走到这里多半是**自己这边**断网 / 超时，fail-closed 会让整轮采集颗粒无收，
+/// 与产品目标冲突。对方站点真的挂了，那是下一轮的事。
 pub async fn check(url: &str) -> Result<bool, String> {
     let (origin, _host, path) = http::split_url(url)?;
+
+    // 同一 origin 的多个源只取一次 robots.txt。
+    if let Some(rules) = cache_get(&origin) {
+        return Ok(is_allowed(&rules, &path));
+    }
+
     let robots_url = format!("{origin}/robots.txt");
     match http::get(&robots_url).await {
-        Ok(resp) if resp.status == 404 || resp.status == 410 => Ok(true),
-        Ok(resp) if resp.status == 401 || resp.status == 403 => Ok(false),
-        Ok(resp) if resp.status < 400 => Ok(is_allowed(&resp.text(), &path)),
         Ok(resp) => {
-            tracing::warn!("robots.txt 返回状态码 {}，按允许处理: {robots_url}", resp.status);
-            Ok(true)
+            let status = resp.status;
+            let body = resp.text();
+            if (300..400).contains(&status) {
+                tracing::debug!("robots.txt 返回重定向状态码 {status}，按允许处理: {robots_url}");
+            }
+            // 只缓存「确定的答案」：`2xx`（拿到规则）与 `404` / `410`（确定没有）。
+            // `401` / `403` / `429` / `5xx` **不缓存**——
+            // Cloudflare 的一次临时 403 不该把整个域名封禁一小时。
+            if (200..300).contains(&status) {
+                cache_put(&origin, &body);
+            } else if status == 404 || status == 410 {
+                // 没有 robots.txt → 缓存空正文（等价于「没有任何规则」）。
+                cache_put(&origin, "");
+            }
+            Ok(decide(status, &body, &path))
         }
         Err(e) => {
             tracing::warn!("获取 robots.txt 失败，按允许处理: {robots_url} ({e})");
@@ -4377,6 +4604,10 @@ pub async fn check(url: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::infra::http::tests::GLOBAL_LOCK;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
 
     #[test]
     fn no_rules_means_allowed() {
@@ -4456,6 +4687,13 @@ mod tests {
     fn comments_are_ignored() {
         let rules = "# Disallow: /\nUser-agent: *\nAllow: /\n";
         assert!(is_allowed(rules, "/feed.xml"));
+
+        // 行尾注释不能被当成路径的一部分。
+        // 不剥注释时值会变成 "/x # 仅公开目录"，前缀匹配 "/x/y" 失败 → 变成放行 → 这条断言红。
+        assert!(!is_allowed(
+            "User-agent: *\nDisallow: /x # 仅公开目录\n",
+            "/x/y"
+        ));
     }
 
     /// 连续多个 User-agent 行属于同一组。
@@ -4463,6 +4701,390 @@ mod tests {
     fn consecutive_user_agent_lines_share_a_group() {
         let rules = "User-agent: LumenPersonIP\nUser-agent: OtherBot\nDisallow: /x\n";
         assert!(!is_allowed(rules, "/x/y"));
+    }
+
+    // ---- 规则归一化与分组边界 ----
+
+    /// 精确组**一条有效规则都没有**时，不能把 `*` 组整条忽略。
+    ///
+    /// 这条守的是「实打实违反 robots.txt」：
+    /// 精确组存在但没规则 → 应当退回 `*` 组，`*` 组的 `Disallow` 必须生效。
+    /// 少了这个判断，`/private/feed.xml` 会被判为允许 → 采集器抓到了本应被禁的路径。
+    #[test]
+    fn exact_group_without_rules_falls_back_to_wildcard() {
+        // 末尾的精确组一条规则都没有。
+        let rules = "User-agent: *\nDisallow: /private\n\nUser-agent: LumenPersonIP\n";
+        assert!(
+            !is_allowed(rules, "/private/feed.xml"),
+            "精确组没有规则时，`*` 组的禁用必须生效"
+        );
+        assert!(is_allowed(rules, "/public/feed.xml"));
+
+        // 精确组只有一条空值 `Disallow:` → 它**就是**针对我们的放行声明，
+        // 匹配到了就只看它，`*` 组不适用。
+        let rules = "User-agent: *\nDisallow: /private\n\nUser-agent: LumenPersonIP\nDisallow:\n";
+        assert!(
+            is_allowed(rules, "/private/feed.xml"),
+            "精确组显式放行时，`*` 组不适用"
+        );
+    }
+
+    /// 精确组里的**空值 `Disallow:`** 是「放行这个 agent 的全部路径」的标准写法
+    /// （RFC 9309 与 Google 同款语义）。
+    ///
+    /// 站点专门点名我们、明确说「你随便抓」，我们就必须真的能抓到：
+    /// 匹配到精确组就只看它，`*` 组不适用（RFC 9309 §2.2.2）。
+    ///
+    /// 这条与 `exact_group_without_rules_falls_back_to_wildcard` 是一对：
+    /// **一条规则都没有** = 站点对我们什么都没说 → 退回 `*` 组；
+    /// **有一条空值 `Disallow:`** = 站点明说「对你没有限制」→ 只看它。
+    #[test]
+    fn exact_group_with_empty_disallow_grants_access() {
+        // 站点点名白名单我们，同时用 `*` 组禁掉全站。
+        let rules = "User-agent: *\nDisallow: /\n\nUser-agent: LumenPersonIP\nDisallow:\n";
+        assert!(
+            is_allowed(rules, "/feed.xml"),
+            "站点点名白名单我们时，必须真的抓得到"
+        );
+        assert!(
+            is_allowed(rules, "/private/feed.xml"),
+            "精确组显式放行时，`*` 组的全站禁用不适用"
+        );
+
+        // 反过来：精确组**没有**规则时，站点什么都没说 → 退回 `*` 组。
+        let rules = "User-agent: *\nDisallow: /\n\nUser-agent: LumenPersonIP\n";
+        assert!(
+            !is_allowed(rules, "/feed.xml"),
+            "精确组没说话时，`*` 组的全站禁用必须生效"
+        );
+    }
+
+    /// 出现在任何 user-agent 行之前的规则没有归属，按 RFC 应被忽略。
+    #[test]
+    fn rules_before_user_agent_are_ignored() {
+        let rules = "Disallow: /\nUser-agent: *\n";
+        assert!(is_allowed(rules, "/feed.xml"), "无归属的规则不应生效");
+
+        // 后面这个组有自己的规则，无归属的规则也不能混进来。
+        let rules = "Disallow: /\nUser-agent: *\nAllow: /\n";
+        assert!(
+            is_allowed(rules, "/feed.xml"),
+            "无归属的规则不应混进后面的组"
+        );
+    }
+
+    /// `$` 与 `*` 组合：锚点要求**整个路径**都以 `.xml` 结尾。
+    #[test]
+    fn dollar_and_star_combined() {
+        let rules = "User-agent: *\nDisallow: /*.xml$\n";
+        assert!(!is_allowed(rules, "/feed.xml"), "应以 .xml 结尾才算命中");
+        assert!(
+            is_allowed(rules, "/feed.xml?x=1"),
+            "带查询串时路径不再以 .xml 结尾，不算命中"
+        );
+    }
+
+    /// 规则侧的**非 ASCII** 必须归一化成百分号编码，否则永远匹配不上 URL 侧。
+    ///
+    /// URL 侧的 path 一定是编码过的（`https://a.com/私密` → `/%E7%A7%81%E5%AF%86`），
+    /// 规则侧不跟着编码 → 该禁的路径被判为允许 → 静默违反 robots.txt。
+    #[test]
+    fn non_ascii_rule_matches_percent_encoded_path() {
+        let rules = "User-agent: *\nDisallow: /私密\n";
+        assert!(
+            !is_allowed(rules, "/%E7%A7%81%E5%AF%86"),
+            "非 ASCII 规则应匹配编码后的路径"
+        );
+        assert!(is_allowed(rules, "/public"), "别的路径不应受影响");
+
+        // 裸空格同理：`Disallow: /a b` 要能挡住 `/a%20b`。
+        let rules = "User-agent: *\nDisallow: /a b\n";
+        assert!(!is_allowed(rules, "/a%20b"));
+    }
+
+    /// URL 侧确实是非 ASCII 百分号编码的——上面那条规则的前提。
+    #[test]
+    fn url_side_percent_encodes_non_ascii() {
+        let (_, _, path) = http::split_url("https://a.com/私密").expect("拆解");
+        assert_eq!(path, "/%E7%A7%81%E5%AF%86");
+    }
+
+    /// `glob_match` 的边界：纯通配、连续通配、锚点与通配组合。
+    #[test]
+    fn glob_match_edge_cases() {
+        // 纯 `*`：匹配一切。
+        assert!(glob_match("*", "/anything"));
+        assert!(glob_match("*", "/"));
+
+        // 连续两个 `*`：中间的段可以为空。
+        assert!(glob_match("/a**b", "/aXXb"));
+        assert!(!glob_match("/a**b", "/aXXc"));
+
+        // 锚点 + 前缀通配：整个路径必须以 `.xml` 结尾。
+        assert!(glob_match("*.xml$", "/feed.xml"));
+        assert!(!glob_match("*.xml$", "/feed.xml?x=1"));
+
+        // 锚点 + 中间通配。
+        assert!(glob_match("/a*b$", "/aXb"));
+        assert!(!glob_match("/a*b$", "/aXbC"));
+    }
+
+    // ---- 状态码矩阵（纯函数，不开网络） ----
+
+    /// `2xx` → 按规则判定。
+    #[test]
+    fn decide_2xx_uses_rules() {
+        let body = "User-agent: *\nDisallow: /private\n";
+        assert!(!decide(200, body, "/private/x"), "2xx 要按规则判定");
+        assert!(decide(200, body, "/public/x"), "2xx 要按规则判定");
+        assert!(!decide(204, body, "/private/x"), "2xx 整段都按规则判定");
+    }
+
+    /// `404` / `410` → 没有 robots.txt → 允许。
+    #[test]
+    fn decide_missing_robots_allows() {
+        assert!(decide(404, "", "/private/x"));
+        assert!(decide(410, "", "/private/x"));
+    }
+
+    /// 其它 `4xx`（资源不存在）→ 允许。
+    #[test]
+    fn decide_other_4xx_allows() {
+        assert!(decide(400, "", "/private/x"));
+        assert!(decide(404, "", "/private/x"));
+        assert!(decide(451, "", "/private/x"));
+    }
+
+    /// `401` / `403` → 服务器明确拒绝 → 不允许。
+    #[test]
+    fn decide_unauthorized_denies() {
+        assert!(!decide(401, "", "/private/x"));
+        assert!(!decide(403, "", "/private/x"));
+    }
+
+    /// `429` → 被限流 → 不允许。
+    #[test]
+    fn decide_rate_limited_denies() {
+        assert!(!decide(429, "", "/private/x"));
+    }
+
+    /// `5xx` → 服务端错误 → 按 RFC 9309 §2.3.1.4 完全禁止。
+    #[test]
+    fn decide_server_error_denies() {
+        assert!(!decide(500, "", "/private/x"));
+        assert!(!decide(503, "", "/private/x"));
+        assert!(!decide(599, "", "/private/x"));
+    }
+
+    /// `3xx` → 没有规则可依 → 允许。
+    #[test]
+    fn decide_redirect_allows() {
+        assert!(decide(301, "", "/private/x"));
+        assert!(decide(304, "", "/private/x"));
+    }
+
+    // ---- 走网络的判定 ----
+
+    /// `2xx` + 有 `Disallow` 规则 → 被禁的路径确实被挡住。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn check_blocks_path_disallowed_by_rules() {
+        let _guard = GLOBAL_LOCK.lock().await;
+        http::set_min_interval(Duration::from_millis(10));
+        clear_cache();
+        let body = b"User-agent: *\nDisallow: /private\n";
+        let server = start_fake_server(vec![response(200, body)], Duration::from_millis(100));
+        let url = format!("http://{}/private/feed.xml", server.addr);
+
+        let allowed = check(&url).await.expect("判定不应出错");
+        let count = server.handle.join().expect("假服务不应 panic");
+        // 先把全局状态恢复，再断言：断言失败时也不会污染别的用例。
+        http::set_min_interval(http::MIN_INTERVAL);
+        clear_cache();
+
+        assert_eq!(count, 1, "应只请求一次 robots.txt");
+        assert!(!allowed, "被 Disallow 命中的路径不应允许");
+    }
+
+    /// `404` → 没有 robots.txt → 允许。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn check_allows_when_robots_missing() {
+        let _guard = GLOBAL_LOCK.lock().await;
+        http::set_min_interval(Duration::from_millis(10));
+        clear_cache();
+        let server = start_fake_server(vec![response(404, b"")], Duration::from_millis(100));
+        let url = format!("http://{}/private/feed.xml", server.addr);
+
+        let allowed = check(&url).await.expect("判定不应出错");
+        let _ = server.handle.join();
+        http::set_min_interval(http::MIN_INTERVAL);
+        clear_cache();
+
+        assert!(allowed, "没有 robots.txt 时应允许");
+    }
+
+    /// `403` → 服务器明确拒绝 → 不允许。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn check_denies_when_server_refuses() {
+        let _guard = GLOBAL_LOCK.lock().await;
+        http::set_min_interval(Duration::from_millis(10));
+        clear_cache();
+        let server = start_fake_server(vec![response(403, b"")], Duration::from_millis(100));
+        let url = format!("http://{}/feed.xml", server.addr);
+
+        let allowed = check(&url).await.expect("判定不应出错");
+        let _ = server.handle.join();
+        http::set_min_interval(http::MIN_INTERVAL);
+        clear_cache();
+
+        assert!(!allowed, "服务器明确拒绝时不应允许");
+    }
+
+    /// `500` → 服务端错误 → 不允许（新口径）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn check_denies_when_server_errors() {
+        let _guard = GLOBAL_LOCK.lock().await;
+        http::set_min_interval(Duration::from_millis(10));
+        clear_cache();
+        let server = start_fake_server(vec![response(500, b"")], Duration::from_millis(100));
+        let url = format!("http://{}/feed.xml", server.addr);
+
+        let allowed = check(&url).await.expect("判定不应出错");
+        let _ = server.handle.join();
+        http::set_min_interval(http::MIN_INTERVAL);
+        clear_cache();
+
+        assert!(!allowed, "服务端错误时不应允许");
+    }
+
+    /// 网络错误 → 允许（有意偏离 RFC，怕整轮采集颗粒无收）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn check_allows_on_network_error() {
+        let _guard = GLOBAL_LOCK.lock().await;
+        http::set_min_interval(Duration::from_millis(10));
+        clear_cache();
+        // 占一个端口再立刻放开：连过去一定是「连接被拒」。
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地端口");
+        let port = listener.local_addr().expect("读本地地址").port();
+        drop(listener);
+        let url = format!("http://127.0.0.1:{port}/feed.xml");
+
+        let allowed = check(&url).await.expect("网络错误不算判定失败");
+        http::set_min_interval(http::MIN_INTERVAL);
+        clear_cache();
+
+        assert!(allowed, "网络错误按允许处理");
+    }
+
+    /// 同一 origin 连续调两次 → 假服务只应收到 **1 个请求**。
+    ///
+    /// 这是缓存的价值所在：50 个同域名的源若各取一次 robots.txt，
+    /// 光限速（按 host 分桶、间隔 2 秒）就吃掉 100 秒。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn check_caches_robots_by_origin() {
+        let _guard = GLOBAL_LOCK.lock().await;
+        http::set_min_interval(Duration::from_millis(10));
+        clear_cache();
+        let body = b"User-agent: *\nDisallow: /private\n";
+        // grace 给足：万一第二次请求真的发出去了，得被这个假服务数出来。
+        let server = start_fake_server(vec![response(200, body)], Duration::from_millis(600));
+        let url = format!("http://{}/feed.xml", server.addr);
+
+        let first = check(&url).await.expect("第一次判定不应出错");
+        let second = check(&url).await.expect("第二次判定不应出错");
+        let count = server.handle.join().expect("假服务不应 panic");
+        http::set_min_interval(http::MIN_INTERVAL);
+        clear_cache();
+
+        assert!(first, "允许的路径应放行");
+        assert!(second, "缓存命中后的判定结果应一致");
+        assert_eq!(
+            count, 1,
+            "同一 origin 只应取一次 robots.txt，实际收到 {count} 次"
+        );
+    }
+
+    // ---- 假 HTTP 服务 ----
+
+    /// 假服务：按顺序回放 `responses` 里的 raw 报文，并记录收到的请求数。
+    struct FakeServer {
+        addr: SocketAddr,
+        handle: std::thread::JoinHandle<usize>,
+    }
+
+    /// 启动假 HTTP 服务。
+    ///
+    /// 回放完所有报文后仍会继续 accept `grace` 时长，
+    /// 以便发现「本来不该发生的额外请求」——缓存那条用例就靠它。
+    fn start_fake_server(responses: Vec<Vec<u8>>, grace: Duration) -> FakeServer {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地端口");
+        listener.set_nonblocking(true).expect("设为非阻塞");
+        let addr = listener.local_addr().expect("读本地地址");
+        let handle = std::thread::spawn(move || {
+            let mut count = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut last_hit = Instant::now();
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        count += 1;
+                        last_hit = Instant::now();
+                        let resp = responses
+                            .get(count - 1)
+                            .cloned()
+                            .unwrap_or_else(|| response(404, b""));
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            // 先把请求头读完再回，否则客户端可能收到 RST。
+                            read_request_head(&mut stream);
+                            let _ = stream.write_all(&resp);
+                            let _ = stream.flush();
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        // 已经服务完所有预期请求：再等一小段时间，
+                        // 看有没有「本来不该发生」的额外请求。
+                        if count >= responses.len() && last_hit.elapsed() > grace {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            count
+        });
+        FakeServer { addr, handle }
+    }
+
+    /// 构造一个带 `Content-Length` 的 raw 响应。
+    fn response(status: u16, body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 {status} X\r\nContent-Type: text/plain; charset=utf-8\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// 读到 HTTP 请求头结束（`\r\n\r\n`）为止。
+    fn read_request_head(stream: &mut TcpStream) {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
     }
 }
 ```
@@ -4477,7 +5099,7 @@ mod tests {
 cargo test --manifest-path src-tauri/Cargo.toml infra::robots
 ```
 
-Expected: PASS（11 条）
+Expected: PASS（31 条）
 
 > **必须先注册再跑测试**：没在 `infra/mod.rs` 里 `pub mod` 声明的 `.rs` 文件
 > **根本不会被 rustc 编译**，测试命令会匹配到 **0 条测试**、打印 `ok`——
@@ -4492,7 +5114,7 @@ git add src-tauri/src/infra/robots.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): robots.txt 解析与判定"
 ```
 
-Expected: 全绿（基线 193 + 本任务 11 = **204 条**）
+Expected: 全绿（基线 193 + 本任务 31 = **224 条**）
 
 ---
 
@@ -5047,7 +5669,7 @@ git add src-tauri/src/domain/collector.rs src-tauri/src/domain/mod.rs src-tauri/
 git commit -m "feat(domain): 采集编排（robots 判定、限速、限长、幂等落库）"
 ```
 
-Expected: 全绿（基线 204 + 本任务 8 = **212 条**）
+Expected: 全绿（基线 224 + 本任务 8 = **232 条**）
 
 ---
 
