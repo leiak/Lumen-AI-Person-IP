@@ -1193,12 +1193,28 @@ pub fn upsert(conn: &DbConn, m: &Material) -> Result<(Material, bool), String> {
         return Err("素材标题不能为空".to_string());
     }
 
-    // 插入前记下 last_insert_rowid：INSERT 会把它改成新行 id，
-    // UPDATE 不会动它。两者不等 → 本次是新增。
+    // 区分「新增」与「更新」：**先看这条指纹在不在库里**。
+    //
+    // 为什么不用 `last_insert_rowid()`：它是**连接级**的，不是**表级**的。
+    // 往 `ip_profile` 插一行（测试里的 `seed_ip` 就是这么干的）会把
+    // `last_insert_rowid()` 推到 1；紧接着往 `material` 插第一行，
+    // 它的 rowid **也是 1**（每张表各有自己的 rowid 空间）——
+    // 于是前后相等，**首次入库被误判成「更新」**。
     //
     // 为什么不用 `changes()`：`INSERT ... ON CONFLICT DO UPDATE`
-    // 在两条路径上都返回 1，分不出新增还是更新。
-    let before = conn.last_insert_rowid();
+    // 在新增与更新两条路径上都返回 1，也分不出来。
+    //
+    // 这次预读只用来算**报表用的标志位**；真正的写库仍是一次原子的
+    // `ON CONFLICT` upsert，所以即便两个采集任务并发，也插不出重复行。
+    let existed = match conn.query_row(
+        "SELECT 1 FROM material WHERE ip_id = ?1 AND fingerprint = ?2",
+        params![m.ip_id, fp],
+        |_| Ok(()),
+    ) {
+        Ok(()) => true,
+        Err(rusqlite::Error::QueryReturnedNoRows) => false,
+        Err(e) => return Err(format!("查询素材是否已存在失败: {e}")),
+    };
     conn.execute(
         "INSERT INTO material (ip_id, source, source_id, url, title, summary, content,
                                category, hot_score, published_at, fingerprint)
@@ -1224,10 +1240,9 @@ pub fn upsert(conn: &DbConn, m: &Material) -> Result<(Material, bool), String> {
         ],
     )
     .map_err(|e| format!("写入素材失败: {e}"))?;
-    let inserted = conn.last_insert_rowid() != before;
 
     let stored = get_by_fingerprint(conn, m.ip_id, fp)?;
-    Ok((stored, inserted))
+    Ok((stored, !existed))
 }
 
 /// 按 (ip_id, fingerprint) 读一条素材（复用传入的连接）。
@@ -1408,6 +1423,28 @@ mod tests {
         assert_eq!(second.summary.as_deref(), Some("更新后的摘要"));
         assert_eq!(second.hot_score, Some(2.5));
         assert_eq!(count(&conn, ip_id).unwrap(), 1, "行数不应增加");
+    }
+
+    /// 「新增 / 更新」的标志位不能被**别的表**的 rowid 干扰。
+    ///
+    /// `last_insert_rowid()` 是**连接级**的：`seed_ip` 刚往 `ip_profile`
+    /// 插了一行（rowid = 1），紧接着往 `material` 插第一行，
+    /// 它的 rowid **也是 1**（每张表各有自己的 rowid 空间）。
+    /// 拿 `last_insert_rowid()` 前后比较，这次**新增**会被误判成「更新」。
+    ///
+    /// 这条测试把那个坑钉死：先给别的表插一行，再写素材，
+    /// 标志位必须仍然是「新增」。
+    #[test]
+    fn insert_flag_survives_an_insert_into_another_table() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        // 这一句已经把 last_insert_rowid 推到 1（ip_profile 的 rowid）。
+        let ip_id = seed_ip(&conn);
+        let (_stored, inserted) = upsert(&conn, &rss_material(ip_id, "标题", 1.0)).expect("首次写入");
+        assert!(
+            inserted,
+            "首次写入应判定为新增（不能被 ip_profile 的 rowid 干扰）"
+        );
     }
 
     /// 采集器更新素材时**不能**动 `used_count`——那是 S3 的消费计数。
@@ -1672,7 +1709,12 @@ pub mod score;
 cargo test --manifest-path src-tauri/Cargo.toml domain::material
 ```
 
-Expected: PASS（14 条）
+Expected: PASS（15 条）
+
+> **必须先注册再跑测试**：没在 `mod.rs` 里 `pub mod` 声明的 `.rs` 文件
+> **根本不会被 rustc 编译**，测试命令会匹配到 **0 条测试**、打印 `ok`——
+> **静默空跑**，看着像通过，其实什么都没测。
+> 认这条：**输出里的 passed 条数必须等于预期数**，不是「命令退出码为 0」。
 
 - [ ] **Step 4: 跑全量测试**
 
@@ -1680,7 +1722,7 @@ Expected: PASS（14 条）
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Expected: 全绿
+Expected: 全绿（基线 111 + 本任务 15 = **126 条**）
 
 - [ ] **Step 5: 提交**
 
