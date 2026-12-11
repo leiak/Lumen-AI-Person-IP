@@ -5274,8 +5274,6 @@ fn start_server() -> u16 {
 /// 建库 + 建人设 + 建源，返回 `(连接池, ip_id)`。
 fn setup(port: u16, path: &str) -> (db::DbPool, i64) {
     let dir = tempfile::tempdir().expect("创建临时目录");
-    // 目录必须活到测试结束——用 `std::mem::forget` 泄漏 TempDir 不优雅，
-    // 改成把 pool 与目录一起返回。
     let pool = db::open(&dir.path().join("ip.db")).expect("打开数据库");
     {
         let conn = db::conn(&pool).expect("取连接");
@@ -5299,7 +5297,9 @@ fn setup(port: u16, path: &str) -> (db::DbPool, i64) {
             },
         )
         .expect("保存采集源");
-        // TempDir 在这里被 drop 会删掉库文件——所以泄漏它。
+        // TempDir 在这里被 drop 会把库文件一起删掉——
+        // 而连接池还在用那个文件。所以**泄漏这个目录**，
+        // 让它活到测试进程结束（操作系统会回收临时目录）。
         std::mem::forget(dir);
         (pool, ip_id)
     }
@@ -5557,6 +5557,8 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] 「未打分」与「0 分」在**序列化后**仍是两回事（`null` vs `0`）
 - [ ] v1 → v2 的**增量升级路径**有测试，升级既不丢老素材的**行**，也不**改写**它的字段值（fingerprint / hot_score / used_count）
 - [ ] 指纹公式与 `001_init.sql` 的规格表**逐字一致**（`None` 与 `Some(0)` 不撞）
+- [ ] `classify` 是**纯文本**入口、`classify_html` 是 HTML 入口——纯文本里的尖括号内容不丢字
+- [ ] 时效按**小数天**连续衰减（跨 24 小时边界不跳变），`format_local` 用 `earliest()` 不用 `single()`
 - [ ] upsert 走 `ON CONFLICT`，**没有**「先 SELECT 查重再 INSERT」
 - [ ] upsert 的 `DO UPDATE` **不碰** `used_count`
 - [ ] `domain/**` 里**没有** `use tauri::`
