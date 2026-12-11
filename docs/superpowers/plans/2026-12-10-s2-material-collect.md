@@ -38,11 +38,18 @@
 ```
 
 - `ipc:` 与 `http://ipc.localhost` **一个都不能省**。省掉后 IPC 静默失败——界面全白、不报错，最难查。
-- `devCsp` 需要额外放行 Vite 的 HMR WebSocket（端口 1421）与内联脚本：
+- `devCsp` 需要额外放行 Vite 的 HMR WebSocket 与内联脚本：
 
 ```json
-"devCsp": "default-src 'self'; connect-src ipc: http://ipc.localhost ws://localhost:1421 ws://127.0.0.1:1421; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'"
+"devCsp": "default-src 'self'; connect-src ipc: http://ipc.localhost ws://localhost:1420 ws://127.0.0.1:1420 ws://localhost:1421 ws://127.0.0.1:1421; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'"
 ```
+
+> **端口是 1420，不是 1421**：`vite.config.ts` 里 `server.port = 1420`，
+> HMR 的 WebSocket 默认就���在**同一个端口**（`ws://localhost:1420`）。
+> 1421 只在设了 `TAURI_DEV_HOST`（手机/远程调试）时才启用——
+> `vite.config.ts` 里 `hmr: host ? { protocol: 'ws', host, port: 1421 } : undefined`。
+> 只放行 1421 的话，本机 `pnpm tauri dev` 的热更新连不上（页面能开，但改动不刷新），
+> 而且控制台只报一条 CSP 报错，很容易被当成「HMR 坏了」而查不到 CSP 上。
 
 ### 2. 前端 invoke 的参数名是 camelCase
 
@@ -136,7 +143,10 @@ src-tauri/tests/
 └── collect_pipeline.rs      ← 新建：端到端「重复采集不产生重复行」
 src/
 ├── api/material.ts          ← 新建：前端调用封装
+├── api/events.ts            ← 新建：事件订阅包一层（便于测试替换）
+├── api/__tests__/material.test.ts    ← 新建：前端 invoke 形状契约
 ├── stores/material.ts       ← 新建：Pinia store
+├── stores/__tests__/material.test.ts ← 新建：store 单测
 ├── types/models.ts          ← 改：Material 字段 + Progress 类型
 └── pages/Materials.vue      ← 改：素材库页面
 src-tauri/tauri.conf.json    ← 改：CSP
@@ -3433,6 +3443,7 @@ Expected: 全绿（基线 156 + 本任务 8 = **164 条**）
 **Files:**
 - Create: `src-tauri/src/commands/material.rs`
 - Create: `src-tauri/src/commands/task.rs`
+- Modify: `src-tauri/src/commands/mod.rs`（声明两个新模块）
 - Modify: `src-tauri/src/models.rs`（加 `Progress`）
 - Modify: `src-tauri/src/lib.rs`（注册 7 个命令）
 
@@ -3669,6 +3680,21 @@ pub async fn list_task_runs(
 }
 ```
 
+**同时注册两个新模块**：`src-tauri/src/commands/mod.rs` 改成：
+
+```rust
+pub mod ip;
+pub mod material;
+pub mod settings;
+pub mod task;
+```
+
+> **漏了这一步就编译不过**：`lib.rs` 里写的是 `commands::material::list_materials`，
+> 而 `commands/mod.rs` 没写 `pub mod material;` → rustc 报
+> `unresolved module commands::material`。
+> **没在 `mod.rs` 里 `pub mod` 声明的 `.rs` 文件不会被 rustc 编译**——
+> 这不只是「找不到」，而是那个文件里的所有代码都等于没写。
+
 - [ ] **Step 4: 注册命令**
 
 `src-tauri/src/lib.rs` 的 `invoke_handler` 改成：
@@ -3704,7 +3730,7 @@ Expected: 测试全绿；clippy 无告警
 - [ ] **Step 6: 提交**
 
 ```bash
-git add src-tauri/src/commands/material.rs src-tauri/src/commands/task.rs src-tauri/src/models.rs src-tauri/src/lib.rs
+git add src-tauri/src/commands/material.rs src-tauri/src/commands/task.rs src-tauri/src/commands/mod.rs src-tauri/src/models.rs src-tauri/src/lib.rs
 git commit -m "feat(app): 素材与采集源命令，采集走后台任务 + task://progress"
 ```
 
@@ -3849,7 +3875,18 @@ export const listSources = () => invokeApi<SourceConfig[]>('list_sources')
 
 export const saveSource = (source: SourceConfig) => invokeApi<SourceConfig>('save_source', { source })
 
-export const deleteSource = (id: number) => invokeApi<null>('delete_source', { id })
+/**
+ * 删除采集源。
+ *
+ * **Rust 侧返回 `()`，序列化成 JSON 就是 `null`**——直接透传的话，
+ * 调用方拿到的是 `null`，跟 `withToast` 的「失败也返回 `null`」撞在一起，
+ * 分不清「删成功了」和「删失败了」。这里包一层：成功返回 `true`，
+ * 失败由 `invoke` 抛异常，交给 `withToast` 处理。
+ */
+export const deleteSource = async (id: number): Promise<boolean> => {
+  await invokeApi<null>('delete_source', { id })
+  return true
+}
 
 export const listTaskRuns = (limit?: number | null) =>
   invokeApi<TaskRun[]>('list_task_runs', { limit: limit ?? null })
@@ -3883,7 +3920,7 @@ git commit -m "feat(ui): 素材相关类型与 API 封装"
 
 **Files:**
 - Create: `src/stores/material.ts`
-- Create: `src/stores/material.test.ts`
+- Create: `src/stores/__tests__/material.test.ts`
 
 - [ ] **Step 1: 写 store**
 
@@ -3900,7 +3937,11 @@ import {
   listSources,
   listTaskRuns,
   PROGRESS_EVENT,
-  saveSource,
+  // **必须改名**：`saveSource` 若与下面 store 里的同名函数重名，
+  // 函数声明会被提升到 setup 作用域、遮蔽掉模块作用域的 import，
+  // 于是 `saveSource(source)` 调的是**自己** → 无限递归 → 栈溢出。
+  // 而且这种递归是**静默**的：没有请求发出，界面只是「保存失败」。
+  saveSource as saveSourceApi,
 } from '../api/material'
 import { onEvent } from '../api/events'
 import { withToast } from '../api/client'
@@ -4007,7 +4048,7 @@ export const useMaterialStore = defineStore('material', () => {
 
   /** 新建或更新采集源。返回是否成功。 */
   async function saveSource(source: SourceConfig): Promise<boolean> {
-    const saved = await withToast(saveSource(source), '保存采集源')
+    const saved = await withToast(saveSourceApi(source), '保存采集源')
     if (!saved) return false
     await loadSources()
     return true
@@ -4015,6 +4056,8 @@ export const useMaterialStore = defineStore('material', () => {
 
   /** 删除采集源。返回是否成功。 */
   async function removeSource(id: number): Promise<boolean> {
+    // `deleteSource` 成功时返回 `true`（见 `api/material.ts` 的说明），
+    // 不能用 `if (!ok)` 判断——Rust 侧的 `()` 序列化成 `null`，会被误判成失败。
     const ok = await withToast(deleteSource(id), '删除采集源')
     if (!ok) return false
     await loadSources()
@@ -4038,23 +4081,35 @@ export const useMaterialStore = defineStore('material', () => {
 
 - [ ] **Step 2: 写测试**
 
-创建 `src/stores/material.test.ts`：
+创建 `src/stores/__tests__/material.test.ts`：
 
 ```ts
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 
-const api = {
-  listMaterials: vi.fn(),
-  addMaterial: vi.fn(),
-  collectMaterials: vi.fn(),
-  listSources: vi.fn(),
-  saveSource: vi.fn(),
-  deleteSource: vi.fn(),
-  listTaskRuns: vi.fn(),
-}
+/**
+ * **必须用 `vi.hoisted`**：`vi.mock` 的工厂函数会被 vitest 提升到文件顶部，
+ * 而 `import` 语句又比模块体先执行。若把 `vi.fn()` 写在普通 `const` 里，
+ * 工厂在模块体执行**之前**就跑到了 → 变量还在 TDZ →
+ * `ReferenceError: Cannot access 'api' before initialization`，
+ * 整个测试文件直接崩。
+ *
+ * 参考 `src/stores/__tests__/ip.test.ts` 的写法。
+ */
+const { api, unlisten } = vi.hoisted(() => ({
+  api: {
+    listMaterials: vi.fn(),
+    addMaterial: vi.fn(),
+    collectMaterials: vi.fn(),
+    listSources: vi.fn(),
+    saveSource: vi.fn(),
+    deleteSource: vi.fn(),
+    listTaskRuns: vi.fn(),
+  },
+  unlisten: vi.fn(),
+}))
 
-vi.mock('../api/material', () => ({
+vi.mock('../../api/material', () => ({
   PROGRESS_EVENT: 'task://progress',
   listMaterials: api.listMaterials,
   addMaterial: api.addMaterial,
@@ -4067,16 +4122,26 @@ vi.mock('../api/material', () => ({
 
 /** 捕获事件订阅的处理器，测试里手动触发。 */
 let handler: ((p: { job: string; pct: number; msg: string; done: boolean }) => void) | null = null
-const unlisten = vi.fn()
 
-vi.mock('../api/events', () => ({
+vi.mock('../../api/events', () => ({
   onEvent: vi.fn(async (_name: string, h: typeof handler) => {
     handler = h
     return unlisten
   }),
 }))
 
-import { useMaterialStore } from './material'
+/**
+ * 必须 mock 掉 `api/client`：`client.ts` 在模块顶层 import 了 naive-ui 的
+ * `createDiscreteApi`，而本机 vitest 是 `environment: 'node'`（没有 DOM），
+ * 不 mock 的话整个 naive-ui 会被拖进来。
+ *
+ * 参考 `src/stores/__tests__/ip.test.ts` 的写法。
+ */
+vi.mock('../../api/client', () => ({
+  withToast: async (p: Promise<unknown>) => p,
+}))
+
+import { useMaterialStore } from '../material'
 
 describe('素材 store', () => {
   beforeEach(() => {
@@ -4086,8 +4151,11 @@ describe('素材 store', () => {
     api.listMaterials.mockResolvedValue([
       { id: 1, ipId: 1, source: 'rss', sourceId: 1, url: null, title: '甲', summary: null, content: null, category: '干货素材', hotScore: 1.5, usedCount: 0, fingerprint: 'fp', publishedAt: null, createdAt: null },
     ])
+    api.listSources.mockResolvedValue([])
     api.listTaskRuns.mockResolvedValue([])
     api.collectMaterials.mockResolvedValue({ id: 9, job: 'collect_materials', status: 'queued', message: null, attempt: 0, startedAt: null, endedAt: null })
+    api.saveSource.mockResolvedValue({ id: 3, kind: 'rss', name: '本地源', url: 'https://example.com/feed.xml', category: null, weight: 1, enabled: true, createdAt: null })
+    api.deleteSource.mockResolvedValue(true)
   })
 
   it('加载素材后列表有数据', async () => {
@@ -4126,6 +4194,36 @@ describe('素材 store', () => {
     store.stopListening()
     expect(unlisten).toHaveBeenCalled()
   })
+
+  /**
+   * 保存采集源必须真的调到底层 API。
+   *
+   * 这条守的是一个**静默**的坑：store 里的函数名 `saveSource` 与 import
+   * 的 `saveSource` 同名时，函数声明提升会遮蔽 import，
+   * `saveSource(source)` 调的是自己 → 无限递归 → 栈溢出。
+   * 而栈溢出被 `withToast` 的 catch 吞掉，界面上只显示「保存失败」，
+   * **一个请求都没发出去**。
+   */
+  it('保存采集源会调到底层 API 并刷新列表', async () => {
+    const store = useMaterialStore()
+    const src = { id: 0, kind: 'rss' as const, name: '本地源', url: 'https://example.com/feed.xml', category: null, weight: 1, enabled: true, createdAt: null }
+    const ok = await store.saveSource(src)
+    expect(api.saveSource).toHaveBeenCalledWith(src)
+    expect(ok).toBe(true)
+  })
+
+  /**
+   * 删除采集源：Rust 侧返回 `()`（JSON `null`），若 API 层不包一层，
+   * `withToast` 返回的就是 `null`，`if (!ok)` 会把**成功**判成失败。
+   * 这条钉住「删除成功后 store 必须返回 true」。
+   */
+  it('删除采集源成功时返回 true 并刷新列表', async () => {
+    const store = useMaterialStore()
+    const ok = await store.removeSource(3)
+    expect(api.deleteSource).toHaveBeenCalledWith(3)
+    expect(ok).toBe(true)
+    expect(api.listSources).toHaveBeenCalled()
+  })
 })
 ```
 
@@ -4135,15 +4233,17 @@ describe('素材 store', () => {
 pnpm test
 ```
 
-Expected: PASS（原有 4 个文件 + 新增 1 个文件）
+Expected: PASS（原有 4 个文件 + 新增 1 个文件，共 7 条用例）
 
 > 本机 vitest 是 `environment: 'node'`，**不要写组件测试**（jsdom 31 在本机是坏的）。
 > store 测试不需要 DOM——它只测状态与调用。
+> 但**必须 mock 掉 `api/client`**：`client.ts` 在模块顶层 import 了 naive-ui，
+> 不 mock 会把整个 naive-ui 拖进 node 环境。
 
 - [ ] **Step 4: 提交**
 
 ```bash
-git add src/stores/material.ts src/stores/material.test.ts
+git add src/stores/material.ts src/stores/__tests__/material.test.ts
 git commit -m "feat(ui): 素材 store，含进度事件订阅与退订"
 ```
 
@@ -4169,9 +4269,20 @@ CSP 是这一层唯一的防线。
 ```json
     "security": {
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data: asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'",
-      "devCsp": "default-src 'self'; connect-src ipc: http://ipc.localhost ws://localhost:1421 ws://127.0.0.1:1421; img-src 'self' data: asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'"
+      "devCsp": "default-src 'self'; connect-src ipc: http://ipc.localhost ws://localhost:1420 ws://127.0.0.1:1420 ws://localhost:1421 ws://127.0.0.1:1421; img-src 'self' data: asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'"
     }
 ```
+
+> **`devCsp` 里为什么有 1420**：`vite.config.ts` 的 `server.port = 1420`，
+> HMR 的 WebSocket 默认就走在**同一个端口**（`ws://localhost:1420`）。
+> 1421 只在设了 `TAURI_DEV_HOST` 时才启用。少放行 1420 → 本机 `pnpm tauri dev`
+> 的热更新连不上，控制台只报一条 CSP 错，很容易查不到根因。
+>
+> **生产 `csp` 不用放行 ws**：生产不走 Vite dev server，没有 HMR。
+>
+> **`script-src 'self'` 够用**：Tauri 的 IPC 引导脚本是 webview 的
+> document-start 注入脚本（`initialization_script`），**不受页面 CSP 约束**；
+> 前端产物是 `<script type="module" src=...>`，`'self'` 覆盖得住。
 
 - [ ] **Step 2: 写页面**
 
@@ -4182,6 +4293,10 @@ CSP 是这一层唯一的防线。
 import { computed, h, onMounted, ref, watch } from 'vue'
 import {
   NButton, NCard, NDataTable, NEmpty, NForm, NFormItem, NInput,
+  // **NInputNumber 不能漏**：模板里用了 `<n-input-number>`（权重输入）。
+  // `<script setup>` 里没 import 的组件，Vue 会当成**未知原生标签**处理——
+  // 不报错、也不渲染，页面上那一栏是空的，而 `vue-tsc` **不会**报这个错。
+  NInputNumber,
   NPopconfirm, NProgress, NSelect, NSpace, NSpin, NSwitch, NTag, NText,
 } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
