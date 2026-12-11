@@ -4,4 +4,6 @@
 /// `infra/db.rs` 只留连接池与迁移，不放一行业务查询。
 /// 这样切 S1–S9 时分层不会腐化：查询语句有了唯一的落点。
 pub mod ip;
+pub mod material;
 pub mod settings;
+pub mod task;

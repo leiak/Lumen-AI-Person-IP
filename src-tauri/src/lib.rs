@@ -58,6 +58,13 @@ pub fn run() {
             commands::ip::get_ip_profile,
             commands::ip::save_ip_profile,
             commands::ip::preview_prompt,
+            commands::material::list_materials,
+            commands::material::add_material,
+            commands::material::collect_materials,
+            commands::material::list_sources,
+            commands::material::save_source,
+            commands::material::delete_source,
+            commands::task::list_task_runs,
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");

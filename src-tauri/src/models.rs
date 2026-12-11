@@ -102,6 +102,24 @@ pub struct CollectReport {
     pub errors: Vec<String>,
 }
 
+/// 任务进度事件（`task://progress`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    /// 任务名（如 `collect_materials`）。
+    pub job: String,
+    /// 百分比 0–100。
+    pub pct: u8,
+    /// 人类可读的当前状态。
+    pub msg: String,
+    /// 是否是**最后一条**。
+    ///
+    /// 前端靠它关掉进度条：`done = true` 时不再等后续事件。
+    /// 进度事件是「至少发一条」而不是「恰好一条」，
+    /// 所以前端不能假设「收到 100% 就是结束」——100% 可能出现在中间。
+    pub done: bool,
+}
+
 /// `source` 有 CHECK 约束（'rss'/'manual'/'api'），不能用 derive(Default) 的空串。
 /// 素材入库时大概率来自采集器，默认按 'rss' 处理。
 impl Default for Material {
