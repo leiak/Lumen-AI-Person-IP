@@ -259,12 +259,17 @@ pub struct TaskRun {
     pub status: String,
     pub message: Option<String>,
     pub attempt: i64,
-    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    /// 任务真正开始执行的时间。
     ///
-    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
+    /// `None` = 还没开始（排队中）；`Some(s)` = `datetime('now','localtime')` 形状的真实时间。
     ///
-    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
-    /// 列表页就会出现空的创建时间，且没有任何测试会红。
+    /// 一般情况下（`ended_at` 那一类带 DEFAULT 的列）**插入时不要显式写**——
+    /// 写空串会覆盖掉 DB 的默认值，列表页就会出现空的时间，且没有任何测试会红。
+    ///
+    /// **但 `started_at` 是例外**：排队中的任务要**显式写 NULL**，
+    /// 否则 DB 的 DEFAULT 会在 INSERT 的瞬间就填上时间，
+    /// 「还没开始」的任务看起来已经开始了。真正的开始时间留到
+    /// `mark_running` 时再写。
     pub started_at: Option<String>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
