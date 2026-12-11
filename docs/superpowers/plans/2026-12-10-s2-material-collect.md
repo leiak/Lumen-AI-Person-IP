@@ -10374,28 +10374,33 @@ use std::sync::{Arc, Mutex, OnceLock};
         // 后台任务的**主体**放在 `run_collect_job` 里——它不依赖 Tauri，
         // 所以能被单测直接驱动（这里只把 `AppHandle::emit` 适配成 sink）。
         //
-        // **外面再套一层 `tokio::spawn`**：tokio 会把任务体的 panic 接成 `JoinError`，
+        // **外面再套一层 `tokio::spawn`**（在 `run_guarded` 里）：
+        // tokio 会把任务体的 panic 接成 `JoinError`，
         // 外层据此把任务标成失败——否则任务体一 panic，任务行就永远停在 `running`，
         // 前端也永远收不到 `done = true`。
-        let handle = tokio::spawn(run_collect_job(work_pool, ip_id, task_id, Arc::new(move |p: Progress| {
+        let sink: ProgressSink = Arc::new(move |p: Progress| {
             let _ = emit_app.emit(PROGRESS_EVENT, p);
-        })));
-        if let Err(e) = handle.await {
-            tracing::error!(error = %e, "采集任务异常中断");
-            let _ = write_with_retry(
-                pool_for_failure.clone(),
-                "标记任务失败",
-                Arc::new(move |c: &DbConn| {
-                    task_run::finish(c, task_id, task_run::STATUS_FAILED, Some("任务异常中断"))
-                }),
-            )
-            .await;
-        }
+        });
+        // 同一个出口克隆一份给守卫用：`ProgressSink` 是 `Arc`，
+        // 克隆的是指针，两边发的是同一条通道。
+        let panic_sink = sink.clone();
+        let guard_pool = work_pool.clone();
+        run_guarded(
+            guard_pool,
+            task_id,
+            run_collect_job(work_pool, ip_id, task_id, sink),
+            panic_sink,
+        )
+        .await;
     });
 ```
 
-> **Task 9g 会把上面那段 panic 处理换成 `run_guarded`**，并补发终态进度。
-> 本轮**只加守卫**，不改 panic 处理——两个改动放在同一个 diff 里
+> **Task 9g 已经把 panic 处理换成 `run_guarded` 了**（并补发终态进度）——
+> 上面那段就是 9g 之后的**当前状态**，照抄即可，**不要**改回内联的
+> `tokio::spawn` + `handle.await` 写法（那样会把 9g 的修复整个撤销掉，
+> 包括「panic 后补发 `done = true` 终态进度」）。
+>
+> 本轮**只加守卫**，不动 panic 处理——两个改动放在同一个 diff 里
 > 会让「这一轮到底改了什么」变得难读。
 
 ### Step 10: `commands/material.rs` —— 守卫的测试
