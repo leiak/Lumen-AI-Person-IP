@@ -140,6 +140,10 @@ SQL 只允许出现在 `domain/<entity>.rs` 里。`infra/db.rs` 只负责连接�
 - `domain/**` 与 `commands/**` **不得**调用 `brief_error`——它把 SQLite 原文（如 "unable to open database file"、"UNIQUE constraint failed: material.ip_id, material.fingerprint"）直接抛给用户。
 - `brief_db_error` 按错误码分档：外键 787 → "引用的数据不存在或已被删除"；唯一 2067 / 主键 1555 → "数据已存在（重复）"；非空 1299 → "必填项为空"；`SQLITE_BUSY`/`LOCKED` → "数据库正忙，请稍后重试"；`SQLITE_CANTOPEN` → "数据库文件打不开（路径不可写或被占用）"；查无此行 → "记录不存在"；其余 → "数据库操作失败"。
 - **英文原文只进 `tracing::debug!`**，日志里留痕、界面上不出现。
+- **裸插值也要挡**：`format!("...{e}")` 里那个 `e` 若是 `rusqlite::Error`，就是原文外泄。
+  静态守卫 `domain_layer_does_not_use_raw_sqlite_error_text` **只查 `brief_error(` 这个标识符**，
+  看不见裸插值——所以这类位置要用**运行时测试**钉住（把表删掉让查询真的失败一次，断言文案是中文）。
+  Task 9b 就是干这个的：`domain/ip_profile.rs` 曾有 7 处裸插值。
 - **错误文案要有「动作」前缀**：`brief_db_error` 给的是**原因**（"数据库操作失败"），光有原因没有主语——用户看不懂是谁失败了。所以调用处统一拼成「读取采集源失败: {原因}」。调用方（采集器）再叠一层源名：「{源名}：读取源状态失败——{原因}」，两层不冲突。
 - `infra/db.rs` 里有一条守卫测试（`domain_layer_does_not_use_raw_sqlite_error_text`）会**递归扫描** `src/domain/**` 与 `src/commands/**`，注释里的函数名不算违规（只剥离注释后再匹配标识符 `brief_error` + 可选空白 + `(`）。别绕过它。
 - `spawn_blocking` 的 `JoinError`（"task join failed" / panic 载荷）**沿用既有惯例内联在中文前缀后面**（如「读取素材列表任务失败: task join failed」）——它不是 SQLite 原文，不属于本条约束；这条路径只在阻塞任务 panic 时才出现。
@@ -5658,7 +5662,11 @@ where
                 return report;
             }
             Err(e) => {
-                report.errors.push(format!("读取采集源任务失败: {e}"));
+                // `JoinError` 的原文是英文的（"task 3 panicked with message ..."），
+                // 不许进用户可见的 `errors`——它会被 `summarize` 串成一整句给用户看。
+                // 原始信息只进日志。
+                tracing::debug!(error = %e, "读取采集源列表的阻塞任务失败");
+                report.errors.push("读取采集源任务失败".to_string());
                 on_progress(0, "采集未能开始：读取采集源任务失败");
                 report.failed_sources = failed_sources as i64;
                 return report;
@@ -5703,7 +5711,11 @@ where
                 Ok(Ok(v)) => Ok(v),
                 Ok(Err(e)) => Err(e),
                 // blocking 任务本身失败（线程池炸了、任务被取消）也是「读不到」。
-                Err(e) => Err(format!("读取源状态任务失败: {e}")),
+                // `JoinError` 的原文是英文的，不许进用户可见文案；原始信息只进日志。
+                Err(e) => {
+                    tracing::debug!(error = %e, "读取源状态的阻塞任务失败");
+                    Err("读取源状态任务失败".to_string())
+                }
             }
         };
         match live {
@@ -5757,7 +5769,9 @@ where
                         failed_sources += 1;
                     }
                     Err(e) => {
-                        report.errors.push(format!("{}：写入任务失败 {e}", source.name));
+                        // 同上：`JoinError` 的英文原文只进日志，不进用户可见文案。
+                        tracing::debug!(error = %e, source = %source.name, "写入素材的阻塞任务失败");
+                        report.errors.push(format!("{}：写入任务失败", source.name));
                         failed_sources += 1;
                     }
                 }
@@ -7007,11 +7021,15 @@ async fn finish_collect_job(
 ///
 /// 本地 SQLite 偶发「数据库正忙」（采集器正用写锁写素材）是常态，
 /// 写失败不重试 = 这条任务永远停在 queued，用户在任务中心看不到它在跑。
+///
+/// **用 `tokio::task::spawn_blocking` 而不是 `tauri::async_runtime::spawn_blocking`**：
+/// 这段编排本就不该依赖 Tauri（进度出口是注入的 sink），留着 `tauri::` 符号
+/// 就等于把「不依赖 Tauri」的承诺又漏了一半。
 async fn mark_task_running(pool: DbPool, task_id: i64) -> Result<(), String> {
     let mut last = String::new();
     for attempt in 1..=2 {
         let p = pool.clone();
-        let r = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let r = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let c = conn(&p)?;
             task_run::mark_running(&c, task_id)
         })
@@ -7034,6 +7052,8 @@ async fn mark_task_running(pool: DbPool, task_id: i64) -> Result<(), String> {
 }
 
 /// 写任务的最终状态。**失败重试一次**。
+///
+/// 同 `mark_task_running`：编排层不依赖 Tauri，用 `tokio::task::spawn_blocking`。
 async fn write_task_result(
     pool: DbPool,
     task_id: i64,
@@ -7045,7 +7065,7 @@ async fn write_task_result(
         let p = pool.clone();
         let s = status.to_string();
         let m = message.to_string();
-        let r = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let r = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let c = conn(&p)?;
             task_run::finish(&c, task_id, &s, Some(&m))
         })
@@ -7556,6 +7576,125 @@ git commit -m "feat(app): 素材与采集源命令，采集走后台任务 + tas
 > **写库失败不许被 `let _ =` 吞掉**：`mark_running` / `finish` 失败时任务行会永远停在 `running`，
 > 而用户收到的终态进度却说「做完了」——两个真相互相矛盾，而且连一行日志都没有。
 > 正确做法：**重试一次** + `tracing::warn!` 留痕 + 终态文案说实话（「任务结果未能写入数据库：…」）。
+
+---
+
+## Task 9b: 用户可见错误文案不许泄漏英文原文
+
+Task 9 的评审顺带查出**一处既有泄漏**：`domain/ip_profile.rs` 有 7 处把 `rusqlite::Error`
+原文直接插进给用户看的字符串（"no such table: ip_profile"、"unable to open database file"…）。
+
+**为什么既有守卫没抓住**：`infra/db.rs` 里的
+`domain_layer_does_not_use_raw_sqlite_error_text` 只查 `brief_error(` 这个**标识符**，
+而裸插值（`format!("...{e}")`）里根本没有这个标识符——扫描器看不见它。
+
+**所以这条必须用运行时测试钉住**，不能只靠静态扫描。
+
+**Files:**
+- Modify: `src-tauri/src/domain/ip_profile.rs`（7 处改 `brief_db_error` + 1 条运行时测试）
+- Modify: `src-tauri/src/domain/collector.rs`（3 处 `JoinError` 英文原文 → 中文 + 日志）
+- Modify: `src-tauri/src/commands/material.rs`（后台编排去掉 `tauri::async_runtime`）
+- Modify: `src-tauri/src/models.rs` + `src-tauri/src/infra/db.rs`（注释里的「IPC 层」改中文措辞）
+
+- [ ] **Step 1: `ip_profile.rs` 的 7 处裸插值改 `brief_db_error`**
+
+| 位置 | 现状 | 改成 |
+|---|---|---|
+| 列表查询 prepare | `format!("准备人设列表查询失败: {e}")` | `format!("准备人设列表查询失败: {}", brief_db_error(&e))` |
+| 列表查询 query_map | `format!("查询人设列表失败: {e}")` | `format!("查询人设列表失败: {}", brief_db_error(&e))` |
+| 列表逐行读取 | `format!("读取人设列表出错: {e}")` | `format!("读取人设列表出错: {}", brief_db_error(&e))` |
+| 单条查询 prepare | `format!("准备人设查询失败: {e}")` | `format!("准备人设查询失败: {}", brief_db_error(&e))` |
+| 单条查询 row | `format!("读取人设失败: {other}")` | `format!("读取人设失败: {}", brief_db_error(&other))` |
+| UPDATE | `format!("更新人设失败: {e}")` | `format!("更新人设失败: {}", brief_db_error(&e))` |
+| INSERT | `format!("新建人设失败: {e}")` | `format!("新建人设失败: {}", brief_db_error(&e))` |
+
+「查无此行 → "人设不存在"」那一条**保持不变**（已经是中文）。
+
+- [ ] **Step 2: 加运行时测试**
+
+```rust
+/// **数据库出错时不能把 SQLite 英文原文漏给用户**。
+///
+/// 静态守卫（`infra/db.rs` 的 `domain_layer_does_not_use_raw_sqlite_error_text`）
+/// 只查 `brief_error(` 这个标识符，抓不到 `{e}` 这种裸插值——
+/// 所以这条必须用运行时测试钉住：把表删掉，让查询真的失败一次，
+/// 看返回给用户的到底是不是中文。
+#[test]
+fn db_errors_are_not_leaked_in_english() {
+    let (_dir, pool) = temp_pool();
+    let conn = conn(&pool).expect("取连接");
+    conn.execute("DROP TABLE ip_profile", [])
+        .expect("删掉人设表");
+
+    let err = list(&pool).expect_err("表没了，列出人设应该失败");
+    assert!(
+        err.contains("失败"),
+        "错误文案要有中文说明，实际: {err}"
+    );
+    assert!(
+        !err.contains("no such table") && !err.contains("unable to open"),
+        "不该漏出 SQLite 英文原文，实际: {err}"
+    );
+}
+```
+
+- [ ] **Step 3: `collector.rs` 的 3 处 `JoinError` 英文原文**
+
+`report.errors` 里的每一条都会被 `commands/material.rs` 的 `summarize` 用「；」串成
+一句给用户看的总结句，所以这里的英文 panic 载荷很扎眼。
+**只改 `JoinError` 这 3 处**（同一文件里其它 `{e}` 的 `e` 已经是中文，别动）：
+
+```rust
+// `JoinError` 的原文是英文的（"task 3 panicked with message ..."），
+// 不许进用户可见的 `errors`——它会被 `summarize` 串成一整句给用户看。
+// 原始信息只进日志。
+tracing::debug!(error = %e, "读取采集源列表的阻塞任务失败");
+report.errors.push("读取采集源任务失败".to_string());
+```
+
+- [ ] **Step 4: `commands/material.rs` 的后台编排去掉 `tauri::`**
+
+`run_collect_job` 已经不带 `AppHandle`/`State`、进度出口是注入的 sink（这条做对了），
+但 `mark_task_running` / `write_task_result` 仍调 `tauri::async_runtime::spawn_blocking`——
+这段「不依赖 Tauri 的编排」里还留着 `tauri::` 符号。改成 `tokio::task::spawn_blocking`
+（`tokio` 是正式依赖，`features = ["full"]`）。
+
+`collect_materials`（命令层）里的 `tauri::async_runtime::spawn_blocking` **保持不动**。
+
+> `tokio::task::spawn_blocking` 需要调用方在 tokio 运行时里：
+> 生产路径是 `tauri::async_runtime::spawn`（Tauri 的全局 tokio 运行时），
+> 测试路径是 `#[tokio::test]`（自带运行时）——两条路都在运行时里，**不会** panic。
+> 那 5 条任务状态机的单测会真的调这两个函数，改完它们必须仍然全绿。
+
+- [ ] **Step 5: 注释里的「IPC 层」改中文措辞**
+
+「IP」二字是禁用词（指知识 IP / 个人 IP 这个产品术语）。源文件注释里的「IPC 层」
+虽然指的是进程间通信这个协议、不是那个术语，但为了不给人留下判断空间，改掉：
+
+- `models.rs`：`从 IPC 层抛出去` → `直接抛给前端`
+- `models.rs`：`从 IPC 层漏给用户` → `漏到用户面前`
+- `infra/db.rs`：`跨 IPC 送到前端` → `跨进程送到前端`
+
+> 计划文档里的「IPC 契约测试」等**不要改**——那是技术术语的章节名，不是产品术语。
+
+- [ ] **Step 6: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
+
+Expected: 全绿，**≥ 274 条**（lib ≥ 264 + 集成 10）；clippy 零告警
+
+> 变异验证：把 `ip_profile.rs` 里**故意改回**一处裸插值（`brief_db_error(&e)` 写成 `{e}`），
+> 确认 `db_errors_are_not_leaked_in_english` **会红**。做完**必须还原**。
+
+- [ ] **Step 7: 提交**
+
+```bash
+git add src-tauri/src/domain/ip_profile.rs src-tauri/src/domain/collector.rs src-tauri/src/commands/material.rs src-tauri/src/models.rs src-tauri/src/infra/db.rs
+git commit -m "fix(app): 人设与采集的错误文案不再泄漏英文原文，任务编排去掉 tauri 依赖"
+```
 
 ---
 
@@ -9486,9 +9625,10 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 | 事项 | 为什么现在不做 | 什么时候做 |
 |---|---|---|
 | **僵死 `running` 任务的回收**（进程被杀 / 后台任务 panic，任务行永远停在 `running`） | 需要一个「应用启动时把上次遗留的 `running` 任务标记为失败」的启动钩子，属于任务中心的生命周期管理，不属于「采集」这条线 | S3 做任务中心时 |
-| `IpProfile` 的同类 serde 问题（缺字段时 serde 英文原文漏给用户） | `IpProfile` 是 S1 既有代码，本切片只碰 `SourceConfig`。顺手改它会让 S1 的既有断言受影响，收益不抵风险 | 单独一条 S1 修补 |
+| `IpProfile` 的**serde** 问题（缺字段时 serde 英文原文漏给用户） | `IpProfile` 是 S1 既有代码，本切片只碰 `SourceConfig`。顺手改它会让 S1 的既有断言受影响，收益不抵风险。（**它的错误文案泄漏已在 Task 9b 修掉**——那是另一回事） | 单独一条 S1 修补 |
 | 采集源名称里含「；」「，」导致汇总文案有歧义 | 文案是「；」分隔的纯文本，源名带分隔符会读起来断句。改成结构化展示会动到整个文案层 | 与「任务中心」一起重做文案层 |
 | 命令层直接调 `infra::db::conn` | 分层洁癖：`commands/**` 理论上该调 `domain/**` 的函数。但 `conn()` 只是取连接、不是 SQL，Task 9 的命令都是「取连接 → 调 domain 函数」的形状，再包一层收益不大 | 分层规则统一调整时 |
+| 静态守卫抓不住裸插值 | `domain_layer_does_not_use_raw_sqlite_error_text` 只查 `brief_error(` 标识符。写成「扫 `format!` 里的 `{e}`」会**误报** `commands/**` 里合法的 `JoinError` 惯例（中文前缀 + 英文原文，规则第 9 条明确允许）。所以这类位置靠运行时测试钉，不靠扫描 | 有人想到一个既能区分 `rusqlite::Error` 又不误伤 `JoinError` 的静态办法时 |
 | 「`errors` 非空 ⇒ 任务失败」这条业务规则该放哪一层 | 现在放在命令层（`finish_collect_job` 里判 `report.errors.is_empty()`），规则本身没错，只是「判定成功/失败属于业务规则还是编排细节」可以再讨论 | 做任务中心时统一 |
 | `Progress` 加 `Deserialize` | 进度事件只从后端**发**给前端，前端不会反序列化它。`Deserialize` 目前只是为了让 `Progress` 与其他模型形状一致 | 无 |
 
@@ -9532,6 +9672,8 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] 读某个源的状态失败 → **记进 `errors`**（不能当成「停用」而静默跳过）；`skipped` 只算「确实被停用」
 - [ ] 采集的**终态进度文案按状态区分**（没有源 / 撞时长上限 / 有源出错 / 正常完成），不是一律「采集完成」
 - [ ] 给用户的错误**一律中文**：SQLite 英文原文只进 `tracing::debug!`；`domain/**` 与 `commands/**` 不得调用 `brief_error`（守卫测试守着）
+- [ ] **裸插值也没有英文外泄**：`format!("...{e}")` 里的 `e` 若来自 `rusqlite::Error`，一律经 `brief_db_error(&e)`；静态守卫看不见这类位置，靠运行时测试钉住
+- [ ] `domain/ip_profile.rs` 的 7 处数据库错误全部走 `brief_db_error`
 - [ ] **没有**自动发布、**没有**登录态抓取、**没有**携带 Cookie
 - [ ] API key 仍然只走 keyring，配置里只有 `keyring_service` / `keyring_user`
 - [ ] CSP 已落（`csp` + `devCsp`）
