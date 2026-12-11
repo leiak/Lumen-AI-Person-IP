@@ -5245,8 +5245,20 @@ const categoryOptions = computed(() => [
 /** 手动录入的表单草稿。 */
 const draft = ref({ title: '', content: '', url: '', category: null as string | null })
 
-/** 新采集源的表单草稿。 */
-const sourceDraft = ref({ name: '', url: '', weight: 1.0 })
+/**
+ * 新采集源的表单草稿。
+ *
+ * **权重是 `number | null` 而不是 `number`**：naive-ui 的 `NInputNumber`
+ * 的 `onUpdateValue` 签名是 `(value: number | null) => void`（用户清空输入框
+ * 时给 `null`）。`v-model` 会把这个值原样写回草稿，类型写成 `number`
+ * 的话 `vue-tsc` 会报「`number | null` 不能赋给 `number`」。
+ * 落库前用 `?? 1.0` 兜回默认值。
+ */
+const sourceDraft = ref<{ name: string; url: string; weight: number | null }>({
+  name: '',
+  url: '',
+  weight: 1.0,
+})
 
 /** 分类 → NTag 的颜色。 */
 function categoryType(c: string | null): 'default' | 'info' | 'success' | 'warning' | 'error' {
@@ -5355,7 +5367,7 @@ async function onAddSource() {
     name: sourceDraft.value.name,
     url: sourceDraft.value.url,
     category: null,
-    weight: sourceDraft.value.weight,
+    weight: sourceDraft.value.weight ?? 1.0,
     enabled: true,
     createdAt: null,
   })
