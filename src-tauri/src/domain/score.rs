@@ -18,24 +18,45 @@ pub const MAX_WEIGHT: f64 = 3.0;
 /// 时间戳的存储格式（**本地时间**，与 DB 的 `datetime('now','localtime')` 对齐）。
 pub const TS_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
+/// 热度分保留的小数位数的缩放因子（`10^4`）。
+///
+/// 用来把分数四舍五入到 4 位小数，避免浮点噪声
+/// （`0.30000000000000004` 这种）写进库里。
+const SCORE_SCALE: f64 = 10_000.0;
+
+/// 一天有多少秒。算「小数天」时用。
+const SECS_PER_DAY: f64 = 86_400.0;
+
 /// 解析 `%Y-%m-%d %H:%M:%S` 格式的时间戳。解析不了返回 `None`。
 pub fn parse_published_at(s: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(s.trim(), TS_FORMAT).ok()
 }
 
 /// 把 Unix 秒级时间戳格式化成本地时间字符串。
+///
+/// **不能用 `single()`**：夏令时回拨的那一小时里，同一个 Unix 秒对应
+/// 两个合法本地时间，`single()` 会返回 `None`——调用方分不清
+/// 「没有时间戳」和「这个时刻有两个解释」。`earliest()` 取第一个。
+/// 返回 `None` 只剩一种情况：这个本地时刻**不存在**（夏令时前跳跳过的那一小时）。
 pub fn format_local(secs: i64) -> Option<String> {
     Local
         .timestamp_opt(secs, 0)
-        .single()
+        .earliest()
         .map(|dt| dt.format(TS_FORMAT).to_string())
 }
 
-/// 时效系数：`0.5 ^ (age_days / 7)`。
+/// 时效系数：`0.5 ^ (age_days / 7)`，**age_days 是小数天**。
 ///
 /// - 未来时间 → 1.0（不是 >1）
-/// - 今天 → 1.0
+/// - 不足 24 小时 → 接近 1.0（随时间连续下降，不是满血）
 /// - 解析不了或为 `None` → `UNKNOWN_RECENCY`
+///
+/// **为什么用小数天而不是 `num_days()`**：`num_days()` 是向零截断，
+/// 于是「昨天 23:00 发布」和「今天 12:00 发布」得到同一个系数（都算 0 天 → 1.0），
+/// 而且曲线在每天 0 点会突然掉 9.4%，按天跳成阶梯。
+///
+/// `now` 必须是**本地时间**（`Local::now().naive_local()`）——
+/// 传 UTC 会整体偏一个时区，热度排序静默错乱。
 pub fn recency(published_at: Option<&str>, now: NaiveDateTime) -> f64 {
     let Some(raw) = published_at else {
         return UNKNOWN_RECENCY;
@@ -43,20 +64,22 @@ pub fn recency(published_at: Option<&str>, now: NaiveDateTime) -> f64 {
     let Some(t) = parse_published_at(raw) else {
         return UNKNOWN_RECENCY;
     };
-    let age_days = (now - t).num_days();
-    if age_days <= 0 {
+    let age_days = (now - t).num_seconds() as f64 / SECS_PER_DAY;
+    if age_days <= 0.0 {
         return 1.0;
     }
-    0.5f64.powf(age_days as f64 / HALF_LIFE_DAYS)
+    0.5f64.powf(age_days / HALF_LIFE_DAYS)
 }
 
 /// 热度分 = 来源权重 × 时效系数。
 ///
 /// 权重被夹到 `[0.1, 3.0]`——用户可能填 0 或 100，前者会让素材永远沉底，
 /// 后者会让它永远置顶。
+///
+/// `now` 必须是**本地时间**（`Local::now().naive_local()`）。
 pub fn hot_score(weight: f64, published_at: Option<&str>, now: NaiveDateTime) -> f64 {
     let w = weight.clamp(MIN_WEIGHT, MAX_WEIGHT);
-    (w * recency(published_at, now) * 10_000.0).round() / 10_000.0
+    (w * recency(published_at, now) * SCORE_SCALE).round() / SCORE_SCALE
 }
 
 #[cfg(test)]
@@ -75,8 +98,10 @@ mod tests {
 
     #[test]
     fn unknown_published_at_uses_neutral_recency() {
-        assert_eq!(recency(None, now()), UNKNOWN_RECENCY);
-        assert_eq!(recency(Some("不是时间"), now()), UNKNOWN_RECENCY);
+        // 0.5 是**字面量**：时间未知取中位数，既不占便宜也不吃亏。
+        // 若改成断言 UNKNOWN_RECENCY 自身，改常量这条测试就抓不住了。
+        assert_eq!(recency(None, now()), 0.5);
+        assert_eq!(recency(Some("不是时间"), now()), 0.5);
     }
 
     #[test]
@@ -97,13 +122,59 @@ mod tests {
         assert_eq!(recency(Some(&ts(-3)), now()), 1.0);
     }
 
+    /// 时效按**小数天**连续衰减，不能按整天截断。
+    ///
+    /// 12 小时前发布的素材不该和「刚刚发布」一样满血——
+    /// 截断成整天的话两者都是 0 天 → 1.0。
+    #[test]
+    fn recency_uses_fractional_days() {
+        let half_day_ago = (now() - chrono::Duration::hours(12))
+            .format(TS_FORMAT)
+            .to_string();
+        let r = recency(Some(&half_day_ago), now());
+        let expected = 0.5f64.powf(0.5 / HALF_LIFE_DAYS);
+        assert!((r - expected).abs() < 1e-9, "12 小时前应约等于 {expected}，实际: {r}");
+        assert!(
+            r < 1.0,
+            "12 小时前不应与刚刚发布同分（整天截断的坑），实际: {r}"
+        );
+    }
+
+    /// 跨过 24 小时的那一分钟，不该让分数突然掉一截。
+    ///
+    /// 截断成整天的话：23 小时 58 分前 → 0 天 → 1.0；
+    /// 24 小时 2 分前 → 1 天 → 0.9057。**差 2 分钟掉 9.4%**。
+    #[test]
+    fn recency_does_not_step_at_day_boundary() {
+        let just_under = (now() - chrono::Duration::hours(24) + chrono::Duration::minutes(2))
+            .format(TS_FORMAT)
+            .to_string();
+        let just_over = (now() - chrono::Duration::hours(24) - chrono::Duration::minutes(2))
+            .format(TS_FORMAT)
+            .to_string();
+        let a = recency(Some(&just_under), now());
+        let b = recency(Some(&just_over), now());
+        assert!(a > b, "更近的应更热，实际: {a} vs {b}");
+        assert!(
+            (a - b).abs() < 0.01,
+            "跨 24 小时边界不应有跳变，实际差: {}",
+            (a - b).abs()
+        );
+    }
+
     #[test]
     fn weight_is_clamped() {
+        // 期望值写**字面量**：断言 MIN_WEIGHT / MAX_WEIGHT 自身的话，
+        // 改常量这条测试就抓不住了。
         let s = hot_score(0.0, Some(&ts(0)), now());
-        assert!((s - MIN_WEIGHT).abs() < 1e-9, "权重下界应夹到 0.1，实际: {s}");
+        assert!((s - 0.1).abs() < 1e-9, "权重下界应夹到 0.1，实际: {s}");
 
         let s = hot_score(100.0, Some(&ts(0)), now());
-        assert!((s - MAX_WEIGHT).abs() < 1e-9, "权重上界应夹到 3.0，实际: {s}");
+        assert!((s - 3.0).abs() < 1e-9, "权重上界应夹到 3.0，实际: {s}");
+
+        // 区间内**不夹**——这一支没被上面两条覆盖。
+        let s = hot_score(1.5, Some(&ts(0)), now());
+        assert!((s - 1.5).abs() < 1e-9, "区间内的权重不该被夹，实际: {s}");
     }
 
     #[test]
@@ -125,6 +196,11 @@ mod tests {
         assert!(parse_published_at("2026/12/10").is_none());
         assert!(parse_published_at("").is_none());
         assert!(parse_published_at("2026-12-10 12:00:00").is_some());
+        // 前后空白要能被 trim 掉——从 DB 读出来的 TEXT 是可能带空白的。
+        assert!(
+            parse_published_at("  2026-12-10 12:00:00  ").is_some(),
+            "前后空白应被 trim 掉"
+        );
     }
 
     /// Unix 秒 → 本地时间字符串。跨时区时也必须能跑通。
@@ -132,5 +208,10 @@ mod tests {
     fn format_local_round_trips() {
         let s = format_local(1_700_000_000).expect("格式化");
         assert_eq!(s.len(), 19, "格式应为 YYYY-MM-DD HH:MM:SS，实际: {s}");
+        // 真 round trip：自己解析得回来。
+        assert!(
+            parse_published_at(&s).is_some(),
+            "格式化结果应能被自己解析回来: {s}"
+        );
     }
 }

@@ -28,7 +28,11 @@ const WORDS_HOT: &[&str] = &[
 ];
 
 /// 整棵摘掉的子树：这些标签里的文字不是正文。
-const SKIP_TAGS: &[&str] = &["script", "style"];
+///
+/// `title` / `iframe` / `noscript` / `template` 也在内——
+/// 有些 RSS 源直接塞整页 HTML，`<title>` 里的站点名、`iframe` 里的嵌入内容
+/// 混进正文会误判分类。
+const SKIP_TAGS: &[&str] = &["script", "style", "title", "iframe", "noscript", "template"];
 
 /// 把 HTML 摘要转成纯文本。
 ///
@@ -82,20 +86,43 @@ pub fn plain_text(html: &str) -> String {
 }
 
 /// 两个相邻文本块之间要不要插空格。
+///
+/// **中文标点不受影响**：中文标点（`，。！？`）不是 ASCII，
+/// `is_ascii_punctuation()` 对它们返回 false，中文词不会被切开。
 fn needs_space(prev: &str, next: &str) -> bool {
     match (prev.chars().last(), next.chars().next()) {
-        (Some(a), Some(b)) => a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric(),
+        (Some(a), Some(b)) => {
+            (a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric())
+                || (a.is_ascii_punctuation() && b.is_ascii_alphanumeric())
+        }
         _ => false,
     }
 }
 
-/// 判定素材分类。
+/// 判定素材分类（**入参是纯文本**）。
 ///
-/// 入参可以是 HTML（内部会先转纯文本），但调用方最好直接传纯文本。
+/// **为什么不做 HTML 解析**：html5ever 会把 `<T>` 当成未知标签，
+/// 标签名里的字符就凭空消失了——`"Rust<T> 泛型"` 会被读成 `"Rust 泛型"`。
+/// 用户手打的标题、库里读出来的摘要**都是纯文本**，塞进 HTML 解析器只会丢字。
+///
+/// 需要 HTML 入口时用 `classify_html`。
+///
 /// 返回值是 `'static str`——桶是编译期固定的五个常量。
 pub fn classify(title: &str, summary: &str) -> &'static str {
-    let text = format!("{} {}", plain_text(title), plain_text(summary));
+    bucket_of(&format!("{title} {summary}"))
+}
 
+/// 判定素材分类（**入参是 HTML**）。
+///
+/// 与 `classify` 的区别只有一处：先剥掉 HTML（含 `<script>` / `<style>` 子树）。
+/// RSS 那条链路已经在 `collector::parse_feed` 里剥过一次了，
+/// 这里给**别的**入口留个口子。
+pub fn classify_html(title: &str, summary: &str) -> &'static str {
+    classify(&plain_text(title), &plain_text(summary))
+}
+
+/// 按关键词把一段文本归到某个桶。优先级：避雷 > 痛点 > 争议 > 热点 > 干货（兜底）。
+fn bucket_of(text: &str) -> &'static str {
     if WORDS_AVOID.iter().any(|w| text.contains(w)) {
         return CATEGORY_AVOID;
     }
@@ -148,10 +175,13 @@ mod tests {
         assert_eq!(classify("标题很普通", "正文提到了踩坑"), CATEGORY_AVOID);
     }
 
-    /// 五张词表必须**两两不相交**。
+    /// 四张词表必须**两两不相交**（干货是兜底桶，本来就没有词表）。
     ///
     /// 相交的话同一条素材可能被两个桶命中，分类结果取决于词表顺序——
     /// 而词表顺序是没有业务含义的，改一次词表就会静默改变一批老素材的分类。
+    ///
+    /// 注意这条只查「子串包含」关系，查不出同义近义的重叠
+    /// （比如避雷的「翻车」与争议的「打脸」）——近义重叠靠人工看。
     #[test]
     fn word_lists_are_pairwise_disjoint() {
         let lists: [(&str, &[&str]); 4] = [
@@ -209,6 +239,87 @@ mod tests {
             plain_text("<b>hello</b>world"),
             "hello world",
             "英文单词之间应留空格"
+        );
+    }
+
+    /// 英文标点后面要留空格——`end.` + `Next` 不该粘成 "end.Next"。
+    #[test]
+    fn ascii_punctuation_boundary_keeps_a_space() {
+        assert_eq!(
+            plain_text("<p>end.<b>Next</b></p>"),
+            "end. Next",
+            "英文标点后应留空格"
+        );
+    }
+
+    /// `<style>` 里的文字同样不是正文——CSS 里出现关键词会误判分类。
+    #[test]
+    fn plain_text_ignores_style_content() {
+        let html = "<style>.a{content:'避雷'}</style><p>正文</p>";
+        let text = plain_text(html);
+        assert!(!text.contains("避雷"), "style 内容不应进入正文，实际: {text}");
+    }
+
+    /// `<title>` / `<iframe>` 里的文字也不是正文。
+    ///
+    /// 有些 RSS 源直接塞整页 HTML，`<title>` 里的站点名会混进正文。
+    #[test]
+    fn plain_text_ignores_title_and_iframe_content() {
+        let html = "<title>避雷</title><iframe>内嵌避雷</iframe><p>正文</p>";
+        let text = plain_text(html);
+        assert!(!text.contains("避雷"), "title/iframe 内容不应进入正文，实际: {text}");
+    }
+
+    /// `classify` 是**纯文本**入口：它不剥 HTML，也不该丢字。
+    ///
+    /// 这条同时钉住两个语义：`<script>` 里的字**算**正文
+    /// （调用方自己负责先剥 HTML），而纯文本里的尖括号内容**不丢**。
+    #[test]
+    fn classify_treats_input_as_plain_text() {
+        // 纯文本入口不做 HTML 解析：`<script>` 里的字照样参与判定。
+        assert_eq!(
+            classify("标题", "<script>var x='避雷'</script>"),
+            CATEGORY_AVOID,
+            "纯文本入口不剥标签"
+        );
+        // 而 HTML 入口要先剥——同一段输入，两个入口结论不同。
+        assert_eq!(
+            classify_html("标题", "<script>var x='避雷'</script>"),
+            CATEGORY_DRY,
+            "HTML 入口要剥掉 script 子树"
+        );
+    }
+
+    /// 纯文本入口**不丢字**——这正是拆成两个入口的理由。
+    ///
+    /// html5ever 会把 `<a争议>` 当成一个标签（标签名允许含非 ASCII 字符），
+    /// 剥成纯文本后整段消失，连带「争议」这个词也没了。
+    /// 纯文本入口不做解析，字符原样保留，判定照常生效。
+    #[test]
+    fn plain_text_entry_does_not_swallow_tag_like_content() {
+        assert_eq!(
+            classify("<a争议>", ""),
+            CATEGORY_CONTROVERSY,
+            "纯文本入口不该丢字"
+        );
+        assert_eq!(
+            classify_html("<a争议>", ""),
+            CATEGORY_DRY,
+            "HTML 入口里 `<a争议>` 整个是标签名，正文为空"
+        );
+    }
+
+    /// HTML 入口必须先剥标签再判定。
+    ///
+    /// 这条守一个变异：把 `classify_html` 里的 `plain_text` 调用去掉
+    /// （直接拿原始 HTML 匹配），本条会红。
+    #[test]
+    fn classify_html_strips_html_before_matching() {
+        assert_eq!(classify_html("<p>踩坑指南</p>", ""), CATEGORY_AVOID);
+        assert_eq!(
+            classify_html("标题很普通", "<div><script>var x='避雷'</script>正文</div>"),
+            CATEGORY_DRY,
+            "script 里的词不能算进正文"
         );
     }
 }
