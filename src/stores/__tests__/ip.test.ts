@@ -76,8 +76,15 @@ describe('ip store', () => {
     const store = useIpStore()
     store.setField('tone', '')
     expect(store.draft.tone).toBeNull()
-    store.setField('name', '')
-    expect(store.draft.name).toBe('')
+    // 必填字段有**三个**，必须逐个覆盖——只测 name 的话，
+    // 有人把 domain 加进 OPTIONAL_FIELDS 不会被任何测试发现：
+    // 那会让 domain 变 null，而后端 IpProfile.domain 是 String（非 Option），
+    // serde 直接报 "invalid type: null, expected a string"，且报错看不出是哪个字段。
+    // Rust 侧 IpProfile 新增必填字段时，同步更新这个列表。
+    for (const key of ['name', 'domain', 'persona'] as const) {
+      store.setField(key, '')
+      expect(store.draft[key], `必填字段 ${key} 的空串不应存成 null`).toBe('')
+    }
   })
 
   it('setField 会排期一次预览', async () => {

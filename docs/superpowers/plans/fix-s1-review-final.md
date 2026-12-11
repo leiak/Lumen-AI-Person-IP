@@ -690,3 +690,52 @@ pnpm typecheck                                             # 零错误
 | `src-tauri/src/domain/ip_profile.rs` | `concurrent_saves_do_not_exhaust_the_pool`、`validate_rejects_overlong_fields`、`optional_fields_are_trimmed_and_blank_becomes_null` |
 | `src/api/__tests__/ip.test.ts` | `get_ip_profile 把 id 放进具名参数` |
 | `src/stores/__tests__/ip.test.ts` | `setField：可空字段空串存成 null，必填字段留空串`、`setField 会排期一次预览` |
+
+---
+
+## 补充：S1 切片终审复核（2026-12-11）
+
+终审代理在跑完整片复核时，被 token 额度上限中断（HTTP 429），停在最后一步：
+「实测把 `domain` 加进 `OPTIONAL_FIELDS`，前端测试是否仍全绿」。
+这一步后来由控制端直接查证完成，结论是**测试会红——但只有在补齐之后才红**。
+
+### Nit 6 的说法需要收窄
+
+Nit 6 原话：前端那条 S2 的护栏测试「已经钉住了『别把必填字段置成 null』这个真正会出事的后果」。
+
+**实测（补齐前）**：护栏测试只断言了 `tone`（可空）和 `name`（必填）两个字段，
+必填三字段里的 `domain` / `persona` **没有任何断言**。
+而 `setField` 的写入是 `(draft.value as unknown as Record<string, unknown>)[key] = next`——
+经 `unknown` 过渡，**TypeScript 编译器不会拦**。
+
+于是把 `domain` 加进 `OPTIONAL_FIELDS` 后：
+- 11 条前端测试**依然全绿**（护栏没生效）
+- `domain` 变成 `null` → 发到后端 → Rust 侧 `IpProfile.domain: String`（非 `Option`）
+  → serde 报 `invalid type: null, expected a string`
+- 报错信息看不出是哪个字段，错误在现场完全错位
+
+即：Nit 6 的结论方向对（不需要第三张映射表），但**「已被钉住」这个措辞当时只对 `name` 成立**。
+
+### 处置
+
+改测试，不改实现（实现的规则本身是对的）：
+
+```ts
+    for (const key of ['name', 'domain', 'persona'] as const) {
+      store.setField(key, '')
+      expect(store.draft[key], `必填字段 ${key} 的空串不应存成 null`).toBe('')
+    }
+```
+
+**证伪验证**：临时把 `domain` 加进 `OPTIONAL_FIELDS` →
+
+```
+AssertionError: 必填字段 domain 的空串不应存成 null: expected null to be ''
+ ❯ src/stores/__tests__/ip.test.ts:86:60
+```
+
+RED，且报错直接点名是哪个字段。还原后 `pnpm test` 15 条全绿、`pnpm typecheck` 零错误。
+
+**这条护栏的边界**：Rust 侧 `IpProfile` 新增必填字段时，前端这个列表要同步更新——
+测试里已写明。列表化的必填字段清单是第 N 处「必填字段」表述，但它是**测试断言**，
+不是运行时映射表，不参与业务判断，所以不违反 Nit 6 的结论。
