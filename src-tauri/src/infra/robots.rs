@@ -723,7 +723,7 @@ mod tests {
         http::set_min_interval(Duration::from_millis(10));
         clear_cache();
         let body = b"User-agent: *\nDisallow: /private\n";
-        let server = start_fake_server(vec![response(200, body)], Duration::from_millis(100));
+        let server = start_fake_server(vec![response(200, body)], 1, Duration::from_millis(100));
         let url = format!("http://{}/private/feed.xml", server.addr);
 
         let allowed = check(&url).await.expect("判定不应出错");
@@ -742,7 +742,7 @@ mod tests {
         let _guard = GLOBAL_LOCK.lock().await;
         http::set_min_interval(Duration::from_millis(10));
         clear_cache();
-        let server = start_fake_server(vec![response(404, b"")], Duration::from_millis(100));
+        let server = start_fake_server(vec![response(404, b"")], 1, Duration::from_millis(100));
         let url = format!("http://{}/private/feed.xml", server.addr);
 
         let allowed = check(&url).await.expect("判定不应出错");
@@ -759,7 +759,7 @@ mod tests {
         let _guard = GLOBAL_LOCK.lock().await;
         http::set_min_interval(Duration::from_millis(10));
         clear_cache();
-        let server = start_fake_server(vec![response(403, b"")], Duration::from_millis(100));
+        let server = start_fake_server(vec![response(403, b"")], 1, Duration::from_millis(100));
         let url = format!("http://{}/feed.xml", server.addr);
 
         let allowed = check(&url).await.expect("判定不应出错");
@@ -776,7 +776,7 @@ mod tests {
         let _guard = GLOBAL_LOCK.lock().await;
         http::set_min_interval(Duration::from_millis(10));
         clear_cache();
-        let server = start_fake_server(vec![response(500, b"")], Duration::from_millis(100));
+        let server = start_fake_server(vec![response(500, b"")], 1, Duration::from_millis(100));
         let url = format!("http://{}/feed.xml", server.addr);
 
         let allowed = check(&url).await.expect("判定不应出错");
@@ -817,7 +817,7 @@ mod tests {
         clear_cache();
         let body = b"User-agent: *\nDisallow: /private\n";
         // grace 给足：万一第二次请求真的发出去了，得被这个假服务数出来。
-        let server = start_fake_server(vec![response(200, body)], Duration::from_millis(600));
+        let server = start_fake_server(vec![response(200, body)], 1, Duration::from_millis(600));
         let url = format!("http://{}/feed.xml", server.addr);
 
         let first = check(&url).await.expect("第一次判定不应出错");
@@ -854,7 +854,7 @@ mod tests {
         );
         let resp = response(200, body.as_bytes());
         let server =
-            start_fake_server(vec![resp.clone(), resp.clone()], Duration::from_millis(300));
+            start_fake_server(vec![resp.clone(), resp.clone()], 2, Duration::from_millis(300));
         let url = format!("http://{}/private/feed.xml", server.addr);
 
         let first = check(&url).await.expect("第一次判定不应出错");
@@ -895,6 +895,20 @@ mod tests {
 
     // ---- 假 HTTP 服务 ----
 
+    /// accept 一个连接，并把它**改回阻塞模式**。
+    ///
+    /// **Windows 上必须这么干**：非阻塞监听 socket accept 出来的连接
+    /// 会**继承**非阻塞标志（Unix 上不继承）。
+    /// 不改回来的话，`read()` 在数据还没到时立刻返回 `WouldBlock`——
+    /// 服务端于是读不到请求头、提前把响应甩出去再把连接一关，
+    /// 客户端拿到 `ConnectionReset`（10054），
+    /// 整套 robots 用例随机变红（而且只在跑全套、机器忙的时候才复现）。
+    fn accept_blocking(listener: &TcpListener) -> std::io::Result<TcpStream> {
+        let (stream, _) = listener.accept()?;
+        stream.set_nonblocking(false)?;
+        Ok(stream)
+    }
+
     /// 假服务：按顺序回放 `responses` 里的 raw 报文，并记录收到的请求数。
     struct FakeServer {
         addr: SocketAddr,
@@ -903,9 +917,22 @@ mod tests {
 
     /// 启动假 HTTP 服务。
     ///
-    /// 回放完所有报文后仍会继续 accept `grace` 时长，
-    /// 以便发现「本来不该发生的额外请求」——缓存那条用例就靠它。
-    fn start_fake_server(responses: Vec<Vec<u8>>, grace: Duration) -> FakeServer {
+    /// 回放 `responses` 里的 raw 报文（按收到的请求顺序取，取完了回 404）。
+    ///
+    /// `expect` = **期望收到的请求数**；`grace` = 收够之后**再多等多久**，
+    /// 用来发现「本来不该发生的额外请求」——缓存那条用例就靠它。
+    ///
+    /// **为什么按「请求数」收摊，而不是按「时长」收摊**：
+    /// 按时长收摊是 flaky 的根源。第二个请求要等第一个响应**整个读完**
+    /// 才发得出来；而那个响应有 600 KiB，机器一忙读它就要几百毫秒——
+    /// 固定时长一到，监听 socket 就被关掉了，客户端拿到「连接被拒」，
+    /// 判定于是变成「放行」，测试时绿时红，**而生产代码没问题**。
+    /// 按 `expect` 收摊，服务会**一直开到请求收够为止**，这条竞态就没了。
+    fn start_fake_server(
+        responses: Vec<Vec<u8>>,
+        expect: usize,
+        grace: Duration,
+    ) -> FakeServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地端口");
         listener.set_nonblocking(true).expect("设为非阻塞");
         let addr = listener.local_addr().expect("读本地地址");
@@ -914,8 +941,8 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(15);
             let mut last_hit = Instant::now();
             while Instant::now() < deadline {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
+                match accept_blocking(&listener) {
+                    Ok(mut stream) => {
                         count += 1;
                         last_hit = Instant::now();
                         let resp = responses
@@ -923,19 +950,29 @@ mod tests {
                             .cloned()
                             .unwrap_or_else(|| response(404, b""));
                         std::thread::spawn(move || {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            // 读超时给足：请求头可能晚一点才到。
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                            // 写超时给足：600 KiB 的正文在机器忙的时候
+                            // 写不完就断，客户端会拿到「响应内容不完整」。
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                             // 先把请求头读完再回，否则客户端可能收到 RST。
-                            read_request_head(&mut stream);
+                            if !read_request_head(&mut stream) {
+                                // 没读到请求头（对端连上就断了）→ 不回任何东西。
+                                // 回一个响应反而会让客户端拿到一个来路不明的应答。
+                                return;
+                            }
                             let _ = stream.write_all(&resp);
                             let _ = stream.flush();
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        // 收到过请求之后，再等一小段时间没有新连接就收摊：
+                        // 收够期望的请求之后，再等一小段时间没有新连接就收摊：
                         // 这样「本来不该发生的额外请求」会被数出来，
                         // 而不必等到 deadline（15 秒）才结束。
-                        if count > 0 && last_hit.elapsed() > grace {
+                        //
+                        // **判据是 `count >= expect`，不是「时间到了」**——
+                        // 见上面的注释：按时长收摊会让慢请求的用例随机变红。
+                        if count >= expect && last_hit.elapsed() > grace {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(5));
@@ -961,20 +998,57 @@ mod tests {
     }
 
     /// 读到 HTTP 请求头结束（`\r\n\r\n`）为止。
-    fn read_request_head(stream: &mut TcpStream) {
+    ///
+    /// 返回**是否真的读到了一份请求头**：
+    /// 对端连上就断了、或读超时，都算「没读到」——
+    /// 这时候服务端不能回任何东西（回了就是给客户端一个来路不明的应答，
+    /// 还可能把它顶成 RST）。
+    fn read_request_head(stream: &mut TcpStream) -> bool {
         let mut buf: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 1024];
         loop {
             match stream.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => return false,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
                     if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
+                        return true;
                     }
                 }
-                Err(_) => break,
+                Err(_) => return false,
             }
         }
+    }
+
+    /// 假服务 accept 出来的连接必须是**阻塞**模式。
+    ///
+    /// **回归测试**：Windows 上非阻塞监听 socket accept 出来的连接
+    /// 会继承非阻塞标志。曾经因为没改回来，`read()` 在请求还没到时
+    /// 立刻返回 `WouldBlock` → 服务端读不到请求头就提前回响应并断开
+    /// → 客户端拿到 `ConnectionReset`（10054）→ robots 用例随机变红，
+    /// 而且只在跑全套、机器忙的时候才复现（最难查的那种）。
+    ///
+    /// **怎么验「阻塞」**：设一个 300ms 的读超时，在没有数据时读一次——
+    /// 阻塞 socket 会一直等到超时（耗时 ≈300ms），
+    /// 非阻塞 socket 会**立刻**返回 `WouldBlock`（耗时 ≈0）。
+    #[test]
+    fn accepted_connection_is_switched_back_to_blocking() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地端口");
+        listener.set_nonblocking(true).expect("设为非阻塞");
+        let addr = listener.local_addr().expect("读本地地址");
+        // 连上但什么都不发——服务端那边就没有请求头可读。
+        let _client = TcpStream::connect(addr).expect("连接");
+
+        let mut stream = accept_blocking(&listener).expect("接受连接");
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+        let started = Instant::now();
+        let r = stream.read(&mut [0u8; 1]);
+        let elapsed = started.elapsed();
+
+        assert!(r.is_err(), "没有数据时读应失败（超时），实际: {r:?}");
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "读应阻塞到超时，而不是立刻返回——非阻塞 socket 会立刻返回 WouldBlock。实际耗时: {elapsed:?}"
+        );
     }
 }
