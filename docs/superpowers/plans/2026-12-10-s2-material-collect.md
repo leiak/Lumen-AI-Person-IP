@@ -3730,7 +3730,7 @@ mod tests {
     /// CI 机器一忙就会假红——那种测试比没有测试更糟。）
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn different_hosts_do_not_serialize() {
-        let limiter = RateLimiter::new(Duration::from_secs(2));
+        let limiter = Arc::new(RateLimiter::new(Duration::from_secs(2)));
         let start = Instant::now();
         let l1 = Arc::clone(&limiter);
         let l2 = Arc::clone(&limiter);
