@@ -2629,6 +2629,16 @@ git commit -m "feat(domain): 素材列表/upsert/手动录入，upsert 走 ON CO
 - Create: `src-tauri/src/domain/source_config.rs`
 - Create: `src-tauri/src/domain/task_run.rs`
 - Modify: `src-tauri/src/domain/mod.rs`
+- Modify: `src-tauri/src/models.rs`（`TaskRun` 的 `started_at` / `ended_at` 文档注释）
+
+> **`models.rs` 的注释必须与 schema 对齐**：`001_init.sql` 里
+> `task_run.started_at` 有 `DEFAULT (datetime('now','localtime'))`，
+> `task_run.ended_at` **没有** DEFAULT（它由 `finish` 显式写入）。
+> 注释里把 `ended_at` 说成「由数据库默认值填充」是错的，
+> 而 `started_at` 又要显式写 NULL——两者不能混为一谈：
+> **一般规则**是「有 DB 默认值的列，插入时不要显式写」，
+> **`started_at` 是例外**（排队中的任务要显式写 NULL，
+> 否则 DEFAULT 会在 INSERT 的瞬间填上时间）。
 
 - [ ] **Step 1: 写 `domain/source_config.rs`**
 
@@ -2815,7 +2825,8 @@ pub fn delete(pool: &DbPool, id: i64) -> Result<(), String> {
             // 竞态窗口：查完之后、删之前，采集器给这个源插了素材。
             // 外键是最终裁决——DELETE 必然撞约束。这时再回查条数给人话，
             // 而不是把 SQLite 原文抛给用户。
-            if matches!(e, rusqlite::Error::SqliteFailure(_, _))
+            if let rusqlite::Error::SqliteFailure(err, _) = &e
+                && err.code == rusqlite::ErrorCode::ConstraintViolation
                 && let Ok(m) = crate::domain::material::count_by_source(&conn, id)
                 && m > 0
             {
@@ -3035,6 +3046,53 @@ mod tests {
         assert!(save(&pool, &s).is_err(), "空名称应被拒绝");
         assert!(list(&pool).expect("列出").is_empty(), "被拒的源不该落库");
     }
+
+    /// 负 id 既不是「新建」（0）也不是「更新」（>0），必须报错，不能静默新建一条。
+    #[test]
+    fn save_rejects_negative_id() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.id = -1;
+        let err = save(&pool, &s).expect_err("负 id 应被拒绝");
+        assert!(err.contains("非法"), "实际: {err}");
+        assert!(list(&pool).expect("列出").is_empty(), "被拒的源不该落库");
+    }
+
+    /// 分类名要去首尾空白；全空当「没填」，存成 NULL。
+    #[test]
+    fn category_is_normalized_on_save() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.category = Some("   ".into());
+        let saved = save(&pool, &s).expect("保存");
+        assert_eq!(saved.category, None, "全空应存成 NULL");
+
+        let mut s = source();
+        s.category = Some("  技术  ".into());
+        let saved = save(&pool, &s).expect("保存");
+        assert_eq!(saved.category.as_deref(), Some("技术"), "首尾空白应被去掉");
+    }
+
+    /// 库里有一行 `weight IS NULL` 时，**整个列表**都要能打开——
+    /// 读可空列必须用 `Option` 读，否则一行坏数据能把整张表拖垮。
+    #[test]
+    fn null_weight_does_not_break_list() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let saved = save(&pool, &source()).expect("保存");
+        conn.execute(
+            "UPDATE source_config SET weight = NULL WHERE id = ?1",
+            params![saved.id],
+        )
+        .expect("把权重置空");
+        let rows = list(&pool).expect("列表不该被一行 NULL 拖垮");
+        assert_eq!(rows.len(), 1);
+        assert!(
+            (rows[0].weight - 1.0).abs() < 1e-9,
+            "应回落到列的默认值 1.0，实际: {}",
+            rows[0].weight
+        );
+    }
 }
 ```
 
@@ -3058,14 +3116,14 @@ pub const STATUS_SUCCESS: &str = "success";
 /// 任务状态：失败。
 pub const STATUS_FAILED: &str = "failed";
 
-/// 列出的默认条数。
-pub const DEFAULT_LIMIT: i64 = 20;
+/// 列表默认条数。
+pub const DEFAULT_LIMIT: i64 = 200;
 
-/// 列出的条数上限。
+/// 列表条数上限。
 ///
 /// 上限存在的理由：`limit` 是前端传进来的，一个 `limit = 1000000`
 /// 会把整库任务记录拉进内存——任务记录是随每次采集不断增长的单表。
-pub const MAX_LIMIT: i64 = 200;
+pub const MAX_LIMIT: i64 = 1000;
 
 /// 新建一条任务记录，返回**落库后**的那份。
 ///
@@ -3089,7 +3147,7 @@ pub fn mark_running(conn: &DbConn, id: i64) -> Result<(), String> {
     let n = conn
         .execute(
             "UPDATE task_run SET status = ?2, started_at = datetime('now','localtime'),
-             attempt = attempt + 1 WHERE id = ?1",
+             attempt = COALESCE(attempt, 0) + 1 WHERE id = ?1",
             params![id, STATUS_RUNNING],
         )
         .map_err(|e| format!("更新任务状态失败: {}", brief_error(&e)))?;
@@ -3126,19 +3184,30 @@ pub fn finish(conn: &DbConn, id: i64, status: &str, message: Option<&str>) -> Re
 }
 
 /// 列出最近的任务记录，按 id 降序。
-pub fn list(conn: &DbConn, limit: i64) -> Result<Vec<TaskRun>, String> {
+///
+/// `limit` 为 `None` 用默认条数。
+pub fn list(conn: &DbConn, limit: Option<i64>) -> Result<Vec<TaskRun>, String> {
+    let limit = effective_limit(limit);
     let sql = format!("SELECT {COLUMNS} FROM task_run ORDER BY id DESC LIMIT ?1");
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| format!("准备任务查询失败: {}", brief_error(&e)))?;
     let rows = stmt
-        .query_map(params![limit.clamp(1, MAX_LIMIT)], row_to_task)
+        .query_map(params![limit], row_to_task)
         .map_err(|e| format!("查询任务失败: {}", brief_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r.map_err(|e| format!("读取任务出错: {}", brief_error(&e)))?);
     }
     Ok(out)
+}
+
+/// 把传入的 limit 夹到 `[1, MAX_LIMIT]`；`None` 用默认条数。
+///
+/// 抽成纯函数是为了能**直接测这张表**——在 SQL 层只看得到「返回了几行」，
+/// 「夹到 1」和「夹到 2」不造够数据区分不出来。
+fn effective_limit(limit: Option<i64>) -> i64 {
+    limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
 
 /// 读取单条任务（复用传入的连接）。
@@ -3201,7 +3270,7 @@ mod tests {
         mark_running(&conn, t.id).expect("标记运行");
         finish(&conn, t.id, STATUS_SUCCESS, Some("采到 3 条")).expect("标记完成");
 
-        let rows = list(&conn, 10).expect("列出");
+        let rows = list(&conn, Some(10)).expect("列出");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, STATUS_SUCCESS);
         assert_eq!(rows[0].message.as_deref(), Some("采到 3 条"));
@@ -3216,7 +3285,7 @@ mod tests {
         let conn = conn(&pool).expect("取连接");
         start(&conn, "a").expect("创建");
         start(&conn, "b").expect("创建");
-        let rows = list(&conn, 10).expect("列出");
+        let rows = list(&conn, Some(10)).expect("列出");
         assert_eq!(rows[0].job, "b");
         assert_eq!(rows[1].job, "a");
     }
@@ -3228,7 +3297,7 @@ mod tests {
         for i in 0..5 {
             start(&conn, &format!("job{i}")).expect("创建");
         }
-        assert_eq!(list(&conn, 2).expect("列出").len(), 2);
+        assert_eq!(list(&conn, Some(2)).expect("列出").len(), 2);
     }
 
     /// 标记不存在的任务必须报错，不能静默返回 Ok。
@@ -3259,7 +3328,7 @@ mod tests {
         let err = finish(&conn, t.id, "bogus", None).expect_err("非法状态应被拒绝");
         assert!(err.contains("状态"), "实际: {err}");
         // 状态没被改坏
-        let rows = list(&conn, 10).expect("列出");
+        let rows = list(&conn, Some(10)).expect("列出");
         assert_eq!(rows[0].status, STATUS_QUEUED);
     }
 
@@ -3271,8 +3340,49 @@ mod tests {
         let t = start(&conn, "collect").expect("创建");
         finish(&conn, t.id, STATUS_SUCCESS, Some("采到 3 条")).expect("第一次");
         finish(&conn, t.id, STATUS_SUCCESS, None).expect("第二次");
-        let rows = list(&conn, 10).expect("列出");
+        let rows = list(&conn, Some(10)).expect("列出");
         assert_eq!(rows[0].message.as_deref(), Some("采到 3 条"));
+    }
+
+    /// `effective_limit` 这张表必须钉死——
+    /// 夹取逻辑一旦被改写，SQL 层只看得见「返回了几行」，很难发现。
+    #[test]
+    fn effective_limit_clamps_into_range() {
+        assert_eq!(effective_limit(None), DEFAULT_LIMIT);
+        assert_eq!(effective_limit(Some(0)), 1, "limit=0 必须夹到 1");
+        assert_eq!(effective_limit(Some(-5)), 1, "负数必须夹到 1");
+        assert_eq!(effective_limit(Some(500)), 500);
+        assert_eq!(effective_limit(Some(100_000)), MAX_LIMIT, "超上限必须夹到上限");
+        assert_eq!(effective_limit(Some(999_999)), MAX_LIMIT);
+    }
+
+    /// DB 层确实应用了夹取：`limit = 0` 必须只回 **1 行**，不是 0 行、也不是全部行。
+    ///
+    /// 造 2 行数据是必要的：库里只有 1 行时，「夹到 1」和「夹到 2」返回的行数一样，
+    /// 区分不出来。
+    #[test]
+    fn list_limit_zero_returns_exactly_one_of_two_rows() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        start(&conn, "a").expect("创建");
+        start(&conn, "b").expect("创建");
+        assert_eq!(list(&conn, Some(0)).expect("列出").len(), 1);
+        assert_eq!(list(&conn, None).expect("列出").len(), 2, "None 用默认条数");
+    }
+
+    /// 库里有一行 `attempt IS NULL` 时读回来必须是 0，不能整行报错。
+    #[test]
+    fn null_attempt_reads_back_as_zero() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "collect").expect("创建");
+        conn.execute(
+            "UPDATE task_run SET attempt = NULL WHERE id = ?1",
+            params![t.id],
+        )
+        .expect("把尝试次数置空");
+        let rows = list(&conn, Some(10)).expect("列出");
+        assert_eq!(rows[0].attempt, 0, "NULL 应回落到 0");
     }
 }
 ```
@@ -3298,7 +3408,7 @@ pub mod task_run;
 cargo test --manifest-path src-tauri/Cargo.toml domain::source_config domain::task_run
 ```
 
-Expected: PASS（source_config 11 条 + task_run 8 条）
+Expected: PASS（source_config 14 条 + task_run 11 条）
 
 > `cargo test` 只接受一个过滤串。跑两个过滤器要分两次，或者用 `cargo test --manifest-path src-tauri/Cargo.toml domain::` 一次跑全部 domain 测试。
 >
@@ -3311,11 +3421,11 @@ Expected: PASS（source_config 11 条 + task_run 8 条）
 
 ```bash
 cargo test --manifest-path src-tauri/Cargo.toml
-git add src-tauri/src/domain/source_config.rs src-tauri/src/domain/task_run.rs src-tauri/src/domain/mod.rs
+git add src-tauri/src/domain/source_config.rs src-tauri/src/domain/task_run.rs src-tauri/src/domain/mod.rs src-tauri/src/models.rs
 git commit -m "feat(domain): 采集源与任务记录的 SQL"
 ```
 
-Expected: 全绿（基线 155 + 本任务 19 = **174 条**）
+Expected: 全绿（基线 155 + 本任务 25 = **180 条**）
 
 ---
 
@@ -3651,7 +3761,7 @@ git add src-tauri/src/infra/http.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): HTTP 客户端 + 单域名限速（并发 1、间隔 2 秒）"
 ```
 
-Expected: 全绿（基线 174 + 本任务 7 = **181 条**）
+Expected: 全绿（基线 180 + 本任务 7 = **187 条**）
 
 ---
 
@@ -3962,7 +4072,7 @@ git add src-tauri/src/infra/robots.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): robots.txt 解析与判定"
 ```
 
-Expected: 全绿（基线 181 + 本任务 11 = **192 条**）
+Expected: 全绿（基线 187 + 本任务 11 = **198 条**）
 
 ---
 
@@ -4517,7 +4627,7 @@ git add src-tauri/src/domain/collector.rs src-tauri/src/domain/mod.rs src-tauri/
 git commit -m "feat(domain): 采集编排（robots 判定、限速、限长、幂等落库）"
 ```
 
-Expected: 全绿（基线 192 + 本任务 8 = **200 条**）
+Expected: 全绿（基线 198 + 本任务 8 = **206 条**）
 
 ---
 
@@ -4777,7 +4887,7 @@ pub async fn list_task_runs(
     let pool = state.db().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = crate::infra::db::conn(&pool).map_err(|e| e.to_string())?;
-        task_run::list(&conn, limit.unwrap_or(20))
+        task_run::list(&conn, limit)
     })
     .await
     .map_err(|e| format!("读取任务列表任务失败: {e}"))?
