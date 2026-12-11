@@ -2214,9 +2214,14 @@ pub mod task_run;
 cargo test --manifest-path src-tauri/Cargo.toml domain::source_config domain::task_run
 ```
 
-Expected: PASS（source_config 9 条 + task_run 4 条）
+Expected: PASS（source_config 8 条 + task_run 4 条）
 
 > `cargo test` 只接受一个过滤串。跑两个过滤器要分两次，或者用 `cargo test --manifest-path src-tauri/Cargo.toml domain::` 一次跑全部 domain 测试。
+>
+> **必须先注册再跑测试**：没在 `mod.rs` 里 `pub mod` 声明的 `.rs` 文件
+> **根本不会被 rustc 编译**，测试命令会匹配到 **0 条测试**、打印 `ok`——
+> **静默空跑**，看着像通过，其实什么都没测。
+> 认这条：**输出里的 passed 条数必须等于预期数**，不是「命令退出码为 0」。
 
 - [ ] **Step 5: 跑全量测试并提交**
 
@@ -2225,6 +2230,8 @@ cargo test --manifest-path src-tauri/Cargo.toml
 git add src-tauri/src/domain/source_config.rs src-tauri/src/domain/task_run.rs src-tauri/src/domain/mod.rs
 git commit -m "feat(domain): 采集源与任务记录的 SQL"
 ```
+
+Expected: 全绿（基线 126 + 本任务 12 = **138 条**）
 
 ---
 
@@ -2538,14 +2545,22 @@ mod tests {
 cargo test --manifest-path src-tauri/Cargo.toml infra::http
 ```
 
-Expected: PASS（8 条）
+Expected: PASS（7 条）
 
-- [ ] **Step 4: 提交**
+> **必须先注册再跑测试**：没在 `infra/mod.rs` 里 `pub mod` 声明的 `.rs` 文件
+> **根本不会被 rustc 编译**，测试命令会匹配到 **0 条测试**、打印 `ok`——
+> **静默空跑**，看着像通过，其实什么都没测。
+> 认这条：**输出里的 passed 条数必须等于预期数**，不是「命令退出码为 0」。
+
+- [ ] **Step 4: 跑全量测试并提交**
 
 ```bash
+cargo test --manifest-path src-tauri/Cargo.toml
 git add src-tauri/src/infra/http.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): HTTP 客户端 + 单域名限速（并发 1、间隔 2 秒）"
 ```
+
+Expected: 全绿（基线 138 + 本任务 7 = **145 条**）
 
 ---
 
@@ -2805,14 +2820,22 @@ mod tests {
 cargo test --manifest-path src-tauri/Cargo.toml infra::robots
 ```
 
-Expected: PASS（11 条）
+Expected: PASS（10 条）
 
-- [ ] **Step 4: 提交**
+> **必须先注册再跑测试**：没在 `infra/mod.rs` 里 `pub mod` 声明的 `.rs` 文件
+> **根本不会被 rustc 编译**，测试命令会匹配到 **0 条测试**、打印 `ok`——
+> **静默空跑**，看着像通过，其实什么都没测。
+> 认这条：**输出里的 passed 条数必须等于预期数**，不是「命令退出码为 0」。
+
+- [ ] **Step 4: 跑全量测试并提交**
 
 ```bash
+cargo test --manifest-path src-tauri/Cargo.toml
 git add src-tauri/src/infra/robots.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): robots.txt 解析与判定"
 ```
+
+Expected: 全绿（基线 145 + 本任务 10 = **155 条**）
 
 ---
 
@@ -3336,6 +3359,8 @@ cargo test --manifest-path src-tauri/Cargo.toml
 git add src-tauri/src/domain/collector.rs src-tauri/src/domain/mod.rs src-tauri/src/domain/source_config.rs src-tauri/src/models.rs
 git commit -m "feat(domain): 采集编排（robots 判定、限速、限长、幂等落库）"
 ```
+
+Expected: 全绿（基线 155 + 本任务 8 = **163 条**）
 
 ---
 
