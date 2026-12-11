@@ -2477,6 +2477,13 @@ pub fn validate(src: &SourceConfig) -> Result<(), String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("采集源地址必须以 http:// 或 https:// 开头".to_string());
     }
+    // NaN 权重必须在这里挡掉：`clamp` 挡不住 NaN（NaN 与任何数的比较都是 false），
+    // 而 NaN 写进 SQLite 的 REAL 列会变成 **NULL**——`weight` 是可空列，
+    // 于是下一次 `row.get::<f64>("weight")` 读回 NULL 会直接报错，
+    // 一条坏数据能把整个采集源列表拖垮。`score::hot_score` 也单独挡了 NaN，两处一致。
+    if src.weight.is_nan() {
+        return Err("采集源权重必须是数字".to_string());
+    }
     Ok(())
 }
 
@@ -2646,6 +2653,12 @@ mod tests {
         let mut s = source();
         s.kind = "comment_page".into();
         assert!(validate(&s).unwrap_err().contains("RSS"));
+
+        // NaN 权重必须被挡掉：`clamp` 挡不住，NaN 落库变 NULL，
+        // 下次读 `weight` 就会整列表报错。
+        let mut s = source();
+        s.weight = f64::NAN;
+        assert!(validate(&s).unwrap_err().contains("权重"));
     }
 
     #[test]
