@@ -148,6 +148,7 @@ SQL 只允许出现在 `domain/<entity>.rs` 里。`infra/db.rs` 只负责连接�
 - `infra/db.rs` 里有一条守卫测试（`domain_layer_does_not_use_raw_sqlite_error_text`）会**递归扫描** `src/domain/**` 与 `src/commands/**`，注释里的函数名不算违规（只剥离注释后再匹配标识符 `brief_error` + 可选空白 + `(`）。别绕过它。
 - `spawn_blocking` 的 `JoinError`（"task 3 panicked with message ..." / "task join failed"）**也是英文原文**，同样不许进用户可见文案。统一走 `crate::error::blocked_task_failed(ctx, &e)`：返回中文「{ctx}的任务失败」，原始信息只进 `tracing::debug!`。Task 9c + Task 9d 把 `commands/**` 与 `domain/collector.rs` 里 16 处裸插值全换掉。
 - **插值时用有语义的名字，不许用裸 `{e}`**。`{e}` 是「我忘了把这个错误翻译成中文」的 signature——里面的 `e` 可能是 `rusqlite::Error`（SQLite 英文原文）、可能是 `JoinError`（tokio 英文原文），也可能已经是中文 `String`。前两种会漏给用户，第三种肉眼看不出区别。**统一改名成 `msg` / `reason`**：光看插值就知道它是一句文案。守卫测试 `domain_and_command_layers_do_not_interpolate_bare_error_variables` 守着这条。
+- **`infra/**` 里也有同类的英文外泄**，Task 9e 修掉了两处：`infra/config.rs::save()` 的 IO / 序列化错误（`save_settings` 把它**原样**弹给用户）、`infra/keyring.rs` 的 `keyring::Error`（目前还没调用方，但「填 API 密钥」功能一落地就会漏）。**启动期**的错误（`infra/db.rs` 的迁移失败、创建数据目录失败）按既有约定**保留英文**——那是给开发者看的，不是给用户看的。
 - **用户可见文案的冒号分两类，不要混**：
   - **错误文案**（「动作: 原因」这一类，如「读取采集源失败: 数据库正忙」）→ **半角「: 」**（冒号 + 一个空格）。`domain/ip_profile.rs` / `source_config.rs` / `task_run.rs` / `material.rs` 本来都是半角，`domain/collector.rs` 原来混着全角「：」，Task 9c 统一成半角。
   - **进度文案**（「状态：细节」这一类，如「正在采集：阮一峰周刊」）→ **保持全角「：」**。这类句子不是「动作: 原因」，改半角反而别扭。
@@ -5656,8 +5657,8 @@ where
         let p = pool.clone();
         match tokio::task::spawn_blocking(move || source_config::list(&p)).await {
             Ok(Ok(v)) => v,
-            Ok(Err(e)) => {
-                report.errors.push(format!("读取采集源失败: {e}"));
+            Ok(Err(msg)) => {
+                report.errors.push(format!("读取采集源失败: {msg}"));
                 // 提前返回也要发一条终态进度——否则调用方（前端）只看到 0%，
                 // 不知道采集是「没能开始」还是「卡住了」。
                 on_progress(0, "采集未能开始：读取采集源失败");
@@ -5731,13 +5732,13 @@ where
                 on_progress(pct, &format!("已跳过停用的源：{}", source.name));
                 continue;
             }
-            Err(e) => {
+            Err(msg) => {
                 // 读不到源的状态——**记错误**，不算「跳过」。
                 //
                 // 这个源**没有**被计入 `report.skipped`（只有「读到且确实被停用」
                 // 才算跳过），所以进度文案也不能说「已跳过」——进度说跳过、
                 // 报告说 skipped = 0，两边对不上。改说「已放弃该源」。
-                report.errors.push(format!("{}: 读取源状态失败——{e}", source.name));
+                report.errors.push(format!("{}: 读取源状态失败——{msg}", source.name));
                 failed_sources += 1;
                 done += 1;
                 let pct = ((done * 100) / total) as u8;
@@ -5765,10 +5766,10 @@ where
                         report.inserted += ins as i64;
                         report.updated += upd as i64;
                     }
-                    // `e` 本身已经是完整的人话（"写入素材失败: 引用的数据不存在或已被删除"），
+                    // `msg` 本身已经是完整的人话（"写入素材失败: 引用的数据不存在或已被删除"），
                     // 再套一层 "写入失败 " 就成了「写入失败 写入素材失败: …」。
-                    Ok(Err(e)) => {
-                        report.errors.push(format!("{}: {e}", source.name));
+                    Ok(Err(msg)) => {
+                        report.errors.push(format!("{}: {msg}", source.name));
                         failed_sources += 1;
                     }
                     Err(e) => {
@@ -5782,8 +5783,8 @@ where
                     }
                 }
             }
-            Err(e) => {
-                report.errors.push(format!("{}: {e}", source.name));
+            Err(msg) => {
+                report.errors.push(format!("{}: {msg}", source.name));
                 failed_sources += 1;
             }
         }
@@ -7048,11 +7049,11 @@ async fn finish_collect_job(
     };
     let final_msg = match write_task_result(pool.clone(), task_id, status, &message).await {
         Ok(()) => message,
-        Err(e) => {
-            tracing::error!(error = %e, "写入采集任务结果失败");
+        Err(msg) => {
+            tracing::error!(error = %msg, "写入采集任务结果失败");
             // 状态写不进去 → 这条任务会永远停在 running。
             // 至少要让用户从文案里知道「结果没记上」，不能还报喜。
-            format!("{message}（任务结果未能写入数据库: {e}）")
+            format!("{message}（任务结果未能写入数据库: {msg}）")
         }
     };
     sink(Progress {
@@ -7168,8 +7169,8 @@ fn summarize(report: &CollectReport) -> String {
         if system_errors > 0 {
             s.push_str(&format!("，另有 {system_errors} 处系统级问题"));
         }
-        for e in report.errors.iter().take(3) {
-            s.push_str(&format!("；{e}"));
+        for msg in report.errors.iter().take(3) {
+            s.push_str(&format!("；{msg}"));
         }
         if report.errors.len() > 3 {
             s.push_str(&format!("；其余 {} 条错误未列出", report.errors.len() - 3));
@@ -8525,6 +8526,283 @@ Expected: 全绿，**≥ 280 条**（Task 9c 之后的 279 条 + 本轮 1 条守
 ```bash
 git add src-tauri/src/commands/ip.rs src-tauri/src/commands/settings.rs src-tauri/src/commands/material.rs src-tauri/src/domain/collector.rs src-tauri/src/infra/db.rs
 git commit -m "fix(app): 人设与设置命令不再外泄英文，加一条裸插值静态守卫"
+```
+
+---
+
+## Task 9e: 补漏 —— `infra` 层（设置文件 / 钥匙串）的英文外泄
+
+**背景**：Task 9d 的静态守卫只扫 `src/domain` 与 `src/commands`。
+同一轮排查发现 `src-tauri/src/infra/**` 里还有**同类的英文外泄**，
+其中一处是**用户点一下就能撞上**的：
+
+| 文件 | 站点 | 原始错误类型 | 用户会看到 |
+|---|---|---|---|
+| `infra/config.rs` | `save()` 的 4 处 | `std::io::Error` / `serde_json::Error` | `写入临时设置文件失败 (C:\…): Access is denied.` |
+| `infra/keyring.rs` | 6 处 | `keyring::Error` | `读取钥匙串失败: No matching credential found` |
+
+`infra/config.rs::save()` 的返回值**原样**经 `state.save_settings()` →
+`commands/settings.rs::save_settings` → IPC 回到界面，
+所以它是**真的会漏给用户**的（本切片之外，但同一条命令链）。
+
+`infra/keyring.rs` 目前**还没有调用方**（`set_secret` / `get_secret` / `delete_secret`
+在本仓库里一次都没被调过），但它是后续「填 API 密钥」功能的地基——
+那个功能一落地，同样的英文就会漏出来。趁现在改掉最省事。
+
+**本轮有意不改**（不是漏了，是有意定的）：
+
+- `infra/db.rs` 的**启动期**错误（迁移失败、创建数据目录失败）——
+  按既有约定，启动期的错误是**给开发者看**的，保留英文原文
+  （`brief_error` 的定位就是"诊断用"）。
+- `infra/config.rs::load()` 里的 `tracing::warn!("… {e}")`——
+  那条是**日志**，不是用户可见文案。
+- `infra/http.rs` / `infra/robots.rs` 里的错误——
+  不直接进用户可见文案。
+
+**为什么不动 `src-tauri/src/error.rs`**：`error.rs` 是**命令层**的措辞
+（`blocked_task_failed` 管的是「阻塞任务」）。
+infra 层的错误各有各的形状——钥匙串要**按变体**分档给不同的话，
+放在 `infra/keyring.rs` 自己家里更贴切；
+`error.rs` 在本计划里是 **Create** 标记的文件，改它会让
+`tools/sync_plan_code.py` 把 Task 9c 的代码块同步成「未来状态」，
+把计划的时间线搞乱。
+
+**Files:**
+- Modify: `src-tauri/src/infra/config.rs`
+- Modify: `src-tauri/src/infra/keyring.rs`
+
+### Step 1: `infra/config.rs` —— 加一个「只留中文」的包装函数
+
+在 `impl SettingsStore` **之前**（模块级）加：
+
+```rust
+/// 把 IO 错误翻成中文。
+///
+/// `std::io::Error` 的 `Display` 全是英文——"Access is denied"、
+/// "No space left on device"、"The system cannot find the path specified"。
+/// `save()` 的返回值会经 `state.save_settings()` **原样**进界面，
+/// 英文会直接糊在用户脸上。
+///
+/// **按 `ErrorKind` 分档**给中文：光说「保存失败」用户没法处理，
+/// 得让他知道是权限问题还是磁盘满了。
+/// 原始错误（含路径、错误码）只进 `tracing::debug!`。
+fn io_error(action: &str, e: &std::io::Error) -> String {
+    tracing::debug!(error = %e, "{}", action);
+    let reason = match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "没有权限",
+        std::io::ErrorKind::NotFound => "路径不存在",
+        std::io::ErrorKind::AlreadyExists => "路径已存在",
+        std::io::ErrorKind::StorageFull => "磁盘空间不足",
+        std::io::ErrorKind::InvalidData => "数据格式不对",
+        _ => "系统错误",
+    };
+    format!("{action}: {reason}")
+}
+```
+
+### Step 2: `infra/config.rs` —— `save()` 的 4 处换掉
+
+```rust
+        std::fs::create_dir_all(parent)
+            .map_err(|e| io_error(&format!("创建设置目录失败 ({})", parent.display()), &e))?;
+```
+
+```rust
+        let text = serde_json::to_string_pretty(&normalized).map_err(|e| {
+            tracing::debug!(error = %e, "序列化设置失败");
+            "序列化设置失败: 设置内容格式不对".to_string()
+        })?;
+```
+
+```rust
+        std::fs::write(&tmp, text)
+            .map_err(|e| io_error(&format!("写入临时设置文件失败 ({})", tmp.display()), &e))?;
+```
+
+```rust
+        std::fs::rename(&tmp, &self.path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            io_error(&format!("替换设置文件失败 ({})", self.path.display()), &e)
+        })?;
+```
+
+> 路径要留在文案里——那是**上下文**，不是英文错误原文。
+> 用户看到「创建设置目录失败 (C:\Users\…\AppData)」才知道该去哪儿找原因。
+
+### Step 3: `infra/keyring.rs` —— 按变体分档的中文文案
+
+在文件顶部（`use keyring::Entry;` 之后）加：
+
+```rust
+/// 把钥匙串错误翻成中文。
+///
+/// `keyring::Error` 的 `Display` 全是英文——"No matching credential found"、
+/// "Couldn't access platform storage: …"、"Platform failure: …"。
+/// 直接插值就会把英文弹给用户。
+///
+/// **按变体分档**：不同变体对应完全不同的用户动作
+/// （没这条记录 vs 系统钥匙串打不开 vs 内容坏了），
+/// 混成一句话用户没法处理。
+/// 原始错误只进 `tracing::debug!`。
+fn keyring_error(action: &str, e: &keyring::Error) -> String {
+    tracing::debug!(error = %e, "{}", action);
+    match e {
+        keyring::Error::NoEntry => format!("{action}: 钥匙串里没有这条记录"),
+        keyring::Error::NoStorageAccess(_) => format!("{action}: 系统钥匙串不可访问（可能已锁定）"),
+        keyring::Error::PlatformFailure(_) => format!("{action}: 系统钥匙串出错了"),
+        keyring::Error::BadEncoding(_) => format!("{action}: 钥匙串里的内容不是合法文本"),
+        keyring::Error::BadDataFormat(_, _) => format!("{action}: 钥匙串里的内容格式不对"),
+        keyring::Error::BadStoreFormat(_) => format!("{action}: 系统钥匙串的存储格式不对"),
+        keyring::Error::TooLong(_, _) => format!("{action}: 内容太长，钥匙串存不下"),
+        keyring::Error::Invalid(_, _) => format!("{action}: 钥匙串条目参数不合法"),
+        keyring::Error::Ambiguous(_) => format!("{action}: 钥匙串里有不止一条同名记录"),
+        keyring::Error::NoDefaultStore => format!("{action}: 系统没有可用的钥匙串"),
+        keyring::Error::NotSupportedByStore(_) => format!("{action}: 系统钥匙串不支持这个操作"),
+        // `keyring::Error` 是 `#[non_exhaustive]`——将来加新变体时这一臂
+        // 保证编译不炸。落到这里说明是个没预料到的错误，给出动作本身即可
+        // （原始信息在 debug 日志里）。
+        _ => action.to_string(),
+    }
+}
+```
+
+然后 6 处全换：
+
+```rust
+pub fn set_secret(service: &str, user: &str, secret: &str) -> Result<(), String> {
+    Entry::new(service, user)
+        .map_err(|e| keyring_error("打开钥匙串条目失败", &e))?
+        .set_password(secret)
+        .map_err(|e| keyring_error("写入钥匙串失败", &e))
+}
+
+pub fn get_secret(service: &str, user: &str) -> Result<String, String> {
+    Entry::new(service, user)
+        .map_err(|e| keyring_error("打开钥匙串条目失败", &e))?
+        .get_password()
+        .map_err(|e| keyring_error("读取钥匙串失败", &e))
+}
+
+pub fn delete_secret(service: &str, user: &str) -> Result<(), String> {
+    Entry::new(service, user)
+        .map_err(|e| keyring_error("打开钥匙串条目失败", &e))?
+        .delete_credential()
+        .map_err(|e| keyring_error("删除钥匙串条目失败", &e))
+}
+```
+
+### Step 4: 加测试
+
+**`infra/config.rs`** —— 造一个真的写不进去的路径，断言文案是中文且**不含英文原文**：
+
+```rust
+    /// 写不进设置目录时，报错必须是**中文**，且不能带英文原文。
+    ///
+    /// 造法：拿一个**文件**当父目录——`create_dir_all` 必然失败，
+    /// 于是 `save()` 走的是真实失败分支（不是 mock）。
+    ///
+    /// 断言两件事：
+    /// 1. 文案里说清了「是哪个动作」；
+    /// 2. 文案里**没有** `os error` 这类英文原文
+    ///    （`std::io::Error` 的 `Display` 会带 "os error 183"）。
+    #[test]
+    fn save_to_an_unwritable_path_reports_in_chinese() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("写占位文件");
+        // 目标路径的父目录是一个**文件** → create_dir_all 必然失败。
+        let store = SettingsStore::new(blocker.join("settings.json"));
+        let err = store.save(&Settings::default()).expect_err("写不进去应报错");
+        assert!(err.contains("目录"), "文案应说清是哪个动作，实际: {err}");
+        assert!(!err.contains("os error"), "英文原文不该漏给用户，实际: {err}");
+    }
+```
+
+**`infra/keyring.rs`** —— 现有那条 `error_messages_are_human_readable` 顺手加严：
+
+```rust
+    /// 钥匙串依赖操作系统凭据库，在 CI / 无头环境可能不可用，
+    /// 故只做不依赖系统能力的健全性检查，实际读写在应用内手工验证。
+    #[test]
+    fn error_messages_are_human_readable() {
+        let err = get_secret("com.lumen.personip.test", "nonexistent-entry-xyz")
+            .unwrap_err();
+        assert!(err.contains("钥匙串"), "错误文案须含「钥匙串」，实际: {err}");
+        // **英文原文不许外泄**：`keyring::Error` 的 `Display` 是
+        // "No matching credential found"。只断言「含钥匙串」不够——
+        // 改之前那句文案正是「读取钥匙串失败: No matching credential found」，
+        // 它照样含「钥匙串」，照样通过。
+        for leaked in [
+            "No matching credential",
+            "Couldn't access platform storage",
+            "Platform failure",
+        ] {
+            assert!(!err.contains(leaked), "英文原文不该漏给用户，实际: {err}");
+        }
+    }
+```
+
+再加一条**纯单元**测试，把每个变体都点一遍（不依赖真实钥匙串）：
+
+```rust
+    /// `keyring_error` 的每个变体都要给出**不同的中文说法**。
+    ///
+    /// 这条不碰真实钥匙串——直接造 `keyring::Error` 的值，
+    /// 于是 CI / 无头环境也能跑。
+    #[test]
+    fn keyring_error_maps_every_variant_to_chinese() {
+        let cases: Vec<(&str, keyring::Error)> = vec![
+            ("没有这条记录", keyring::Error::NoEntry),
+            ("没有可用的钥匙串", keyring::Error::NoDefaultStore),
+            (
+                "参数不合法",
+                keyring::Error::Invalid("service".into(), "空串".into()),
+            ),
+            ("存储格式不对", keyring::Error::BadStoreFormat("x".into())),
+            ("内容太长", keyring::Error::TooLong("service".into(), 32)),
+            ("不支持这个操作", keyring::Error::NotSupportedByStore("x".into())),
+            ("不是合法文本", keyring::Error::BadEncoding(vec![0xff])),
+        ];
+        for (expect, e) in cases {
+            let msg = keyring_error("读取钥匙串失败", &e);
+            assert!(msg.contains(expect), "变体 {e:?} 应给出「{expect}」，实际: {msg}");
+            assert!(msg.starts_with("读取钥匙串失败"), "应保留动作前缀，实际: {msg}");
+        }
+    }
+```
+
+> `keyring::Error::BadDataFormat(Vec<u8>, PlatformError)` 与
+> `Ambiguous(Vec<Entry>)` 造不出实例（前者要一个 `Box<dyn Error + Send + Sync>`，
+> 后者要真的 `Entry`），这两条靠**通配臂**兜住，不进测试表。
+
+### Step 5: 跑测试与 clippy
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
+
+Expected: 全绿，**282 条**（Task 9d 之后的 280 条 + 本轮**新增** 2 条：
+`save_to_an_unwritable_path_reports_in_chinese`、
+`keyring_error_maps_every_variant_to_chinese`；
+`error_messages_are_human_readable` 是**加严**已有用例，不新增条数）。
+
+> **注意**：`error_messages_are_human_readable` 与 `set_get_delete_round_trip`
+> 会真的访问 **Windows 凭据管理器**。本机能用（现有测试本来就是绿的）。
+> 若在无凭据库的环境跑，`get_secret` 会返回 `NoStorageAccess` 而不是 `NoEntry`——
+> 文案仍然含「钥匙串」，断言仍然成立。
+
+**变异验证**（必须做，做完还原）：
+把 `infra/keyring.rs` 的某一处改回 `format!("读取钥匙串失败: {e}")`，
+确认 `error_messages_are_human_readable` **会红**；
+把 `infra/config.rs` 的 `create_dir_all` 那处改回 `format!("…: {e}")`，
+确认 `save_to_an_unwritable_path_reports_in_chinese` **会红**。
+
+### Step 6: 提交
+
+```bash
+git add src-tauri/src/infra/config.rs src-tauri/src/infra/keyring.rs
+git commit -m "fix(app): 设置文件与钥匙串的错误改成中文，不再外泄英文原文"
 ```
 
 ---
@@ -10509,6 +10787,7 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] `domain/ip_profile.rs` 的 7 处数据库错误全部走 `brief_db_error`
 - [ ] **所有 `JoinError` 都不进用户可见文案**：16 处（`commands/material.rs` 7 + `commands/task.rs` 1 + `commands/ip.rs` 3 + `commands/settings.rs` 2 + `domain/collector.rs` 3）统一走 `crate::error::blocked_task_failed`，英文原文只进 `tracing::debug!`
 - [ ] **`domain/**` 与 `commands/**` 里没有裸 `{e}` 插值**（守卫测试 `domain_and_command_layers_do_not_interpolate_bare_error_variables` 守着）；已翻好的错误用 `msg` / `reason` 这样的名字插值
+- [ ] **`infra/**` 里的用户可见错误也是中文**：设置文件写盘失败（`infra/config.rs::save()`，经 `save_settings` 原样弹给用户）与钥匙串错误（`infra/keyring.rs`，按变体分档）都不带英文原文；**启动期**的英文错误是有意保留的（给开发者看）
 - [ ] `collect_materials` 的人设预检**区分**「人设不存在」与「数据库出错」——数据库正忙不会被报成「人设不存在」
 - [ ] 「任务结果未能写入数据库」这条分支**有测试**覆盖，断言文案是中文、不含 SQLite 英文原文
 - [ ] 后台任务体 panic 时，任务行会被标成 `failed`（不会永远停在 `running`）
