@@ -74,14 +74,6 @@ fn parse_groups(text: &str) -> Vec<Group> {
     groups
 }
 
-/// 这个组是否**真的限制了**什么。
-///
-/// 一条规则都没有、或规则全是空值（`Disallow:` 空值 = 不限制任何路径）的组
-/// 等于「没有针对我们的限制」。
-fn has_effective_rules(g: &Group) -> bool {
-    g.rules.iter().any(|(_, pattern)| !pattern.is_empty())
-}
-
 /// C0 控制符与全部非 ASCII —— WHATWG 的 C0 control percent-encode set。
 fn needs_c0_encode(c: char) -> bool {
     let v = c as u32;
@@ -214,10 +206,12 @@ pub fn is_allowed(rules: &str, path: &str) -> bool {
     let mut matched: Vec<&(bool, String)> = Vec::new();
     let mut has_exact = false;
     for g in &groups {
-        // 没有**有效**规则的组不算「匹配到精确组」——
-        // 否则 `*` 组的 `Disallow` 会被整条漏掉，那是实打实的违反 robots.txt。
-        // 宁可按 `*` 多禁一点，也不要漏抓被禁路径。
-        if !has_effective_rules(g) {
+        // 一条规则都没有的组不算「匹配到精确组」——它没有针对我们说过任何话，
+        // 不该把 `*` 组的 `Disallow` 整条吞掉（那是实打实的违反 robots.txt）。
+        //
+        // 但**空值 `Disallow:` 不算「没有规则」**：那是站点明说「对这个 agent 没有限制」，
+        // 匹配到了就只看这个组，`*` 组不适用（RFC 9309 §2.2.2）。
+        if g.rules.is_empty() {
             continue;
         }
         if g.agents
@@ -490,11 +484,42 @@ mod tests {
         );
         assert!(is_allowed(rules, "/public/feed.xml"));
 
-        // 精确组只有一条空值 `Disallow:`（= 不限制任何路径），同样不算有规则。
+        // 精确组只有一条空值 `Disallow:` → 它**就是**针对我们的放行声明，
+        // 匹配到了就只看它，`*` 组不适用。
         let rules = "User-agent: *\nDisallow: /private\n\nUser-agent: LumenPersonIP\nDisallow:\n";
         assert!(
-            !is_allowed(rules, "/private/feed.xml"),
-            "精确组只有空值规则时，`*` 组的禁用必须生效"
+            is_allowed(rules, "/private/feed.xml"),
+            "精确组显式放行时，`*` 组不适用"
+        );
+    }
+
+    /// 精确组里的**空值 `Disallow:`** 是「放行这个 agent 的全部路径」的标准写法
+    /// （RFC 9309 与 Google 同款语义）。
+    ///
+    /// 站点专门点名我们、明确说「你随便抓」，我们就必须真的能抓到：
+    /// 匹配到精确组就只看它，`*` 组不适用（RFC 9309 §2.2.2）。
+    ///
+    /// 这条与 `exact_group_without_rules_falls_back_to_wildcard` 是一对：
+    /// **一条规则都没有** = 站点对我们什么都没说 → 退回 `*` 组；
+    /// **有一条空值 `Disallow:`** = 站点明说「对你没有限制」→ 只看它。
+    #[test]
+    fn exact_group_with_empty_disallow_grants_access() {
+        // 站点点名白名单我们，同时用 `*` 组禁掉全站。
+        let rules = "User-agent: *\nDisallow: /\n\nUser-agent: LumenPersonIP\nDisallow:\n";
+        assert!(
+            is_allowed(rules, "/feed.xml"),
+            "站点点名白名单我们时，必须真的抓得到"
+        );
+        assert!(
+            is_allowed(rules, "/private/feed.xml"),
+            "精确组显式放行时，`*` 组的全站禁用不适用"
+        );
+
+        // 反过来：精确组**没有**规则时，站点什么都没说 → 退回 `*` 组。
+        let rules = "User-agent: *\nDisallow: /\n\nUser-agent: LumenPersonIP\n";
+        assert!(
+            !is_allowed(rules, "/feed.xml"),
+            "精确组没说话时，`*` 组的全站禁用必须生效"
         );
     }
 
