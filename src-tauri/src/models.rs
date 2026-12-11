@@ -75,6 +75,26 @@ pub struct Material {
     pub created_at: Option<String>,
 }
 
+/// 一次采集的结果汇总。
+///
+/// 前端用它显示「采了几个源、抓了多少条、新增多少、更新多少」。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectReport {
+    /// 处理的采集源数量。
+    pub sources: i64,
+    /// 抓到的条目总数。
+    pub fetched: i64,
+    /// 新入库的条数。
+    pub inserted: i64,
+    /// 更新已有素材的条数。
+    pub updated: i64,
+    /// 因为被停用而跳过的源数量。
+    pub skipped: i64,
+    /// 出错的说明（一条源一条）。
+    pub errors: Vec<String>,
+}
+
 /// `source` 有 CHECK 约束（'rss'/'manual'/'api'），不能用 derive(Default) 的空串。
 /// 素材入库时大概率来自采集器，默认按 'rss' 处理。
 impl Default for Material {

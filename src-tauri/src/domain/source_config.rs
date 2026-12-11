@@ -144,6 +144,15 @@ pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
     get_with(&conn, id)
 }
 
+/// 读取单个采集源。
+///
+/// 采集器在**处理每个源之前**会重新读一次它的状态——
+/// 这样用户在采集过程中把某个源停用，就能立刻生效，不必等下一轮。
+pub fn get(pool: &DbPool, id: i64) -> Result<SourceConfig, String> {
+    let conn = conn(pool)?;
+    get_with(&conn, id)
+}
+
 /// 读取单个采集源（复用传入的连接）。
 fn get_with(conn: &DbConn, id: i64) -> Result<SourceConfig, String> {
     let sql = format!("SELECT {COLUMNS} FROM source_config WHERE id = ?1");
