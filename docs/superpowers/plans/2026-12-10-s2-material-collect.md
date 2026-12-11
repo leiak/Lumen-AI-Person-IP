@@ -25,7 +25,7 @@
 
 ---
 
-## 开工前必须知道的八条
+## 开工前必须知道的九条
 
 ### 1. 本切片必须先落 CSP，否则远程内容无法安全渲染
 
@@ -126,6 +126,23 @@ SQL 只允许出现在 `domain/<entity>.rs` 里。`infra/db.rs` 只负责连接�
 - cargo 命令一律带 `--manifest-path src-tauri/Cargo.toml`。
 - 跑 Rust 测试：`cargo test --manifest-path src-tauri/Cargo.toml`。
 - 跑 clippy：`cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`。
+
+### 9. 给用户看的错误必须是中文，SQLite 英文原文一律不许外泄
+
+`infra/db.rs` 里有**两个**错误包装函数，用途不同，别混：
+
+| 函数 | 用途 | 文案 |
+|---|---|---|
+| `brief_error` | **诊断**用：迁移失败、启动失败等**给开发者看**的场景 | 保留英文原文 |
+| `brief_db_error` | **给用户看**：`domain/**` 与 `commands/**` 里所有的 SQLite 错误 | 一律中文 |
+| `brief_pool_error` | **给用户看**：r2d2 取连接失败 | 一律中文 |
+
+- `domain/**` 与 `commands/**` **不得**调用 `brief_error`——它把 SQLite 原文（如 "unable to open database file"、"UNIQUE constraint failed: material.ip_id, material.fingerprint"）直接抛给用户。
+- `brief_db_error` 按错误码分档：外键 787 → "引用的数据不存在或已被删除"；唯一 2067 / 主键 1555 → "数据已存在（重复）"；非空 1299 → "必填项为空"；`SQLITE_BUSY`/`LOCKED` → "数据库正忙，请稍后重试"；`SQLITE_CANTOPEN` → "数据库文件打不开（路径不可写或被占用）"；查无此行 → "记录不存在"；其余 → "数据库操作失败"。
+- **英文原文只进 `tracing::debug!`**，日志里留痕、界面上不出现。
+- **错误文案要有「动作」前缀**：`brief_db_error` 给的是**原因**（"数据库操作失败"），光有原因没有主语——用户看不懂是谁失败了。所以调用处统一拼成「读取采集源失败: {原因}」。调用方（采集器）再叠一层源名：「{源名}：读取源状态失败——{原因}」，两层不冲突。
+- `infra/db.rs` 里有一条守卫测试（`domain_layer_does_not_use_raw_sqlite_error_text`）会**递归扫描** `src/domain/**` 与 `src/commands/**`，注释里的函数名不算违规（只剥离注释后再匹配标识符 `brief_error` + 可选空白 + `(`）。别绕过它。
+- `spawn_blocking` 的 `JoinError`（"task join failed" / panic 载荷）**沿用既有惯例内联在中文前缀后面**（如「读取素材列表任务失败: task join failed」）——它不是 SQLite 原文，不属于本条约束；这条路径只在阻塞任务 panic 时才出现。
 
 ---
 
@@ -1804,7 +1821,7 @@ git commit -m "feat(domain): 关键词分类 + 时效衰减热度分"
 
 ```rust
 use crate::domain::{classify, fingerprint};
-use crate::infra::db::{brief_error, conn, DbPool};
+use crate::infra::db::{brief_db_error, conn, DbPool};
 use crate::models::Material;
 use rusqlite::params;
 
@@ -1840,13 +1857,13 @@ pub fn list(
     );
     let mut stmt = conn
         .prepare(&sql)
-        .map_err(|e| format!("准备素材列表查询失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("准备素材列表查询失败: {}", brief_db_error(&e)))?;
     let rows = stmt
         .query_map(params![ip_id, category, limit], row_to_material)
-        .map_err(|e| format!("查询素材列表失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("查询素材列表失败: {}", brief_db_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r.map_err(|e| format!("读取素材列表出错: {}", brief_error(&e)))?);
+        out.push(r.map_err(|e| format!("读取素材列表出错: {}", brief_db_error(&e)))?);
     }
     Ok(out)
 }
@@ -1917,7 +1934,7 @@ pub fn upsert(conn: &rusqlite::Connection, m: &Material) -> Result<(Material, bo
     ) {
         Ok(()) => true,
         Err(rusqlite::Error::QueryReturnedNoRows) => false,
-        Err(e) => return Err(format!("查询素材是否已存在失败: {}", brief_error(&e))),
+        Err(e) => return Err(format!("查询素材是否已存在失败: {}", brief_db_error(&e))),
     };
     conn.execute(
         "INSERT INTO material (ip_id, source, source_id, url, title, summary, content,
@@ -1943,7 +1960,7 @@ pub fn upsert(conn: &rusqlite::Connection, m: &Material) -> Result<(Material, bo
             fp,
         ],
     )
-    .map_err(|e| format!("写入素材失败: {}", brief_error(&e)))?;
+    .map_err(|e| format!("写入素材失败: {}", brief_db_error(&e)))?;
 
     let stored = get_by_fingerprint(conn, m.ip_id, fp)?;
     Ok((stored, !existed))
@@ -1958,12 +1975,12 @@ fn get_by_fingerprint(
     let sql = format!("SELECT {COLUMNS} FROM material WHERE ip_id = ?1 AND fingerprint = ?2");
     let mut stmt = conn
         .prepare(&sql)
-        .map_err(|e| format!("准备素材查询失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("准备素材查询失败: {}", brief_db_error(&e)))?;
     let row = stmt
         .query_row(params![ip_id, fp], row_to_material)
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => "素材不存在".to_string(),
-            other => format!("读取素材失败: {}", brief_error(&other)),
+            other => format!("读取素材失败: {}", brief_db_error(&other)),
         })?;
     Ok(row)
 }
@@ -1975,7 +1992,7 @@ pub fn count(conn: &rusqlite::Connection, ip_id: i64) -> Result<i64, String> {
         params![ip_id],
         |r| r.get(0),
     )
-    .map_err(|e| format!("统计素材失败: {}", brief_error(&e)))
+    .map_err(|e| format!("统计素材失败: {}", brief_db_error(&e)))
 }
 
 /// 统计某个采集源下的素材条数（删源前的守卫用）。
@@ -1985,7 +2002,7 @@ pub fn count_by_source(conn: &rusqlite::Connection, source_id: i64) -> Result<i6
         params![source_id],
         |r| r.get(0),
     )
-    .map_err(|e| format!("统计源下素材失败: {}", brief_error(&e)))
+    .map_err(|e| format!("统计源下素材失败: {}", brief_db_error(&e)))
 }
 
 /// 手动录入一条素材。
@@ -2577,6 +2594,52 @@ mod tests {
         let c = conn(&pool).expect("取连接");
         assert_eq!(count(&c, ip_id).unwrap(), 8);
     }
+
+    /// 并发写**同一条**素材：两方都必须成功，库里**只能有 1 行**。
+    ///
+    /// 这条守的是「写库必须用 `INSERT ... ON CONFLICT`」这条硬约束：
+    /// 「先 SELECT 查重再 INSERT」在并发下会有一方撞 UNIQUE 约束而报错
+    /// （TOCTOU 竞态），两方的 SELECT 都没查到、各自 INSERT。
+    /// 改写成「先查后插」的实现，这两条断言会立刻红。
+    ///
+    /// **为什么必须稳定**：两个线程各取**各自**的连接（不是共用一条），
+    /// 用 `Barrier` 对齐后再同时写。SQLite 的写事务是串行的，
+    /// 后到的一方会等前一方提交（`busy_timeout` 5 秒），
+    /// 然后走 `DO UPDATE` 分支——所以两边都是 `Ok`。
+    /// 本机连跑 20 次稳定通过。
+    #[test]
+    fn concurrent_upserts_of_the_same_material_keep_exactly_one_row() {
+        let (_dir, pool) = temp_pool();
+        let pool = std::sync::Arc::new(pool);
+        // 先把主线程占着的连接还回池，腾出槽位给子线程。
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        drop(c);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let pool = pool.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let c = conn(&pool).expect("取连接");
+                    // 两边都拿到连接后再一起动手，最大化撞车的概率。
+                    barrier.wait();
+                    upsert(&c, &rss_material(ip_id, "同一条素材", 1.0)).expect("并发写入不应失败")
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("线程不应 panic");
+        }
+
+        let c = conn(&pool).expect("取连接");
+        assert_eq!(
+            count(&c, ip_id).unwrap(),
+            1,
+            "并发写同一条素材，库里只能有 1 行"
+        );
+    }
 }
 ```
 
@@ -2646,7 +2709,7 @@ git commit -m "feat(domain): 素材列表/upsert/手动录入，upsert 走 ON CO
 
 ```rust
 use crate::domain::score::{MAX_WEIGHT, MIN_WEIGHT};
-use crate::infra::db::{brief_error, conn, DbConn, DbPool};
+use crate::infra::db::{brief_db_error, conn, DbConn, DbPool};
 use crate::models::SourceConfig;
 use rusqlite::params;
 
@@ -2701,13 +2764,13 @@ pub fn list(pool: &DbPool) -> Result<Vec<SourceConfig>, String> {
     let sql = format!("SELECT {COLUMNS} FROM source_config ORDER BY id");
     let mut stmt = conn
         .prepare(&sql)
-        .map_err(|e| format!("准备采集源查询失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("准备采集源查询失败: {}", brief_db_error(&e)))?;
     let rows = stmt
         .query_map([], row_to_source)
-        .map_err(|e| format!("查询采集源失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("查询采集源失败: {}", brief_db_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r.map_err(|e| format!("读取采集源出错: {}", brief_error(&e)))?);
+        out.push(r.map_err(|e| format!("读取采集源出错: {}", brief_db_error(&e)))?);
     }
     Ok(out)
 }
@@ -2719,13 +2782,13 @@ pub fn list_enabled_rss(conn: &DbConn) -> Result<Vec<SourceConfig>, String> {
     );
     let mut stmt = conn
         .prepare(&sql)
-        .map_err(|e| format!("准备采集源查询失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("准备采集源查询失败: {}", brief_db_error(&e)))?;
     let rows = stmt
         .query_map(params![KIND_RSS], row_to_source)
-        .map_err(|e| format!("查询采集源失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("查询采集源失败: {}", brief_db_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r.map_err(|e| format!("读取采集源出错: {}", brief_error(&e)))?);
+        out.push(r.map_err(|e| format!("读取采集源出错: {}", brief_db_error(&e)))?);
     }
     Ok(out)
 }
@@ -2767,7 +2830,7 @@ pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
                     src.id,
                 ],
             )
-            .map_err(|e| format!("更新采集源失败: {}", brief_error(&e)))?;
+            .map_err(|e| format!("更新采集源失败: {}", brief_db_error(&e)))?;
         if n == 0 {
             return Err("采集源不存在，可能已被删除".to_string());
         }
@@ -2785,23 +2848,40 @@ pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
                 src.enabled,
             ],
         )
-        .map_err(|e| format!("新建采集源失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("新建采集源失败: {}", brief_db_error(&e)))?;
         conn.last_insert_rowid()
     };
     get_with(&conn, id)
 }
 
+/// 读取单个采集源。
+///
+/// 采集器在**处理每个源之前**会重新读一次它的状态——
+/// 这样用户在采集过程中把某个源停用，就能立刻生效，不必等下一轮。
+pub fn get(pool: &DbPool, id: i64) -> Result<SourceConfig, String> {
+    let conn = conn(pool)?;
+    get_with(&conn, id)
+}
+
 /// 读取单个采集源（复用传入的连接）。
+///
+/// **数据库错误要带「动作」前缀**：
+/// `brief_db_error` 返回的只是「原因」（"数据库操作失败"、"记录不存在"…），
+/// 光有原因没有主语（「数据库操作失败」），用户看不懂是谁失败了。
+/// 所以这里统一拼成「读取采集源失败: {原因}」。
+///
+/// 调用方（采集器）还会再加一层上下文，拼成「{源名}：读取源状态失败——{原因}」，
+/// 两层不冲突：一层说**动作**，一层说**是哪个源**。
 fn get_with(conn: &DbConn, id: i64) -> Result<SourceConfig, String> {
     let sql = format!("SELECT {COLUMNS} FROM source_config WHERE id = ?1");
     let mut stmt = conn
         .prepare(&sql)
-        .map_err(|e| format!("准备采集源查询失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("准备采集源查询失败: {}", brief_db_error(&e)))?;
     let row = stmt
         .query_row(params![id], row_to_source)
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => "采集源不存在".to_string(),
-            other => format!("读取采集源失败: {}", brief_error(&other)),
+            other => format!("读取采集源失败: {}", brief_db_error(&other)),
         })?;
     Ok(row)
 }
@@ -2834,7 +2914,7 @@ pub fn delete(pool: &DbPool, id: i64) -> Result<(), String> {
                     "该采集源下还有 {m} 条素材，请把它停用（enabled = 0）而不是删除"
                 );
             }
-            format!("删除采集源失败: {}", brief_error(&e))
+            format!("删除采集源失败: {}", brief_db_error(&e))
         })?;
     if affected == 0 {
         return Err("采集源不存在，可能已被删除".to_string());
@@ -5299,6 +5379,10 @@ pub struct CollectReport {
     pub updated: i64,
     /// 因为被停用而跳过的源数量。
     pub skipped: i64,
+    /// 被单源条数上限（`MAX_ENTRIES_PER_SOURCE`）砍掉的条目数。
+    ///
+    /// 没有这个数，用户看到「抓到 300 条，新增 50 条」会以为另外 250 条丢了。
+    pub truncated: i64,
     /// 出错的说明（一条源一条）。
     pub errors: Vec<String>,
 }
@@ -5316,7 +5400,7 @@ use feed_rs::model::Link;
 use feed_rs::parser;
 
 use crate::domain::{classify, fingerprint, material, score, source_config};
-use crate::infra::db::{brief_error, conn, DbPool};
+use crate::infra::db::{brief_db_error, conn, DbPool};
 use crate::infra::{http, robots};
 use crate::models::{CollectReport, Material, SourceConfig};
 
@@ -5344,7 +5428,12 @@ pub struct FeedEntry {
 ///
 /// 支持 RSS 2.0 与 Atom（`feed-rs` 两种都认）。
 pub fn parse_feed(bytes: &[u8]) -> Result<Vec<FeedEntry>, String> {
-    let feed = parser::parse(bytes).map_err(|e| format!("解析订阅源失败: {e}"))?;
+    let feed = parser::parse(bytes).map_err(|e| {
+        // 英文原文只进日志，不进用户可见文案——
+        // `CollectReport.errors` 会原样推给前端。
+        tracing::debug!(error = %e, "解析订阅源失败");
+        "订阅源返回的内容不是合法的 RSS/Atom".to_string()
+    })?;
     let mut out = Vec::new();
     for entry in feed.entries {
         let title_raw = entry.title.map(|t| t.content);
@@ -5379,8 +5468,18 @@ pub fn parse_feed(bytes: &[u8]) -> Result<Vec<FeedEntry>, String> {
 
 /// 挑条目的主链接。
 ///
-/// 优先 `rel = "alternate"`（Atom 惯例），其次无 `rel` 的（RSS 惯例），
-/// 最后退到第一条。
+/// 三级优先级：
+///
+/// 1. `rel = "alternate"`（Atom 惯例）；
+/// 2. **无 `rel` 的**——但这一档**只对 RSS 2.0 有效**：
+///    `feed-rs` 解析 Atom 时会把**缺失 `rel`** 的 link **默认成 `"alternate"`**
+///    （见 `feed-rs-3.1.0/src/parser/atom/mod.rs` 的
+///    `// Default "rel" to "alternate" if not set`），
+///    所以 Atom 条目里「无 rel」的链接在第 1 档就被挑走了，**永远进不到这一档**。
+///    RSS 2.0 的 `<link>` 没有 `rel` 属性，`feed-rs` 也不给它补，
+///    于是它的 `rel` 恒为 `None`——这一档就是给 RSS 用的。
+/// 3. 兜底取第一条：条目只有 `rel = "self"` 之类的链接时才会走到这里
+///    （第 1 档不匹配、第 2 档也不匹配，因为 `rel` 不是 `None`）。
 fn pick_link(links: &[Link]) -> Option<String> {
     links
         .iter()
@@ -5412,7 +5511,7 @@ pub fn build_materials(
             Material {
                 id: 0,
                 ip_id,
-                source: "rss".to_string(),
+                source: source_config::KIND_RSS.to_string(),
                 source_id: Some(source.id),
                 url: e.url.clone(),
                 title: e.title.clone(),
@@ -5450,7 +5549,7 @@ pub fn build_materials(
 pub fn persist(pool: &DbPool, materials: &[Material]) -> Result<(usize, usize), String> {
     let conn = conn(pool)?;
     let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| format!("开启写入事务失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("开启写入事务失败: {}", brief_db_error(&e)))?;
     let mut inserted = 0usize;
     let mut updated = 0usize;
     for m in materials {
@@ -5462,7 +5561,7 @@ pub fn persist(pool: &DbPool, materials: &[Material]) -> Result<(usize, usize), 
         }
     }
     tx.commit()
-        .map_err(|e| format!("提交写入事务失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("提交写入事务失败: {}", brief_db_error(&e)))?;
     Ok((inserted, updated))
 }
 
@@ -5486,18 +5585,41 @@ async fn fetch_source(source: &SourceConfig) -> Result<Vec<FeedEntry>, String> {
 
 /// 跑一轮采集。
 ///
-/// `on_progress` 收到 `(百分比, 说明)`，用于向前端推 `task://progress`。
-/// 百分比是**粗粒度**的（按源数均分），不是精确到条。
+/// **进度事件契约**（`on_progress` 收到 `(百分比, 说明)`）：
+///
+/// - **正常结束** → `(100, "采集完成")`；
+/// - **一条 RSS 源都没有** → `(100, "没有可采集的源")`；
+/// - **撞上总时长上限** → `(100, "采集已停止：达到总时长上限")`；
+/// - **有源出错** → `(100, "采集结束：有 N 个源出错")`；
+/// - **读源列表失败** → `(0, "采集未能开始：读取采集源失败")` /
+///   `(0, "采集未能开始：读取采集源任务失败")`。
+///
+/// **百分比一律停在 100**——前端靠 `done` 标志判断结束（`Progress.done` 的语义是
+/// 「最后一条」），不靠百分比；所以中途撞上限、被掐断，也照样是 100。
+///
+/// **这几条的 `done` 都是 `false`**——终态的 `done = true` 事件**由调用方
+/// （命令层）发**，因为只有调用方知道任务结果（成功还是失败、采到几条）。
+/// 本函数只负责把「进度走到哪儿了」讲清楚。
+///
+/// 百分比是「**已开始**的源数」占比，**不是「已完成」**——
+/// 最后一个源一开始进度条就到 100%，随后可能还要等几十秒（下载与解析都在那之后）。
 ///
 /// **必须在 tokio 运行时里调用**：内部用 `tokio::task::spawn_blocking` 做数据库调用。
-/// Tauri 的异步运行时就是 tokio，`tauri::async_runtime::spawn` 出来的任务满足这一点；
-/// 单元测试里用 `#[tokio::test]`。
+/// 应用的异步运行时就是 tokio（命令层的任务就跑在上面）；单元测试里用 `#[tokio::test]`。
 pub async fn collect_all<F>(pool: DbPool, ip_id: i64, mut on_progress: F) -> CollectReport
 where
     F: FnMut(u8, &str) + Send + 'static,
 {
     let start = Instant::now();
     let mut report = CollectReport::default();
+    // 是否因总时长上限被中途掐断——收尾文案要按它区分「采集完成」与「被停止」。
+    let mut hit_time_limit = false;
+    // 出错的**源**数。
+    //
+    // 不能拿 `report.errors.len()` 当它：`errors` 里混着**非源级**错误
+    // （读源列表失败、撞时长上限这两条也进 `errors`），
+    // 拿总数报出来会把「系统级问题」说成「N 个源出错」。
+    let mut failed_sources = 0usize;
 
     // 列出全部源（含停用的）——处理每个源之前再复查它的当前状态。
     let sources: Vec<SourceConfig> = {
@@ -5506,10 +5628,14 @@ where
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
                 report.errors.push(format!("读取采集源失败: {e}"));
+                // 提前返回也要发一条终态进度——否则调用方（前端）只看到 0%，
+                // 不知道采集是「没能开始」还是「卡住了」。
+                on_progress(0, "采集未能开始：读取采集源失败");
                 return report;
             }
             Err(e) => {
                 report.errors.push(format!("读取采集源任务失败: {e}"));
+                on_progress(0, "采集未能开始：读取采集源任务失败");
                 return report;
             }
         }
@@ -5528,31 +5654,54 @@ where
         if source.kind != source_config::KIND_RSS {
             continue;
         }
-        if start.elapsed().as_secs() >= COLLECT_TIME_LIMIT_SECS {
+        if start.elapsed() >= Duration::from_secs(COLLECT_TIME_LIMIT_SECS) {
             report.errors.push(format!(
                 "采集已达总时长上限（{COLLECT_TIME_LIMIT_SECS} 秒），已停止"
             ));
+            hit_time_limit = true;
             break;
         }
         // 「处理过的源」——被停用而跳过的也算处理过（`skipped` 另计）。
         report.sources += 1;
 
         // 复查状态：用户在采集过程中把源停用了，就跳过它。
-        let live: Option<SourceConfig> = {
+        //
+        // **「读不到」与「读到但已停用」必须分成两条路**：
+        // 连接池被占满 / 数据库忙 / 源被删掉，都会让这里读失败。
+        // 若把读失败也当成「源被停用」，这个源会被计入 `skipped` 且**一条错误都不记**——
+        // 命令层按 `errors` 是否为空判成败，于是任务被标成「成功」，
+        // 用户却一条素材都没采到，而且**没有任何解释**。
+        let live: Result<SourceConfig, String> = {
             let p = pool.clone();
             let id = source.id;
             match tokio::task::spawn_blocking(move || source_config::get(&p, id)).await {
-                Ok(Ok(v)) => Some(v),
-                _ => None,
+                Ok(Ok(v)) => Ok(v),
+                Ok(Err(e)) => Err(e),
+                // blocking 任务本身失败（线程池炸了、任务被取消）也是「读不到」。
+                Err(e) => Err(format!("读取源状态任务失败: {e}")),
             }
         };
         match live {
-            Some(v) if v.enabled => {}
-            _ => {
+            Ok(v) if v.enabled => {}
+            Ok(_) => {
+                // 读到后、确认它确实被停用了——这才是「跳过」。
                 report.skipped += 1;
                 done += 1;
                 let pct = ((done * 100) / total) as u8;
                 on_progress(pct, &format!("已跳过停用的源：{}", source.name));
+                continue;
+            }
+            Err(e) => {
+                // 读不到源的状态——**记错误**，不算「跳过」。
+                //
+                // 这个源**没有**被计入 `report.skipped`（只有「读到且确实被停用」
+                // 才算跳过），所以进度文案也不能说「已跳过」——进度说跳过、
+                // 报告说 skipped = 0，两边对不上。改说「已放弃该源」。
+                report.errors.push(format!("{}：读取源状态失败——{e}", source.name));
+                failed_sources += 1;
+                done += 1;
+                let pct = ((done * 100) / total) as u8;
+                on_progress(pct, &format!("读取源状态失败，已放弃该源：{}", source.name));
                 continue;
             }
         }
@@ -5566,6 +5715,9 @@ where
                 report.fetched += entries.len() as i64;
                 let now = chrono::Local::now().naive_local();
                 let materials = build_materials(ip_id, &source, &entries, now);
+                // 单源条数上限砍掉的部分必须**报出来**：
+                // 否则报告会写「抓到 300 条，新增 50 条」，用户以为丢了 250 条。
+                report.truncated += truncated_count(entries.len(), materials.len());
                 let p = pool.clone();
                 let m = materials;
                 match tokio::task::spawn_blocking(move || persist(&p, &m)).await {
@@ -5573,16 +5725,52 @@ where
                         report.inserted += ins as i64;
                         report.updated += upd as i64;
                     }
-                    Ok(Err(e)) => report.errors.push(format!("{}：写入失败 {e}", source.name)),
-                    Err(e) => report.errors.push(format!("{}：写入任务失败 {e}", source.name)),
+                    // `e` 本身已经是完整的人话（"写入素材失败: 引用的数据不存在或已被删除"），
+                    // 再套一层 "写入失败 " 就成了「写入失败 写入素材失败: …」。
+                    Ok(Err(e)) => {
+                        report.errors.push(format!("{}：{e}", source.name));
+                        failed_sources += 1;
+                    }
+                    Err(e) => {
+                        report.errors.push(format!("{}：写入任务失败 {e}", source.name));
+                        failed_sources += 1;
+                    }
                 }
             }
-            Err(e) => report.errors.push(format!("{}：{e}", source.name)),
+            Err(e) => {
+                report.errors.push(format!("{}：{e}", source.name));
+                failed_sources += 1;
+            }
         }
     }
 
-    on_progress(100, "采集完成");
+    // 收尾文案按**状态**取，不能一律「采集完成」：
+    // - 一条源都没有 → 用户根本没配源，说「采集完成」是误导；
+    // - 撞上总时长上限 → 是被**掐断**的，不是采完了；
+    // - 有源出错 → 也得让用户知道有几个源没采成。
+    //
+    // 「撞上限」优先于「没有源」：源列表读得极慢（>180 秒）而撞上限时，
+    // `report.sources` 还是 0（源还没轮到处理），此时说「没有可采集的源」
+    // 会把「被掐断」说成「没配源」，比原来更糟。
+    let final_text = if hit_time_limit {
+        "采集已停止：达到总时长上限".to_string()
+    } else if report.sources == 0 {
+        "没有可采集的源".to_string()
+    } else if failed_sources > 0 {
+        format!("采集结束：有 {failed_sources} 个源出错")
+    } else {
+        "采集完成".to_string()
+    };
+    on_progress(100, &final_text);
     report
+}
+
+/// 被单源条数上限砍掉的条目数。
+///
+/// 报告里必须有这个数：否则用户看到「抓到 300 条，新增 50 条」，
+/// 会以为另外 250 条丢了。
+fn truncated_count(entries_len: usize, materials_len: usize) -> i64 {
+    entries_len.saturating_sub(materials_len) as i64
 }
 
 #[cfg(test)]
@@ -5616,13 +5804,47 @@ mod tests {
     }
 
     fn seed_ip(pool: &DbPool) -> i64 {
-        let conn = conn(pool).expect("取连接");
-        conn.execute(
+        let c = conn(pool).expect("取连接");
+        c.execute(
             "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
             [],
         )
         .expect("插入人设");
-        conn.last_insert_rowid()
+        c.last_insert_rowid()
+    }
+
+    /// 插入一个采集源，返回它的 id。
+    ///
+    /// **必须真的插一行**：`material.source_id` 有外键指向 `source_config(id)`，
+    /// 而每条连接都开了 `PRAGMA foreign_keys = ON`——
+    /// 引用一个不存在的 source_id 会直接撞外键约束，素材一条都写不进去。
+    fn seed_source(pool: &DbPool, name: &str) -> i64 {
+        let c = conn(pool).expect("取连接");
+        c.execute(
+            "INSERT INTO source_config (kind, name, url)
+             VALUES ('rss', ?1, 'https://example.com/feed.xml')",
+            rusqlite::params![name],
+        )
+        .expect("插入采集源");
+        c.last_insert_rowid()
+    }
+
+    /// 造一个采集源实体（**不落库**）。
+    fn source_stub(id: i64) -> SourceConfig {
+        SourceConfig {
+            id,
+            kind: source_config::KIND_RSS.to_string(),
+            name: "测试源".into(),
+            url: "https://example.com/feed.xml".into(),
+            category: None,
+            weight: 1.0,
+            enabled: true,
+            created_at: None,
+        }
+    }
+
+    fn now() -> NaiveDateTime {
+        NaiveDateTime::parse_from_str("2026-12-10 12:00:00", score::TS_FORMAT).unwrap()
     }
 
     #[test]
@@ -5658,6 +5880,19 @@ mod tests {
         assert!(parse_feed("这不是 xml".as_bytes()).is_err());
     }
 
+    /// 解析失败的文案必须是中文，且**不含底层库的英文原文**。
+    ///
+    /// 这条错误会原样进 `CollectReport.errors` 并推给前端，
+    /// 用户一定看得见——英文原文（`unable to parse feed: ...`）不许外泄。
+    #[test]
+    fn parse_error_message_is_chinese() {
+        let err = parse_feed("这不是 xml".as_bytes()).expect_err("垃圾内容应报错");
+        assert!(err.contains("订阅源"), "错误文案应为中文：{err}");
+        assert!(!err.contains("unable to parse"), "不应出现英文原文：{err}");
+        assert!(!err.contains("no root element"), "不应出现英文原文：{err}");
+        assert!(!err.contains("expected"), "不应出现英文原文：{err}");
+    }
+
     /// 没有标题时退到链接，再没有就退到「(无标题)」。
     #[test]
     fn missing_title_falls_back() {
@@ -5679,19 +5914,9 @@ mod tests {
     /// 组装素材：分类、热度、指纹都要对。
     #[test]
     fn build_materials_sets_category_score_and_fingerprint() {
-        let source = SourceConfig {
-            id: 7,
-            kind: "rss".into(),
-            name: "测试源".into(),
-            url: "https://example.com/feed.xml".into(),
-            category: None,
-            weight: 1.0,
-            enabled: true,
-            created_at: None,
-        };
+        let source = source_stub(7);
         let entries = parse_feed(RSS_SAMPLE.as_bytes()).expect("解析");
-        let now = NaiveDateTime::parse_from_str("2026-12-10 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
-        let mats = build_materials(1, &source, &entries, now);
+        let mats = build_materials(1, &source, &entries, now());
         assert_eq!(mats.len(), 2);
         assert_eq!(mats[0].source_id, Some(7));
         assert_eq!(mats[0].category.as_deref(), Some("避雷内容"));
@@ -5706,19 +5931,40 @@ mod tests {
         );
     }
 
+    /// 热度分必须真的随发布时间衰减——不是恒定值。
+    ///
+    /// 只断言 `hot_score.is_some()` 的话，写死一个常数也能过；
+    /// 这里断言「早发布的更冷」。
+    #[test]
+    fn hot_score_decays_with_publish_time() {
+        let source = source_stub(1);
+        let old = FeedEntry {
+            title: "旧".into(),
+            url: None,
+            summary: None,
+            content: None,
+            published_at: Some("2026-11-01 12:00:00".into()),
+        };
+        let fresh = FeedEntry {
+            title: "新".into(),
+            url: None,
+            summary: None,
+            content: None,
+            published_at: Some("2026-12-10 11:00:00".into()),
+        };
+        let mats = build_materials(1, &source, &[old, fresh], now());
+        let old_score = mats[0].hot_score.expect("应打分");
+        let fresh_score = mats[1].hot_score.expect("应打分");
+        assert!(
+            fresh_score > old_score,
+            "刚发布的应更热，实际: {fresh_score} vs {old_score}"
+        );
+    }
+
     /// 单个源的条目数有上限。
     #[test]
     fn build_materials_truncates_to_max_entries() {
-        let source = SourceConfig {
-            id: 1,
-            kind: "rss".into(),
-            name: "s".into(),
-            url: "https://example.com/feed.xml".into(),
-            category: None,
-            weight: 1.0,
-            enabled: true,
-            created_at: None,
-        };
+        let source = source_stub(1);
         let entries: Vec<FeedEntry> = (0..(MAX_ENTRIES_PER_SOURCE as i64 + 10))
             .map(|i| FeedEntry {
                 title: format!("条目{i}"),
@@ -5728,9 +5974,655 @@ mod tests {
                 published_at: None,
             })
             .collect();
-        let now = NaiveDateTime::parse_from_str("2026-12-10 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
-        let mats = build_materials(1, &source, &entries, now);
+        let mats = build_materials(1, &source, &entries, now());
         assert_eq!(mats.len(), MAX_ENTRIES_PER_SOURCE);
+    }
+
+    /// **被上限砍掉的条目数要算对**。
+    ///
+    /// 报告里必须有这个数：否则用户看到「抓到 60 条，新增 50 条」，
+    /// 会以为另外 10 条丢了。
+    ///
+    /// 这条只守**算术本身**；`report.truncated` 在真实采集里的非零值，
+    /// 由 `tests/collect_pipeline.rs`（端到端）用假 HTTP 服务喂 60 条条目来断言。
+    #[test]
+    fn truncated_count_is_the_difference_between_entries_and_materials() {
+        assert_eq!(truncated_count(60, 50), 10, "砍掉 10 条");
+        assert_eq!(truncated_count(50, 50), 0, "没砍就不该有数");
+        // 防御：素材数不可能多于条目数（上限只会砍），
+        // 但 `saturating_sub` 保证即使传反了也不会变成负数（负数会让报告自相矛盾）。
+        assert_eq!(truncated_count(10, 50), 0, "不该算出负数");
+    }
+
+    /// 一段 Atom 样本：标题、`rel="alternate"` 链接、HTML 摘要与正文、
+    /// 以及**故意不同**的 `<published>` / `<updated>`。
+    ///
+    /// **两条 link 的顺序是刻意的**：`rel="self"` 在前、`rel="alternate"` 在后——
+    /// 只有这样，「优先挑 alternate」才是可测的：
+    /// 若实现退化成「取第一条」，挑到的就会是 `self` 那条。
+    const ATOM_SAMPLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Atom 测试源</title>
+  <link href="https://example.com/"/>
+  <updated>2026-12-01T08:00:00Z</updated>
+  <entry>
+    <title>Atom 条目</title>
+    <id>tag:example.com,2026:1</id>
+    <published>2026-11-15T10:30:00+08:00</published>
+    <updated>2026-12-02T09:00:00+08:00</updated>
+    <link rel="self" href="https://example.com/self"/>
+    <link rel="alternate" href="https://example.com/alt"/>
+    <summary type="html">&lt;p&gt;这是&lt;b&gt;摘要&lt;/b&gt;&lt;/p&gt;</summary>
+    <content type="html">&lt;div&gt;正文&lt;/div&gt;</content>
+  </entry>
+</feed>"#;
+
+    /// Atom 里**没有 `rel`** 的 link —— `feed-rs` 会把它默认成 `"alternate"`。
+    const ATOM_NO_REL_SAMPLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Atom 无 rel</title>
+  <link href="https://example.com/"/>
+  <id>tag:example.com,2026:9</id>
+  <updated>2026-12-03T09:00:00+08:00</updated>
+  <entry>
+    <title>无 rel 的条目</title>
+    <id>tag:example.com,2026:2</id>
+    <updated>2026-12-03T09:00:00+08:00</updated>
+    <link href="https://example.com/norel"/>
+    <link rel="alternate" href="https://example.com/alt"/>
+  </entry>
+</feed>"#;
+
+    /// RSS 2.0 的条目里有**两条 `<link>`**——RSS 没有 `rel` 属性，
+    /// `feed-rs` 也不给它补，于是两条的 `rel` 都是 `None`。
+    const RSS_MULTI_LINK_SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>多链接源</title>
+    <link>https://example.com</link>
+    <description>测试</description>
+    <item>
+      <title>多链接条目</title>
+      <link>https://example.com/first</link>
+      <link>https://example.com/second</link>
+      <description>描述</description>
+    </item>
+  </channel>
+</rss>"#;
+
+    /// 造一条素材（**不落库**）。
+    fn material_stub(ip_id: i64, source_id: i64, title: &str, fp: &str) -> Material {
+        Material {
+            id: 0,
+            ip_id,
+            source: source_config::KIND_RSS.to_string(),
+            source_id: Some(source_id),
+            url: Some(format!("https://example.com/{fp}")),
+            title: title.into(),
+            summary: None,
+            content: None,
+            category: Some("干货素材".into()),
+            hot_score: Some(1.0),
+            used_count: 0,
+            fingerprint: Some(fp.into()),
+            published_at: Some("2026-12-01 10:00:00".into()),
+            created_at: None,
+        }
+    }
+
+    /// **整批必须回滚**：一条违规就得让这一批全部消失。
+    ///
+    /// 这条守的是 `persist` 的事务边界。以前把事务去掉（`let tx = &conn`、
+    /// 不 commit）也能让所有测试通过——因为**没有一条测试检查过库里到底剩几行**。
+    /// 现在造 3 条素材，第 2 条的 `source_id` 指向一个**不存在的源**
+    /// （`material.source_id` 有外键指向 `source_config(id)`，
+    /// 且每条连接都开了 `PRAGMA foreign_keys = ON`，违规必然触发），
+    /// 断言**一条都不能留下**。
+    #[test]
+    fn persist_rolls_back_the_whole_batch_on_constraint_violation() {
+        let (_dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let source_id = seed_source(&pool, "测试源");
+
+        let batch = vec![
+            material_stub(ip_id, source_id, "第一条", "fp-1"),
+            // 第二条指向一个**不存在的源** → 外键违规
+            material_stub(ip_id, 999_999, "第二条", "fp-2"),
+            material_stub(ip_id, source_id, "第三条", "fp-3"),
+        ];
+
+        let err = persist(&pool, &batch).expect_err("外键违规应让整批失败");
+        assert!(
+            err.contains("引用的数据不存在或已被删除"),
+            "错误文案应为可读中文，实际: {err}"
+        );
+        assert!(
+            !err.contains("FOREIGN KEY"),
+            "英文原文不许外泄给用户，实际: {err}"
+        );
+
+        let c = conn(&pool).expect("取连接");
+        assert_eq!(
+            material::count(&c, ip_id).unwrap(),
+            0,
+            "整批必须回滚：第一条也不能留下"
+        );
+    }
+
+    /// **源权重真的影响热度分**。
+    ///
+    /// 把 `hot_score(source.weight, …)` 改成 `hot_score(1.0, …)`（源权重失效）
+    /// 以前**所有测试照样绿**——因为没有任何一条断言过权重的效果。
+    ///
+    /// 用「7 天前发布」：时效系数正好是 `0.5^(7/7) = 0.5`，
+    /// 于是分数唯一的变化来源就是权重，断言可以用**精确值**而不是近似值。
+    #[test]
+    fn source_weight_scales_the_hot_score() {
+        let published = (now() - chrono::Duration::days(7))
+            .format(score::TS_FORMAT)
+            .to_string();
+        let entry = FeedEntry {
+            title: "同一条".into(),
+            url: None,
+            summary: None,
+            content: None,
+            published_at: Some(published),
+        };
+
+        let light = build_materials(1, &source_stub(1), std::slice::from_ref(&entry), now());
+        let light_score = light[0].hot_score.expect("应打分");
+        let mut heavy_source = source_stub(1);
+        heavy_source.weight = 2.5;
+        let heavy = build_materials(1, &heavy_source, &[entry], now());
+        let heavy_score = heavy[0].hot_score.expect("应打分");
+
+        assert!(
+            (heavy_score - light_score * 2.5).abs() < 1e-6,
+            "权重 2.5 的热度应是权重 1.0 的 2.5 倍，实际: {heavy_score} vs {light_score}"
+        );
+        // 顺带钉住具体值：0.5（时效）× 1.0 / 2.5（权重）。
+        assert!(
+            (light_score - 0.5).abs() < 1e-9,
+            "权重 1.0 时分数应是 0.5，实际: {light_score}"
+        );
+        assert!(
+            (heavy_score - 1.25).abs() < 1e-9,
+            "权重 2.5 时分数应是 1.25，实际: {heavy_score}"
+        );
+    }
+
+    /// **Atom 也要能解析**——模块注释声称支持 Atom，之前却一条 Atom 测试都没有。
+    ///
+    /// 断言：
+    /// - `title` 取 `<title>`；
+    /// - `url` 取 `rel="alternate"` 的 `<link>`；
+    /// - `summary` / `content` 是**纯文本**（不含 `<` `>` 标签）；
+    /// - `published_at` **优先于** `<updated>`（两者故意给了不同的值）。
+    #[test]
+    fn atom_feed_is_parsed() {
+        let entries = parse_feed(ATOM_SAMPLE.as_bytes()).expect("解析 Atom");
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!(e.title, "Atom 条目");
+        assert_eq!(e.url.as_deref(), Some("https://example.com/alt"));
+
+        let summary = e.summary.as_deref().expect("应有摘要");
+        assert!(summary.contains("这是"), "摘要应保留文字，实际: {summary}");
+        assert!(
+            !summary.contains('<') && !summary.contains('>'),
+            "摘要应转成纯文本，实际: {summary}"
+        );
+        let content = e.content.as_deref().expect("应有正文");
+        assert!(content.contains("正文"), "正文应保留文字，实际: {content}");
+        assert!(
+            !content.contains('<') && !content.contains('>'),
+            "正文应转成纯文本，实际: {content}"
+        );
+
+        // `<published>` 与 `<updated>` 给了不同的时刻，取到的必须是 `<published>`。
+        // 期望值用 RFC3339 现场算，不写死本地时间串——那样会依赖跑测试的时区。
+        let published_ts = chrono::DateTime::parse_from_rfc3339("2026-11-15T10:30:00+08:00")
+            .expect("解析 published")
+            .timestamp();
+        let updated_ts = chrono::DateTime::parse_from_rfc3339("2026-12-02T09:00:00+08:00")
+            .expect("解析 updated")
+            .timestamp();
+        let expected = score::format_local(published_ts).expect("格式化 published");
+        let from_updated = score::format_local(updated_ts).expect("格式化 updated");
+        assert_eq!(
+            e.published_at.as_deref(),
+            Some(expected.as_str()),
+            "应取 <published> 而不是 <updated>"
+        );
+        assert_ne!(
+            e.published_at.as_deref(),
+            Some(from_updated.as_str()),
+            "若取的是 <updated>，这条断言就会红"
+        );
+    }
+
+    /// `pick_link` 的**第 1 档**：`rel = "alternate"` 优先。
+    #[test]
+    fn pick_link_prefers_the_alternate_link() {
+        let entries = parse_feed(ATOM_SAMPLE.as_bytes()).expect("解析");
+        assert_eq!(
+            entries[0].url.as_deref(),
+            Some("https://example.com/alt"),
+            "应挑 rel=\"alternate\" 的那条，而不是 rel=\"self\""
+        );
+    }
+
+    /// `pick_link` 的**第 2 档**：「无 `rel`」——**只对 RSS 2.0 有效**。
+    ///
+    /// RSS 2.0 的 `<link>` 没有 `rel` 属性，`feed-rs` 也不补，
+    /// 于是两条链接的 `rel` 都是 `None`，第 2 档挑中**第一条**。
+    #[test]
+    fn pick_link_falls_back_to_the_first_rss_link() {
+        let entries = parse_feed(RSS_MULTI_LINK_SAMPLE.as_bytes()).expect("解析");
+        assert_eq!(
+            entries[0].url.as_deref(),
+            Some("https://example.com/first"),
+            "RSS 的多条 <link>（都没有 rel）应挑第一条"
+        );
+    }
+
+    /// `pick_link` 的**第 2 档**（「无 `rel`」）在**纯函数层面**的独立测试。
+    ///
+    /// 用 `feed-rs` 解析出来的 feed **测不出**这一档：
+    /// - Atom 里缺失 `rel` 的 link 会被默认成 `"alternate"`，第 1 档就挑走了；
+    /// - RSS 2.0 里所有 link 的 `rel` 都是 `None`，第 2 档挑中的正是第一条，
+    ///   与第 3 档（兜底取第一条）**结果相同**，区分不出来。
+    ///
+    /// 所以这里直接构造 `Link` 列表：一个 `rel = "self"` 的 link 在前，
+    /// 一个**无 `rel`** 的 link 在后——只有第 2 档能挑中后者。
+    #[test]
+    fn pick_link_prefers_a_link_without_rel_over_an_earlier_self_link() {
+        let links = vec![
+            Link {
+                href: "https://example.com/self".into(),
+                target: None,
+                rel: Some("self".into()),
+                media_type: None,
+                href_lang: None,
+                title: None,
+                length: None,
+            },
+            Link {
+                href: "https://example.com/plain".into(),
+                target: None,
+                rel: None,
+                media_type: None,
+                href_lang: None,
+                title: None,
+                length: None,
+            },
+        ];
+        assert_eq!(
+            pick_link(&links).as_deref(),
+            Some("https://example.com/plain"),
+            "「无 rel」的那条应优先于前面的 rel=\"self\""
+        );
+    }
+
+    /// `pick_link` 的**第 3 档**：兜底取第一条。
+    ///
+    /// 条目里只有 `rel = "self"` 的链接时，第 1 档不匹配、第 2 档也不匹配
+    /// （`rel` 不是 `None`），于是落到兜底。
+    #[test]
+    fn pick_link_falls_back_to_the_first_link_when_no_rel_matches() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>只有 self</title>
+  <link href="https://example.com/"/>
+  <id>tag:example.com,2026:8</id>
+  <updated>2026-12-03T09:00:00+08:00</updated>
+  <entry>
+    <title>只有 self 的条目</title>
+    <id>tag:example.com,2026:3</id>
+    <updated>2026-12-03T09:00:00+08:00</updated>
+    <link rel="self" href="https://example.com/self-only"/>
+  </entry>
+</feed>"#;
+        let entries = parse_feed(xml.as_bytes()).expect("解析");
+        assert_eq!(
+            entries[0].url.as_deref(),
+            Some("https://example.com/self-only"),
+            "没有 alternate / 无 rel 时应兜底取第一条"
+        );
+    }
+
+    /// **如实记录 `feed-rs` 的行为**：Atom 里缺失 `rel` 的 link 会被
+    /// **默认成 `"alternate"`**，于是 `pick_link` 的第 2 档（「无 rel」）
+    /// 对 Atom **永远不可达**——它早在第 1 档就被挑走了。
+    ///
+    /// 这条测试把「无 rel 的那条排第一时会被选中」钉住：
+    /// 说明它是被当成 `alternate` 处理的，而不是掉到第 2 档。
+    #[test]
+    fn atom_link_without_rel_is_treated_as_alternate() {
+        let entries = parse_feed(ATOM_NO_REL_SAMPLE.as_bytes()).expect("解析");
+        assert_eq!(
+            entries[0].url.as_deref(),
+            Some("https://example.com/norel"),
+            "Atom 里无 rel 的 link 被 feed-rs 默认成 alternate，应在第 1 档被选中"
+        );
+    }
+
+    /// `collect_all` 在**一个源都没有**时也要走完流程并发终态进度。
+    ///
+    /// 这条路径**不联网**（没有源可采）。
+    ///
+    /// 收尾文案必须是「没有可采集的源」而不是「采集完成」——
+    /// 用户没配源就点了采集，进度条瞬间 100% 还写着「采集完成」，
+    /// 会以为已经采到东西了。
+    #[tokio::test]
+    async fn collect_all_with_no_sources_finishes_with_a_final_progress() {
+        let (_dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+
+        // 回调签名是 `FnMut(u8, &str) + Send + 'static`，
+        // 直接捕获 `&mut Vec` 不满足 `'static`——用 `Arc<Mutex<_>>`。
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u8, String)>::new()));
+        let sink = seen.clone();
+        let report = collect_all(pool.clone(), ip_id, move |pct, msg| {
+            sink.lock().expect("锁进度").push((pct, msg.to_string()));
+        })
+        .await;
+
+        assert_eq!(report.sources, 0, "没有源就不该处理任何源");
+        assert!(report.errors.is_empty(), "不应有错误: {:?}", report.errors);
+        assert_eq!(report.fetched, 0);
+        assert_eq!(report.inserted, 0);
+        assert_eq!(report.updated, 0);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.truncated, 0);
+
+        let seen = seen.lock().expect("锁进度");
+        assert!(!seen.is_empty(), "进度回调至少要被调用过一次");
+        let last = seen.last().expect("应有最后一条进度");
+        assert_eq!(
+            *last,
+            (100, "没有可采集的源".to_string()),
+            "最后一条进度必须是终态 (100, 没有可采集的源)"
+        );
+    }
+
+    /// `collect_all` 遇到**被停用的源**时：计入 `skipped`、**不记错误**、不发网络请求。
+    ///
+    /// 这条路径**不联网**：停用源在 fetch 之前就 `continue` 了。
+    /// 以前把「复查停用」整段删掉，所有测试照样绿——因为没有一条断言过它。
+    #[tokio::test]
+    async fn collect_all_skips_a_disabled_source_without_fetching_it() {
+        let (_dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        {
+            // 裸 SQL 插一行停用的 RSS 源（`enabled = 0`）。
+            let c = conn(&pool).expect("取连接");
+            c.execute(
+                "INSERT INTO source_config (kind, name, url, enabled)
+                 VALUES ('rss', '停用的源', 'https://example.com/feed.xml', 0)",
+                [],
+            )
+            .expect("插入停用源");
+        }
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u8, String)>::new()));
+        let sink = seen.clone();
+        let report = collect_all(pool.clone(), ip_id, move |pct, msg| {
+            sink.lock().expect("锁进度").push((pct, msg.to_string()));
+        })
+        .await;
+
+        assert_eq!(report.sources, 1, "停用的源也算「处理过」");
+        assert_eq!(report.skipped, 1, "停用的源应计入 skipped");
+        assert!(
+            report.errors.is_empty(),
+            "停用不是错误，不该记进 errors: {:?}",
+            report.errors
+        );
+        assert_eq!(report.fetched, 0, "停用源不联网，不该抓到任何条目");
+
+        let seen = seen.lock().expect("锁进度");
+        assert!(
+            seen.iter().any(|(_, m)| m.contains("已跳过停用的源")),
+            "进度里应出现「已跳过停用的源」，实际: {seen:?}"
+        );
+    }
+
+    /// **空白标题与空白摘要都要被丢掉**。
+    ///
+    /// `feed-rs` 会把 `<title>   </title>` / `<description>   </description>`
+    /// 解析成 `Some("")`（空白已被 trim 掉），于是：
+    /// - 标题为空 → 必须退回用链接当标题（否则素材标题是空串）；
+    /// - 摘要为空 → 必须整个丢掉（`None`），不能把空串存进库里。
+    ///
+    /// 以前把这两个 `.filter(|s| !s.is_empty())` 去掉，所有测试照样绿。
+    #[test]
+    fn blank_title_and_summary_are_dropped() {
+        let xml = r#"<?xml version="1.0"?><rss version="2.0"><channel>
+          <title>t</title><link>https://e.com</link><description>d</description>
+          <item><title>   </title><link>https://e.com/x</link><description>   </description></item>
+        </channel></rss>"#;
+        let entries = parse_feed(xml.as_bytes()).expect("解析");
+        assert_eq!(
+            entries[0].title, "https://e.com/x",
+            "空白标题应退回用链接，不能是空串"
+        );
+        assert!(
+            entries[0].summary.is_none(),
+            "空白摘要应整个丢掉，实际: {:?}",
+            entries[0].summary
+        );
+    }
+
+    /// **空 `href` 的链接不能用**。
+    ///
+    /// 挑链接时若不滤掉空 `href`，素材的 `url` 会变成空串——
+    /// 指纹是按 `url` 算的，空串会让不同条目算出同一个指纹。
+    ///
+    /// **实际行为如实记录**：空的 `alternate` 会在**挑选阶段**被选中，
+    /// 然后在**收尾阶段**被过滤掉，于是这条目的 `url` 是 `None`
+    /// （而不是退回用下一条 `self` 链接）。
+    #[test]
+    fn empty_href_link_is_not_used() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>t</title><link href="https://e.com/"/><id>x</id><updated>2026-12-03T09:00:00+08:00</updated>
+  <entry><title>空 href</title><id>y</id><updated>2026-12-03T09:00:00+08:00</updated>
+    <link rel="alternate" href=""/>
+  </entry>
+</feed>"#;
+        let entries = parse_feed(xml.as_bytes()).expect("解析");
+        assert!(
+            entries[0].url.is_none(),
+            "空 href 不该变成 url，实际: {:?}",
+            entries[0].url
+        );
+    }
+
+    /// `persist` 的事务必须是 `IMMEDIATE`——否则并发写时会**立刻**失败。
+    ///
+    /// SQLite 的 `DEFERRED` 事务在「先读后写」时升级写锁**不会**调用 busy
+    /// handler（SQLite 为避免死锁直接返回 SQLITE_BUSY），
+    /// 于是另一条连接正持着写锁时，写入**立刻**报 "database is locked"；
+    /// 而 `IMMEDIATE` 是在 `BEGIN` 处就取写锁，busy handler 会被调用、会**等**对方释放。
+    ///
+    /// 这条测试用**行为差异**来区分两者：另一条连接先持住写锁 200ms 再放掉，
+    /// `persist` 必须**等出来并成功**（`IMMEDIATE` 的行为）；
+    /// 换成 `DEFERRED` 就会立刻失败（写锁升级不吃 busy handler）。
+    #[test]
+    fn persist_waits_for_the_write_lock_instead_of_failing_immediately() {
+        let (_dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let source_id = seed_source(&pool, "测试源");
+
+        // 另一条连接（从池里取，但**不是** `persist` 用的那条）持住写锁。
+        let blocker = conn(&pool).expect("取连接");
+        blocker
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("持住写锁");
+        // 200ms 后放掉写锁。
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            blocker.execute_batch("COMMIT;").expect("释放写锁");
+        });
+
+        let mats = vec![material_stub(ip_id, source_id, "一条", "fp-1")];
+        let res = persist(&pool, &mats);
+        releaser.join().expect("释放线程不应 panic");
+
+        assert!(
+            res.is_ok(),
+            "IMMEDIATE 事务应等出写锁并写入成功，实际: {res:?}"
+        );
+    }
+
+    /// 建一个**连接数极少、超时很短**的池，用来制造「取不到连接」。
+    fn tiny_pool(
+        path: &std::path::Path,
+        max_size: u32,
+        timeout: std::time::Duration,
+    ) -> DbPool {
+        let manager = r2d2_sqlite::SqliteConnectionManager::file(path).with_init(|c| {
+            c.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+        });
+        let pool = r2d2::Pool::builder()
+            .max_size(max_size)
+            .connection_timeout(timeout)
+            .build_unchecked(manager);
+        // 预热：build_unchecked 不等连接建立，先用宽松超时拿一条再放回池里。
+        // 不预热的话，机器负载高时第一次 get() 会在短超时内直接超时——
+        // 于是「故意制造的超时」和「连接还没建好」混在一起，测试就 flaky 了。
+        {
+            let warm = pool.get_timeout(std::time::Duration::from_secs(5)).expect("预热取连接");
+            drop(warm);
+        }
+        pool
+    }
+
+    /// **读源列表失败时也必须发一条终态进度**。
+    ///
+    /// 以前这条路径是「一条进度都不发」的静默 return——命令层会补发终态事件，
+    /// 但这个不对称没有任何文档说明，照抄这段代码就会做出「进度条永远停在 0%」的版本。
+    ///
+    /// 制造「读不到」的方式：把池里唯一的一条连接占住，让 `source_config::list`
+    /// 取连接时超时。
+    #[tokio::test]
+    async fn collect_all_reports_a_final_progress_when_the_source_list_cannot_be_read() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("ip.db");
+        // 先用正式路径建库并迁移。
+        let _pool = crate::infra::db::open(&path).expect("打开数据库");
+        // 再建一个只有 1 条连接、超时 100ms 的池。
+        let pool = tiny_pool(&path, 1, std::time::Duration::from_millis(100));
+        // 占住那唯一的一条连接——`collect_all` 就取不到连接了。
+        let _held = pool.get().expect("取连接");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u8, String)>::new()));
+        let sink = seen.clone();
+        let report = collect_all(pool.clone(), 1, move |pct, msg| {
+            sink.lock().expect("锁进度").push((pct, msg.to_string()));
+        })
+        .await;
+
+        assert_eq!(report.errors.len(), 1, "读不到源列表应记一条错误");
+        assert!(
+            report.errors[0].contains("读取采集源失败"),
+            "错误文案应说明原因，实际: {:?}",
+            report.errors[0]
+        );
+        assert!(
+            !report.errors[0].contains("timed out"),
+            "英文原文不许外泄，实际: {:?}",
+            report.errors[0]
+        );
+
+        let seen = seen.lock().expect("锁进度");
+        assert!(!seen.is_empty(), "至少要发一条进度");
+        assert_eq!(
+            *seen.last().expect("最后一条进度"),
+            (0, "采集未能开始：读取采集源失败".to_string()),
+            "读不到源列表也要发一条终态进度"
+        );
+    }
+
+    /// **读不到源的状态 ≠ 源被停用**。
+    ///
+    /// 以前这两种情况都走同一条分支（`skipped += 1`，**不记任何错误**），
+    /// 于是「用户在采集途中把源删了」会被悄悄算成「跳过了一个停用的源」——
+    /// 命令层按 `errors` 是否为空判成败，任务被标成**成功**，
+    /// 用户却一条素材都没采到，而且**没有任何解释**。
+    ///
+    /// 这里用「采集途中把源删掉」复现：源 A 被停用（先被跳过），
+    /// 进度回调里把源 B 删掉，于是 B 的状态复查读不到 → 必须**记错误**。
+    /// 两条路径都不联网（A 被停用、B 读不到，都在 fetch 之前就 `continue` 了）。
+    #[tokio::test]
+    async fn collect_all_records_an_error_when_the_source_state_cannot_be_read() {
+        let (_dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let a_id = seed_source(&pool, "源A");
+        let b_id = seed_source(&pool, "源B");
+        {
+            // A 停用、B 启用。
+            let c = conn(&pool).expect("取连接");
+            c.execute(
+                "UPDATE source_config SET enabled = 0 WHERE id = ?1",
+                rusqlite::params![a_id],
+            )
+            .expect("停用 A");
+        }
+
+        // 回调在「A 已被跳过」的那一刻触发——正好是复查 B 之前。
+        let pool_for_cb = std::sync::Arc::new(pool.clone());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u8, String)>::new()));
+        let sink = seen.clone();
+        let report = collect_all(pool.clone(), ip_id, move |pct, msg| {
+            sink.lock().expect("锁进度").push((pct, msg.to_string()));
+            // 把源 B 删掉——模拟「用户在采集途中删掉了源」。
+            let c = conn(&pool_for_cb).expect("取连接");
+            c.execute(
+                "DELETE FROM source_config WHERE id = ?1",
+                rusqlite::params![b_id],
+            )
+            .expect("删除源 B");
+        })
+        .await;
+
+        assert_eq!(report.sources, 2, "两个源都算「处理过」");
+        assert_eq!(report.skipped, 1, "只有真正被停用的 A 算 skipped");
+        assert_eq!(
+            report.errors.len(),
+            1,
+            "读不到 B 的状态必须记一条错误，实际: {:?}",
+            report.errors
+        );
+        assert!(
+            report.errors[0].contains("源B") && report.errors[0].contains("读取源状态失败"),
+            "错误文案应指出是哪个源、读状态失败，实际: {:?}",
+            report.errors[0]
+        );
+        assert_eq!(report.fetched, 0, "这两条路径都不联网");
+
+        let seen = seen.lock().expect("锁进度");
+        assert!(
+            seen.iter().any(|(_, m)| m.contains("已跳过停用的源：源A")),
+            "A 应被记成「跳过停用的源」，实际: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|(_, m)| m.contains("读取源状态失败，已放弃该源：源B")),
+            "B 应被记成「读取源状态失败，已放弃该源」，实际: {seen:?}"
+        );
+        // B 读不到状态 → **没**被计入 skipped（`skipped` 只算「确实被停用」），
+        // 所以进度文案也不许说「已跳过」——两处口径必须一致。
+        assert!(
+            !seen.iter().any(|(_, m)| m.contains("读取源状态失败，已跳过")),
+            "读不到状态的源没进 skipped，文案不该说「已跳过」，实际: {seen:?}"
+        );
+        // 收尾文案：有一个源出错 → 不能说「采集完成」。
+        assert_eq!(
+            *seen.last().expect("应有最后一条进度"),
+            (100, "采集结束：有 1 个源出错".to_string()),
+            "有源出错时收尾文案应报出出错源数"
+        );
     }
 
     /// 写两次同一批素材，第二次全部是更新、行数不变。
@@ -5741,27 +6633,18 @@ mod tests {
     fn persist_is_idempotent_for_same_batch() {
         let (_dir, pool) = temp_pool();
         let ip_id = seed_ip(&pool);
-        let source = SourceConfig {
-            id: 1,
-            kind: "rss".into(),
-            name: "s".into(),
-            url: "https://example.com/feed.xml".into(),
-            category: None,
-            weight: 1.0,
-            enabled: true,
-            created_at: None,
-        };
+        let source_id = seed_source(&pool, "测试源");
+        let source = source_stub(source_id);
         let entries = parse_feed(RSS_SAMPLE.as_bytes()).expect("解析");
-        let now = NaiveDateTime::parse_from_str("2026-12-10 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
-        let mats = build_materials(ip_id, &source, &entries, now);
+        let mats = build_materials(ip_id, &source, &entries, now());
 
         let (ins, upd) = persist(&pool, &mats).expect("首次写入");
         assert_eq!((ins, upd), (2, 0));
         let (ins2, upd2) = persist(&pool, &mats).expect("二次写入");
         assert_eq!((ins2, upd2), (0, 2), "同一批素材二次写入应全是更新");
 
-        let conn = conn(&pool).expect("取连接");
-        let n = material::count(&conn, ip_id).expect("计数");
+        let c = conn(&pool).expect("取连接");
+        let n = material::count(&c, ip_id).expect("计数");
         assert_eq!(n, 2, "行数不应增加");
     }
 }
@@ -5789,7 +6672,7 @@ pub mod task_run;
 cargo test --manifest-path src-tauri/Cargo.toml domain::collector
 ```
 
-Expected: PASS（8 条）
+Expected: PASS（26 条）
 
 > `parse_feed` 的用例依赖 `feed-rs` 能解析 `pubDate`。若 `published_at_is_parsed` 失败，**先打印实际的解析结果**再判断是测试数据的问题还是实现的问题——不要直接删断言。
 
@@ -5801,7 +6684,7 @@ git add src-tauri/src/domain/collector.rs src-tauri/src/domain/mod.rs src-tauri/
 git commit -m "feat(domain): 采集编排（robots 判定、限速、限长、幂等落库）"
 ```
 
-Expected: 全绿（基线 228 + 本任务 8 = **236 条**）
+Expected: 全绿（基线 228 + 本任务 32 = **260 条**：lib 250 + 集成 10）
 
 ---
 
@@ -5995,6 +6878,14 @@ pub async fn collect_materials(
 }
 
 /// 把采集报告压成一句话。
+///
+/// **「出错」的口径**：`report.errors` 里混着**源级**错误（某个源抓不到）
+/// 与**非源级**错误（读源列表失败、撞上总时长上限），
+/// 所以不能说「N 个源出错」——那会把系统级问题说成源的问题。
+/// 一律说「N 处出错」，并把前几条原因带上（只报个数的话用户得再去翻日志）。
+///
+/// **被上限砍掉的条数也要报**：否则用户看到「抓到 300 条，新增 50 条」，
+/// 会以为另外 250 条丢了。
 fn summarize(report: &CollectReport) -> String {
     let mut s = format!(
         "处理 {} 个源，抓到 {} 条，新增 {} 条，更新 {} 条",
@@ -6003,8 +6894,17 @@ fn summarize(report: &CollectReport) -> String {
     if report.skipped > 0 {
         s.push_str(&format!("，跳过 {} 个停用的源", report.skipped));
     }
+    if report.truncated > 0 {
+        s.push_str(&format!("，{} 条超出单源上限未入库", report.truncated));
+    }
     if !report.errors.is_empty() {
-        s.push_str(&format!("，{} 个源出错", report.errors.len()));
+        s.push_str(&format!("，{} 处出错", report.errors.len()));
+        for e in report.errors.iter().take(3) {
+            s.push_str(&format!("；{e}"));
+        }
+        if report.errors.len() > 3 {
+            s.push_str(&format!("；另有 {} 条", report.errors.len() - 3));
+        }
     }
     s
 }
@@ -6178,6 +7078,8 @@ export interface CollectReport {
   inserted: number
   updated: number
   skipped: number
+  /** 被单源条数上限砍掉的条目数。 */
+  truncated: number
   errors: string[]
 }
 
@@ -7434,15 +8336,39 @@ const FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 /// 假源站的 robots.txt：禁止抓 `/private`。
 const ROBOTS: &str = "User-agent: *\nDisallow: /private\n";
 
+/// 生成一个含 `n` 条条目的 RSS。
+///
+/// 条目的**标题与链接各不相同**——指纹是 `sha256(source_id | url | title)`，
+/// 60 条如果都一样，会被去重成 1 行，就测不出「上限砍掉 10 条」了。
+fn feed_with_items(n: usize) -> String {
+    let mut s = String::new();
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    s.push_str("<rss version=\"2.0\">\n<channel>\n");
+    s.push_str("<title>多条目源</title>\n<link>http://127.0.0.1/</link>\n<description>测试</description>\n");
+    for i in 0..n {
+        s.push_str(&format!(
+            "<item><title>第 {i} 条：批量采集测试条目</title>\
+             <link>http://127.0.0.1/post/{i}</link>\
+             <description>第 {i} 条的摘要</description></item>\n"
+        ));
+    }
+    s.push_str("</channel>\n</rss>");
+    s
+}
+
 /// 起一个本地 HTTP 服务，返回端口号。
 ///
 /// 服务是「一次请求一个线程」的极简实现——测试用不着更完整的 HTTP 语义。
 fn start_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地端口");
     let port = listener.local_addr().expect("读本地地址").port();
+    // 60 条条目的源：用来验「单源上限 50」会砍掉 10 条。
+    // 用 `Arc` 是因为每个连接一个线程，闭包只能捕获**可共享**的引用。
+    let big_feed = std::sync::Arc::new(feed_with_items(60));
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
+            let big_feed = big_feed.clone();
             thread::spawn(move || {
                 let Ok(clone) = stream.try_clone() else { return };
                 let mut reader = BufReader::new(clone);
@@ -7474,6 +8400,11 @@ fn start_server() -> u16 {
                     "/feed.xml" | "/private/feed.xml" => {
                         ("200 OK", "application/rss+xml; charset=utf-8", FEED)
                     }
+                    "/big/feed.xml" => (
+                        "200 OK",
+                        "application/rss+xml; charset=utf-8",
+                        big_feed.as_str(),
+                    ),
                     _ => ("404 Not Found", "text/plain; charset=utf-8", "not found"),
                 };
                 let response = format!(
@@ -7619,6 +8550,43 @@ async fn collected_materials_are_classified_and_scored() {
     assert_eq!(avoid.source, "rss");
     assert!(avoid.fingerprint.is_some(), "采集来的素材必须有指纹");
 }
+
+/// **单源条数上限真的会砍条目，而且报告里说得出来**。
+///
+/// 60 条 → 单源上限 50 → 库里 50 行，报告里 `truncated = 10`。
+///
+/// `truncated` 的**非零值**只能在端到端里观测到（单元测试里那条纯函数
+/// 只能验算术本身）——所以这条是 `truncated` 唯一的真实判别力来源。
+#[tokio::test(flavor = "multi_thread")]
+async fn entries_beyond_the_per_source_limit_are_truncated_and_reported() {
+    http::set_min_interval(Duration::from_millis(10));
+
+    let port = start_server();
+    let (pool, ip_id) = setup(port, "/big/feed.xml");
+
+    let report = collector::collect_all(pool.clone(), ip_id, |_pct, _msg| {}).await;
+    assert!(
+        report.errors.is_empty(),
+        "采集不该有错误，实际: {:?}",
+        report.errors
+    );
+    assert_eq!(report.fetched, 60, "应抓到 60 条，实际报告: {report:?}");
+    assert_eq!(
+        report.inserted, 50,
+        "单源上限是 50，应只入库 50 条，实际报告: {report:?}"
+    );
+    assert_eq!(
+        report.truncated, 10,
+        "被上限砍掉的 10 条必须报出来，实际报告: {report:?}"
+    );
+
+    let conn = db::conn(&pool).expect("取连接");
+    assert_eq!(
+        material::count(&conn, ip_id).expect("计数"),
+        50,
+        "库里只该有 50 行"
+    );
+}
 ```
 
 - [ ] **Step 2: 跑测试确认通过**
@@ -7627,7 +8595,7 @@ async fn collected_materials_are_classified_and_scored() {
 cargo test --manifest-path src-tauri/Cargo.toml --test collect_pipeline
 ```
 
-Expected: PASS（3 条）
+Expected: PASS（4 条）
 
 > 若 `repeated_collection_does_not_duplicate_rows` 报 `inserted` 不等于 2，
 > **先打印 `first` 报告**（含 `errors`）再判断——多半是假服务器的响应格式不对，
@@ -7645,7 +8613,7 @@ Expected: 全绿
 
 ```bash
 git add src-tauri/tests/collect_pipeline.rs
-git commit -m "test: 端到端采集——重复采集不产生重复行、robots 拦截、分类打分"
+git commit -m "test: 端到端采集——重复采集不产生重复行、robots 拦截、分类打分、超限截断"
 ```
 
 ---
@@ -7673,6 +8641,11 @@ Expected:
 > 本切片**不允许**有被忽略的测试——每条测试都是护栏，忽略掉等于拆护栏。
 
 - [ ] **Step 2: 手工验收（真机）**
+
+> **这一步必须由人在真机上做**——它要启 GUI、点按钮、看界面。
+> 自动化代理**做不了**这一步，也不许把它算成「已通过」。
+> 代理应该把它标成**待人工验收**，并在最终报告里如实写明「Step 2 未执行，
+> 需人工在真机上确认」，而不是谎称通过。
 
 ```bash
 pnpm tauri dev
@@ -7792,6 +8765,10 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] 插入语句**没有**列 `created_at` / `updated_at`
 - [ ] `material` 的 UPDATE **没有**写 `updated_at`（表里没这列）
 - [ ] 采集：单域名并发 1、间隔 ≥ 2 秒、robots 判定、总时长上限、可一键停用
+- [ ] 采集报告里有 `truncated`：被单源上限砍掉的条目数**报出来了**（否则用户以为条目丢了）
+- [ ] 读某个源的状态失败 → **记进 `errors`**（不能当成「停用」而静默跳过）；`skipped` 只算「确实被停用」
+- [ ] 采集的**终态进度文案按状态区分**（没有源 / 撞时长上限 / 有源出错 / 正常完成），不是一律「采集完成」
+- [ ] 给用户的错误**一律中文**：SQLite 英文原文只进 `tracing::debug!`；`domain/**` 与 `commands/**` 不得调用 `brief_error`（守卫测试守着）
 - [ ] **没有**自动发布、**没有**登录态抓取、**没有**携带 Cookie
 - [ ] API key 仍然只走 keyring，配置里只有 `keyring_service` / `keyring_user`
 - [ ] CSP 已落（`csp` + `devCsp`）
