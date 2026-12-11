@@ -216,6 +216,29 @@ pub struct SettingsStore {
     path: PathBuf,
 }
 
+/// 把 IO 错误翻成中文。
+///
+/// `std::io::Error` 的 `Display` 全是英文——"Access is denied"、
+/// "No space left on device"、"The system cannot find the path specified"。
+/// `save()` 的返回值会经 `state.save_settings()` **原样**进界面，
+/// 英文会直接糊在用户脸上。
+///
+/// **按 `ErrorKind` 分档**给中文：光说「保存失败」用户没法处理，
+/// 得让他知道是权限问题还是磁盘满了。
+/// 原始错误（含路径、错误码）只进 `tracing::debug!`。
+fn io_error(action: &str, e: &std::io::Error) -> String {
+    tracing::debug!(error = %e, "{}", action);
+    let reason = match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "没有权限",
+        std::io::ErrorKind::NotFound => "路径不存在",
+        std::io::ErrorKind::AlreadyExists => "路径已存在",
+        std::io::ErrorKind::StorageFull => "磁盘空间不足",
+        std::io::ErrorKind::InvalidData => "数据格式不对",
+        _ => "系统错误",
+    };
+    format!("{action}: {reason}")
+}
+
 impl SettingsStore {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
@@ -257,19 +280,21 @@ impl SettingsStore {
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建设置目录失败 ({}): {e}", parent.display()))?;
+                .map_err(|e| io_error(&format!("创建设置目录失败 ({})", parent.display()), &e))?;
         }
         let mut normalized = settings.clone();
         normalized.normalize();
-        let text = serde_json::to_string_pretty(&normalized)
-            .map_err(|e| format!("序列化设置失败: {e}"))?;
+        let text = serde_json::to_string_pretty(&normalized).map_err(|e| {
+            tracing::debug!(error = %e, "序列化设置失败");
+            "序列化设置失败: 设置内容格式不对".to_string()
+        })?;
         cleanup_stale_tmp_files(&self.path, STALE_TMP_MAX_AGE);
         let tmp = unique_tmp_path(&self.path);
         std::fs::write(&tmp, text)
-            .map_err(|e| format!("写入临时设置文件失败 ({}): {e}", tmp.display()))?;
+            .map_err(|e| io_error(&format!("写入临时设置文件失败 ({})", tmp.display()), &e))?;
         std::fs::rename(&tmp, &self.path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
-            format!("替换设置文件失败 ({}): {e}", self.path.display())
+            io_error(&format!("替换设置文件失败 ({})", self.path.display()), &e)
         })?;
         Ok(normalized)
     }
@@ -636,5 +661,26 @@ mod tests {
             ],
             "LlmConfig 只能有钥匙串引用名，不能有明文密钥"
         );
+    }
+
+    /// 写不进设置目录时，报错必须是**中文**，且不能带英文原文。
+    ///
+    /// 造法：拿一个**文件**当父目录——`create_dir_all` 必然失败，
+    /// 于是 `save()` 走的是真实失败分支（不是 mock）。
+    ///
+    /// 断言两件事：
+    /// 1. 文案里说清了「是哪个动作」；
+    /// 2. 文案里**没有** `os error` 这类英文原文
+    ///    （`std::io::Error` 的 `Display` 会带 "os error 183"）。
+    #[test]
+    fn save_to_an_unwritable_path_reports_in_chinese() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("写占位文件");
+        // 目标路径的父目录是一个**文件** → create_dir_all 必然失败。
+        let store = SettingsStore::new(blocker.join("settings.json"));
+        let err = store.save(&Settings::default()).expect_err("写不进去应报错");
+        assert!(err.contains("目录"), "文案应说清是哪个动作，实际: {err}");
+        assert!(!err.contains("os error"), "英文原文不该漏给用户，实际: {err}");
     }
 }
