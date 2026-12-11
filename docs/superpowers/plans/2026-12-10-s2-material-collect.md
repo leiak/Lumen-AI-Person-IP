@@ -2138,12 +2138,20 @@ mod tests {
     }
 
     /// 并发写不能把连接池耗尽。
+    ///
+    /// **主线程必须先把连接还回池**再起线程：连接池的 `max_size` 是 8，
+    /// 主线程占着 1 条、8 个子线程各要 1 条 → 9 条 > 8，
+    /// 第 8 个子线程会干等 `connection_timeout`（5 秒）然后**超时失败**——
+    /// 测试挂在 `expect("取连接")` 上，报错信息是「timed out waiting for connection」，
+    /// 跟「并发写」本身没关系，极难定位。
     #[test]
     fn concurrent_upserts_do_not_exhaust_the_pool() {
         let (_dir, pool) = temp_pool();
         let pool = std::sync::Arc::new(pool);
         let conn = conn(&pool).expect("取连接");
         let ip_id = seed_ip(&conn);
+        // 把连接还回池，腾出全部 8 条槽位给子线程。
+        drop(conn);
         let handles: Vec<_> = (0..8)
             .map(|i| {
                 let pool = pool.clone();
@@ -2158,6 +2166,8 @@ mod tests {
         for h in handles {
             h.join().expect("线程不应 panic");
         }
+        // 重新取一条连接来统计。
+        let conn = conn(&pool).expect("取连接");
         assert_eq!(count(&conn, ip_id).unwrap(), 8);
     }
 }
