@@ -192,11 +192,11 @@ async fn finish_collect_job(
     };
     let final_msg = match write_task_result(pool.clone(), task_id, status, &message).await {
         Ok(()) => message,
-        Err(e) => {
-            tracing::error!(error = %e, "写入采集任务结果失败");
+        Err(msg) => {
+            tracing::error!(error = %msg, "写入采集任务结果失败");
             // 状态写不进去 → 这条任务会永远停在 running。
             // 至少要让用户从文案里知道「结果没记上」，不能还报喜。
-            format!("{message}（任务结果未能写入数据库: {e}）")
+            format!("{message}（任务结果未能写入数据库: {msg}）")
         }
     };
     sink(Progress {
@@ -312,8 +312,8 @@ fn summarize(report: &CollectReport) -> String {
         if system_errors > 0 {
             s.push_str(&format!("，另有 {system_errors} 处系统级问题"));
         }
-        for e in report.errors.iter().take(3) {
-            s.push_str(&format!("；{e}"));
+        for msg in report.errors.iter().take(3) {
+            s.push_str(&format!("；{msg}"));
         }
         if report.errors.len() > 3 {
             s.push_str(&format!("；其余 {} 条错误未列出", report.errors.len() - 3));

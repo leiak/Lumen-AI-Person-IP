@@ -231,8 +231,8 @@ where
         let p = pool.clone();
         match tokio::task::spawn_blocking(move || source_config::list(&p)).await {
             Ok(Ok(v)) => v,
-            Ok(Err(e)) => {
-                report.errors.push(format!("读取采集源失败: {e}"));
+            Ok(Err(msg)) => {
+                report.errors.push(format!("读取采集源失败: {msg}"));
                 // 提前返回也要发一条终态进度——否则调用方（前端）只看到 0%，
                 // 不知道采集是「没能开始」还是「卡住了」。
                 on_progress(0, "采集未能开始：读取采集源失败");
@@ -306,13 +306,13 @@ where
                 on_progress(pct, &format!("已跳过停用的源：{}", source.name));
                 continue;
             }
-            Err(e) => {
+            Err(msg) => {
                 // 读不到源的状态——**记错误**，不算「跳过」。
                 //
                 // 这个源**没有**被计入 `report.skipped`（只有「读到且确实被停用」
                 // 才算跳过），所以进度文案也不能说「已跳过」——进度说跳过、
                 // 报告说 skipped = 0，两边对不上。改说「已放弃该源」。
-                report.errors.push(format!("{}: 读取源状态失败——{e}", source.name));
+                report.errors.push(format!("{}: 读取源状态失败——{msg}", source.name));
                 failed_sources += 1;
                 done += 1;
                 let pct = ((done * 100) / total) as u8;
@@ -340,10 +340,10 @@ where
                         report.inserted += ins as i64;
                         report.updated += upd as i64;
                     }
-                    // `e` 本身已经是完整的人话（"写入素材失败: 引用的数据不存在或已被删除"），
+                    // `msg` 本身已经是完整的人话（"写入素材失败: 引用的数据不存在或已被删除"），
                     // 再套一层 "写入失败 " 就成了「写入失败 写入素材失败: …」。
-                    Ok(Err(e)) => {
-                        report.errors.push(format!("{}: {e}", source.name));
+                    Ok(Err(msg)) => {
+                        report.errors.push(format!("{}: {msg}", source.name));
                         failed_sources += 1;
                     }
                     Err(e) => {
@@ -357,8 +357,8 @@ where
                     }
                 }
             }
-            Err(e) => {
-                report.errors.push(format!("{}: {e}", source.name));
+            Err(msg) => {
+                report.errors.push(format!("{}: {msg}", source.name));
                 failed_sources += 1;
             }
         }

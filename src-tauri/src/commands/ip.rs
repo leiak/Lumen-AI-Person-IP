@@ -9,7 +9,7 @@ pub async fn list_ips(state: tauri::State<'_, AppState>) -> Result<Vec<IpProfile
     let pool = state.db().clone();
     tauri::async_runtime::spawn_blocking(move || ip_profile::list(&pool))
         .await
-        .map_err(|e| format!("读取人设列表任务失败: {e}"))?
+        .map_err(|e| crate::error::blocked_task_failed("读取人设列表", &e))?
 }
 
 /// 读取单个人设。
@@ -21,7 +21,7 @@ pub async fn get_ip_profile(
     let pool = state.db().clone();
     tauri::async_runtime::spawn_blocking(move || ip_profile::get(&pool, id))
         .await
-        .map_err(|e| format!("读取人设任务失败: {e}"))?
+        .map_err(|e| crate::error::blocked_task_failed("读取人设", &e))?
 }
 
 /// 新建或更新人设。返回**落库后**的那份（含 id 与数据库填的时间戳）。
@@ -33,7 +33,7 @@ pub async fn save_ip_profile(
     let pool = state.db().clone();
     tauri::async_runtime::spawn_blocking(move || ip_profile::save(&pool, &profile))
         .await
-        .map_err(|e| format!("保存人设任务失败: {e}"))?
+        .map_err(|e| crate::error::blocked_task_failed("保存人设", &e))?
 }
 
 /// 预览四段提示词。

@@ -26,7 +26,7 @@ pub async fn save_settings(
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || state.save_settings(settings))
         .await
-        .map_err(|e| format!("保存设置任务失败: {e}"))?
+        .map_err(|e| crate::error::blocked_task_failed("保存设置", &e))?
 }
 
 /// 健康检查：确认数据库连接可用，且**已应用的迁移集合 == 期望集合**。
@@ -53,5 +53,5 @@ pub async fn ping(state: tauri::State<'_, AppState>) -> Result<String, String> {
         Ok::<String, String>(format!("ok, schema=v{version}"))
     })
     .await
-    .map_err(|e| format!("健康检查任务失败: {e}"))?
+    .map_err(|e| crate::error::blocked_task_failed("健康检查", &e))?
 }

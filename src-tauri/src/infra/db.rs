@@ -1205,6 +1205,90 @@ mod tests {
         );
     }
 
+    /// **`domain/**` 与 `commands/**` 里不许出现 `{e}`。**
+    ///
+    /// `{e}` 是「我忘了把这个错误翻译成中文」的signature：
+    /// - `e` 若是 `rusqlite::Error` → SQLite 英文原文漏给用户；
+    /// - `e` 若是 `JoinError` → tokio 的英文原文漏给用户；
+    /// - `e` 已经是中文 `String` → 本身没问题，但**改名**（`msg` / `reason`）
+    ///   就能一眼看出它是文案而不是原始错误。
+    ///
+    /// 所以规则很简单：**插值时用有语义的名字，不许用裸 `{e}`**。
+    /// 上一条守卫只查 `brief_error(` 这个标识符，看不见裸插值——
+    /// 这条把那个洞补上。
+    #[test]
+    fn domain_and_command_layers_do_not_interpolate_bare_error_variables() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders: Vec<String> = Vec::new();
+        let mut scanned = 0usize;
+        for sub in ["domain", "commands"] {
+            let dir = root.join(sub);
+            if !dir.is_dir() {
+                continue;
+            }
+            let mut files = Vec::new();
+            collect_rs_files(&dir, &mut files);
+            for path in files {
+                scanned += 1;
+                let src = std::fs::read_to_string(&path).expect("读源文件");
+                let lines: Vec<&str> = src.lines().collect();
+                for (i, code) in strip_comments(&src).iter().enumerate() {
+                    if code.contains("{e}") {
+                        offenders.push(format!(
+                            "{}:{}: {}",
+                            path.display(),
+                            i + 1,
+                            lines.get(i).copied().unwrap_or("").trim()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(scanned > 0, "守卫本身失效：一个源文件都没扫到");
+        assert!(
+            offenders.is_empty(),
+            "domain 层与命令层不许裸插值 {{e}}：\
+             里面的错误多半还没翻译成中文（SQLite / tokio 的英文原文会漏给用户）。\
+             已经翻好的错误请改名成 msg / reason 再插值。违规处:\n{}",
+            offenders.join("\n")
+        );
+
+        // **守卫自身的正确性**：注释里的 `{e}` 不算违规，代码里的必须抓住。
+        //
+        // `domain/ip_profile.rs` 的文档注释里就写着 `{e}`（那是在说明
+        // 上一条守卫的盲区），扫它必须零违规——否则这条守卫会对着
+        // 自己的说明文档报错，等于逼着人删注释。
+        let ip_profile = root.join("domain/ip_profile.rs");
+        assert!(ip_profile.is_file(), "domain/ip_profile.rs 应存在");
+        let src = std::fs::read_to_string(&ip_profile).expect("读 ip_profile.rs");
+        assert!(
+            src.contains("{e}"),
+            "ip_profile.rs 里应有 {{e}}（在注释里），否则下面这条断言没有意义"
+        );
+        let hits: Vec<usize> = strip_comments(&src)
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.contains("{e}"))
+            .map(|(i, _)| i + 1)
+            .collect();
+        assert!(
+            hits.is_empty(),
+            "注释里的 {{e}} 不该被判违规（说明注释确实被剥掉了），行: {hits:?}"
+        );
+
+        // 代码里的 `{e}` 必须被抓住——用一段合成样本证明。
+        let synthetic = r#"
+fn f(e: &str) -> String {
+    format!("失败: {e}")
+}
+"#;
+        let codes = strip_comments(synthetic);
+        assert!(
+            codes.iter().any(|c| c.contains("{e}")),
+            "代码里的裸插值必须被抓住：{codes:?}"
+        );
+    }
+
     /// **守卫本身的正确性**：注释里的 `brief_error(` 不算违规，
     /// 代码里的（哪怕 `brief_error (` 中间有空格）必须抓住。
     ///
