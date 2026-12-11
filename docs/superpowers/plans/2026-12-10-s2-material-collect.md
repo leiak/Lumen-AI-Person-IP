@@ -9225,7 +9225,8 @@ pub fn finish_if_not_finished(
     message: Option<&str>,
 ) -> Result<bool, String> {
     if !TERMINAL_STATUSES.contains(&status) {
-        return Err(format!("未知的任务终态：{status}"));
+        // **错误文案用半角「: 」**（进度文案才用全角「：」）。
+        return Err(format!("未知的任务终态: {status}"));
     }
     let n = conn
         .execute(
@@ -9453,9 +9454,11 @@ async fn run_guarded(
 
         run_guarded(pool.clone(), task.id, async { panic!("采集任务炸了") }, sink).await;
 
-        let rows = task_run::list(&c, Some(10)).expect("列出任务");
-        assert_eq!(rows[0].status, task_run::STATUS_FAILED, "panic 的任务应标成失败");
-        assert!(rows[0].ended_at.is_some(), "失败的任务应有结束时间");
+        // **用一条新连接读**（`task_row` 走的是池子）：
+        // 失败标记是在池子的另一条连接上写的，读要能看到它已提交。
+        let row = task_row(&pool, task.id);
+        assert_eq!(row.status, task_run::STATUS_FAILED, "panic 的任务应标成失败");
+        assert!(row.ended_at.is_some(), "失败的任务应有结束时间");
 
         let seen = seen.lock().expect("取锁");
         assert!(
@@ -9512,30 +9515,32 @@ git commit -m "fix(app): panic 与写库失败都要落到任务终态，并补�
 **Files:**
 - Modify: `src-tauri/src/infra/http.rs`
 - Modify: `src-tauri/src/infra/db.rs`
+- Modify: `src-tauri/src/domain/task_run.rs`
 
-### Step 1: `infra/http.rs` —— 冒号统一成半角
+### Step 1: 错误文案的冒号统一成半角
 
 **规则**（Task 9c 定的）：**错误文案**用半角「: 」，**进度文案**用全角「：」。
 
-`infra/http.rs` 里有 4 处错误文案要改：
+`infra/http.rs` 里有 4 处错误文案要改（**先改文案，Step 2 再改名**——
+两处调用点此时还叫 `brief_error`）：
 
-```rust
-        format!("地址格式不正确: {url}")
-```
+| 现在 | 改成 |
+|---|---|
+| `format!("地址格式不正确：{url}")` | `format!("地址格式不正确: {url}")` |
+| `"创建 HTTP 客户端失败：无法初始化网络组件".to_string()` | `"创建 HTTP 客户端失败: 无法初始化网络组件".to_string()` |
+| `format!("请求 {url} 失败：{}", brief_error(&e))` | `format!("请求 {url} 失败: {}", brief_error(&e))` |
+| `format!("读取响应体失败：{}", brief_error(&e))` | `format!("读取响应体失败: {}", brief_error(&e))` |
 
-```rust
-                    "创建 HTTP 客户端失败: 无法初始化网络组件".to_string()
-```
+`domain/task_run.rs` 里还有 1 处（`finish` 的未知状态报错）：
 
-```rust
-        format!("请求 {url} 失败: {}", brief_http_error(&e))
-```
-
-```rust
-                format!("读取响应体失败: {}", brief_http_error(&e))
-```
+| 现在 | 改成 |
+|---|---|
+| `return Err(format!("未知的任务状态：{status}"));` | `return Err(format!("未知的任务状态: {status}"));` |
 
 > 「仅支持 http:// 或 https:// 地址」这句没有冒号，**不用动**。
+>
+> `domain/collector.rs` 里那几处全角冒号**是进度文案**（「正在采集：{}」），
+> 按规则**保持全角**，不要动。
 
 ### Step 2: `infra/http.rs` —— 把 `brief_error` 改名成 `brief_http_error`
 
@@ -9629,7 +9634,7 @@ Expected: 全绿，条数**不变**（Task 9g 之后的 286 条——本轮只�
 ### Step 5: 提交
 
 ```bash
-git add src-tauri/src/infra/http.rs src-tauri/src/infra/db.rs
+git add src-tauri/src/infra/http.rs src-tauri/src/infra/db.rs src-tauri/src/domain/task_run.rs
 git commit -m "fix(app): 网络错误文案统一半角冒号，brief_error 改名避免同名反义"
 ```
 
