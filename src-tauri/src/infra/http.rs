@@ -255,8 +255,12 @@ pub async fn get(url: &str) -> Result<HttpResponse, String> {
     Ok(HttpResponse { status, bytes })
 }
 
+/// 本模块的测试。
+///
+/// **`pub(crate)` 是给 `infra/robots.rs` 用的**：它那边也有会改动全局限速器
+/// 的用例（要访问网络），两边共用同一把 `GLOBAL_LOCK` 才不会互相干扰。
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::io::{Read, Write};
@@ -267,7 +271,7 @@ mod tests {
     ///
     /// `get()` 走的是全局限速器，两个用例并发跑会互相改间隔，
     /// 让「许可是否活到响应结束」的断言变得不确定。
-    static GLOBAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static GLOBAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn split_url_extracts_origin_host_and_path() {
