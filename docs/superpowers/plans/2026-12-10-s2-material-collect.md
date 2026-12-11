@@ -2152,7 +2152,7 @@ mod tests {
         assert_eq!(n, 7, "采集器不得重置 used_count");
     }
 
-    /// 不同 IP 的同 fingerprint 可以共存——不同人设可以复用同一个 RSS 源。
+    /// 不同人设的同 fingerprint 可以共存——不同人设可以复用同一个 RSS 源。
     #[test]
     fn same_fingerprint_across_ips_is_allowed() {
         let (_dir, pool) = temp_pool();
@@ -2165,8 +2165,8 @@ mod tests {
         .expect("插入人设2");
         let ip2 = conn.last_insert_rowid();
 
-        upsert(&conn, &rss_material(ip1, "标题", 1.0)).expect("写入 IP1");
-        upsert(&conn, &rss_material(ip2, "标题", 1.0)).expect("写入 IP2");
+        upsert(&conn, &rss_material(ip1, "标题", 1.0)).expect("写入人设1");
+        upsert(&conn, &rss_material(ip2, "标题", 1.0)).expect("写入人设2");
         assert_eq!(count(&conn, ip1).unwrap(), 1);
         assert_eq!(count(&conn, ip2).unwrap(), 1);
     }
@@ -2356,16 +2356,19 @@ mod tests {
     fn concurrent_upserts_do_not_exhaust_the_pool() {
         let (_dir, pool) = temp_pool();
         let pool = std::sync::Arc::new(pool);
-        let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        // 局部变量**不能叫 `conn`**：它会遮蔽 `infra::db::conn` 这个函数，
+        // 后面线程里的 `conn(&pool)` 就会变成「拿连接变量当函数调用」，
+        // 编译不过。改叫 `c`。
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
         // 把连接还回池，腾出全部 8 条槽位给子线程。
-        drop(conn);
+        drop(c);
         let handles: Vec<_> = (0..8)
             .map(|i| {
                 let pool = pool.clone();
                 std::thread::spawn(move || {
                     let c = conn(&pool).expect("取连接");
-                    let mut m = rss_material(ip_id, format!("标题{i}"), 1.0);
+                    let mut m = rss_material(ip_id, &format!("标题{i}"), 1.0);
                     m.fingerprint = Some(format!("fp-{i}"));
                     upsert(&c, &m).expect("并发写入不应失败")
                 })
@@ -2375,8 +2378,8 @@ mod tests {
             h.join().expect("线程不应 panic");
         }
         // 重新取一条连接来统计。
-        let conn = conn(&pool).expect("取连接");
-        assert_eq!(count(&conn, ip_id).unwrap(), 8);
+        let c = conn(&pool).expect("取连接");
+        assert_eq!(count(&c, ip_id).unwrap(), 8);
     }
 }
 ```
