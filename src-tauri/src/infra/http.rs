@@ -43,9 +43,11 @@ pub fn brief_error(e: &reqwest::Error) -> String {
     } else if e.is_connect() {
         "连接失败，请检查网络连接".to_string()
     } else if e.is_body() {
+        // 请求体发送失败：GET 用不上，将来发 POST 才会走到。
         "读取响应内容失败".to_string()
     } else if e.is_decode() {
-        "响应内容解码失败".to_string()
+        // 响应体读取出错：连接中断 / 响应不完整，不是「解码」问题。
+        "响应内容不完整".to_string()
     } else if e.is_redirect() {
         "重定向次数过多".to_string()
     } else {
@@ -189,8 +191,11 @@ pub fn set_min_interval(interval: Duration) {
 /// **出网一律走 [`get()`]**，不要直接拿这个 client 发请求——
 /// 那样会绕过「单域名并发 1、间隔 2 秒」这两条硬约束。
 ///
+/// 可见性收到 `crate::infra`：`infra/robots.rs` 还能用，
+/// `domain/` 拿不到，绕不过限速。
+///
 /// 复用同一个 client：连接池会被复用，少建 TLS 连接。
-pub(crate) fn client() -> Result<&'static Client, String> {
+pub(in crate::infra) fn client() -> Result<&'static Client, String> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
@@ -365,6 +370,13 @@ mod tests {
     /// UA 里必须带产品 token。
     #[test]
     fn user_agent_carries_product_token() {
+        // 先钉死「UA 必须是纯 ASCII」：带中文会让 `Client::builder().build()`
+        // 直接失败，那样连请求都发不出去——网络相关的断言根本轮不到，
+        // 报错会指不到根因上。
+        assert!(
+            USER_AGENT.is_ascii(),
+            "UA 必须是纯 ASCII——HTTP 头值不允许非 ASCII 字节，否则所有请求都发不出去"
+        );
         assert!(USER_AGENT.contains(UA_TOKEN));
     }
 
@@ -459,6 +471,7 @@ mod tests {
         assert_eq!(recorded.len(), 2, "服务端应收到两个请求");
 
         // UA 真的发出去了（不是只断言常量本身）。
+        // 「UA 必须是纯 ASCII」由 `user_agent_carries_product_token` 守着。
         for r in &recorded {
             assert_eq!(
                 r.user_agent, USER_AGENT,
@@ -470,14 +483,6 @@ mod tests {
                 r.user_agent
             );
         }
-
-        // UA 必须全是 ASCII：带中文会让 `Client::builder().build()` 失败，
-        // 那样连请求都发不出去——上面的断言会跟着一起失败。
-        assert!(
-            USER_AGENT.is_ascii(),
-            "User-Agent 必须是 ASCII：{}",
-            USER_AGENT
-        );
 
         // 许可活到了响应结束：第二个请求必须等第一个响应回来才发出。
         let gap = recorded[1].at - recorded[0].at;
@@ -584,8 +589,20 @@ mod tests {
                                 at: Instant::now(),
                                 user_agent: user_agent_of(&head).unwrap_or_default(),
                             });
-                            std::thread::sleep(delay);
-                            let _ = stream.write_all(&resp);
+                            // 先写响应头，让客户端的 `send()` 立刻返回；
+                            // 再延迟，最后写 body —— 只有这样，
+                            // 「许可是否活到 body 读完」才在到达时刻上可区分。
+                            let sep = [13u8, 10, 13, 10];
+                            if let Some(i) = resp.windows(4).position(|w| w == sep).map(|i| i + 4)
+                            {
+                                let _ = stream.write_all(&resp[..i]);
+                                let _ = stream.flush();
+                                std::thread::sleep(delay);
+                                let _ = stream.write_all(&resp[i..]);
+                            } else {
+                                std::thread::sleep(delay);
+                                let _ = stream.write_all(&resp);
+                            }
                             let _ = stream.flush();
                         }));
                     }
