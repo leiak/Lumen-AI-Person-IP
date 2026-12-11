@@ -98,6 +98,14 @@ pub struct CollectReport {
     /// 报告会写成「抓到 300 条，新增 50 条」——用户以为丢了 250 条，
     /// 其实是单源上限正常截断。
     pub truncated: i64,
+    /// **出错的源**数量（不含系统级错误）。
+    ///
+    /// `errors` 里混着源级错误（某个源抓不到）与系统级错误
+    /// （读源列表失败、撞上总时长上限），所以「N 个源出错」不能拿
+    /// `errors.len()` 来数——那会把系统级问题说成源的问题。
+    /// 用户会同时看到采集器的收尾文案与命令层的汇总文案，
+    /// 两个数字必须同源同口径。
+    pub failed_sources: i64,
     /// 出错的说明（一条源一条）。
     pub errors: Vec<String>,
 }
@@ -108,6 +116,11 @@ pub struct CollectReport {
 pub struct Progress {
     /// 任务名（如 `collect_materials`）。
     pub job: String,
+    /// **任务记录 id**（`task_run.id`）。
+    ///
+    /// 没有它就无法区分并发跑的两条采集流——同一个 `job` 可能对应多个任务，
+    /// 前端只能靠它把进度事件路由到对应的任务。
+    pub task_id: i64,
     /// 百分比 0–100。
     pub pct: u8,
     /// 人类可读的当前状态。
@@ -338,8 +351,17 @@ impl Default for TaskRun {
     }
 }
 
+/// 一个采集源。
+///
+/// **容器级 `default`**：缺哪个字段就用 `Default::default()` 里的那个补上。
+///
+/// 为什么不能让它反序列化失败：前端写表单时最常见的第一版形状是
+/// `{ id, name, url }`（漏了 `kind`/`weight`/`enabled`）。若这里直接失败，
+/// Tauri 会把 serde 的**英文原文**（`missing field 'kind'`）从 IPC 层抛出去，
+/// 前端原样弹给用户——违反「给用户的错误必须是中文」这条硬约束。
+/// 补上默认值后，非法值交给 `domain::source_config::validate` 出中文错误。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct SourceConfig {
     pub id: i64,
     pub kind: String,
@@ -492,6 +514,18 @@ mod tests {
         assert!(c.external_id.is_none());
         let text = serde_json::to_string(&c).expect("序列化");
         assert!(text.contains("\"externalId\""), "实际: {text}");
+    }
+
+    /// 缺字段的采集源必须**反序列化成功**（缺的部分用默认值补上），
+    /// 不能让 serde 的英文错误从 IPC 层漏给用户。
+    #[test]
+    fn source_config_deserializes_with_missing_fields() {
+        let s: SourceConfig = serde_json::from_str(r#"{"name":"源","url":"https://a.com/f"}"#)
+            .expect("缺字段不该反序列化失败");
+        assert_eq!(s.kind, "rss");
+        assert!((s.weight - 1.0).abs() < 1e-9);
+        assert!(s.enabled);
+        assert_eq!(s.id, 0);
     }
 
     /// 时间字段必须是 `Option`：`None` 表示「尚未持久化，交给 DB 默认值」，

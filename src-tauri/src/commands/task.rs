@@ -1,4 +1,5 @@
 use crate::domain::task_run;
+use crate::infra::db::conn;
 use crate::models::TaskRun;
 use crate::state::AppState;
 
@@ -10,7 +11,8 @@ pub async fn list_task_runs(
 ) -> Result<Vec<TaskRun>, String> {
     let pool = state.db().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let conn = crate::infra::db::conn(&pool).map_err(|e| e.to_string())?;
+        // `conn()` 返回的已经是中文 `String`，不用再 `map_err` 包一层。
+        let conn = conn(&pool)?;
         task_run::list(&conn, limit)
     })
     .await

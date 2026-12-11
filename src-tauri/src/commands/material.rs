@@ -1,15 +1,23 @@
 use tauri::Emitter;
 
-use crate::domain::{collector, material, source_config, task_run};
-use crate::infra::db::conn;
+use std::sync::Arc;
+
+use crate::domain::{collector, ip_profile, material, source_config, task_run};
+use crate::infra::db::{conn, DbPool};
 use crate::models::{CollectReport, Material, Progress, SourceConfig, TaskRun};
 use crate::state::AppState;
 
-/// 进度事件名。前后端共用。
+/// 进度事件名。与前端 `src/api/material.ts` 的 `PROGRESS_EVENT` 保持一致。
 pub const PROGRESS_EVENT: &str = "task://progress";
 
 /// 采集任务名。
 const JOB_COLLECT: &str = "collect_materials";
+
+/// 进度出口：把一条进度交给调用方。
+///
+/// **做成注入的 sink**（而不是在采集流程里直接 `app.emit`）是为了让后台任务
+/// 主体不依赖 Tauri——这样它能被单测直接驱动，任务状态机才有覆盖。
+type ProgressSink = Arc<dyn Fn(Progress) + Send + Sync>;
 
 /// 列出某人设的素材。
 #[tauri::command]
@@ -61,82 +69,178 @@ pub async fn collect_materials(
 ) -> Result<TaskRun, String> {
     let pool = state.db().clone();
 
+    // **先确认人设还在**：否则采集会白跑 180 秒、联网抓完所有源，
+    // 最后每个源都撞外键（`material.ip_id → ip_profile(id)`），
+    // 用户看到的是「抓到 45 条却一条没入库」，而不是「你选的人设不存在」。
+    {
+        let p = pool.clone();
+        tauri::async_runtime::spawn_blocking(move || ip_profile::get(&p, ip_id))
+            .await
+            .map_err(|e| format!("校验人设的任务失败: {e}"))?
+            .map_err(|_| "人设不存在，可能已被删除".to_string())?;
+    }
+
     // 先落一条 queued 任务记录——前端马上就能看到「任务已创建」。
-    let task = tauri::async_runtime::spawn_blocking(move || {
-        let c = conn(&pool).map_err(|e| e.to_string())?;
-        task_run::start(&c, JOB_COLLECT)
+    let task = tauri::async_runtime::spawn_blocking({
+        let p = pool.clone();
+        move || {
+            let c = conn(&p)?;
+            task_run::start(&c, JOB_COLLECT)
+        }
     })
     .await
     .map_err(|e| format!("创建采集任务失败: {e}"))??;
 
-    let work_pool = state.db().clone();
+    let work_pool = pool.clone();
     let task_id = task.id;
+    let emit_app = app.clone();
 
     tauri::async_runtime::spawn(async move {
-        // 标记开始执行
-        let _ = tauri::async_runtime::spawn_blocking({
-            let p = work_pool.clone();
-            move || {
-                let c = conn(&p).map_err(|e| e.to_string())?;
-                task_run::mark_running(&c, task_id)
-            }
-        })
+        // 后台任务的**主体**放在 `run_collect_job` 里——它不依赖 Tauri，
+        // 所以能被单测直接驱动（这里只把 `AppHandle::emit` 适配成 sink）。
+        run_collect_job(work_pool, ip_id, task_id, Arc::new(move |p: Progress| {
+            let _ = emit_app.emit(PROGRESS_EVENT, p);
+        }))
         .await;
-
-        let emit_app = app.clone();
-        let report: CollectReport = collector::collect_all(work_pool.clone(), ip_id, move |pct, msg| {
-            let _ = emit_app.emit(
-                PROGRESS_EVENT,
-                Progress {
-                    job: JOB_COLLECT.to_string(),
-                    pct,
-                    msg: msg.to_string(),
-                    done: false,
-                },
-            );
-        })
-        .await;
-
-        // 收尾：写任务结果，发最后一条 done = true 的进度
-        let message = summarize(&report);
-        let status = if report.errors.is_empty() {
-            task_run::STATUS_SUCCESS
-        } else {
-            task_run::STATUS_FAILED
-        };
-        let _ = tauri::async_runtime::spawn_blocking({
-            let p = work_pool.clone();
-            let m = message.clone();
-            move || {
-                let c = conn(&p).map_err(|e| e.to_string())?;
-                task_run::finish(&c, task_id, status, Some(&m))
-            }
-        })
-        .await;
-
-        let _ = app.emit(
-            PROGRESS_EVENT,
-            Progress {
-                job: JOB_COLLECT.to_string(),
-                pct: 100,
-                msg: message,
-                done: true,
-            },
-        );
     });
 
     Ok(task)
 }
 
+/// 跑一轮采集：标记任务开始 → 采集 → 写任务结果 → 发终态进度。
+///
+/// **不依赖 Tauri**：进度出口是注入的 sink，所以这段编排能被单测直接驱动。
+/// 命令层只负责把 `AppHandle::emit` 适配成 sink。
+async fn run_collect_job(pool: DbPool, ip_id: i64, task_id: i64, sink: ProgressSink) {
+    // 标记开始执行。**写失败不能吞**：吞了这条任务会一直停在「排队中」。
+    // 但它不致命——下面的 `finish_collect_job` 仍会把状态写成 success/failed。
+    if let Err(e) = mark_task_running(pool.clone(), task_id).await {
+        tracing::error!(error = %e, "标记采集任务开始执行失败");
+    }
+
+    let emit_sink = sink.clone();
+    let report: CollectReport = collector::collect_all(pool.clone(), ip_id, move |pct, msg| {
+        emit_sink(Progress {
+            job: JOB_COLLECT.to_string(),
+            task_id,
+            pct,
+            msg: msg.to_string(),
+            done: false,
+        });
+    })
+    .await;
+
+    finish_collect_job(pool, task_id, &report, sink).await;
+}
+
+/// 把采集结果写进任务表，并发出终态进度（`done = true`）。
+///
+/// **单独抽出来是为了能直接测**：这段逻辑一旦退化成 `let _ = ...`，
+/// 任务就会永远停在 running，而用户看到的进度却说「做完了」。
+async fn finish_collect_job(
+    pool: DbPool,
+    task_id: i64,
+    report: &CollectReport,
+    sink: ProgressSink,
+) {
+    let message = summarize(report);
+    let status = if report.errors.is_empty() {
+        task_run::STATUS_SUCCESS
+    } else {
+        task_run::STATUS_FAILED
+    };
+    let final_msg = match write_task_result(pool.clone(), task_id, status, &message).await {
+        Ok(()) => message,
+        Err(e) => {
+            tracing::error!(error = %e, "写入采集任务结果失败");
+            // 状态写不进去 → 这条任务会永远停在 running。
+            // 至少要让用户从文案里知道「结果没记上」，不能还报喜。
+            format!("{message}（任务结果未能写入数据库：{e}）")
+        }
+    };
+    sink(Progress {
+        job: JOB_COLLECT.to_string(),
+        task_id,
+        pct: 100,
+        msg: final_msg,
+        done: true,
+    });
+}
+
+/// 标记任务开始执行。**失败重试一次**。
+///
+/// 本地 SQLite 偶发「数据库正忙」（采集器正用写锁写素材）是常态，
+/// 写失败不重试 = 这条任务永远停在 queued，用户在任务中心看不到它在跑。
+async fn mark_task_running(pool: DbPool, task_id: i64) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 1..=2 {
+        let p = pool.clone();
+        let r = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let c = conn(&p)?;
+            task_run::mark_running(&c, task_id)
+        })
+        .await;
+        match r {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, attempt, "标记采集任务开始执行失败，准备重试");
+                last = e;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, attempt, "标记采集任务开始执行失败，准备重试");
+                // `JoinError` 的原文是英文的，**不许进用户可见文案**——
+                // 原始信息已经进上面的日志了。
+                last = "标记任务状态的任务失败".to_string();
+            }
+        }
+    }
+    Err(last)
+}
+
+/// 写任务的最终状态。**失败重试一次**。
+async fn write_task_result(
+    pool: DbPool,
+    task_id: i64,
+    status: &str,
+    message: &str,
+) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 1..=2 {
+        let p = pool.clone();
+        let s = status.to_string();
+        let m = message.to_string();
+        let r = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let c = conn(&p)?;
+            task_run::finish(&c, task_id, &s, Some(&m))
+        })
+        .await;
+        match r {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, attempt, "写入采集任务结果失败，准备重试");
+                last = e;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, attempt, "写入采集任务结果失败，准备重试");
+                // 同上：`JoinError` 的英文原文只进日志，不进用户可见文案。
+                last = "写入任务结果的任务失败".to_string();
+            }
+        }
+    }
+    Err(last)
+}
+
 /// 把采集报告压成一句话。
 ///
-/// **「出错」的口径**：`report.errors` 里混着**源级**错误（某个源抓不到）
-/// 与**非源级**错误（读源列表失败、撞上总时长上限），
-/// 所以不能说「N 个源出错」——那会把系统级问题说成源的问题。
-/// 一律说「N 处出错」，并把前几条原因带上（只报个数的话用户得再去翻日志）。
+/// **「出错」的口径**：命令层与采集器的收尾文案**必须同源同口径**——
+/// 采集器数的是「出错的**源**」（`report.failed_sources`），
+/// 这里也用同一个数；剩下的才算系统级问题（读源列表失败、撞总时长上限）。
+/// 两边口径不一致的话，用户会在同一次会话里先看到「有 2 个源出错」、
+/// 紧接着看到「3 处出错」两个对不上的数字。
 ///
 /// **被上限砍掉的条数也要报**：否则用户看到「抓到 300 条，新增 50 条」，
-/// 会以为另外 250 条丢了。
+/// 会以为另外 250 条丢了。条数取 `report.truncated`（真的被砍掉的），
+/// **不能**用 `fetched - inserted`——那会把「已存在而被更新」的条目也算成被砍掉的。
 fn summarize(report: &CollectReport) -> String {
     let mut s = format!(
         "处理 {} 个源，抓到 {} 条，新增 {} 条，更新 {} 条",
@@ -149,12 +253,21 @@ fn summarize(report: &CollectReport) -> String {
         s.push_str(&format!("，{} 条超出单源上限未入库", report.truncated));
     }
     if !report.errors.is_empty() {
-        s.push_str(&format!("，{} 处出错", report.errors.len()));
+        // **口径必须与采集器的收尾文案一致**：那边数的是「出错的源」，
+        // 这边也数「出错的源」——两边都拿 `failed_sources`，
+        // 否则用户会看到「有 2 个源出错」紧跟着「3 处出错」两个对不上的数字。
+        if report.failed_sources > 0 {
+            s.push_str(&format!("，{} 个源出错", report.failed_sources));
+        }
+        let system_errors = report.errors.len() as i64 - report.failed_sources;
+        if system_errors > 0 {
+            s.push_str(&format!("，另有 {system_errors} 处系统级问题"));
+        }
         for e in report.errors.iter().take(3) {
             s.push_str(&format!("；{e}"));
         }
         if report.errors.len() > 3 {
-            s.push_str(&format!("；另有 {} 条", report.errors.len() - 3));
+            s.push_str(&format!("；其余 {} 条错误未列出", report.errors.len() - 3));
         }
     }
     s
@@ -197,9 +310,53 @@ pub async fn delete_source(
 mod tests {
     use super::*;
 
+    use std::sync::Mutex;
+
+    use crate::models::IpProfile;
+
     /// 造一份报告（只填关心的字段，其余留默认）。
     fn report() -> CollectReport {
         CollectReport::default()
+    }
+
+    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        (dir, pool)
+    }
+
+    /// 建一条人设，返回它的 id。
+    ///
+    /// 走 `domain::ip_profile::save` 而不是裸 SQL——命令层不写 SQL
+    /// （SQL 只在 `domain/<entity>.rs`），测试也不例外。
+    fn seed_ip(pool: &DbPool) -> i64 {
+        let p = IpProfile {
+            name: "测试".into(),
+            domain: "技术".into(),
+            persona: "人设".into(),
+            ..Default::default()
+        };
+        ip_profile::save(pool, &p).expect("建人设").id
+    }
+
+    /// 造一个**收集进度**的 sink，并把收到的进度存进 `Arc<Mutex<Vec<Progress>>>`。
+    fn progress_sink() -> (Arc<Mutex<Vec<Progress>>>, ProgressSink) {
+        let seen = Arc::new(Mutex::new(Vec::<Progress>::new()));
+        let s = seen.clone();
+        let sink: ProgressSink = Arc::new(move |p: Progress| {
+            s.lock().expect("锁进度").push(p);
+        });
+        (seen, sink)
+    }
+
+    /// 读回一条任务记录（按 id）。
+    fn task_row(pool: &DbPool, id: i64) -> TaskRun {
+        let c = conn(pool).expect("取连接");
+        task_run::list(&c, Some(1000))
+            .expect("列出任务")
+            .into_iter()
+            .find(|t| t.id == id)
+            .expect("任务记录应存在")
     }
 
     /// 正常报告：四个计数都要出现在文案里。
@@ -243,15 +400,25 @@ mod tests {
     ///
     /// 这条很重要：用户看到「抓到 300 条，新增 50 条」会以为丢了 250 条，
     /// 必须明确告诉他那 250 条是被上限砍掉的。
+    ///
+    /// **样本刻意做成 `fetched - inserted != truncated`**：
+    /// 源 A 抓到 60 条、其中 50 条已存在（所以 `updated = 50`、`inserted = 0`），
+    /// 上限砍掉 10 条 → 真的被砍掉的是 **10 条**。
+    /// 若实现改成拿 `fetched - inserted`（= 60）来算，就会说「60 条超出上限」，
+    /// 让用户以为丢了 60 条——而这 50 条其实是被**更新**了，不是被砍掉。
     #[test]
     fn summarize_mentions_truncated_only_when_entries_were_cut() {
         let mut r = report();
         r.fetched = 60;
-        r.inserted = 50;
+        r.inserted = 0;
+        r.updated = 50;
         r.truncated = 10;
         let s = summarize(&r);
-        assert!(s.contains("超出单源上限未入库"), "实际: {s}");
-        assert!(s.contains("10 条"), "应说明砍掉多少条，实际: {s}");
+        assert!(s.contains("10 条超出单源上限未入库"), "实际: {s}");
+        assert!(
+            !s.contains("60 条超出单源上限未入库"),
+            "被砍的是 10 条不是 60 条，实际: {s}"
+        );
 
         let mut r0 = report();
         r0.fetched = 50;
@@ -264,52 +431,74 @@ mod tests {
         );
     }
 
-    /// 出错要说「N **处**出错」，**不是**「N 个源出错」。
+    /// **出错的源**与**系统级问题**必须分开报，且与采集器的收尾文案同口径。
     ///
-    /// `errors` 里混着非源级错误（读源列表失败、撞总时长上限），
-    /// 说成「个源出错」会把系统级问题说成源的问题。
+    /// `errors` 里混着源级错误（某个源抓不到）与系统级错误
+    /// （读源列表失败、撞总时长上限），所以「N 个源出错」只能数
+    /// `failed_sources`，不能数 `errors.len()`——
+    /// 否则用户会看到「2 个源出错」紧跟着「3 处出错」两个对不上的数字。
     #[test]
-    fn summarize_counts_errors_as_places_not_sources() {
+    fn summarize_counts_failed_sources_and_system_errors_separately() {
         let mut r = report();
         r.sources = 2;
-        r.errors = vec!["源A：连接超时".to_string()];
+        r.failed_sources = 2;
+        r.errors = vec![
+            "源A：连接超时".to_string(),
+            "源B：返回状态码 404".to_string(),
+            "读取采集源失败: 数据库正忙".to_string(),
+        ];
         let s = summarize(&r);
-        assert!(s.contains("1 处出错"), "应说「处」，实际: {s}");
+        assert!(s.contains("2 个源出错"), "应说清出错了几个源，实际: {s}");
         assert!(
-            !s.contains("个源出错"),
-            "不该说「个源出错」——errors 里混着非源级错误，实际: {s}"
+            s.contains("1 处系统级问题"),
+            "系统级问题要单独报，实际: {s}"
         );
         assert!(s.contains("源A：连接超时"), "应带上错误原因，实际: {s}");
     }
 
-    /// 超过 3 条错误时只列前 3 条，其余用「另有 N 条」概括。
+    /// 超过 3 条错误时只列前 3 条，其余用「其余 N 条错误未列出」概括。
     ///
     /// 全列出来会让文案长到没法看；但一个数都不列的话用户得去翻日志。
     #[test]
     fn summarize_lists_first_three_errors_and_counts_the_rest() {
         let mut r = report();
+        r.failed_sources = 5;
         r.errors = (1..=5)
             .map(|i| format!("错误{i}"))
             .collect::<Vec<String>>();
         let s = summarize(&r);
-        assert!(s.contains("5 处出错"), "实际: {s}");
+        assert!(s.contains("5 个源出错"), "实际: {s}");
         assert!(s.contains("错误1"), "应列出第 1 条，实际: {s}");
         assert!(s.contains("错误2"), "应列出第 2 条，实际: {s}");
         assert!(s.contains("错误3"), "应列出第 3 条，实际: {s}");
         assert!(!s.contains("错误4"), "第 4 条不该逐条列出，实际: {s}");
-        assert!(s.contains("另有 2 条"), "剩余的应概括成个数，实际: {s}");
+        assert!(
+            s.contains("其余 2 条错误未列出"),
+            "剩余的应概括成个数，实际: {s}"
+        );
     }
 
-    /// 恰好 3 条错误时**不该**出现「另有 N 条」。
+    /// 恰好 3 条错误时**不该**出现「其余 N 条错误未列出」。
     ///
-    /// `len > 3` 的判断一旦写成 `>= 3`，就会凭空多出「另有 0 条」。
+    /// `len > 3` 的判断一旦写成 `>= 3`，就会凭空多出「其余 0 条错误未列出」。
+    ///
+    /// 注意断言的是「其余」而不是「另有」——「另有 N 处系统级问题」是另一件事，
+    /// 用的是另一个词。
     #[test]
     fn summarize_does_not_add_a_tail_note_for_exactly_three_errors() {
         let mut r = report();
+        r.failed_sources = 3;
         r.errors = vec!["甲".to_string(), "乙".to_string(), "丙".to_string()];
         let s = summarize(&r);
-        assert!(s.contains("3 处出错"), "实际: {s}");
-        assert!(!s.contains("另有"), "恰好 3 条时不该有「另有」，实际: {s}");
+        assert!(s.contains("3 个源出错"), "实际: {s}");
+        assert!(
+            !s.contains("其余"),
+            "恰好 3 条时不该有「其余」，实际: {s}"
+        );
+        assert!(
+            !s.contains("处系统级问题"),
+            "3 条都是源级错误，不该报系统级问题，实际: {s}"
+        );
     }
 
     /// 一条错误都没有时，文案里不该出现「出错」。
@@ -318,5 +507,122 @@ mod tests {
         let r = report();
         let s = summarize(&r);
         assert!(!s.contains("出错"), "没有错误时不该提「出错」，实际: {s}");
+    }
+
+    /// `mark_task_running` 必须真的把任务标成「执行中」。
+    ///
+    /// 以前这一步的失败被 `let _ =` 吞掉：任务永远停在 queued，
+    /// 而用户看到的终态进度却说「做完了」——两个真相互相矛盾。
+    #[tokio::test]
+    async fn mark_task_running_marks_the_task_as_running() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let t = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+
+        mark_task_running(pool.clone(), t.id).await.expect("标记执行中");
+
+        let row = task_row(&pool, t.id);
+        assert_eq!(row.status, task_run::STATUS_RUNNING, "任务应处于执行中");
+        assert!(row.attempt >= 1, "应记录尝试次数，实际: {}", row.attempt);
+        assert!(row.started_at.is_some(), "执行中的任务应有开始时间");
+        assert!(row.ended_at.is_none(), "还没结束，不该有结束时间");
+    }
+
+    /// 没有错误时，任务必须被写成「成功」，且终态进度 `done = true`。
+    #[tokio::test]
+    async fn finish_collect_job_writes_success_when_there_are_no_errors() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let t = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+        let (seen, sink) = progress_sink();
+
+        finish_collect_job(pool.clone(), t.id, &CollectReport::default(), sink).await;
+
+        let row = task_row(&pool, t.id);
+        assert_eq!(row.status, task_run::STATUS_SUCCESS, "没有错误应记成功");
+        assert!(row.ended_at.is_some(), "结束的任务应有结束时间");
+
+        let seen = seen.lock().expect("锁进度");
+        let last = seen.last().expect("应至少发一条进度");
+        assert!(last.done, "最后一条进度必须是终态（done = true）");
+        assert_eq!(last.pct, 100, "终态进度应是 100%");
+    }
+
+    /// 有错误时，任务必须被写成「失败」，且文案里说得出「出错」。
+    ///
+    /// `failed_sources` 与 `errors` **必须配套**：`errors` 里的源级错误
+    /// 一条就意味着有一个源没采成，所以 `failed_sources` 是 1。
+    /// 两者的口径不一致正是这次要修的问题。
+    #[tokio::test]
+    async fn finish_collect_job_writes_failed_when_there_are_errors() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let t = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+        let (seen, sink) = progress_sink();
+
+        let r = CollectReport {
+            failed_sources: 1,
+            errors: vec!["源A：连接超时".to_string()],
+            ..Default::default()
+        };
+        finish_collect_job(pool.clone(), t.id, &r, sink).await;
+
+        let row = task_row(&pool, t.id);
+        assert_eq!(row.status, task_run::STATUS_FAILED, "有错误应记失败");
+        let msg = row.message.as_deref().expect("失败任务应有说明");
+        assert!(msg.contains("出错"), "说明里要说清出错了，实际: {msg}");
+
+        let seen = seen.lock().expect("锁进度");
+        let last = seen.last().expect("应至少发一条进度");
+        assert!(last.done, "最后一条进度必须是终态（done = true）");
+    }
+
+    /// `run_collect_job` 在**一个源都没有**时要走完整个流程。
+    ///
+    /// 这条路径**不联网**（没有源可采）：标记执行中 → 采集 → 写任务结果 →
+    /// 发终态进度。任务最终必须是「成功」，且终态进度必须 `done = true`。
+    #[tokio::test]
+    async fn run_collect_job_finishes_the_whole_flow_with_no_sources() {
+        let (_dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = conn(&pool).expect("取连接");
+        let t = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+        let (seen, sink) = progress_sink();
+
+        run_collect_job(pool.clone(), ip_id, t.id, sink).await;
+
+        let row = task_row(&pool, t.id);
+        assert_eq!(row.status, task_run::STATUS_SUCCESS, "没出错应记成功");
+        assert!(row.ended_at.is_some(), "结束的任务应有结束时间");
+
+        let seen = seen.lock().expect("锁进度");
+        let last = seen.last().expect("应至少发一条进度");
+        assert!(last.done, "最后一条进度必须是终态（done = true）");
+        assert_eq!(last.pct, 100, "终态进度应是 100%");
+    }
+
+    /// 每一条进度都必须带**正确的任务 id**。
+    ///
+    /// 没有它就无法区分并发跑的两条采集流——同一个 `job` 可能对应多个任务，
+    /// 前端只能靠它把进度事件路由到对应的任务。
+    #[tokio::test]
+    async fn every_progress_carries_the_task_id() {
+        let (_dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = conn(&pool).expect("取连接");
+        let t = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+        let (seen, sink) = progress_sink();
+
+        run_collect_job(pool.clone(), ip_id, t.id, sink).await;
+
+        let seen = seen.lock().expect("锁进度");
+        assert!(!seen.is_empty(), "应至少发一条进度");
+        for p in seen.iter() {
+            assert_eq!(
+                p.task_id, t.id,
+                "进度事件必须带任务 id（task_id = {}），实际: {p:?}",
+                t.id
+            );
+        }
     }
 }

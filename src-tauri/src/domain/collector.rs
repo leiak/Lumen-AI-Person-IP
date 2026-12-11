@@ -236,11 +236,16 @@ where
                 // 提前返回也要发一条终态进度——否则调用方（前端）只看到 0%，
                 // 不知道采集是「没能开始」还是「卡住了」。
                 on_progress(0, "采集未能开始：读取采集源失败");
+                // 源列表都没读到，一个源都没处理过 → 出错的源是 0 个。
+                // 仍然显式写一遍：命令层的汇总文案要拿这个数与本函数收尾的
+                // 「N 个源出错」对齐，两边必须同源同口径。
+                report.failed_sources = failed_sources as i64;
                 return report;
             }
             Err(e) => {
                 report.errors.push(format!("读取采集源任务失败: {e}"));
                 on_progress(0, "采集未能开始：读取采集源任务失败");
+                report.failed_sources = failed_sources as i64;
                 return report;
             }
         }
@@ -367,6 +372,9 @@ where
         "采集完成".to_string()
     };
     on_progress(100, &final_text);
+    // 出错的源数写进报告：命令层的汇总文案要拿它来措辞，
+    // 否则用户会先看到这里的「有 N 个源出错」、紧接着看到命令层的另一个数字。
+    report.failed_sources = failed_sources as i64;
     report
 }
 
