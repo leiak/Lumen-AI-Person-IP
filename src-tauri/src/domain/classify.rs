@@ -98,11 +98,17 @@ pub fn plain_text(html: &str) -> String {
     }
 
     // 逐个文本节点拼接（各自折叠连续空白，去掉纯空白的节点）
+    //
+    // **判空要看「有没有非空白字符」，不能只看 `is_empty()`**：
+    // `split_ascii_whitespace` 只切 ASCII 空白，所以一个只含 `&nbsp;`（U+00A0）
+    // 或全角空格（U+3000）的节点会**原样留下**，拼出「hello\u{a0}world」。
+    // 这类节点不承载任何内容，应当整块剔掉——否则它既污染落库的正文，
+    // 又在相邻两块之间充当「粘合剂」，让本该有的空格消失。
     let chunks: Vec<String> = doc
         .root_element()
         .text()
         .map(|s| s.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|s| !s.is_empty())
+        .filter(|s| s.chars().any(|c| !c.is_whitespace()))
         .collect();
 
     let mut out = String::new();
@@ -120,30 +126,44 @@ pub fn plain_text(html: &str) -> String {
 /// 只有这些标点后面才可能在块边界处补空格。**刻意不含** `- _ + / =` 等
 /// 词内标点——`well-` + `known` 是 `well-known`，切成 `well- known`
 /// 会把词改坏。
-const SENTENCE_PUNCT: &[char] = &['.', '!', '?', ';', ':', ','];
+///
+/// **闭合类标点（`)` `]` `}` `"` `'`）也在内**：它们同样只出现在词的**末尾**，
+/// 不会出现在词内部（`don't` 的撇号在中间，收尾的是 `t`），
+/// 所以 `<span>(note)</span><span>hello</span>` 该是 "(note) hello" 而不是 "(note)hello"。
+const SENTENCE_PUNCT: &[char] = &['.', '!', '?', ';', ':', ',', ')', ']', '}', '"', '\''];
+
+/// 前一块是不是「裸数字字面量」（只有数字、小数点、千分位逗号）。
+///
+/// **这是「小数」与「句末」的分界**：同样是「以 `.` 结尾」，
+/// `3.` + `14` 是小数 `3.14`，而 `Buy now.` + `50% off` 是两句之间。
+/// 只看「下一段是不是数字开头」分不开这两种情形——
+/// 那会把句子粘成 "Buy now.50% off"，正文被改坏还要落库展示。
+fn is_numeric_literal(s: &str) -> bool {
+    s.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+}
 
 /// 两个相邻文本块之间要不要插空格。
 ///
 /// **中文标点不受影响**：中文标点（`，。！？`）不是 ASCII，
 /// `SENTENCE_PUNCT` 里没有它们，中文词不会被切开。
 ///
-/// **句末标点只跟「非数字」的后续接空格**：`3.` + `14` 是小数 `3.14`，
-/// 不是词边界；`end.` + `Next` 才是句与句的边界。
+/// **句末标点后接数字时，只有「前一块本身是数字字面量」才不插空格**：
+/// `3.` + `14` 是小数 `3.14`，不是词边界；
+/// `end.` + `2024` / `Buy now.` + `50% off` 是句与句的边界，必须留空格。
 fn needs_space(prev: &str, next: &str) -> bool {
-    match (prev.chars().last(), next.chars().next()) {
-        (Some(a), Some(b)) => {
-            // 两个 ASCII 字母数字之间：英文单词边界。
-            if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() {
-                return true;
-            }
-            // 句末标点之后，且下一段不是数字开头（否则是小数点）。
-            if SENTENCE_PUNCT.contains(&a) && !b.is_ascii_digit() {
-                return true;
-            }
-            false
-        }
-        _ => false,
+    let (Some(a), Some(b)) = (prev.chars().last(), next.chars().next()) else {
+        return false;
+    };
+    // 两个 ASCII 字母数字之间：英文单词边界。
+    if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() {
+        return true;
     }
+    if !SENTENCE_PUNCT.contains(&a) {
+        return false;
+    }
+    // 句末标点之后：只有「小数续写」例外（`3.` + `14` → `3.14`）。
+    let decimal_continuation = b.is_ascii_digit() && is_numeric_literal(prev);
+    !decimal_continuation
 }
 
 /// 判定素材分类（**入参必须是纯文本**）。
@@ -256,6 +276,20 @@ mod tests {
         );
     }
 
+    /// 优先级是**跨字段的全局优先级**，不是「先标题后摘要」。
+    ///
+    /// 摘要里的「踩坑」（避雷）要压过标题里的「争议」（争议）——
+    /// 否则同一条素材会因为标题摘要各命中一个桶而落到**较轻**的那个桶上，
+    /// 避雷内容被埋掉。
+    #[test]
+    fn priority_is_global_across_title_and_summary() {
+        assert_eq!(
+            classify(pt("这件事有争议"), pt("前人踩坑")),
+            CATEGORY_AVOID,
+            "摘要里的避雷词应压过标题里的争议词"
+        );
+    }
+
     /// 四张词表必须**两两不相交**（干货是兜底桶，本来就没有词表）。
     ///
     /// 相交的话同一条素材可能被两个桶命中，分类结果取决于词表顺序——
@@ -346,7 +380,52 @@ mod tests {
         );
     }
 
-    /// 词内标点（连字符、下划线）同样**不是**词边界。
+    /// 但**句末**的点后面接数字，仍然是句与句的边界，必须留空格。
+    ///
+    /// 「下一段以数字开头就不插空格」这条规则分不开「小数」和「句末」——
+    /// `Save 20% today.` + `50% off` 是两句，会被粘成 "Save 20% today.50% off"，
+    /// 同样是要落库展示的正文，不能被改坏。
+    ///
+    /// 分界靠**前一块是不是裸数字字面量**：`3.` 是，`today.` 不是。
+    #[test]
+    fn sentence_boundary_before_a_number_keeps_a_space() {
+        assert_eq!(
+            plain_text("<p>Save 20% today.</p><p>50% off</p>"),
+            "Save 20% today. 50% off",
+            "句末点后面接数字仍是句边界"
+        );
+        assert_eq!(
+            plain_text("<p>end.</p><p>2024年新版</p>"),
+            "end. 2024年新版",
+            "句末点后面接数字仍是句边界"
+        );
+        // 千分位逗号同理：1,000 是一个数字，不是两个。
+        assert_eq!(
+            plain_text("<span>1,</span><span>000</span>"),
+            "1,000",
+            "千分位逗号不应被切开"
+        );
+    }
+
+    /// 闭合类标点后面要留空格。
+    ///
+    /// `)` `]` `}` `"` `'` 只出现在词的**末尾**，不会出现在词内部，
+    /// 所以 `<span>(note)</span><span>hello</span>` 该是 "(note) hello"。
+    #[test]
+    fn closing_punctuation_keeps_a_space() {
+        assert_eq!(
+            plain_text("<span>(note)</span><span>hello</span>"),
+            "(note) hello",
+            "右括号后应留空格"
+        );
+        assert_eq!(
+            plain_text("<span>\"Hello\"</span><span>world</span>"),
+            "\"Hello\" world",
+            "引号后应留空格"
+        );
+    }
+
+    /// 词内标点（连字符、下划线、斜杠、等号）同样**不是**词边界。
     #[test]
     fn hyphenated_word_is_not_split_at_a_tag_boundary() {
         assert_eq!(
@@ -358,6 +437,16 @@ mod tests {
             plain_text("<span>foo_</span><span>bar</span>"),
             "foo_bar",
             "下划线词不应被切开"
+        );
+        assert_eq!(
+            plain_text("<span>a/</span><span>b</span>"),
+            "a/b",
+            "斜杠不应被切开"
+        );
+        assert_eq!(
+            plain_text("<span>a=</span><span>b</span>"),
+            "a=b",
+            "等号不应被切开"
         );
     }
 
@@ -392,6 +481,25 @@ mod tests {
     #[test]
     fn plain_text_collapses_runs_of_whitespace() {
         assert_eq!(plain_text("<p>a   \n  b</p>"), "a b");
+    }
+
+    /// **只含非 ASCII 空白的节点要整块剔掉**。
+    ///
+    /// `split_ascii_whitespace` 只切 ASCII 空白，所以一个只含 `&nbsp;`（U+00A0）
+    /// 的节点会原样留下，拼成 "hello\u{a0}world"——
+    /// 正文里凭空多个不可见字符，而且这块「空白」还把两侧该有的空格也吃掉了。
+    #[test]
+    fn whitespace_only_blocks_are_dropped() {
+        assert_eq!(
+            plain_text("<p>hello</p><p>&nbsp;</p><p>world</p>"),
+            "hello world",
+            "纯空白的节点应被剔掉"
+        );
+        assert_eq!(
+            plain_text("<p>a</p><p>　</p><p>b</p>"),
+            "a b",
+            "全角空格节点应被剔掉"
+        );
     }
 
     /// `classify` 是**纯文本**入口：它不剥 HTML，也不该丢字。

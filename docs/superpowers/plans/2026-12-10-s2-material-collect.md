@@ -554,7 +554,14 @@ use sha2::{Digest, Sha256};
 ///
 /// 用 `\x1f`（单元分隔符）而不是 `\n`/`|`：这些字符可能出现在标题里，
 /// 分隔符被内容包含就会让不同的三元组拼出同一个原文——
-/// `("12", "a", "b\nc")` 与 `("12\na", "", "b\nc")` 之类。
+/// `("12", "a", "b\nc")` 与 `("12", "a\nb", "c")` 都拼成 `"12\na\nb\nc"`。
+///
+/// 但这只是**降低**碰撞概率，不是消除：前提是 `source_id`/`url`/`title`
+/// 本身不含 `\x1f`（RSS 标题与 URL 实际不会出现）。若真含 `\x1f`，
+/// 仍会跨字段碰撞——`compute(Some(12), Some("a"), "b\x1fc")` 与
+/// `compute(Some(12), Some("a\x1fb"), "c")` 的原文都是
+/// `"12\x1fa\x1fb\x1fc"`，指纹完全相同。
+/// 算法已由 `001_init.sql` 冻结，要改必须新开迁移。
 const SEP: char = '\x1f';
 
 /// 计算素材指纹。
@@ -563,6 +570,15 @@ const SEP: char = '\x1f';
 /// `sha256(source_id || '\x1f' || (url ?? '') || '\x1f' || title)`
 ///
 /// **NULL 一律按空串处理**：`source_id` 为 `None` → 空串，不是 `"0"`。
+///
+/// **`source` 不参与指纹键**：键里只有 `source_id`/`url`/`title`，
+/// 不含 `material.source`（`'rss'`/`'manual'`/`'api'`）。因此在同一个
+/// `ip_id` 下，`source='manual'`、`source_id=NULL`、`title='X'`、`url=NULL`
+/// 的素材与 `source='api'`、`source_id=NULL`、`title='X'`、`url=NULL` 的素材
+/// 指纹相同——S2 的 `INSERT ... ON CONFLICT(ip_id, fingerprint) DO UPDATE`
+/// 会把先插入的那条**静默覆盖**。只要 `source_id` 非空就没有这个问题
+/// （`source_config` 的行 id 全局唯一）。公式由 `001_init.sql` 冻结，
+/// 本任务不改——S2 的 upsert 逻辑需知情此前提。
 pub fn compute(source_id: Option<i64>, url: Option<&str>, title: &str) -> String {
     let sid = source_id.map(|v| v.to_string()).unwrap_or_default();
     let u = url.unwrap_or_default();
@@ -646,11 +662,28 @@ mod tests {
     }
 
     /// 同一组输入必须永远得到同一个指纹（去重依赖这一点）。
+    ///
+    /// 同时把**值**钉死：只断言「两次调用相等」的话，除非实现里引入了
+    /// 随机盐或时间戳，否则恒真——NULL 语义、参数顺序、分隔符换成什么、
+    /// hex 丢前导零，这一条全都抓不住。
+    ///
+    /// 为什么用 `Some(12)` / `Some("https://a.com/p")` / `"标题"` 这组输入：
+    /// 它的摘要里含 `05`、`06` 两个**小于 0x10 的字节**。
+    /// 上面那条 `sha256_matches_known_vector`（用 `"abc"`）能抓住「hex 丢前导零」
+    /// 纯属**运气**——`"abc"` 的摘要恰好也含低位字节；换一个不含低位字节的
+    /// 输入，那条测试就再也抓不住这个变异了。而本条 golden 值是**确定性地**
+    /// 能抓住的：`05` → `5`、`06` → `6`，长度也从 64 变成 62。
     #[test]
     fn fingerprint_is_deterministic() {
+        let a = compute(Some(12), Some("https://a.com/p"), "标题");
+        let b = compute(Some(12), Some("https://a.com/p"), "标题");
+        assert_eq!(a, b, "同样的入参必须永远算出同样的指纹");
+        // 顺带把**值**钉死：只断言 a == b 的话，
+        // 将来有人无意中改了公式（换分隔符、调拼接顺序）这条照样绿。
         assert_eq!(
-            compute(Some(7), Some("https://a.com/p"), "标题"),
-            compute(Some(7), Some("https://a.com/p"), "标题")
+            a,
+            "61b1c966bca0b4299ef87959ee9daf23a6fc796d057106c8e6a34a2637a7419f",
+            "指纹值必须与规格一致"
         );
     }
 }
@@ -721,6 +754,14 @@ git commit -m "feat(domain): 素材指纹计算，严格对齐 001_init.sql 的�
 `classify` 再剥一遍是**重复处理**，而且第二次会把 `<` 后面的字吃掉。
 
 **返回类型保持 `&'static str`**：S3 要换成 LLM 打标时，只换实现、不换调用点。
+
+**标签边界处的空格规则**（`plain_text` 拼接文本节点时）：
+- 两边都是 ASCII 字母数字 → 插空格（`hello` + `world` → `hello world`）
+- 中文之间 → **不**插空格（`<b>怎么</b>办` → `怎么办`）
+- 句末标点（`. ! ? ; : ,` 以及闭合类 `) ] } " '`）之后 → 插空格
+- **例外**：前一块本身是「裸数字字面量」时，句末点后接数字**不**插空格
+  （`3.` + `14` → `3.14`）——但 `today.` + `50% off` 是**两句**，必须留空格。
+  只看「下一段是不是数字开头」分不开这两种情形，会把句子粘成 "today.50% off"。
 
 **Files:**
 - Create: `src-tauri/src/domain/classify.rs`
@@ -832,11 +873,17 @@ pub fn plain_text(html: &str) -> String {
     }
 
     // 逐个文本节点拼接（各自折叠连续空白，去掉纯空白的节点）
+    //
+    // **判空要看「有没有非空白字符」，不能只看 `is_empty()`**：
+    // `split_ascii_whitespace` 只切 ASCII 空白，所以一个只含 `&nbsp;`（U+00A0）
+    // 或全角空格（U+3000）的节点会**原样留下**，拼出「hello\u{a0}world」。
+    // 这类节点不承载任何内容，应当整块剔掉——否则它既污染落库的正文，
+    // 又在相邻两块之间充当「粘合剂」，让本该有的空格消失。
     let chunks: Vec<String> = doc
         .root_element()
         .text()
         .map(|s| s.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|s| !s.is_empty())
+        .filter(|s| s.chars().any(|c| !c.is_whitespace()))
         .collect();
 
     let mut out = String::new();
@@ -854,30 +901,44 @@ pub fn plain_text(html: &str) -> String {
 /// 只有这些标点后面才可能在块边界处补空格。**刻意不含** `- _ + / =` 等
 /// 词内标点——`well-` + `known` 是 `well-known`，切成 `well- known`
 /// 会把词改坏。
-const SENTENCE_PUNCT: &[char] = &['.', '!', '?', ';', ':', ','];
+///
+/// **闭合类标点（`)` `]` `}` `"` `'`）也在内**：它们同样只出现在词的**末尾**，
+/// 不会出现在词内部（`don't` 的撇号在中间，收尾的是 `t`），
+/// 所以 `<span>(note)</span><span>hello</span>` 该是 "(note) hello" 而不是 "(note)hello"。
+const SENTENCE_PUNCT: &[char] = &['.', '!', '?', ';', ':', ',', ')', ']', '}', '"', '\''];
+
+/// 前一块是不是「裸数字字面量」（只有数字、小数点、千分位逗号）。
+///
+/// **这是「小数」与「句末」的分界**：同样是「以 `.` 结尾」，
+/// `3.` + `14` 是小数 `3.14`，而 `Buy now.` + `50% off` 是两句之间。
+/// 只看「下一段是不是数字开头」分不开这两种情形——
+/// 那会把句子粘成 "Buy now.50% off"，正文被改坏还要落库展示。
+fn is_numeric_literal(s: &str) -> bool {
+    s.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+}
 
 /// 两个相邻文本块之间要不要插空格。
 ///
 /// **中文标点不受影响**：中文标点（`，。！？`）不是 ASCII，
 /// `SENTENCE_PUNCT` 里没有它们，中文词不会被切开。
 ///
-/// **句末标点只跟「非数字」的后续接空格**：`3.` + `14` 是小数 `3.14`，
-/// 不是词边界；`end.` + `Next` 才是句与句的边界。
+/// **句末标点后接数字时，只有「前一块本身是数字字面量」才不插空格**：
+/// `3.` + `14` 是小数 `3.14`，不是词边界；
+/// `end.` + `2024` / `Buy now.` + `50% off` 是句与句的边界，必须留空格。
 fn needs_space(prev: &str, next: &str) -> bool {
-    match (prev.chars().last(), next.chars().next()) {
-        (Some(a), Some(b)) => {
-            // 两个 ASCII 字母数字之间：英文单词边界。
-            if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() {
-                return true;
-            }
-            // 句末标点之后，且下一段不是数字开头（否则是小数点）。
-            if SENTENCE_PUNCT.contains(&a) && !b.is_ascii_digit() {
-                return true;
-            }
-            false
-        }
-        _ => false,
+    let (Some(a), Some(b)) = (prev.chars().last(), next.chars().next()) else {
+        return false;
+    };
+    // 两个 ASCII 字母数字之间：英文单词边界。
+    if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() {
+        return true;
     }
+    if !SENTENCE_PUNCT.contains(&a) {
+        return false;
+    }
+    // 句末标点之后：只有「小数续写」例外（`3.` + `14` → `3.14`）。
+    let decimal_continuation = b.is_ascii_digit() && is_numeric_literal(prev);
+    !decimal_continuation
 }
 
 /// 判定素材分类（**入参必须是纯文本**）。
@@ -990,6 +1051,20 @@ mod tests {
         );
     }
 
+    /// 优先级是**跨字段的全局优先级**，不是「先标题后摘要」。
+    ///
+    /// 摘要里的「踩坑」（避雷）要压过标题里的「争议」（争议）——
+    /// 否则同一条素材会因为标题摘要各命中一个桶而落到**较轻**的那个桶上，
+    /// 避雷内容被埋掉。
+    #[test]
+    fn priority_is_global_across_title_and_summary() {
+        assert_eq!(
+            classify(pt("这件事有争议"), pt("前人踩坑")),
+            CATEGORY_AVOID,
+            "摘要里的避雷词应压过标题里的争议词"
+        );
+    }
+
     /// 四张词表必须**两两不相交**（干货是兜底桶，本来就没有词表）。
     ///
     /// 相交的话同一条素材可能被两个桶命中，分类结果取决于词表顺序——
@@ -1080,7 +1155,52 @@ mod tests {
         );
     }
 
-    /// 词内标点（连字符、下划线）同样**不是**词边界。
+    /// 但**句末**的点后面接数字，仍然是句与句的边界，必须留空格。
+    ///
+    /// 「下一段以数字开头就不插空格」这条规则分不开「小数」和「句末」——
+    /// `Save 20% today.` + `50% off` 是两句，会被粘成 "Save 20% today.50% off"，
+    /// 同样是要落库展示的正文，不能被改坏。
+    ///
+    /// 分界靠**前一块是不是裸数字字面量**：`3.` 是，`today.` 不是。
+    #[test]
+    fn sentence_boundary_before_a_number_keeps_a_space() {
+        assert_eq!(
+            plain_text("<p>Save 20% today.</p><p>50% off</p>"),
+            "Save 20% today. 50% off",
+            "句末点后面接数字仍是句边界"
+        );
+        assert_eq!(
+            plain_text("<p>end.</p><p>2024年新版</p>"),
+            "end. 2024年新版",
+            "句末点后面接数字仍是句边界"
+        );
+        // 千分位逗号同理：1,000 是一个数字，不是两个。
+        assert_eq!(
+            plain_text("<span>1,</span><span>000</span>"),
+            "1,000",
+            "千分位逗号不应被切开"
+        );
+    }
+
+    /// 闭合类标点后面要留空格。
+    ///
+    /// `)` `]` `}` `"` `'` 只出现在词的**末尾**，不会出现在词内部，
+    /// 所以 `<span>(note)</span><span>hello</span>` 该是 "(note) hello"。
+    #[test]
+    fn closing_punctuation_keeps_a_space() {
+        assert_eq!(
+            plain_text("<span>(note)</span><span>hello</span>"),
+            "(note) hello",
+            "右括号后应留空格"
+        );
+        assert_eq!(
+            plain_text("<span>\"Hello\"</span><span>world</span>"),
+            "\"Hello\" world",
+            "引号后应留空格"
+        );
+    }
+
+    /// 词内标点（连字符、下划线、斜杠、等号）同样**不是**词边界。
     #[test]
     fn hyphenated_word_is_not_split_at_a_tag_boundary() {
         assert_eq!(
@@ -1092,6 +1212,16 @@ mod tests {
             plain_text("<span>foo_</span><span>bar</span>"),
             "foo_bar",
             "下划线词不应被切开"
+        );
+        assert_eq!(
+            plain_text("<span>a/</span><span>b</span>"),
+            "a/b",
+            "斜杠不应被切开"
+        );
+        assert_eq!(
+            plain_text("<span>a=</span><span>b</span>"),
+            "a=b",
+            "等号不应被切开"
         );
     }
 
@@ -1126,6 +1256,25 @@ mod tests {
     #[test]
     fn plain_text_collapses_runs_of_whitespace() {
         assert_eq!(plain_text("<p>a   \n  b</p>"), "a b");
+    }
+
+    /// **只含非 ASCII 空白的节点要整块剔掉**。
+    ///
+    /// `split_ascii_whitespace` 只切 ASCII 空白，所以一个只含 `&nbsp;`（U+00A0）
+    /// 的节点会原样留下，拼成 "hello\u{a0}world"——
+    /// 正文里凭空多个不可见字符，而且这块「空白」还把两侧该有的空格也吃掉了。
+    #[test]
+    fn whitespace_only_blocks_are_dropped() {
+        assert_eq!(
+            plain_text("<p>hello</p><p>&nbsp;</p><p>world</p>"),
+            "hello world",
+            "纯空白的节点应被剔掉"
+        );
+        assert_eq!(
+            plain_text("<p>a</p><p>　</p><p>b</p>"),
+            "a b",
+            "全角空格节点应被剔掉"
+        );
     }
 
     /// `classify` 是**纯文本**入口：它不剥 HTML，也不该丢字。
@@ -1438,6 +1587,12 @@ mod tests {
         // 区间内**不夹**——这一支没被上面两条覆盖。
         let s = hot_score(1.5, Some(&ts(0)), now());
         assert!((s - 1.5).abs() < 1e-9, "区间内的权重不该被夹，实际: {s}");
+
+        // ±inf 由 `clamp` 正常夹到边界（不像 NaN 那样穿过去）。
+        let s = hot_score(f64::INFINITY, Some(&ts(0)), now());
+        assert!((s - 3.0).abs() < 1e-9, "正无穷应夹到上界，实际: {s}");
+        let s = hot_score(f64::NEG_INFINITY, Some(&ts(0)), now());
+        assert!((s - 0.1).abs() < 1e-9, "负无穷应夹到下界，实际: {s}");
     }
 
     #[test]
@@ -1552,7 +1707,7 @@ cargo test --manifest-path src-tauri/Cargo.toml domain::classify
 cargo test --manifest-path src-tauri/Cargo.toml domain::score
 ```
 
-Expected: `classify` **23 条**、`score` **15 条**，全 PASS。
+Expected: `classify` **27 条**、`score` **15 条**，全 PASS。
 
 > **必须先注册再跑测试**：没在 `mod.rs` 里 `pub mod` 声明的 `.rs` 文件
 > **根本不会被 rustc 编译**，测试命令会匹配到 **0 条测试**、打印 `ok`——
@@ -1574,7 +1729,7 @@ Expected: `classify` **23 条**、`score` **15 条**，全 PASS。
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Expected: 全绿（基线 92 + 本任务 38 = **130 条**）
+Expected: 全绿（基线 92 + 本任务 42 = **134 条**）
 
 - [ ] **Step 6: 提交**
 
@@ -2205,7 +2360,7 @@ Expected: PASS（15 条）
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Expected: 全绿（基线 130 + 本任务 15 = **145 条**）
+Expected: 全绿（基线 134 + 本任务 15 = **149 条**）
 
 - [ ] **Step 5: 提交**
 
@@ -2714,7 +2869,7 @@ git add src-tauri/src/domain/source_config.rs src-tauri/src/domain/task_run.rs s
 git commit -m "feat(domain): 采集源与任务记录的 SQL"
 ```
 
-Expected: 全绿（基线 145 + 本任务 12 = **157 条**）
+Expected: 全绿（基线 149 + 本任务 12 = **161 条**）
 
 ---
 
@@ -3050,7 +3205,7 @@ git add src-tauri/src/infra/http.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): HTTP 客户端 + 单域名限速（并发 1、间隔 2 秒）"
 ```
 
-Expected: 全绿（基线 157 + 本任务 7 = **164 条**）
+Expected: 全绿（基线 161 + 本任务 7 = **168 条**）
 
 ---
 
@@ -3361,7 +3516,7 @@ git add src-tauri/src/infra/robots.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): robots.txt 解析与判定"
 ```
 
-Expected: 全绿（基线 164 + 本任务 11 = **175 条**）
+Expected: 全绿（基线 168 + 本任务 11 = **179 条**）
 
 ---
 
@@ -3891,7 +4046,7 @@ git add src-tauri/src/domain/collector.rs src-tauri/src/domain/mod.rs src-tauri/
 git commit -m "feat(domain): 采集编排（robots 判定、限速、限长、幂等落库）"
 ```
 
-Expected: 全绿（基线 175 + 本任务 8 = **183 条**）
+Expected: 全绿（基线 179 + 本任务 8 = **187 条**）
 
 ---
 
@@ -5856,8 +6011,13 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] 两个入口用 `PlainText` / `Markup` **newtype** 分开——传错类型**编译不过**
 - [ ] 空白（`&nbsp;`、换行）**不会**把多字中文关键词切开（匹配前要去空白）
 - [ ] 小数点与连字符词**不会**被标签边界切开（`3.14`、`well-known`）
+- [ ] 「小数」与「句末」分得开：`3.` + `14` → `3.14`，但 `today.` + `50% off` → `today. 50% off`
+- [ ] 闭合类标点（`)` `]` `}` `"` `'`）后**要**留空格（`(note) hello`，不是 `(note)hello`）
+- [ ] 只含非 ASCII 空白的节点（`&nbsp;`、全角空格）**整块剔掉**，不进正文
+- [ ] 分类优先级是**跨字段的全局优先级**（摘要里的避雷词压过标题里的争议词）
 - [ ] 时效按**小数天**连续衰减（跨 24 小时边界不跳变），`format_local` 用 `earliest()` 不用 `single()`
 - [ ] `hot_score` 遇到 NaN 权重返回 0.0 而不是 NaN（NaN 存进 SQLite 会变成 NULL）
+- [ ] `hot_score` 遇到 ±inf 权重由 `clamp` 夹到 0.1 / 3.0（有测试钉住）
 - [ ] upsert 走 `ON CONFLICT`，**没有**「先 SELECT 查重再 INSERT」
 - [ ] upsert 的 `DO UPDATE` **不碰** `used_count`
 - [ ] `domain/**` 里**没有** `use tauri::`

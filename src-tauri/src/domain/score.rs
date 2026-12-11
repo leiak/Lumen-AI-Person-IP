@@ -205,6 +205,12 @@ mod tests {
         // 区间内**不夹**——这一支没被上面两条覆盖。
         let s = hot_score(1.5, Some(&ts(0)), now());
         assert!((s - 1.5).abs() < 1e-9, "区间内的权重不该被夹，实际: {s}");
+
+        // ±inf 由 `clamp` 正常夹到边界（不像 NaN 那样穿过去）。
+        let s = hot_score(f64::INFINITY, Some(&ts(0)), now());
+        assert!((s - 3.0).abs() < 1e-9, "正无穷应夹到上界，实际: {s}");
+        let s = hot_score(f64::NEG_INFINITY, Some(&ts(0)), now());
+        assert!((s - 0.1).abs() < 1e-9, "负无穷应夹到下界，实际: {s}");
     }
 
     #[test]
