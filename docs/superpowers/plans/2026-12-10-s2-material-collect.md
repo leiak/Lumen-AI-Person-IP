@@ -8807,6 +8807,307 @@ git commit -m "fix(app): 设置文件与钥匙串的错误改成中文，不再�
 
 ---
 
+## Task 9f: 补漏 —— 修掉 `infra/robots.rs` 假 HTTP 服务的随机失败（flaky）
+
+**背景**：Task 9e 独立复验时，`cargo test --all-targets` **偶发**红一条：
+
+```
+test infra::robots::tests::check_denies_when_server_errors ... FAILED
+thread 'infra::robots::tests::check_denies_when_server_errors' panicked at src\infra\robots.rs:787:9
+```
+
+**这不是本轮改动引入的**——`infra/robots.rs` 是 Task 7 建的，
+这个 flaky 从 Task 7 起就存在，只是之前没跑到「机器忙」的触发条件。
+
+### 根因（已用插桩实测确认，不是推测）
+
+`infra/robots.rs` 的测试模块里有个**手写的假 HTTP 服务**（`start_fake_server`）。
+它有两个毛病，**每一个都足以让用例随机变红**：
+
+**毛病一（主因）：Windows 上 accept 出来的连接继承了监听 socket 的非阻塞标志。**
+
+假服务用 `listener.set_nonblocking(true)` + 轮询 `accept()`（std 的
+`TcpListener` 没有 accept 超时，只能这么干）。但 **Windows 上
+accept 出来的 socket 会继承监听 socket 的 `WSA_FLAG_NONBLOCKED`**
+（Unix 上不继承）——`infra/http.rs` 里那个同类假服务**显式调了**
+`stream.set_nonblocking(false)`，所以它从来不 flaky；`infra/robots.rs`
+这个**漏了这一句**。
+
+后果链条（插桩实测输出）：
+
+```
+DIAG-HEAD err WouldBlock after 0 bytes          ← 服务端读请求头：立刻返回 WouldBlock，一个字节没读到
+DIAG-SRV conn#1 head_read=false resp_len=97     ← 「没读到请求头」却照样把响应甩出去
+DIAG-CLI-SEND-ERR url=http://127.0.0.1:56856/robots.txt
+  raw=... hyper::Error(Io, Os { code: 10054, kind: ConnectionReset })   ← 客户端拿到「连接被重置」
+```
+
+服务端在请求头还没到的时候就回了响应并断开（socket 上还有没读走的数据 →
+Windows 直接发 RST），客户端写请求时撞上 RST → `ConnectionReset`。
+
+`check()` 对网络错误的既定口径是 **fail-open（放行）**，
+所以这个 RST 在断言里表现为「**本该拒绝的路径被放行了**」——
+于是 `check_denies_when_server_errors` / `check_blocks_path_disallowed_by_rules`
+/ `check_does_not_cache_oversized_robots` 随机变红。
+
+同一个根因还有第二种表现：**写响应时只写出 8090 字节就断了**
+（`write_all` 在非阻塞 socket 上返回 `WouldBlock` → 连接被丢 → RST），
+表现为 `check_does_not_cache_oversized_robots` 里
+`reqwest::Error { kind: Decode, ... ConnectionReset }`。
+
+**毛病二：假服务按「固定时长」收摊，而不是按「请求收够了」收摊。**
+
+原实现是「收到过请求之后，再等 `grace` 毫秒没有新连接就收摊」。
+可 `check_does_not_cache_oversized_robots` 要发**两个**请求，
+第二个请求得等第一个 **600 KiB** 的响应**整个读完**才发得出来——
+机器一忙读它就要几百毫秒，`grace`（300ms）一到，监听 socket 就被关了，
+第二个请求拿到「连接被拒」→ fail-open → 放行 → 断言红。
+
+### 本轮有意**不改**的
+
+**生产代码一行都不动。** `check()` 的 fail-open（网络错误 → 放行）
+是**有意偏离 RFC 9309** 的设计决定（自己这边断网，fail-closed 会让
+整轮采集颗粒无收），**不是 bug**。本轮只修**测试脚手架**。
+
+`infra/http.rs` 那个假服务**不用改**——它已经显式
+`set_nonblocking(false)` 了。Task 14 要新写的那个假服务，
+**照着 `infra/http.rs` 的写法抄**（见 Task 14 的注意事项）。
+
+**Files:**
+- Modify: `src-tauri/src/infra/robots.rs`（**只改 `#[cfg(test)] mod tests` 里的部分**，
+  生产代码 `check()` / `is_allowed()` / 解析器一个字都不动）
+
+### Step 1: 抽一个 `accept_blocking` 帮手
+
+放在 `mod tests` 里，`struct FakeServer` **之前**：
+
+```rust
+    /// accept 一个连接，并把它**改回阻塞模式**。
+    ///
+    /// **Windows 上必须这么干**：非阻塞监听 socket accept 出来的连接
+    /// 会**继承**非阻塞标志（Unix 上不继承）。
+    /// 不改回来的话，`read()` 在数据还没到时立刻返回 `WouldBlock`——
+    /// 服务端于是读不到请求头、提前把响应甩出去再把连接一关，
+    /// 客户端拿到 `ConnectionReset`（10054），
+    /// 整套 robots 用例随机变红（而且只在跑全套、机器忙的时候才复现）。
+    fn accept_blocking(listener: &TcpListener) -> std::io::Result<TcpStream> {
+        let (stream, _) = listener.accept()?;
+        stream.set_nonblocking(false)?;
+        Ok(stream)
+    }
+```
+
+### Step 2: 假服务改成「按请求数收摊」
+
+把 `start_fake_server` 的签名从 `(responses, grace)` 改成
+`(responses, expect, grace)`，并把 `listener.accept()` 换成
+`accept_blocking(&listener)`：
+
+```rust
+    /// 启动假 HTTP 服务。
+    ///
+    /// 回放 `responses` 里的 raw 报文（按收到的请求顺序取，取完了回 404）。
+    ///
+    /// `expect` = **期望收到的请求数**；`grace` = 收够之后**再多等多久**，
+    /// 用来发现「本来不该发生的额外请求」——缓存那条用例就靠它。
+    ///
+    /// **为什么按「请求数」收摊，而不是按「时长」收摊**：
+    /// 按时长收摊是 flaky 的根源。第二个请求要等第一个响应**整个读完**
+    /// 才发得出来；而那个响应有 600 KiB，机器一忙读它就要几百毫秒——
+    /// 固定时长一到，监听 socket 就被关掉了，客户端拿到「连接被拒」，
+    /// 判定于是变成「放行」，测试时绿时红，**而生产代码没问题**。
+    /// 按 `expect` 收摊，服务会**一直开到请求收够为止**，这条竞态就没了。
+    fn start_fake_server(
+        responses: Vec<Vec<u8>>,
+        expect: usize,
+        grace: Duration,
+    ) -> FakeServer {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地端口");
+        listener.set_nonblocking(true).expect("设为非阻塞");
+        let addr = listener.local_addr().expect("读本地地址");
+        let handle = std::thread::spawn(move || {
+            let mut count = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut last_hit = Instant::now();
+            while Instant::now() < deadline {
+                match accept_blocking(&listener) {
+                    Ok(mut stream) => {
+                        count += 1;
+                        last_hit = Instant::now();
+                        let resp = responses
+                            .get(count - 1)
+                            .cloned()
+                            .unwrap_or_else(|| response(404, b""));
+                        std::thread::spawn(move || {
+                            // 读超时给足：请求头可能晚一点才到。
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                            // 写超时给足：600 KiB 的正文在机器忙的时候
+                            // 写不完就断，客户端会拿到「响应内容不完整」。
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                            // 先把请求头读完再回，否则客户端可能收到 RST。
+                            if !read_request_head(&mut stream) {
+                                // 没读到请求头（对端连上就断了）→ 不回任何东西。
+                                // 回一个响应反而会让客户端拿到一个来路不明的应答。
+                                return;
+                            }
+                            let _ = stream.write_all(&resp);
+                            let _ = stream.flush();
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        // 收够期望的请求之后，再等一小段时间没有新连接就收摊：
+                        // 这样「本来不该发生的额外请求」会被数出来，
+                        // 而不必等到 deadline（15 秒）才结束。
+                        //
+                        // **判据是 `count >= expect`，不是「时间到了」**——
+                        // 见上面的注释：按时长收摊会让慢请求的用例随机变红。
+                        if count >= expect && last_hit.elapsed() > grace {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            count
+        });
+        FakeServer { addr, handle }
+    }
+```
+
+### Step 3: `read_request_head` 改成返回 `bool`
+
+**读到了完整的请求头**才算数；对端连上就断了、或读超时，都算「没读到」：
+
+```rust
+    /// 读到 HTTP 请求头结束（`\r\n\r\n`）为止。
+    ///
+    /// 返回**是否真的读到了一份请求头**：
+    /// 对端连上就断了、或读超时，都算「没读到」——
+    /// 这时候服务端不能回任何东西（回了就是给客户端一个来路不明的应答，
+    /// 还可能把它顶成 RST）。
+    fn read_request_head(stream: &mut TcpStream) -> bool {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+```
+
+### Step 4: 改 6 处调用点
+
+每处补上 `expect`（**期望收到的请求数**）：
+
+| 用例 | `expect` | `grace` | 说明 |
+|---|---|---|---|
+| `check_blocks_path_disallowed_by_rules` | 1 | 100ms | 只应请求一次 |
+| `check_allows_when_robots_missing` | 1 | 100ms | |
+| `check_denies_when_server_refuses` | 1 | 100ms | |
+| `check_denies_when_server_errors` | 1 | 100ms | |
+| `check_caches_robots_by_origin` | 1 | 600ms | grace 给足，好把「多出来的第二次请求」数出来 |
+| `check_does_not_cache_oversized_robots` | **2** | 300ms | **两次**请求，第二个要等 600 KiB 响应读完才发得出来 |
+
+例如：
+
+```rust
+        let server = start_fake_server(vec![response(200, body)], 1, Duration::from_millis(100));
+```
+
+```rust
+        let server =
+            start_fake_server(vec![resp.clone(), resp.clone()], 2, Duration::from_millis(300));
+```
+
+### Step 5: 加一条**确定性**的回归测试
+
+随机红的问题必须有**确定性**的守卫，否则下一个人还会踩。
+这条不依赖时序，纯靠「阻塞 socket 会阻塞」这个行为差异来判：
+
+```rust
+    /// 假服务 accept 出来的连接必须是**阻塞**模式。
+    ///
+    /// **回归测试**：Windows 上非阻塞监听 socket accept 出来的连接
+    /// 会继承非阻塞标志。曾经因为没改回来，`read()` 在请求还没到时
+    /// 立刻返回 `WouldBlock` → 服务端读不到请求头就提前回响应并断开
+    /// → 客户端拿到 `ConnectionReset`（10054）→ robots 用例随机变红，
+    /// 而且只在跑全套、机器忙的时候才复现（最难查的那种）。
+    ///
+    /// **怎么验「阻塞」**：设一个 300ms 的读超时，在没有数据时读一次——
+    /// 阻塞 socket 会一直等到超时（耗时 ≈300ms），
+    /// 非阻塞 socket 会**立刻**返回 `WouldBlock`（耗时 ≈0）。
+    #[test]
+    fn accepted_connection_is_switched_back_to_blocking() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地端口");
+        listener.set_nonblocking(true).expect("设为非阻塞");
+        let addr = listener.local_addr().expect("读本地地址");
+        // 连上但什么都不发——服务端那边就没有请求头可读。
+        let _client = TcpStream::connect(addr).expect("连接");
+
+        let mut stream = accept_blocking(&listener).expect("接受连接");
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+        let started = Instant::now();
+        let r = stream.read(&mut [0u8; 1]);
+        let elapsed = started.elapsed();
+
+        assert!(r.is_err(), "没有数据时读应失败（超时），实际: {r:?}");
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "读应阻塞到超时，而不是立刻返回——非阻塞 socket 会立刻返回 WouldBlock。实际耗时: {elapsed:?}"
+        );
+    }
+```
+
+> **Linux 上这条测不出问题**（Unix 的 accept 不继承非阻塞标志，
+> 去掉 `set_nonblocking(false)` 这条测试照样绿）。这是**平台差异**，
+> 不是测试写得不对——本仓库的开发机是 Windows，
+> 而这条要挡的正是「在 Windows 上才复现」的那个 bug。
+
+### Step 6: 跑测试与 clippy
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
+
+Expected: 全绿，**283 条**（Task 9e 之后的 282 条 + 本轮**新增** 1 条：
+`accepted_connection_is_switched_back_to_blocking`）。
+
+**连跑 10 遍确认不再随机红**（这是本轮的重点，光跑一遍不算）：
+
+```bash
+for i in $(seq 1 10); do
+  cargo test --manifest-path src-tauri/Cargo.toml --all-targets || break
+done
+```
+
+> **看的是「passed 的条数」，不是退出码**：没被登记进 target 的 `.rs` 文件
+> **根本不会编译**，`cargo test <过滤词>` 会匹配到 0 条测试还打印 `ok`——
+> 那是**静悄悄的空跑**，比红还可怕。
+
+**变异验证**（必须做，做完还原）：
+把 `accept_blocking` 里的 `stream.set_nonblocking(false)?;` 删掉，
+确认 `accepted_connection_is_switched_back_to_blocking` **会红**
+（耗时 ≈0ms，不满足 `elapsed >= 200ms`）。
+
+### Step 7: 提交
+
+```bash
+git add src-tauri/src/infra/robots.rs
+git commit -m "fix(test): robots 假服务 accept 出来的连接改回阻塞模式，不再随机失败"
+```
+
+---
+
 ## Task 10: 前端类型 + API 封装
 
 **Files:**
@@ -10272,6 +10573,14 @@ git commit -m "test: 素材命令的 IPC 契约（后端 mock runtime + 前端 i
 **限速间隔调短**：`http::set_min_interval(10ms)`。默认 2 秒会让这个测试多等好几秒。
 集成测试是独立进程，改全局限速器不影响别的测试文件。
 
+> **别把这个假服务改成非阻塞轮询**：`listener.incoming()` 是阻塞迭代器，
+> accept 出来的连接默认就是阻塞的，这样才对。
+> Task 9f 踩过的坑：**Windows 上非阻塞监听 socket accept 出来的连接
+> 会继承非阻塞标志**，于是 `read()` 在数据还没到时立刻返回 `WouldBlock`，
+> 服务端读不到请求头就提前回响应再断开，客户端拿到 `ConnectionReset`——
+> 用例随机变红，而生产代码一点问题都没有。
+> 真要改成轮询式 accept，**必须紧跟一句 `stream.set_nonblocking(false)`**。
+
 **Files:**
 - Create: `src-tauri/tests/collect_pipeline.rs`
 
@@ -10788,6 +11097,7 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] **所有 `JoinError` 都不进用户可见文案**：16 处（`commands/material.rs` 7 + `commands/task.rs` 1 + `commands/ip.rs` 3 + `commands/settings.rs` 2 + `domain/collector.rs` 3）统一走 `crate::error::blocked_task_failed`，英文原文只进 `tracing::debug!`
 - [ ] **`domain/**` 与 `commands/**` 里没有裸 `{e}` 插值**（守卫测试 `domain_and_command_layers_do_not_interpolate_bare_error_variables` 守着）；已翻好的错误用 `msg` / `reason` 这样的名字插值
 - [ ] **`infra/**` 里的用户可见错误也是中文**：设置文件写盘失败（`infra/config.rs::save()`，经 `save_settings` 原样弹给用户）与钥匙串错误（`infra/keyring.rs`，按变体分档）都不带英文原文；**启动期**的英文错误是有意保留的（给开发者看）
+- [ ] **`infra/robots.rs` 的假 HTTP 服务**：accept 出来的连接**改回了阻塞模式**（Windows 上会继承监听 socket 的非阻塞标志，不改回来就会随机 `ConnectionReset`）；收摊判据是**请求收够了**（`expect`），不是「时间到了」；**生产代码 `check()` 的 fail-open 口径没被改动**
 - [ ] `collect_materials` 的人设预检**区分**「人设不存在」与「数据库出错」——数据库正忙不会被报成「人设不存在」
 - [ ] 「任务结果未能写入数据库」这条分支**有测试**覆盖，断言文案是中文、不含 SQLite 英文原文
 - [ ] 后台任务体 panic 时，任务行会被标成 `failed`（不会永远停在 `running`）
