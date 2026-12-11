@@ -646,17 +646,7 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认通过**
-
-```bash
-cargo test --manifest-path src-tauri/Cargo.toml domain::fingerprint
-```
-
-Expected: PASS（7 条）
-
-> 这一步先不注册模块也能跑——`mod tests` 在文件内。但下一步要注册。
-
-- [ ] **Step 3: 注册模块**
+- [ ] **Step 2: 注册模块**
 
 `src-tauri/src/domain/mod.rs` 改成：
 
@@ -666,13 +656,26 @@ pub mod ip_profile;
 pub mod prompt;
 ```
 
-- [ ] **Step 4: 跑测试确认通过**
+- [ ] **Step 3: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml domain::fingerprint
+```
+
+Expected: PASS（**7 条**）
+
+> **必须先注册再跑测试**：没在 `mod.rs` 里 `pub mod` 声明的 `.rs` 文件
+> **根本不会被 rustc 编译**，`cargo test domain::fingerprint` 会匹配到 **0 条测试**、
+> 打印 `ok`——**静默空跑**，看着像通过，其实什么都没测。
+> 认这条：**输出里的 passed 条数必须等于预期数**，不是「命令退出码为 0」。
+
+- [ ] **Step 4: 跑全量测试确认通过**
 
 ```bash
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Expected: 全绿
+Expected: 全绿（基线 85 + 本任务 7 = **92 条**）
 
 - [ ] **Step 5: 提交**
 
@@ -920,23 +923,7 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认通过**
-
-```bash
-cargo test --manifest-path src-tauri/Cargo.toml domain::classify
-```
-
-Expected: PASS（10 条）
-
-> `plain_text_ignores_script_content` 这条若失败，说明 scraper 的行为与预期不同——**先查证再改测试**，不要直接删断言。
->
-> **这条已经查证过了**（结论已写进上面的 `plain_text` 实现）：scraper 0.29 的
-> `ElementRef::text()` **不过滤 script/style**——它的 `Text` 迭代器只判断 `Node::Text`，
-> 而 html5ever 把 `<script>` 内容也存成文本节点。所以**只靠 `root_element().text()` 一定漏**，
-> 必须显式把 script / style 子树摘掉（`Html.tree` 是公开字段，`Tree::nodes()` + `Tree::get_mut()` +
-> `NodeMut::detach()` 都可用）。若你改了 `plain_text` 的实现又让这条红了，**改实现，不要删断言**。
-
-- [ ] **Step 3: 写 `domain/score.rs`**
+- [ ] **Step 2: 写 `domain/score.rs`**
 
 创建 `src-tauri/src/domain/score.rs`：
 
@@ -1079,7 +1066,7 @@ mod tests {
 }
 ```
 
-- [ ] **Step 4: 注册模块**
+- [ ] **Step 3: 注册模块**
 
 `src-tauri/src/domain/mod.rs` 改成：
 
@@ -1091,13 +1078,36 @@ pub mod prompt;
 pub mod score;
 ```
 
-- [ ] **Step 5: 跑测试确认通过**
+- [ ] **Step 4: 跑测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml domain::classify
+cargo test --manifest-path src-tauri/Cargo.toml domain::score
+```
+
+Expected: `classify` **10 条**、`score` **9 条**，全 PASS。
+
+> **必须先注册再跑测试**：没在 `mod.rs` 里 `pub mod` 声明的 `.rs` 文件
+> **根本不会被 rustc 编译**，测试命令会匹配到 **0 条测试**、打印 `ok`——
+> **静默空跑**，看着像通过，其实什么都没测。
+> 认这条：**输出里的 passed 条数必须等于预期数**，不是「命令退出码为 0」。
+>
+> `plain_text_ignores_script_content` 这条若失败，说明 `plain_text` 的实现与预期不同——
+> **先查证再改测试**，不要直接删断言。
+>
+> **这条已经查证过了**（结论已写进上面的 `plain_text` 实现）：scraper 0.29 的
+> `ElementRef::text()` **不过滤 script/style**——它的 `Text` 迭代器只判断 `Node::Text`，
+> 而 html5ever 把 `<script>` 内容也存成文本节点。所以**只靠 `root_element().text()` 一定漏**，
+> 必须显式把 script / style 子树摘掉（`Html.tree` 是公开字段，`Tree::nodes()` + `Tree::get_mut()` +
+> `NodeMut::detach()` 都可用）。若你改了 `plain_text` 的实现又让这条红了，**改实现，不要删断言**。
+
+- [ ] **Step 5: 跑全量测试确认通过**
 
 ```bash
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Expected: 全绿
+Expected: 全绿（基线 92 + 本任务 19 = **111 条**）
 
 - [ ] **Step 6: 提交**
 
