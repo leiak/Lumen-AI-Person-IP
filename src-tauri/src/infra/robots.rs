@@ -14,6 +14,13 @@ struct Group {
 /// robots.txt 缓存的有效期（1 小时）。
 const ROBOTS_CACHE_TTL: Duration = Duration::from_secs(3600);
 
+/// 缓存的 robots.txt 正文上限（500 KiB）。
+///
+/// RFC 9309 §2.5 要求解析器至少能处理 500 KiB 的 robots.txt，
+/// 这正好是个合理上限：**超过它的正文照常判定，只是不缓存**——
+/// 否则 50 个 origin 最坏就是 250 MB 常驻内存。
+const ROBOTS_CACHE_MAX_BYTES: usize = 500 * 1024;
+
 /// robots.txt 缓存：同一 origin 只取一次。
 ///
 /// key = origin（`scheme://host[:port]`），value = `(规则正文, 抓取时刻)`。
@@ -83,12 +90,23 @@ fn needs_c0_encode(c: char) -> bool {
 }
 
 /// WHATWG 的 **path** percent-encode set。
+///
+/// **已逐字符对照 `url` crate 实测过**（0x01–0x7F 全量扫一遍）：
+/// 路径侧两边只差 `^` 一个字符——`url` 编它（`/a^b` → `/a%5Eb`），
+/// 所以我们也要编，否则 `Disallow: /a^b` 永远匹配不上 URL 侧的 `/a%5Eb`。
+/// 查询侧两边零差异（`^` 不在 query 集里）。
+///
+/// **别只照 WHATWG 抄**：编码集必须和 `url` crate 实际行为对齐，
+/// 抄错了就是「规则侧编了、URL 侧没编」或反过来，两边对不上 →
+/// 该禁的路径被判为允许。
 fn in_path_encode_set(c: char) -> bool {
-    needs_c0_encode(c) || matches!(c, ' ' | '"' | '#' | '<' | '>' | '?' | '`' | '{' | '}')
+    needs_c0_encode(c) || matches!(c, ' ' | '"' | '#' | '<' | '>' | '?' | '^' | '`' | '{' | '}')
 }
 
 /// WHATWG 的 **query** percent-encode set（http/https 属特殊 URL，
 /// 用的是 special-query 集，比普通 query 集多一个 `'`）。
+///
+/// 与 path 集的差别：query 集**没有** `?` `^` `` ` `` `{` `}`，多了 `'`。
 fn in_query_encode_set(c: char) -> bool {
     needs_c0_encode(c) || matches!(c, ' ' | '"' | '#' | '<' | '>' | '\'')
 }
@@ -293,10 +311,23 @@ fn cache() -> &'static RwLock<HashMap<String, (String, Instant)>> {
 
 /// 取缓存里的 robots.txt 正文（未命中或已过期返回 `None`）。
 fn cache_get(origin: &str) -> Option<String> {
-    let map = cache().read().unwrap_or_else(|e| e.into_inner());
-    let (rules, at) = map.get(origin)?;
-    if at.elapsed() < ROBOTS_CACHE_TTL {
-        return Some(rules.clone());
+    {
+        let map = cache().read().unwrap_or_else(|e| e.into_inner());
+        let (rules, at) = map.get(origin)?;
+        if at.elapsed() < ROBOTS_CACHE_TTL {
+            return Some(rules.clone());
+        }
+        // 过期了 → 落到下面把它清掉。
+    }
+    // **必须先释放读锁再拿写锁**：`std::sync::RwLock` 不可重入，
+    // 同一线程持着读锁再去拿写锁会**死锁**。
+    let mut map = cache().write().unwrap_or_else(|e| e.into_inner());
+    // 只删「确实还是过期」的那一条——可能已经被别人换成新的了。
+    if map
+        .get(origin)
+        .is_some_and(|(_, at)| at.elapsed() >= ROBOTS_CACHE_TTL)
+    {
+        map.remove(origin);
     }
     None
 }
@@ -331,6 +362,12 @@ pub(crate) fn clear_cache() {
 /// **网络错误时放行是有意偏离 RFC 9309 §2.3.1.4**（那里要求不可达时完全禁止）：
 /// 走到这里多半是**自己这边**断网 / 超时，fail-closed 会让整轮采集颗粒无收，
 /// 与产品目标冲突。对方站点真的挂了，那是下一轮的事。
+///
+/// **跨主机重定向是简化处理**：RFC 9309 §2.3.1.2 要求重定向后
+/// 「in the context of the initial authority」套用规则；`reqwest` 默认跟随跳转，
+/// 所以 `a.com/robots.txt` 跳到 `b.com/robots.txt` 时，
+/// 我们会把 b.com 的规则套到 a.com 上。这有意保留：跨主机跳 robots.txt 极罕见，
+/// 且影响方向偏保守（多禁一点，不漏抓被禁路径）。
 pub async fn check(url: &str) -> Result<bool, String> {
     let (origin, _host, path) = http::split_url(url)?;
 
@@ -350,8 +387,13 @@ pub async fn check(url: &str) -> Result<bool, String> {
             // 只缓存「确定的答案」：`2xx`（拿到规则）与 `404` / `410`（确定没有）。
             // `401` / `403` / `429` / `5xx` **不缓存**——
             // Cloudflare 的一次临时 403 不该把整个域名封禁一小时。
+            //
+            // 正文超过 `ROBOTS_CACHE_MAX_BYTES` 也**不缓存**（照样判定）：
+            // 缓存是无上限的内存占用，50 个 origin 最坏就是几十 MB。
             if (200..300).contains(&status) {
-                cache_put(&origin, &body);
+                if body.len() <= ROBOTS_CACHE_MAX_BYTES {
+                    cache_put(&origin, &body);
+                }
             } else if status == 404 || status == 410 {
                 // 没有 robots.txt → 缓存空正文（等价于「没有任何规则」）。
                 cache_put(&origin, "");
@@ -530,9 +572,13 @@ mod tests {
         assert!(is_allowed(rules, "/feed.xml"), "无归属的规则不应生效");
 
         // 后面这个组有自己的规则，无归属的规则也不能混进来。
-        let rules = "Disallow: /\nUser-agent: *\nAllow: /\n";
+        //
+        // **两条规则必须长度不等**：长度相同会走「同长度 Allow 优先」的平局规则，
+        // 就算泄漏了也照样放行 —— 那样这条断言就是恒绿假阳性。
+        // 这里 `/private`（8 字符）比 `/`（1 字符）长：一旦泄漏，它会赢 → 断言红。
+        let rules = "Disallow: /private\nUser-agent: *\nAllow: /\n";
         assert!(
-            is_allowed(rules, "/feed.xml"),
+            is_allowed(rules, "/private/x"),
             "无归属的规则不应混进后面的组"
         );
     }
@@ -564,6 +610,27 @@ mod tests {
         // 裸空格同理：`Disallow: /a b` 要能挡住 `/a%20b`。
         let rules = "User-agent: *\nDisallow: /a b\n";
         assert!(!is_allowed(rules, "/a%20b"));
+    }
+
+    /// URL 侧确实把 `^` 编成 `%5E`——归一化规则的前提。
+    ///
+    /// 前提钉死了，规则侧才敢把 `^` 加进 path 编码集：
+    /// 若 `url` 不编 `^`，规则侧跟着编反而会**制造**新的 fail-open。
+    #[test]
+    fn url_side_percent_encodes_caret() {
+        let (_, _, path) = http::split_url("https://a.com/a^b").expect("拆解");
+        assert_eq!(path, "/a%5Eb");
+    }
+
+    /// `^` 必须**两侧都编**：规则 `Disallow: /a^b` 要能挡住 URL 侧的 `/a%5Eb`。
+    #[test]
+    fn caret_rule_matches_percent_encoded_path() {
+        assert!(
+            !is_allowed("User-agent: *\nDisallow: /a^b\n", "/a%5Eb"),
+            "`^` 规则必须匹配编码后的路径"
+        );
+        // 别的路径不受影响。
+        assert!(is_allowed("User-agent: *\nDisallow: /a^b\n", "/ab"));
     }
 
     /// URL 侧确实是非 ASCII 百分号编码的——上面那条规则的前提。
@@ -767,6 +834,65 @@ mod tests {
         );
     }
 
+    /// 超过缓存上限的正文：**照常判定，但不缓存**。
+    ///
+    /// 缓存是无上限的内存占用，50 个 origin 最坏就是几十 MB。
+    /// 这条同时验证两件事：判定没被跳过（被禁路径仍被挡住）、
+    /// 以及正文确实没进缓存（第二次仍然发请求）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn check_does_not_cache_oversized_robots() {
+        let _guard = GLOBAL_LOCK.lock().await;
+        http::set_min_interval(Duration::from_millis(10));
+        clear_cache();
+        let body = format!(
+            "User-agent: *\nDisallow: /private\n# {}\n",
+            "x".repeat(600 * 1024)
+        );
+        assert!(
+            body.len() > ROBOTS_CACHE_MAX_BYTES,
+            "测试正文必须超过缓存上限"
+        );
+        let resp = response(200, body.as_bytes());
+        let server =
+            start_fake_server(vec![resp.clone(), resp.clone()], Duration::from_millis(300));
+        let url = format!("http://{}/private/feed.xml", server.addr);
+
+        let first = check(&url).await.expect("第一次判定不应出错");
+        let second = check(&url).await.expect("第二次判定不应出错");
+        let count = server.handle.join().expect("假服务不应 panic");
+        http::set_min_interval(http::MIN_INTERVAL);
+        clear_cache();
+
+        assert!(!first, "超限正文也要照常判定：被禁路径应被挡住");
+        assert!(!second, "超限正文也要照常判定：被禁路径应被挡住");
+        assert_eq!(count, 2, "超限的正文不应进缓存，第二次仍要发请求");
+    }
+
+    /// 过期条目会从缓存里被清掉，不是一直赖着。
+    #[test]
+    fn cache_drops_expired_entries() {
+        clear_cache();
+        // 塞一条两小时前的条目（TTL 是一小时）。
+        let origin = "http://expired.example";
+        cache().write().unwrap_or_else(|e| e.into_inner()).insert(
+            origin.to_string(),
+            (
+                "User-agent: *\n".to_string(),
+                Instant::now() - Duration::from_secs(7200),
+            ),
+        );
+        assert_eq!(cache().read().unwrap_or_else(|e| e.into_inner()).len(), 1);
+
+        // 读一次（未命中）→ 过期条目应被清掉。
+        assert!(cache_get(origin).is_none());
+        assert_eq!(
+            cache().read().unwrap_or_else(|e| e.into_inner()).len(),
+            0,
+            "过期条目应从缓存里清掉"
+        );
+        clear_cache();
+    }
+
     // ---- 假 HTTP 服务 ----
 
     /// 假服务：按顺序回放 `responses` 里的 raw 报文，并记录收到的请求数。
@@ -806,9 +932,10 @@ mod tests {
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        // 已经服务完所有预期请求：再等一小段时间，
-                        // 看有没有「本来不该发生」的额外请求。
-                        if count >= responses.len() && last_hit.elapsed() > grace {
+                        // 收到过请求之后，再等一小段时间没有新连接就收摊：
+                        // 这样「本来不该发生的额外请求」会被数出来，
+                        // 而不必等到 deadline（15 秒）才结束。
+                        if count > 0 && last_hit.elapsed() > grace {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(5));
