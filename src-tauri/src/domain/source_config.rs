@@ -1,5 +1,5 @@
 use crate::domain::score::{MAX_WEIGHT, MIN_WEIGHT};
-use crate::infra::db::{brief_error, conn, DbConn, DbPool};
+use crate::infra::db::{brief_db_error, conn, DbConn, DbPool};
 use crate::models::SourceConfig;
 use rusqlite::params;
 
@@ -54,13 +54,13 @@ pub fn list(pool: &DbPool) -> Result<Vec<SourceConfig>, String> {
     let sql = format!("SELECT {COLUMNS} FROM source_config ORDER BY id");
     let mut stmt = conn
         .prepare(&sql)
-        .map_err(|e| format!("准备采集源查询失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("准备采集源查询失败: {}", brief_db_error(&e)))?;
     let rows = stmt
         .query_map([], row_to_source)
-        .map_err(|e| format!("查询采集源失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("查询采集源失败: {}", brief_db_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r.map_err(|e| format!("读取采集源出错: {}", brief_error(&e)))?);
+        out.push(r.map_err(|e| format!("读取采集源出错: {}", brief_db_error(&e)))?);
     }
     Ok(out)
 }
@@ -72,13 +72,13 @@ pub fn list_enabled_rss(conn: &DbConn) -> Result<Vec<SourceConfig>, String> {
     );
     let mut stmt = conn
         .prepare(&sql)
-        .map_err(|e| format!("准备采集源查询失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("准备采集源查询失败: {}", brief_db_error(&e)))?;
     let rows = stmt
         .query_map(params![KIND_RSS], row_to_source)
-        .map_err(|e| format!("查询采集源失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("查询采集源失败: {}", brief_db_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r.map_err(|e| format!("读取采集源出错: {}", brief_error(&e)))?);
+        out.push(r.map_err(|e| format!("读取采集源出错: {}", brief_db_error(&e)))?);
     }
     Ok(out)
 }
@@ -120,7 +120,7 @@ pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
                     src.id,
                 ],
             )
-            .map_err(|e| format!("更新采集源失败: {}", brief_error(&e)))?;
+            .map_err(|e| format!("更新采集源失败: {}", brief_db_error(&e)))?;
         if n == 0 {
             return Err("采集源不存在，可能已被删除".to_string());
         }
@@ -138,7 +138,7 @@ pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
                 src.enabled,
             ],
         )
-        .map_err(|e| format!("新建采集源失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("新建采集源失败: {}", brief_db_error(&e)))?;
         conn.last_insert_rowid()
     };
     get_with(&conn, id)
@@ -154,16 +154,22 @@ pub fn get(pool: &DbPool, id: i64) -> Result<SourceConfig, String> {
 }
 
 /// 读取单个采集源（复用传入的连接）。
+///
+/// **数据库错误只给「原因」，不加「动作」前缀**：
+/// `brief_db_error` 返回的已经是完整人话（"数据库操作失败"、"记录不存在"…），
+/// 再套一层 "读取采集源失败: " 就成了「读取采集源失败: 数据库操作失败」——
+/// 「失败」出现两次，读起来像绕口令。**动作的上下文由调用方补**：
+/// 采集器拼成「{源名}：读取源状态失败——{原因}」，用户一眼看得懂。
 fn get_with(conn: &DbConn, id: i64) -> Result<SourceConfig, String> {
     let sql = format!("SELECT {COLUMNS} FROM source_config WHERE id = ?1");
     let mut stmt = conn
         .prepare(&sql)
-        .map_err(|e| format!("准备采集源查询失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("准备采集源查询失败: {}", brief_db_error(&e)))?;
     let row = stmt
         .query_row(params![id], row_to_source)
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => "采集源不存在".to_string(),
-            other => format!("读取采集源失败: {}", brief_error(&other)),
+            other => brief_db_error(&other),
         })?;
     Ok(row)
 }
@@ -196,7 +202,7 @@ pub fn delete(pool: &DbPool, id: i64) -> Result<(), String> {
                     "该采集源下还有 {m} 条素材，请把它停用（enabled = 0）而不是删除"
                 );
             }
-            format!("删除采集源失败: {}", brief_error(&e))
+            format!("删除采集源失败: {}", brief_db_error(&e))
         })?;
     if affected == 0 {
         return Err("采集源不存在，可能已被删除".to_string());

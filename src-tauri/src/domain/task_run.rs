@@ -1,4 +1,4 @@
-use crate::infra::db::{brief_error, DbConn};
+use crate::infra::db::{brief_db_error, DbConn};
 use crate::models::TaskRun;
 use rusqlite::params;
 
@@ -34,7 +34,7 @@ pub fn start(conn: &DbConn, job: &str) -> Result<TaskRun, String> {
         "INSERT INTO task_run (job, status, started_at) VALUES (?1, ?2, NULL)",
         params![job, STATUS_QUEUED],
     )
-    .map_err(|e| format!("创建任务记录失败: {}", brief_error(&e)))?;
+    .map_err(|e| format!("创建任务记录失败: {}", brief_db_error(&e)))?;
     let id = conn.last_insert_rowid();
     get_with(conn, id)
 }
@@ -47,7 +47,7 @@ pub fn mark_running(conn: &DbConn, id: i64) -> Result<(), String> {
              attempt = COALESCE(attempt, 0) + 1 WHERE id = ?1",
             params![id, STATUS_RUNNING],
         )
-        .map_err(|e| format!("更新任务状态失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("更新任务状态失败: {}", brief_db_error(&e)))?;
     if n == 0 {
         return Err("任务不存在，可能已被删除".to_string());
     }
@@ -73,7 +73,7 @@ pub fn finish(conn: &DbConn, id: i64, status: &str, message: Option<&str>) -> Re
              ended_at = datetime('now','localtime') WHERE id = ?1",
             params![id, status, message],
         )
-        .map_err(|e| format!("更新任务状态失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("更新任务状态失败: {}", brief_db_error(&e)))?;
     if n == 0 {
         return Err("任务不存在，可能已被删除".to_string());
     }
@@ -88,13 +88,13 @@ pub fn list(conn: &DbConn, limit: Option<i64>) -> Result<Vec<TaskRun>, String> {
     let sql = format!("SELECT {COLUMNS} FROM task_run ORDER BY id DESC LIMIT ?1");
     let mut stmt = conn
         .prepare(&sql)
-        .map_err(|e| format!("准备任务查询失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("准备任务查询失败: {}", brief_db_error(&e)))?;
     let rows = stmt
         .query_map(params![limit], row_to_task)
-        .map_err(|e| format!("查询任务失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("查询任务失败: {}", brief_db_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r.map_err(|e| format!("读取任务出错: {}", brief_error(&e)))?);
+        out.push(r.map_err(|e| format!("读取任务出错: {}", brief_db_error(&e)))?);
     }
     Ok(out)
 }
@@ -112,12 +112,12 @@ fn get_with(conn: &DbConn, id: i64) -> Result<TaskRun, String> {
     let sql = format!("SELECT {COLUMNS} FROM task_run WHERE id = ?1");
     let mut stmt = conn
         .prepare(&sql)
-        .map_err(|e| format!("准备任务查询失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("准备任务查询失败: {}", brief_db_error(&e)))?;
     let row = stmt
         .query_row(params![id], row_to_task)
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => "任务不存在".to_string(),
-            other => format!("读取任务失败: {}", brief_error(&other)),
+            other => format!("读取任务失败: {}", brief_db_error(&other)),
         })?;
     Ok(row)
 }

@@ -91,6 +91,13 @@ pub struct CollectReport {
     pub updated: i64,
     /// 因为被停用而跳过的源数量。
     pub skipped: i64,
+    /// 因单源条数上限而被丢弃的条目数。
+    ///
+    /// `fetched` 统计的是订阅源里的**全部**条目，而入库只取前
+    /// `collector::MAX_ENTRIES_PER_SOURCE` 条。没有这个字段的话，
+    /// 报告会写成「抓到 300 条，新增 50 条」——用户以为丢了 250 条，
+    /// 其实是单源上限正常截断。
+    pub truncated: i64,
     /// 出错的说明（一条源一条）。
     pub errors: Vec<String>,
 }

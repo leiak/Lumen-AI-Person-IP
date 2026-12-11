@@ -205,6 +205,73 @@ pub fn brief_error(e: &rusqlite::Error) -> String {
     }
 }
 
+/// 把 SQLite 错误映射成**可读中文**的用户可见文案。
+///
+/// **为什么不能把英文原文抛给用户**：`CollectReport.errors` 会原样推给前端，
+/// 用户会看到 "FOREIGN KEY constraint failed"、"database is locked" 这类
+/// 只对开发者有意义的原文。真实原因进 `tracing::debug!`，用户只看到人话。
+///
+/// **迁移失败（`migrate()`）不走这里**——那是应用启动期的开发者错误，
+/// 保留英文原文（`brief_error`）才有排查价值。
+///
+/// **错误码怎么取的**（已对着 rusqlite 0.43 / libsqlite3-sys 0.40 的源码核实）：
+/// - `ffi::Error.code` 是**主错误码**（`libsqlite3_sys::Error::new` 里
+///   `result_code & 0xff` 映射出来的），`DatabaseBusy` / `DatabaseLocked`
+///   要用**它**判断——扩展码（`SQLITE_BUSY_SNAPSHOT` = 517 等）对不上主码。
+/// - `ffi::Error.extended_code` 是**扩展错误码**，约束类才用它细分：
+///   外键 787、唯一 2067、主键 1555、非空 1299、CHECK 275。
+pub fn brief_db_error(e: &rusqlite::Error) -> String {
+    // 英文原文只进日志，不进用户可见文案。
+    tracing::debug!(error = %e, "数据库操作失败");
+    if let rusqlite::Error::SqliteFailure(err, _) = e {
+        match err.code {
+            // 数据库忙 / 被锁：主错误码判断（扩展码对不上主码）。
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                return "数据库正忙，请稍后重试".to_string();
+            }
+            // 约束类：用扩展码细分。
+            rusqlite::ErrorCode::ConstraintViolation => {
+                let ext = err.extended_code as i64;
+                return if ext == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY as i64 {
+                    "引用的数据不存在或已被删除".to_string()
+                } else if ext == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE as i64
+                    || ext == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY as i64
+                {
+                    "数据已存在（重复）".to_string()
+                } else if ext == rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL as i64 {
+                    "必填项为空".to_string()
+                } else {
+                    // CHECK 约束（`SQLITE_CONSTRAINT_CHECK` = 275）
+                    // 与其余约束类型（触发器、行 id、类型…）都归到这一档。
+                    "数据不符合约束要求".to_string()
+                };
+            }
+            _ => {}
+        }
+    }
+    if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
+        return "记录不存在".to_string();
+    }
+    "数据库操作失败".to_string()
+}
+
+/// 连接池取连接失败的中文文案。
+///
+/// **r2d2 0.8.10 没有 `is_timeout()`**（已核对 crate 源码：`r2d2::Error` 是
+/// `struct Error(Option<String>)`，只实现了 `Display` / `std::error::Error`），
+/// 所以这里按 `Display` 的固定前缀判定超时——
+/// r2d2 的 `Error` **只在等连接超时**时产生，`Display` 恒以
+/// `"timed out waiting for connection"` 开头（后面可能接 `": {底层错误}"`）。
+pub fn brief_pool_error(e: &r2d2::Error) -> String {
+    tracing::debug!(error = %e, "取数据库连接失败");
+    let text = e.to_string();
+    if text.starts_with("timed out waiting for connection") {
+        "数据库连接忙，请稍后重试".to_string()
+    } else {
+        "取数据库连接失败".to_string()
+    }
+}
+
 /// 取一个连接；调用方负责归还（连接池自动回收）。
 ///
 /// **注意（M1）**：`conn()` 是阻塞调用。Tauri command 跑在 tokio worker 上，
@@ -212,7 +279,7 @@ pub fn brief_error(e: &rusqlite::Error) -> String {
 /// 并用 `tauri::async_runtime::spawn_blocking` 把同步的 rusqlite 调用挪出 worker。
 /// 这一条留到 W3（Task 7 命令层）落地。
 pub fn conn(pool: &DbPool) -> Result<DbConn, String> {
-    pool.get().map_err(|e| format!("取数据库连接失败: {e}"))
+    pool.get().map_err(|e| brief_pool_error(&e))
 }
 
 #[cfg(test)]
@@ -922,5 +989,138 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "无待办迁移时不应等写锁，实际耗时 {elapsed:?}"
         );
+    }
+
+    /// domain 层不得再直接用 `brief_error`——那会把 SQLite 英文原文漏给用户。
+    ///
+    /// 用 `std::fs::read_dir` 扫 `CARGO_MANIFEST_DIR/domain/*.rs`。
+    /// （`brief_db_error(` 不含子串 `brief_error(`，所以这个匹配不会误伤新函数。）
+    #[test]
+    fn domain_layer_does_not_use_raw_sqlite_error_text() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/domain");
+        let mut offenders: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("读 domain 目录").flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("读 domain 源文件");
+            for (i, line) in src.lines().enumerate() {
+                // 跳过纯注释行：注释里提到函数名不算「用了」。
+                let t = line.trim();
+                if t.starts_with("//") {
+                    continue;
+                }
+                if t.contains("brief_error(") {
+                    offenders.push(format!("{}:{}: {}", path.display(), i + 1, t));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "domain 层不得直接用 brief_error（会把 SQLite 英文原文漏给用户），\
+             应改用 brief_db_error。违规处:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// `brief_db_error` 必须把各类 SQLite 错误映射成**中文**文案。
+    ///
+    /// 这条守的是「错误码 → 文案」的映射表本身：映射写错（例如把外键违规
+    /// 说成「数据库操作失败」）时，用户看到的解释会误导他。
+    #[test]
+    fn brief_db_error_maps_sqlite_errors_to_chinese() {
+        use rusqlite::ffi::ErrorCode;
+
+        let cases: Vec<(rusqlite::Error, &str)> = vec![
+            // 外键违规
+            (
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+                    None,
+                ),
+                "引用的数据不存在或已被删除",
+            ),
+            // 唯一约束
+            (
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE),
+                    None,
+                ),
+                "数据已存在（重复）",
+            ),
+            // 非空约束
+            (
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL),
+                    None,
+                ),
+                "必填项为空",
+            ),
+            // CHECK 约束
+            (
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+                    None,
+                ),
+                "数据不符合约束要求",
+            ),
+            // 数据库忙（用**主**错误码判断）
+            (
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    None,
+                ),
+                "数据库正忙，请稍后重试",
+            ),
+            // 查无此行
+            (rusqlite::Error::QueryReturnedNoRows, "记录不存在"),
+        ];
+        for (err, expected) in cases {
+            let msg = brief_db_error(&err);
+            assert_eq!(msg, expected, "错误映射不对：{err}");
+        }
+        // 未覆盖的错误 → 通用文案，且**不得**含英文原文。
+        let other = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some("no such table: xyz".to_string()),
+        );
+        assert_eq!(brief_db_error(&other), "数据库操作失败");
+        assert!(
+            !brief_db_error(&other).contains("no such table"),
+            "英文原文不许外泄"
+        );
+        // 主错误码必须是 BUSY 时，即使扩展码是 517 之类也要判成「数据库正忙」。
+        let busy_ext = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT),
+            None,
+        );
+        assert_eq!(
+            busy_ext.sqlite_error_code(),
+            Some(ErrorCode::DatabaseBusy),
+            "扩展码应折回主码 Busy"
+        );
+        assert_eq!(brief_db_error(&busy_ext), "数据库正忙，请稍后重试");
+    }
+
+    /// `brief_pool_error` 必须给出中文文案，不许把 r2d2 的英文原文漏出去。
+    #[test]
+    fn brief_pool_error_is_chinese() {
+        // r2d2 的 `Error` 字段是私有的，构造不出来——只能造一个**真的超时**出来：
+        // 建一个只有 1 条连接、超时 50ms 的池，把那条连接占住，再 `get()`。
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("pool.db");
+        let manager = SqliteConnectionManager::file(&path);
+        let pool = Pool::builder()
+            .max_size(1)
+            .connection_timeout(Duration::from_millis(50))
+            .build(manager)
+            .expect("建池");
+        let held = pool.get().expect("取连接");
+        let err = pool.get().expect_err("连接被占满，应超时");
+        let msg = brief_pool_error(&err);
+        assert_eq!(msg, "数据库连接忙，请稍后重试");
+        assert!(!msg.contains("timed out"), "英文原文不许外泄：{msg}");
+        drop(held);
     }
 }

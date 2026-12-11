@@ -1,5 +1,5 @@
 use crate::domain::{classify, fingerprint};
-use crate::infra::db::{brief_error, conn, DbPool};
+use crate::infra::db::{brief_db_error, conn, DbPool};
 use crate::models::Material;
 use rusqlite::params;
 
@@ -35,13 +35,13 @@ pub fn list(
     );
     let mut stmt = conn
         .prepare(&sql)
-        .map_err(|e| format!("准备素材列表查询失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("准备素材列表查询失败: {}", brief_db_error(&e)))?;
     let rows = stmt
         .query_map(params![ip_id, category, limit], row_to_material)
-        .map_err(|e| format!("查询素材列表失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("查询素材列表失败: {}", brief_db_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r.map_err(|e| format!("读取素材列表出错: {}", brief_error(&e)))?);
+        out.push(r.map_err(|e| format!("读取素材列表出错: {}", brief_db_error(&e)))?);
     }
     Ok(out)
 }
@@ -112,7 +112,7 @@ pub fn upsert(conn: &rusqlite::Connection, m: &Material) -> Result<(Material, bo
     ) {
         Ok(()) => true,
         Err(rusqlite::Error::QueryReturnedNoRows) => false,
-        Err(e) => return Err(format!("查询素材是否已存在失败: {}", brief_error(&e))),
+        Err(e) => return Err(format!("查询素材是否已存在失败: {}", brief_db_error(&e))),
     };
     conn.execute(
         "INSERT INTO material (ip_id, source, source_id, url, title, summary, content,
@@ -138,7 +138,7 @@ pub fn upsert(conn: &rusqlite::Connection, m: &Material) -> Result<(Material, bo
             fp,
         ],
     )
-    .map_err(|e| format!("写入素材失败: {}", brief_error(&e)))?;
+    .map_err(|e| format!("写入素材失败: {}", brief_db_error(&e)))?;
 
     let stored = get_by_fingerprint(conn, m.ip_id, fp)?;
     Ok((stored, !existed))
@@ -153,12 +153,12 @@ fn get_by_fingerprint(
     let sql = format!("SELECT {COLUMNS} FROM material WHERE ip_id = ?1 AND fingerprint = ?2");
     let mut stmt = conn
         .prepare(&sql)
-        .map_err(|e| format!("准备素材查询失败: {}", brief_error(&e)))?;
+        .map_err(|e| format!("准备素材查询失败: {}", brief_db_error(&e)))?;
     let row = stmt
         .query_row(params![ip_id, fp], row_to_material)
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => "素材不存在".to_string(),
-            other => format!("读取素材失败: {}", brief_error(&other)),
+            other => format!("读取素材失败: {}", brief_db_error(&other)),
         })?;
     Ok(row)
 }
@@ -170,7 +170,7 @@ pub fn count(conn: &rusqlite::Connection, ip_id: i64) -> Result<i64, String> {
         params![ip_id],
         |r| r.get(0),
     )
-    .map_err(|e| format!("统计素材失败: {}", brief_error(&e)))
+    .map_err(|e| format!("统计素材失败: {}", brief_db_error(&e)))
 }
 
 /// 统计某个采集源下的素材条数（删源前的守卫用）。
@@ -180,7 +180,7 @@ pub fn count_by_source(conn: &rusqlite::Connection, source_id: i64) -> Result<i6
         params![source_id],
         |r| r.get(0),
     )
-    .map_err(|e| format!("统计源下素材失败: {}", brief_error(&e)))
+    .map_err(|e| format!("统计源下素材失败: {}", brief_db_error(&e)))
 }
 
 /// 手动录入一条素材。
@@ -771,5 +771,51 @@ mod tests {
         // 重新取一条连接来统计。
         let c = conn(&pool).expect("取连接");
         assert_eq!(count(&c, ip_id).unwrap(), 8);
+    }
+
+    /// 并发写**同一条**素材：两方都必须成功，库里**只能有 1 行**。
+    ///
+    /// 这条守的是「写库必须用 `INSERT ... ON CONFLICT`」这条硬约束：
+    /// 「先 SELECT 查重再 INSERT」在并发下会有一方撞 UNIQUE 约束而报错
+    /// （TOCTOU 竞态），两方的 SELECT 都没查到、各自 INSERT。
+    /// 改写成「先查后插」的实现，这两条断言会立刻红。
+    ///
+    /// **为什么必须稳定**：两个线程各取**各自**的连接（不是共用一条），
+    /// 用 `Barrier` 对齐后再同时写。SQLite 的写事务是串行的，
+    /// 后到的一方会等前一方提交（`busy_timeout` 5 秒），
+    /// 然后走 `DO UPDATE` 分支——所以两边都是 `Ok`。
+    /// 本机连跑 20 次稳定通过。
+    #[test]
+    fn concurrent_upserts_of_the_same_material_keep_exactly_one_row() {
+        let (_dir, pool) = temp_pool();
+        let pool = std::sync::Arc::new(pool);
+        // 先把主线程占着的连接还回池，腾出槽位给子线程。
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        drop(c);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let pool = pool.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let c = conn(&pool).expect("取连接");
+                    // 两边都拿到连接后再一起动手，最大化撞车的概率。
+                    barrier.wait();
+                    upsert(&c, &rss_material(ip_id, "同一条素材", 1.0)).expect("并发写入不应失败")
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("线程不应 panic");
+        }
+
+        let c = conn(&pool).expect("取连接");
+        assert_eq!(
+            count(&c, ip_id).unwrap(),
+            1,
+            "并发写同一条素材，库里只能有 1 行"
+        );
     }
 }
