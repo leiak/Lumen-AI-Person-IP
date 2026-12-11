@@ -44,7 +44,7 @@ pub fn brief_error(e: &reqwest::Error) -> String {
         "连接失败，请检查网络连接".to_string()
     } else if e.is_body() {
         // 请求体发送失败：GET 用不上，将来发 POST 才会走到。
-        "读取响应内容失败".to_string()
+        "请求内容发送失败".to_string()
     } else if e.is_decode() {
         // 响应体读取出错：连接中断 / 响应不完整，不是「解码」问题。
         "响应内容不完整".to_string()
