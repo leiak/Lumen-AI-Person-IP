@@ -357,7 +357,7 @@ impl Default for TaskRun {
 ///
 /// 为什么不能让它反序列化失败：前端写表单时最常见的第一版形状是
 /// `{ id, name, url }`（漏了 `kind`/`weight`/`enabled`）。若这里直接失败，
-/// Tauri 会把 serde 的**英文原文**（`missing field 'kind'`）从 IPC 层抛出去，
+/// Tauri 会把 serde 的**英文原文**（`missing field 'kind'`）直接抛给前端，
 /// 前端原样弹给用户——违反「给用户的错误必须是中文」这条硬约束。
 /// 补上默认值后，非法值交给 `domain::source_config::validate` 出中文错误。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -517,7 +517,7 @@ mod tests {
     }
 
     /// 缺字段的采集源必须**反序列化成功**（缺的部分用默认值补上），
-    /// 不能让 serde 的英文错误从 IPC 层漏给用户。
+    /// 不能让 serde 的英文错误漏到用户面前。
     #[test]
     fn source_config_deserializes_with_missing_fields() {
         let s: SourceConfig = serde_json::from_str(r#"{"name":"源","url":"https://a.com/f"}"#)

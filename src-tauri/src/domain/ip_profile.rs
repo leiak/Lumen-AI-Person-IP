@@ -1,4 +1,4 @@
-use crate::infra::db::{conn, DbConn, DbPool};
+use crate::infra::db::{brief_db_error, conn, DbConn, DbPool};
 use crate::models::IpProfile;
 use rusqlite::params;
 
@@ -73,13 +73,15 @@ fn opt(v: Option<&str>) -> Option<String> {
 pub fn list(pool: &DbPool) -> Result<Vec<IpProfile>, String> {
     let conn = conn(pool)?;
     let sql = format!("SELECT {COLUMNS} FROM ip_profile ORDER BY id");
-    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备人设列表查询失败: {e}"))?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备人设列表查询失败: {}", brief_db_error(&e)))?;
     let rows = stmt
         .query_map([], row_to_profile)
-        .map_err(|e| format!("查询人设列表失败: {e}"))?;
+        .map_err(|e| format!("查询人设列表失败: {}", brief_db_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r.map_err(|e| format!("读取人设列表出错: {e}"))?);
+        out.push(r.map_err(|e| format!("读取人设列表出错: {}", brief_db_error(&e)))?);
     }
     Ok(out)
 }
@@ -90,12 +92,14 @@ pub fn list(pool: &DbPool) -> Result<Vec<IpProfile>, String> {
 /// 一次 save 就占住两条连接。池上限 8，8 个并发 save 会互相等连接、超时失败。
 fn get_with(conn: &DbConn, id: i64) -> Result<IpProfile, String> {
     let sql = format!("SELECT {COLUMNS} FROM ip_profile WHERE id = ?1");
-    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备人设查询失败: {e}"))?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备人设查询失败: {}", brief_db_error(&e)))?;
     let row = stmt
         .query_row(params![id], row_to_profile)
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => "人设不存在".to_string(),
-            other => format!("读取人设失败: {other}"),
+            other => format!("读取人设失败: {}", brief_db_error(&other)),
         })?;
     Ok(row)
 }
@@ -136,7 +140,7 @@ pub fn save(pool: &DbPool, profile: &IpProfile) -> Result<IpProfile, String> {
                     profile.id,
                 ],
             )
-            .map_err(|e| format!("更新人设失败: {e}"))?;
+            .map_err(|e| format!("更新人设失败: {}", brief_db_error(&e)))?;
         if n == 0 {
             return Err("人设不存在，可能已被删除".to_string());
         }
@@ -159,7 +163,7 @@ pub fn save(pool: &DbPool, profile: &IpProfile) -> Result<IpProfile, String> {
                 opt(profile.banned_words.as_deref()),
             ],
         )
-        .map_err(|e| format!("新建人设失败: {e}"))?;
+        .map_err(|e| format!("新建人设失败: {}", brief_db_error(&e)))?;
         conn.last_insert_rowid()
     };
     // 回读复用**同一条连接**：再 `conn(pool)` 取第二条会占住两条连接，
@@ -390,5 +394,29 @@ mod tests {
         let saved = save(&pool, &p).expect("保存人设");
         assert_eq!(saved.tone.as_deref(), Some("冷静"), "可空字段应去掉首尾空白");
         assert_eq!(saved.audience, None, "全是空白的可空字段应存成 NULL");
+    }
+
+    /// **数据库出错时不能把 SQLite 英文原文漏给用户**。
+    ///
+    /// 静态守卫（`infra/db.rs` 的 `domain_layer_does_not_use_raw_sqlite_error_text`）
+    /// 只查 `brief_error(` 这个标识符，抓不到 `{e}` 这种裸插值——
+    /// 所以这条必须用运行时测试钉住：把表删掉，让查询真的失败一次，
+    /// 看返回给用户的到底是不是中文。
+    #[test]
+    fn db_errors_are_not_leaked_in_english() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        conn.execute("DROP TABLE ip_profile", [])
+            .expect("删掉人设表");
+
+        let err = list(&pool).expect_err("表没了，列出人设应该失败");
+        assert!(
+            err.contains("失败"),
+            "错误文案要有中文说明，实际: {err}"
+        );
+        assert!(
+            !err.contains("no such table") && !err.contains("unable to open"),
+            "不该漏出 SQLite 英文原文，实际: {err}"
+        );
     }
 }

@@ -243,7 +243,11 @@ where
                 return report;
             }
             Err(e) => {
-                report.errors.push(format!("读取采集源任务失败: {e}"));
+                // `JoinError` 的原文是英文的（"task 3 panicked with message ..."），
+                // 不许进用户可见的 `errors`——它会被 `summarize` 串成一整句给用户看。
+                // 原始信息只进日志。
+                tracing::debug!(error = %e, "读取采集源列表的阻塞任务失败");
+                report.errors.push("读取采集源任务失败".to_string());
                 on_progress(0, "采集未能开始：读取采集源任务失败");
                 report.failed_sources = failed_sources as i64;
                 return report;
@@ -288,7 +292,11 @@ where
                 Ok(Ok(v)) => Ok(v),
                 Ok(Err(e)) => Err(e),
                 // blocking 任务本身失败（线程池炸了、任务被取消）也是「读不到」。
-                Err(e) => Err(format!("读取源状态任务失败: {e}")),
+                // `JoinError` 的原文是英文的，不许进用户可见文案；原始信息只进日志。
+                Err(e) => {
+                    tracing::debug!(error = %e, "读取源状态的阻塞任务失败");
+                    Err("读取源状态任务失败".to_string())
+                }
             }
         };
         match live {
@@ -342,7 +350,9 @@ where
                         failed_sources += 1;
                     }
                     Err(e) => {
-                        report.errors.push(format!("{}：写入任务失败 {e}", source.name));
+                        // 同上：`JoinError` 的英文原文只进日志，不进用户可见文案。
+                        tracing::debug!(error = %e, source = %source.name, "写入素材的阻塞任务失败");
+                        report.errors.push(format!("{}：写入任务失败", source.name));
                         failed_sources += 1;
                     }
                 }

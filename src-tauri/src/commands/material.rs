@@ -171,11 +171,15 @@ async fn finish_collect_job(
 ///
 /// 本地 SQLite 偶发「数据库正忙」（采集器正用写锁写素材）是常态，
 /// 写失败不重试 = 这条任务永远停在 queued，用户在任务中心看不到它在跑。
+///
+/// **用 `tokio::task::spawn_blocking` 而不是 `tauri::async_runtime::spawn_blocking`**：
+/// 这段编排本就不该依赖 Tauri（进度出口是注入的 sink），留着 `tauri::` 符号
+/// 就等于把「不依赖 Tauri」的承诺又漏了一半。
 async fn mark_task_running(pool: DbPool, task_id: i64) -> Result<(), String> {
     let mut last = String::new();
     for attempt in 1..=2 {
         let p = pool.clone();
-        let r = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let r = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let c = conn(&p)?;
             task_run::mark_running(&c, task_id)
         })
@@ -198,6 +202,8 @@ async fn mark_task_running(pool: DbPool, task_id: i64) -> Result<(), String> {
 }
 
 /// 写任务的最终状态。**失败重试一次**。
+///
+/// 同 `mark_task_running`：编排层不依赖 Tauri，用 `tokio::task::spawn_blocking`。
 async fn write_task_result(
     pool: DbPool,
     task_id: i64,
@@ -209,7 +215,7 @@ async fn write_task_result(
         let p = pool.clone();
         let s = status.to_string();
         let m = message.to_string();
-        let r = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let r = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let c = conn(&p)?;
             task_run::finish(&c, task_id, &s, Some(&m))
         })
