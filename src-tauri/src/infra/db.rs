@@ -186,7 +186,10 @@ pub fn applied_versions_sorted(conn: &Connection) -> Result<Vec<i64>, String> {
 
 /// SQLite 的错误信息会带上出错语句之后的全部 SQL 全文（实测可达 6000+ 字符），
 /// 真实原因只在第一行。这里截断，避免把大段文本跨 IPC 送到前端。
-fn brief_error(e: &rusqlite::Error) -> String {
+///
+/// **暴露为 `pub` 是给 domain 层复用**：domain 层自己写 SQL，
+/// 失败文案同样要过这条截断，否则原始 SQL 全文会被原样送进前端。
+pub fn brief_error(e: &rusqlite::Error) -> String {
     let s = e.to_string();
     let mut first = s.lines().next().unwrap_or("").trim().to_string();
     // SQLite 原文形如 "table X already exists in \n\n<后续 SQL>"，
