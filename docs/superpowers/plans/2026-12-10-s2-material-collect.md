@@ -2505,9 +2505,16 @@ mod tests {
     }
 
     /// 不同域名**不互相阻塞**。
+    ///
+    /// 间隔故意设成 **2 秒**、断言阈值 1 秒：如果两个域名真的被串行化了，
+    /// 耗时会 ≥ 2 秒，断言稳稳地红；而正常情况下两个 `tokio::spawn`
+    /// 几乎瞬间就完事，留出近 1 秒的余量——**机器负载高也不会 flaky**。
+    ///
+    /// （反过来，如果把间隔设成 500ms、阈值设成 400ms，
+    /// CI 机器一忙就会假红——那种测试比没有测试更糟。）
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn different_hosts_do_not_serialize() {
-        let limiter = RateLimiter::new(Duration::from_millis(500));
+        let limiter = RateLimiter::new(Duration::from_secs(2));
         let start = Instant::now();
         let l1 = Arc::clone(&limiter);
         let l2 = Arc::clone(&limiter);
@@ -2522,7 +2529,7 @@ mod tests {
         a.expect("a 不应 panic");
         b.expect("b 不应 panic");
         assert!(
-            start.elapsed() < Duration::from_millis(400),
+            start.elapsed() < Duration::from_secs(1),
             "不同域名不应互相等待"
         );
     }
@@ -2674,17 +2681,37 @@ fn glob_match(pattern: &str, path: &str) -> bool {
 /// 没有匹配到任何组 → 允许（没有针对我们的规则）。
 pub fn is_allowed(rules: &str, path: &str) -> bool {
     let groups = parse_groups(rules);
-    let group = groups
-        .iter()
-        .find(|g| g.agents.iter().any(|a| a == http::UA_TOKEN))
-        .or_else(|| groups.iter().find(|g| g.agents.iter().any(|a| a == "*")));
-    let Some(group) = group else {
-        return true;
-    };
+
+    // 收集命中的规则。
+    //
+    // **比较必须忽略大小写**：`parse_groups` 把 UA 行统一转成了小写，
+    // 而 `UA_TOKEN` 是驼峰的 `"LumenPersonIP"`——直接 `==` 的话
+    // 精确组**永远匹配不上**，会一路掉到 `*` 组去，
+    // 于是「精确组优先」这条规则形同虚设。
+    //
+    // **同名组要合并**（RFC 9309 §2.2.2）：同一个产品 token 散落在多个组里时，
+    // 规则是它们的并集。只取第一个组的话，后面的 `Disallow` 会被整条漏掉——
+    // 而「多个 `User-agent: *` 组」在真实站点的 robots.txt 里并不罕见。
+    let mut matched: Vec<&(bool, String)> = Vec::new();
+    let mut has_exact = false;
+    for g in &groups {
+        if g.agents.iter().any(|a| a.as_str().eq_ignore_ascii_case(http::UA_TOKEN)) {
+            has_exact = true;
+            matched.extend(g.rules.iter());
+        }
+    }
+    // 有精确组就**完全忽略** `*` 组（RFC 9309 §2.2.2）。
+    if !has_exact {
+        for g in &groups {
+            if g.agents.iter().any(|a| a == "*") {
+                matched.extend(g.rules.iter());
+            }
+        }
+    }
 
     // 最长匹配优先；同长度时 Allow 优先。
     let mut best: Option<(usize, bool)> = None;
-    for (allow, pattern) in &group.rules {
+    for (allow, pattern) in matched {
         // `Disallow:` 空值 = 不限制任何路径，跳过
         if pattern.is_empty() {
             continue;
@@ -2751,11 +2778,27 @@ mod tests {
     }
 
     /// 精确匹配的 UA 组**优先于** `*` 组。
+    ///
+    /// 这条同时钉住了**大小写**：UA 行在解析时统一转成了小写，
+    /// 而 `UA_TOKEN` 是驼峰的 `"LumenPersonIP"`——
+    /// 比较时若不忽略大小写，精确组永远匹配不上，会一路掉到 `*` 组，
+    /// 第一条断言立刻红。
     #[test]
     fn exact_agent_group_wins_over_wildcard() {
         let rules = "User-agent: *\nDisallow: /\n\nUser-agent: LumenPersonIP\nDisallow: /nope\n";
         assert!(is_allowed(rules, "/feed.xml"), "精确组放行时应允许");
         assert!(!is_allowed(rules, "/nope/x"), "精确组禁止时应拒绝");
+    }
+
+    /// 散落在多个组里的同名 UA，规则要**合并**（RFC 9309 §2.2.2）。
+    ///
+    /// 只取第一个组的话，后面的 `Disallow` 会被整条漏掉——
+    /// 而「多个 `User-agent: *` 组」在真实站点的 robots.txt 里并不罕见。
+    #[test]
+    fn same_agent_groups_are_merged() {
+        let rules = "User-agent: *\nDisallow: /a\n\nUser-agent: *\nDisallow: /b\n";
+        assert!(!is_allowed(rules, "/a/x"), "第一个组的规则要生效");
+        assert!(!is_allowed(rules, "/b/x"), "第二个组的规则也要生效");
     }
 
     /// 最长匹配优先。
@@ -2820,7 +2863,7 @@ mod tests {
 cargo test --manifest-path src-tauri/Cargo.toml infra::robots
 ```
 
-Expected: PASS（10 条）
+Expected: PASS（11 条）
 
 > **必须先注册再跑测试**：没在 `infra/mod.rs` 里 `pub mod` 声明的 `.rs` 文件
 > **根本不会被 rustc 编译**，测试命令会匹配到 **0 条测试**、打印 `ok`——
@@ -2835,7 +2878,7 @@ git add src-tauri/src/infra/robots.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): robots.txt 解析与判定"
 ```
 
-Expected: 全绿（基线 145 + 本任务 10 = **155 条**）
+Expected: 全绿（基线 145 + 本任务 11 = **156 条**）
 
 ---
 
@@ -3360,7 +3403,7 @@ git add src-tauri/src/domain/collector.rs src-tauri/src/domain/mod.rs src-tauri/
 git commit -m "feat(domain): 采集编排（robots 判定、限速、限长、幂等落库）"
 ```
 
-Expected: 全绿（基线 155 + 本任务 8 = **163 条**）
+Expected: 全绿（基线 156 + 本任务 8 = **164 条**）
 
 ---
 
