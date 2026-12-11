@@ -62,6 +62,9 @@ const ALL_STATUSES: [&str; 4] = [
     STATUS_FAILED,
 ];
 
+/// 任务的**终态**（跑完了）。`finish_if_not_finished` 只接受这两种。
+const TERMINAL_STATUSES: [&str; 2] = [STATUS_SUCCESS, STATUS_FAILED];
+
 /// 标记任务结束。
 pub fn finish(conn: &DbConn, id: i64, status: &str, message: Option<&str>) -> Result<(), String> {
     if !ALL_STATUSES.contains(&status) {
@@ -78,6 +81,36 @@ pub fn finish(conn: &DbConn, id: i64, status: &str, message: Option<&str>) -> Re
         return Err("任务不存在，可能已被删除".to_string());
     }
     Ok(())
+}
+
+/// 只有**还没结束**的任务才允许被标成终态。
+///
+/// **为什么要守卫**：panic 处理器会把任务标成 failed——
+/// 可它跑在 `tokio::spawn` 里，panic 可能发生在任务**已经写完 success 之后**
+/// （比如最后那次进度发送里炸了）。没有守卫的话，那条已经成功的任务
+/// 会被改回 failed，而且 `COALESCE(?3, message)` 会把原来那条
+/// 采集汇总文案（抓到多少条）**整个抹掉**。
+///
+/// 返回**是否真的改了**——`false` 表示这条任务已经是终态了，什么都没动。
+pub fn finish_if_not_finished(
+    conn: &DbConn,
+    id: i64,
+    status: &str,
+    message: Option<&str>,
+) -> Result<bool, String> {
+    if !TERMINAL_STATUSES.contains(&status) {
+        // **错误文案用半角「: 」**（进度文案才用全角「：」）。
+        return Err(format!("未知的任务终态: {status}"));
+    }
+    let n = conn
+        .execute(
+            "UPDATE task_run SET status = ?2, message = COALESCE(?3, message),
+             ended_at = datetime('now','localtime')
+             WHERE id = ?1 AND status IN ('queued', 'running')",
+            params![id, status, message],
+        )
+        .map_err(|e| format!("更新任务状态失败: {}", brief_db_error(&e)))?;
+    Ok(n > 0)
 }
 
 /// 列出最近的任务记录，按 id 降序。
@@ -280,6 +313,48 @@ mod tests {
         .expect("把尝试次数置空");
         let rows = list(&conn, Some(10)).expect("列出");
         assert_eq!(rows[0].attempt, 0, "NULL 应回落到 0");
+    }
+
+    /// 已经结束的任务**不能再被改回失败**。
+    ///
+    /// 守的是 `finish_if_not_finished` 的 `AND status IN ('queued','running')`：
+    /// 没有这个守卫时，panic 处理器会把一条已经写完 success 的任务
+    /// 改回 failed，还把原来那条采集汇总文案覆盖掉。
+    #[test]
+    fn finish_if_not_finished_does_not_overwrite_a_finished_task() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "collect").expect("创建任务");
+        mark_running(&conn, t.id).expect("标记运行");
+        finish(&conn, t.id, STATUS_SUCCESS, Some("采到 3 条")).expect("标记完成");
+
+        let changed = finish_if_not_finished(&conn, t.id, STATUS_FAILED, Some("任务异常中断"))
+            .expect("尝试改写");
+        assert!(!changed, "已经结束的任务不该被改回失败");
+        let rows = list(&conn, Some(10)).expect("列出");
+        assert_eq!(rows[0].status, STATUS_SUCCESS, "状态不该被改");
+        assert_eq!(
+            rows[0].message.as_deref(),
+            Some("采到 3 条"),
+            "原来的采集汇总文案不该被覆盖"
+        );
+    }
+
+    /// 还在跑的任务**应该**能被标成失败（守卫不能挡掉正常用法）。
+    #[test]
+    fn finish_if_not_finished_marks_a_running_task_failed() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "collect").expect("创建任务");
+        mark_running(&conn, t.id).expect("标记运行");
+
+        let changed = finish_if_not_finished(&conn, t.id, STATUS_FAILED, Some("任务异常中断"))
+            .expect("标失败");
+        assert!(changed, "还在跑的任务应该被标成失败");
+        let rows = list(&conn, Some(10)).expect("列出");
+        assert_eq!(rows[0].status, STATUS_FAILED);
+        assert_eq!(rows[0].message.as_deref(), Some("任务异常中断"));
+        assert!(rows[0].ended_at.is_some(), "失败的任务应有结束时间");
     }
 
     /// `attempt` 为 NULL 时，`mark_running` 必须把它当成 **0 次**再自增，
