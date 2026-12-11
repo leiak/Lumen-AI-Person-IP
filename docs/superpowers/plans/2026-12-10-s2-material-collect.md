@@ -2632,9 +2632,11 @@ git commit -m "feat(domain): 素材列表/upsert/手动录入，upsert 走 ON CO
 
 - [ ] **Step 1: 写 `domain/source_config.rs`**
 
+创建 `src-tauri/src/domain/source_config.rs`：
+
 ```rust
 use crate::domain::score::{MAX_WEIGHT, MIN_WEIGHT};
-use crate::infra::db::{conn, DbConn, DbPool};
+use crate::infra::db::{brief_error, conn, DbConn, DbPool};
 use crate::models::SourceConfig;
 use rusqlite::params;
 
@@ -2687,13 +2689,15 @@ pub fn validate(src: &SourceConfig) -> Result<(), String> {
 pub fn list(pool: &DbPool) -> Result<Vec<SourceConfig>, String> {
     let conn = conn(pool)?;
     let sql = format!("SELECT {COLUMNS} FROM source_config ORDER BY id");
-    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备采集源查询失败: {e}"))?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备采集源查询失败: {}", brief_error(&e)))?;
     let rows = stmt
         .query_map([], row_to_source)
-        .map_err(|e| format!("查询采集源失败: {e}"))?;
+        .map_err(|e| format!("查询采集源失败: {}", brief_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r.map_err(|e| format!("读取采集源出错: {e}"))?);
+        out.push(r.map_err(|e| format!("读取采集源出错: {}", brief_error(&e)))?);
     }
     Ok(out)
 }
@@ -2703,13 +2707,15 @@ pub fn list_enabled_rss(conn: &DbConn) -> Result<Vec<SourceConfig>, String> {
     let sql = format!(
         "SELECT {COLUMNS} FROM source_config WHERE enabled = 1 AND kind = ?1 ORDER BY id"
     );
-    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备采集源查询失败: {e}"))?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备采集源查询失败: {}", brief_error(&e)))?;
     let rows = stmt
         .query_map(params![KIND_RSS], row_to_source)
-        .map_err(|e| format!("查询采集源失败: {e}"))?;
+        .map_err(|e| format!("查询采集源失败: {}", brief_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r.map_err(|e| format!("读取采集源出错: {e}"))?);
+        out.push(r.map_err(|e| format!("读取采集源出错: {}", brief_error(&e)))?);
     }
     Ok(out)
 }
@@ -2740,7 +2746,7 @@ pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
                     src.id,
                 ],
             )
-            .map_err(|e| format!("更新采集源失败: {e}"))?;
+            .map_err(|e| format!("更新采集源失败: {}", brief_error(&e)))?;
         if n == 0 {
             return Err("采集源不存在，可能已被删除".to_string());
         }
@@ -2758,7 +2764,7 @@ pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
                 src.enabled,
             ],
         )
-        .map_err(|e| format!("新建采集源失败: {e}"))?;
+        .map_err(|e| format!("新建采集源失败: {}", brief_error(&e)))?;
         conn.last_insert_rowid()
     };
     get_with(&conn, id)
@@ -2767,12 +2773,14 @@ pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
 /// 读取单个采集源（复用传入的连接）。
 fn get_with(conn: &DbConn, id: i64) -> Result<SourceConfig, String> {
     let sql = format!("SELECT {COLUMNS} FROM source_config WHERE id = ?1");
-    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备采集源查询失败: {e}"))?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备采集源查询失败: {}", brief_error(&e)))?;
     let row = stmt
         .query_row(params![id], row_to_source)
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => "采集源不存在".to_string(),
-            other => format!("读取采集源失败: {other}"),
+            other => format!("读取采集源失败: {}", brief_error(&other)),
         })?;
     Ok(row)
 }
@@ -2792,7 +2800,7 @@ pub fn delete(pool: &DbPool, id: i64) -> Result<(), String> {
     }
     let affected = conn
         .execute("DELETE FROM source_config WHERE id = ?1", params![id])
-        .map_err(|e| format!("删除采集源失败: {e}"))?;
+        .map_err(|e| format!("删除采集源失败: {}", brief_error(&e)))?;
     if affected == 0 {
         return Err("采集源不存在，可能已被删除".to_string());
     }
@@ -2941,8 +2949,10 @@ mod tests {
 
 - [ ] **Step 2: 写 `domain/task_run.rs`**
 
+创建 `src-tauri/src/domain/task_run.rs`：
+
 ```rust
-use crate::infra::db::{conn, DbConn, DbPool};
+use crate::infra::db::{brief_error, DbConn};
 use crate::models::TaskRun;
 use rusqlite::params;
 
@@ -2969,7 +2979,7 @@ pub fn start(conn: &DbConn, job: &str) -> Result<TaskRun, String> {
         "INSERT INTO task_run (job, status, started_at) VALUES (?1, ?2, NULL)",
         params![job, STATUS_QUEUED],
     )
-    .map_err(|e| format!("创建任务记录失败: {e}"))?;
+    .map_err(|e| format!("创建任务记录失败: {}", brief_error(&e)))?;
     let id = conn.last_insert_rowid();
     get_with(conn, id)
 }
@@ -2981,7 +2991,7 @@ pub fn mark_running(conn: &DbConn, id: i64) -> Result<(), String> {
          attempt = attempt + 1 WHERE id = ?1",
         params![id, STATUS_RUNNING],
     )
-    .map_err(|e| format!("更新任务状态失败: {e}"))?;
+    .map_err(|e| format!("更新任务状态失败: {}", brief_error(&e)))?;
     Ok(())
 }
 
@@ -2992,20 +3002,22 @@ pub fn finish(conn: &DbConn, id: i64, status: &str, message: Option<&str>) -> Re
          WHERE id = ?1",
         params![id, status, message],
     )
-    .map_err(|e| format!("更新任务状态失败: {e}"))?;
+    .map_err(|e| format!("更新任务状态失败: {}", brief_error(&e)))?;
     Ok(())
 }
 
 /// 列出最近的任务记录，按 id 降序。
 pub fn list(conn: &DbConn, limit: i64) -> Result<Vec<TaskRun>, String> {
     let sql = format!("SELECT {COLUMNS} FROM task_run ORDER BY id DESC LIMIT ?1");
-    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备任务查询失败: {e}"))?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备任务查询失败: {}", brief_error(&e)))?;
     let rows = stmt
         .query_map(params![limit.max(1)], row_to_task)
-        .map_err(|e| format!("查询任务失败: {e}"))?;
+        .map_err(|e| format!("查询任务失败: {}", brief_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r.map_err(|e| format!("读取任务出错: {e}"))?);
+        out.push(r.map_err(|e| format!("读取任务出错: {}", brief_error(&e)))?);
     }
     Ok(out)
 }
@@ -3013,12 +3025,14 @@ pub fn list(conn: &DbConn, limit: i64) -> Result<Vec<TaskRun>, String> {
 /// 读取单条任务（复用传入的连接）。
 fn get_with(conn: &DbConn, id: i64) -> Result<TaskRun, String> {
     let sql = format!("SELECT {COLUMNS} FROM task_run WHERE id = ?1");
-    let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备任务查询失败: {e}"))?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备任务查询失败: {}", brief_error(&e)))?;
     let row = stmt
         .query_row(params![id], row_to_task)
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => "任务不存在".to_string(),
-            other => format!("读取任务失败: {other}"),
+            other => format!("读取任务失败: {}", brief_error(&other)),
         })?;
     Ok(row)
 }
@@ -3039,6 +3053,9 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRun> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // `conn` / `DbPool` 只有测试用得上（正式 API 收的是 `&DbConn`），
+    // 放在模块顶层会让非测试构建报 unused import。
+    use crate::infra::db::{conn, DbPool};
 
     fn temp_pool() -> (tempfile::TempDir, DbPool) {
         let dir = tempfile::tempdir().expect("创建临时目录");
