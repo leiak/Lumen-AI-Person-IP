@@ -705,17 +705,22 @@ git commit -m "feat(domain): 素材指纹计算，严格对齐 001_init.sql 的�
 **优先级**（先到先得）：`避雷内容` > `用户痛点` > `争议话题` > `热点选题` > `干货素材`（兜底）。
 避雷排第一：踩坑类内容的行动价值最高，不能被「热点」抢走。
 
-**签名保持稳定**：`classify(title: &str, summary: &str) -> &'static str`。S3 要换成 LLM 打标时，只换实现、不换调用点。
+**两个入口，用 newtype 把它们在类型上分开**：
+- `classify(PlainText, PlainText)`——**入参是纯文本**。库里读出来的摘要、用户手打的标题都是纯文本。
+- `classify_html(Markup, Markup)`——**入参是 HTML**，先剥标签再判定。
 
-**两个入口，别混用**：
-- `classify(title, summary)`——**入参是纯文本**。库里读出来的摘要、用户手打的标题都是纯文本。
-- `classify_html(title, summary)`——**入参是 HTML**，先剥标签再判定。
+**为什么用 newtype 而不是裸 `&str`**：两个入口若签名都是 `&str`，
+编译器**分不出**调用方传的是哪一种——把 HTML 传进 `classify` 不会报错，
+只是让 `<script>` 里的字参与了判定，**静默误判分类**。
+用 `PlainText` / `Markup` 两个 newtype 把入参类型分开，传错**编译不过**。
 
 为什么 `classify` 不做 HTML 解析：html5ever 会把 `<T>` 当成未知标签，
 **标签名里的字符凭空消失**——`"Rust<T> 泛型"` 被读成 `"Rust 泛型"`。
 把纯文本硬塞进 HTML 解析器，只会白白丢字。RSS 那条链路上 HTML 在
 `collector::parse_feed` 里已经被 `plain_text` 剥过一次了，
 `classify` 再剥一遍是**重复处理**，而且第二次会把 `<` 后面的字吃掉。
+
+**返回类型保持 `&'static str`**：S3 要换成 LLM 打标时，只换实现、不换调用点。
 
 **Files:**
 - Create: `src-tauri/src/domain/classify.rs`
@@ -761,7 +766,31 @@ const WORDS_HOT: &[&str] = &[
 /// `title` / `iframe` / `noscript` / `template` 也在内——
 /// 有些 RSS 源直接塞整页 HTML，`<title>` 里的站点名、`iframe` 里的嵌入内容
 /// 混进正文会误判分类。
-const SKIP_TAGS: &[&str] = &["script", "style", "title", "iframe", "noscript", "template"];
+///
+/// `svg` / `textarea` / `select` / `object` 也在内：内联 SVG 的 `<text>`
+/// 会把图标里的字当正文；后三个是表单控件，RSS 摘要里几乎不可能出现，
+/// 出现即噪声。
+const SKIP_TAGS: &[&str] = &[
+    "script", "style", "title", "iframe", "noscript", "template", "svg", "textarea", "select",
+    "object",
+];
+
+/// 纯文本入参。
+///
+/// **为什么要 newtype 而不是裸 `&str`**：`classify`（纯文本入口）与
+/// `classify_html`（HTML 入口）若签名都是 `&str`，编译器**分不出**调用方
+/// 传的是哪一种。传错不会报错——把 HTML 传进 `classify` 只是让
+/// `<script>` 里的字参与了判定，**静默误判分类**。
+///
+/// 用 newtype 把两种入参在**类型上**分开，传错就编译不过。
+#[derive(Debug, Clone, Copy)]
+pub struct PlainText<'a>(pub &'a str);
+
+/// HTML 入参。与 [`PlainText`] 配对，理由见那里。
+///
+/// （不能叫 `Html`——那个名字属于 `scraper::Html`。）
+#[derive(Debug, Clone, Copy)]
+pub struct Markup<'a>(pub &'a str);
 
 /// 把 HTML 摘要转成纯文本。
 ///
@@ -777,6 +806,12 @@ const SKIP_TAGS: &[&str] = &["script", "style", "title", "iframe", "noscript", "
 /// **中文之间不插空格**：标签边界经常落在词中间（`<b>怎么</b>办`），
 /// 插空格会把「怎么办」切成「怎么 办」，分类就漏判了。
 /// 但两边都是 ASCII 字母数字时必须插空格，否则 "hello" + "world" 会粘成 "helloworld"。
+///
+/// **只按 ASCII 空白切分**（`split_ascii_whitespace` 而不是 `split_whitespace`）：
+/// `&nbsp;`（U+00A0）也算 Unicode 空白，`split_whitespace` 会把它当分隔符——
+/// 「不要&nbsp;买这款」被切成「不要 买这款」，正文里凭空多个空格，
+/// 「不要买」这个词也就此对不上（词表匹配那侧另有去空白兜底）。
+/// U+00A0 是**不换行空格**，语义上属于词内部，不该被切。
 pub fn plain_text(html: &str) -> String {
     let mut doc = Html::parse_document(html);
 
@@ -800,7 +835,7 @@ pub fn plain_text(html: &str) -> String {
     let chunks: Vec<String> = doc
         .root_element()
         .text()
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|s| s.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|s| !s.is_empty())
         .collect();
 
@@ -814,44 +849,76 @@ pub fn plain_text(html: &str) -> String {
     out
 }
 
+/// 句末标点。
+///
+/// 只有这些标点后面才可能在块边界处补空格。**刻意不含** `- _ + / =` 等
+/// 词内标点——`well-` + `known` 是 `well-known`，切成 `well- known`
+/// 会把词改坏。
+const SENTENCE_PUNCT: &[char] = &['.', '!', '?', ';', ':', ','];
+
 /// 两个相邻文本块之间要不要插空格。
 ///
 /// **中文标点不受影响**：中文标点（`，。！？`）不是 ASCII，
-/// `is_ascii_punctuation()` 对它们返回 false，中文词不会被切开。
+/// `SENTENCE_PUNCT` 里没有它们，中文词不会被切开。
+///
+/// **句末标点只跟「非数字」的后续接空格**：`3.` + `14` 是小数 `3.14`，
+/// 不是词边界；`end.` + `Next` 才是句与句的边界。
 fn needs_space(prev: &str, next: &str) -> bool {
     match (prev.chars().last(), next.chars().next()) {
         (Some(a), Some(b)) => {
-            (a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric())
-                || (a.is_ascii_punctuation() && b.is_ascii_alphanumeric())
+            // 两个 ASCII 字母数字之间：英文单词边界。
+            if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() {
+                return true;
+            }
+            // 句末标点之后，且下一段不是数字开头（否则是小数点）。
+            if SENTENCE_PUNCT.contains(&a) && !b.is_ascii_digit() {
+                return true;
+            }
+            false
         }
         _ => false,
     }
 }
 
-/// 判定素材分类（**入参是纯文本**）。
+/// 判定素材分类（**入参必须是纯文本**）。
 ///
 /// **为什么不做 HTML 解析**：html5ever 会把 `<T>` 当成未知标签，
 /// 标签名里的字符就凭空消失了——`"Rust<T> 泛型"` 会被读成 `"Rust 泛型"`。
 /// 用户手打的标题、库里读出来的摘要**都是纯文本**，塞进 HTML 解析器只会丢字。
 ///
-/// 需要 HTML 入口时用 `classify_html`。
+/// HTML 一律走 [`classify_html`]。入参类型由 [`PlainText`] / [`Markup`] 区分，
+/// 传错**编译不过**。
 ///
 /// 返回值是 `'static str`——桶是编译期固定的五个常量。
-pub fn classify(title: &str, summary: &str) -> &'static str {
-    bucket_of(&format!("{title} {summary}"))
+pub fn classify(title: PlainText<'_>, summary: PlainText<'_>) -> &'static str {
+    bucket_of(title.0, summary.0)
 }
 
 /// 判定素材分类（**入参是 HTML**）。
 ///
 /// 与 `classify` 的区别只有一处：先剥掉 HTML（含 `<script>` / `<style>` 子树）。
-/// RSS 那条链路已经在 `collector::parse_feed` 里剥过一次了，
-/// 这里给**别的**入口留个口子。
-pub fn classify_html(title: &str, summary: &str) -> &'static str {
-    classify(&plain_text(title), &plain_text(summary))
+pub fn classify_html(title: Markup<'_>, summary: Markup<'_>) -> &'static str {
+    let t = plain_text(title.0);
+    let s = plain_text(summary.0);
+    classify(PlainText(&t), PlainText(&s))
 }
 
-/// 按关键词把一段文本归到某个桶。优先级：避雷 > 痛点 > 争议 > 热点 > 干货（兜底）。
-fn bucket_of(text: &str) -> &'static str {
+/// 按关键词把标题与摘要归到某个桶。
+///
+/// 优先级：避雷 > 痛点 > 争议 > 热点 > 干货（兜底）。
+///
+/// **匹配前先去掉所有空白**：词表里的词都不含空白，去空白只会**新增**匹配、
+/// 不会破坏原有匹配。而不去空白的话，RSS 摘要里的 `&nbsp;` 或换行会把
+/// 多字中文词切碎——「不要&nbsp;买这款」在去空白前是「不要 买这款」，
+/// 匹配不上「不要买」，这条素材就被丢进兜底桶「干货素材」，
+/// 避雷内容被埋掉，**且不报任何错**。
+///
+/// **标题与摘要之间用 `\0` 连接**：去空白后若直接拼接，
+/// 「不要」（标题）+「买这款」（摘要）会拼成「不要买这款」，
+/// 凭空造出一个跨字段的关键词命中。两段之间必须留一个**词表里不可能出现**的隔断。
+fn bucket_of(title: &str, summary: &str) -> &'static str {
+    let compact = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+    let text = format!("{}\0{}", compact(title), compact(summary));
     if WORDS_AVOID.iter().any(|w| text.contains(w)) {
         return CATEGORY_AVOID;
     }
@@ -871,37 +938,56 @@ fn bucket_of(text: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    /// 纯文本入口的简写。
+    fn pt(s: &str) -> PlainText<'_> {
+        PlainText(s)
+    }
+
+    /// HTML 入口的简写。
+    fn mk(s: &str) -> Markup<'_> {
+        Markup(s)
+    }
+
     #[test]
     fn avoid_wins_over_everything() {
-        assert_eq!(classify("最新发布，但千万别买这款", ""), CATEGORY_AVOID);
+        assert_eq!(
+            classify(pt("最新发布，但千万别买这款"), pt("")),
+            CATEGORY_AVOID
+        );
     }
 
     #[test]
     fn pain_beats_controversy_and_hot() {
-        assert_eq!(classify("求助：报错怎么办", ""), CATEGORY_PAIN);
-        assert_eq!(classify("新版本上线，用户卡住求助", ""), CATEGORY_PAIN);
+        assert_eq!(classify(pt("求助：报错怎么办"), pt("")), CATEGORY_PAIN);
+        assert_eq!(classify(pt("新版本上线，用户卡住求助"), pt("")), CATEGORY_PAIN);
     }
 
     #[test]
     fn controversy_beats_hot() {
-        assert_eq!(classify("最新发布被质疑，到底是炒作吗", ""), CATEGORY_CONTROVERSY);
+        assert_eq!(
+            classify(pt("最新发布被质疑，到底是炒作吗"), pt("")),
+            CATEGORY_CONTROVERSY
+        );
     }
 
     #[test]
     fn hot_is_detected() {
-        assert_eq!(classify("官方重磅发布新版本", ""), CATEGORY_HOT);
+        assert_eq!(classify(pt("官方重磅发布新版本"), pt("")), CATEGORY_HOT);
     }
 
     #[test]
     fn dry_is_the_fallback_bucket() {
-        assert_eq!(classify("如何写好一篇技术文章", ""), CATEGORY_DRY);
-        assert_eq!(classify("", ""), CATEGORY_DRY);
+        assert_eq!(classify(pt("如何写好一篇技术文章"), pt("")), CATEGORY_DRY);
+        assert_eq!(classify(pt(""), pt("")), CATEGORY_DRY);
     }
 
     /// 摘要也要参与判定——很多信号只出现在摘要里。
     #[test]
     fn summary_participates_in_classification() {
-        assert_eq!(classify("标题很普通", "正文提到了踩坑"), CATEGORY_AVOID);
+        assert_eq!(
+            classify(pt("标题很普通"), pt("正文提到了踩坑")),
+            CATEGORY_AVOID
+        );
     }
 
     /// 四张词表必须**两两不相交**（干货是兜底桶，本来就没有词表）。
@@ -971,13 +1057,41 @@ mod tests {
         );
     }
 
-    /// 英文标点后面要留空格——`end.` + `Next` 不该粘成 "end.Next"。
+    /// 英文句末标点后面要留空格——`end.` + `Next` 不该粘成 "end.Next"。
     #[test]
     fn ascii_punctuation_boundary_keeps_a_space() {
         assert_eq!(
             plain_text("<p>end.<b>Next</b></p>"),
             "end. Next",
             "英文标点后应留空格"
+        );
+    }
+
+    /// 小数点**不是**词边界：`3.` + `14` 是 `3.14`。
+    ///
+    /// 「凡是标点后面就插空格」会把小数拆成 "3. 14"——
+    /// 这段文本会作为 `material.summary` **落库并展示**给用户，数字被改坏了。
+    #[test]
+    fn decimal_number_is_not_split_at_a_tag_boundary() {
+        assert_eq!(
+            plain_text("<span>3.</span><span>14</span>"),
+            "3.14",
+            "小数不应被标签边界切开"
+        );
+    }
+
+    /// 词内标点（连字符、下划线）同样**不是**词边界。
+    #[test]
+    fn hyphenated_word_is_not_split_at_a_tag_boundary() {
+        assert_eq!(
+            plain_text("<span>well-</span><span>known</span>"),
+            "well-known",
+            "连字符词不应被切开"
+        );
+        assert_eq!(
+            plain_text("<span>foo_</span><span>bar</span>"),
+            "foo_bar",
+            "下划线词不应被切开"
         );
     }
 
@@ -999,6 +1113,21 @@ mod tests {
         assert!(!text.contains("避雷"), "title/iframe 内容不应进入正文，实际: {text}");
     }
 
+    /// 内联 SVG 的 `<text>` 也不是正文。
+    ///
+    /// 图标里的字恰好含关键词时，会把一条普通素材误判成避雷/热点。
+    #[test]
+    fn inline_svg_text_is_not_body_text() {
+        let text = plain_text("<p>正文</p><svg><text>避雷</text></svg>");
+        assert!(!text.contains("避雷"), "SVG 里的文字不应进入正文，实际: {text}");
+    }
+
+    /// 连续空白折叠成一个空格。
+    #[test]
+    fn plain_text_collapses_runs_of_whitespace() {
+        assert_eq!(plain_text("<p>a   \n  b</p>"), "a b");
+    }
+
     /// `classify` 是**纯文本**入口：它不剥 HTML，也不该丢字。
     ///
     /// 这条同时钉住两个语义：`<script>` 里的字**算**正文
@@ -1007,15 +1136,34 @@ mod tests {
     fn classify_treats_input_as_plain_text() {
         // 纯文本入口不做 HTML 解析：`<script>` 里的字照样参与判定。
         assert_eq!(
-            classify("标题", "<script>var x='避雷'</script>"),
+            classify(pt("标题"), pt("<script>var x='避雷'</script>")),
             CATEGORY_AVOID,
             "纯文本入口不剥标签"
         );
         // 而 HTML 入口要先剥——同一段输入，两个入口结论不同。
         assert_eq!(
-            classify_html("标题", "<script>var x='避雷'</script>"),
+            classify_html(mk("标题"), mk("<script>var x='避雷'</script>")),
             CATEGORY_DRY,
             "HTML 入口要剥掉 script 子树"
+        );
+    }
+
+    /// 纯文本入口**不丢字**——这正是拆成两个入口的理由。
+    ///
+    /// html5ever 会把 `<a争议>` 当成一个标签（标签名允许含非 ASCII 字符），
+    /// 剥成纯文本后整段消失，连带「争议」这个词也没了。
+    /// 纯文本入口不做解析，字符原样保留，判定照常生效。
+    #[test]
+    fn plain_text_entry_does_not_swallow_tag_like_content() {
+        assert_eq!(
+            classify(pt("<a争议>"), pt("")),
+            CATEGORY_CONTROVERSY,
+            "纯文本入口不该丢字"
+        );
+        assert_eq!(
+            classify_html(mk("<a争议>"), mk("")),
+            CATEGORY_DRY,
+            "HTML 入口里 `<a争议>` 整个是标签名，正文为空"
         );
     }
 
@@ -1025,11 +1173,54 @@ mod tests {
     /// （直接拿原始 HTML 匹配），本条会红。
     #[test]
     fn classify_html_strips_html_before_matching() {
-        assert_eq!(classify_html("<p>踩坑指南</p>", ""), CATEGORY_AVOID);
+        assert_eq!(classify_html(mk("<p>踩坑指南</p>"), mk("")), CATEGORY_AVOID);
         assert_eq!(
-            classify_html("标题很普通", "<div><script>var x='避雷'</script>正文</div>"),
+            classify_html(mk("标题很普通"), mk("<div><script>var x='避雷'</script>正文</div>")),
             CATEGORY_DRY,
             "script 里的词不能算进正文"
+        );
+    }
+
+    /// `&nbsp;`（U+00A0）**不能**把多字中文词切开。
+    ///
+    /// 「不要&nbsp;买这款」若被切成「不要 买这款」，「不要买」就匹配不上，
+    /// 这条避雷素材会被丢进兜底桶「干货素材」——而且**不报任何错**。
+    #[test]
+    fn nbsp_does_not_split_a_chinese_keyword() {
+        assert_eq!(
+            classify_html(mk("<p>不要&nbsp;买这款</p>"), mk("")),
+            CATEGORY_AVOID,
+            "不换行空格不该把「不要买」切开"
+        );
+        let text = plain_text("<p>不要&nbsp;买这款</p>");
+        assert!(
+            !text.contains("不要 买这款"),
+            "正文里不该凭空多出普通空格，实际: {text}"
+        );
+    }
+
+    /// 纯文本入口同样不受空白影响。
+    ///
+    /// 用户手打的标题、库里读出来的摘要都可能是「不要 买这款」这种形态。
+    #[test]
+    fn whitespace_does_not_split_a_chinese_keyword() {
+        assert_eq!(
+            classify(pt("不要 买这款"), pt("")),
+            CATEGORY_AVOID,
+            "空白不该把「不要买」切开"
+        );
+    }
+
+    /// 关键词**不能跨字段**命中。
+    ///
+    /// 「不要」（标题）+「买这款」（摘要）不能被拼成「不要买这款」——
+    /// 否则一条普通素材会因为标题摘要恰好相邻而落到避雷桶。
+    #[test]
+    fn keywords_do_not_span_title_and_summary() {
+        assert_eq!(
+            classify(pt("不要"), pt("买这款")),
+            CATEGORY_DRY,
+            "关键词不应跨标题与摘要拼接命中"
         );
     }
 }
@@ -1060,6 +1251,13 @@ pub const MAX_WEIGHT: f64 = 3.0;
 /// 时间戳的存储格式（**本地时间**，与 DB 的 `datetime('now','localtime')` 对齐）。
 pub const TS_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
+/// 解析用的格式：比 `TS_FORMAT` 多一段**可选**的小数秒。
+///
+/// `%.f` 的「可选」是关键：它既能吃下 `2026-12-10 12:00:00.123`，
+/// 也能吃下不带小数秒的 `2026-12-10 12:00:00`——
+/// 所以解析只用这一个格式就够，不必先试标准格式再试带小数的。
+const TS_PARSE_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.f";
+
 /// 热度分保留的小数位数的缩放因子（`10^4`）。
 ///
 /// 用来把分数四舍五入到 4 位小数，避免浮点噪声
@@ -1069,9 +1267,18 @@ const SCORE_SCALE: f64 = 10_000.0;
 /// 一天有多少秒。算「小数天」时用。
 const SECS_PER_DAY: f64 = 86_400.0;
 
-/// 解析 `%Y-%m-%d %H:%M:%S` 格式的时间戳。解析不了返回 `None`。
+/// 解析时间戳。解析不了返回 `None`。
+///
+/// 接受 `%Y-%m-%d %H:%M:%S` 与 `%Y-%m-%d %H:%M:%S%.f` 两种形态。
+///
+/// **不接受 RFC 3339**（`2026-12-10T12:00:00Z`）：那是带时区的，
+/// 与库里存的**本地时间**不是一个基准，混着算会让热度整体偏一个时区。
+/// 要用 RFC 3339 就先转成本地时间再存。
+///
+/// **解析失败与「没有时间」同归 `UNKNOWN_RECENCY`，且不报错**——
+/// 所以写入方必须用本模块的 `format_local` 产出时间戳，别自己拼字符串。
 pub fn parse_published_at(s: &str) -> Option<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(s.trim(), TS_FORMAT).ok()
+    NaiveDateTime::parse_from_str(s.trim(), TS_PARSE_FORMAT).ok()
 }
 
 /// 把 Unix 秒级时间戳格式化成本地时间字符串。
@@ -1097,6 +1304,10 @@ pub fn format_local(secs: i64) -> Option<String> {
 /// 于是「昨天 23:00 发布」和「今天 12:00 发布」得到同一个系数（都算 0 天 → 1.0），
 /// 而且曲线在每天 0 点会突然掉 9.4%，按天跳成阶梯。
 ///
+/// **夏令时切换当天有 ±1 小时误差**：`now` 与 `t` 都是**墙钟**时间，
+/// 夏令时回拨的那一小时里同一个墙钟对应两个真实瞬间，naive 相减分不清。
+/// 影响 <1%（半衰期 7 天，1 小时只占 0.6%），不值得为此引入时区库。
+///
 /// `now` 必须是**本地时间**（`Local::now().naive_local()`）——
 /// 传 UTC 会整体偏一个时区，热度排序静默错乱。
 pub fn recency(published_at: Option<&str>, now: NaiveDateTime) -> f64 {
@@ -1118,8 +1329,18 @@ pub fn recency(published_at: Option<&str>, now: NaiveDateTime) -> f64 {
 /// 权重被夹到 `[0.1, 3.0]`——用户可能填 0 或 100，前者会让素材永远沉底，
 /// 后者会让它永远置顶。
 ///
+/// **NaN 单独挡掉**：`clamp` 挡不住 NaN（NaN 与任何数的比较都返回 false），
+/// 而 NaN 一路传下去会被 SQLite 存成 NULL——「已打分」就变成了「未打分」。
+/// `±inf` 仍由 `clamp` 正常处理（→ 0.1 / 3.0）。
+///
+/// **返回 0.0 是「有效分数」**，与「未打分」（`None`）语义不同：
+/// 写入路径必须显式列出 `hot_score` 列，未打分就写 NULL。
+///
 /// `now` 必须是**本地时间**（`Local::now().naive_local()`）。
 pub fn hot_score(weight: f64, published_at: Option<&str>, now: NaiveDateTime) -> f64 {
+    if weight.is_nan() {
+        return 0.0;
+    }
     let w = weight.clamp(MIN_WEIGHT, MAX_WEIGHT);
     (w * recency(published_at, now) * SCORE_SCALE).round() / SCORE_SCALE
 }
@@ -1225,6 +1446,38 @@ mod tests {
         assert!((s - 1.0).abs() < 1e-6, "2.0 × 0.5 = 1.0，实际: {s}");
     }
 
+    /// 时间未知时，`hot_score` 也要走中性系数（0.5），而不是别的分支。
+    #[test]
+    fn hot_score_with_unknown_published_at_uses_half_recency() {
+        // 2.0 × 0.5 = 1.0
+        let s = hot_score(2.0, None, now());
+        assert!((s - 1.0).abs() < 1e-9, "未知时间的热度应折半，实际: {s}");
+        let s = hot_score(2.0, Some("不是时间"), now());
+        assert!((s - 1.0).abs() < 1e-9, "解析失败的时刻同样折半，实际: {s}");
+    }
+
+    /// 分数的**具体值**必须钉死。
+    ///
+    /// 只断言「小数位 ≤ 4」区分不出四舍五入与截断，也不校验任何数值。
+    /// 这条用黄金值把整条计算链（时效 × 权重 × 舍入）钉死：
+    /// recency(3 天) = 0.5^(3/7) ≈ 0.742997，
+    /// 0.742997 × 1.23456 ≈ 0.917274 → 四舍五入到 4 位 = 0.9173。
+    #[test]
+    fn hot_score_has_a_pinned_golden_value() {
+        let s = hot_score(1.23456, Some(&ts(3)), now());
+        assert!((s - 0.9173).abs() < 1e-9, "热度分应等于 0.9173，实际: {s}");
+    }
+
+    /// NaN 权重不能变成 NaN 分数。
+    ///
+    /// NaN 存进 SQLite 会变成 NULL，「已打分」就变成了「未打分」。
+    #[test]
+    fn nan_weight_does_not_produce_nan_score() {
+        let s = hot_score(f64::NAN, Some(&ts(0)), now());
+        assert!(!s.is_nan(), "NaN 权重不应产出 NaN 分数，实际: {s}");
+        assert_eq!(s, 0.0, "NaN 权重的分数应是 0.0，实际: {s}");
+    }
+
     /// 分数保留 4 位小数，避免浮点噪声写进库里。
     #[test]
     fn hot_score_is_rounded_to_four_decimals() {
@@ -1238,11 +1491,32 @@ mod tests {
         assert!(parse_published_at("2026/12/10").is_none());
         assert!(parse_published_at("").is_none());
         assert!(parse_published_at("2026-12-10 12:00:00").is_some());
+        // RFC 3339 带时区，与库里的本地时间不是一个基准，不接受。
+        assert!(
+            parse_published_at("2026-12-10T12:00:00Z").is_none(),
+            "RFC 3339 不该被接受"
+        );
         // 前后空白要能被 trim 掉——从 DB 读出来的 TEXT 是可能带空白的。
         assert!(
             parse_published_at("  2026-12-10 12:00:00  ").is_some(),
             "前后空白应被 trim 掉"
         );
+    }
+
+    /// 带小数秒的时间戳也要能解析。
+    ///
+    /// `chrono` 的 `NaiveDateTime` 默认 `Display` 就带毫秒——
+    /// 解析不了它，整批素材的时效系数会恒为 0.5（静默降级）。
+    #[test]
+    fn parse_accepts_fractional_seconds() {
+        let t = parse_published_at("2026-12-10 12:00:00.123").expect("带小数秒的时间戳应能解析");
+        assert_eq!(
+            t.format(TS_FORMAT).to_string(),
+            "2026-12-10 12:00:00",
+            "小数秒部分应被丢弃——存储格式是秒级精度"
+        );
+        // 不带小数秒的老格式依然能解析。
+        assert!(parse_published_at("2026-12-10 12:00:00").is_some());
     }
 
     /// Unix 秒 → 本地时间字符串。跨时区时也必须能跑通。
@@ -1278,7 +1552,7 @@ cargo test --manifest-path src-tauri/Cargo.toml domain::classify
 cargo test --manifest-path src-tauri/Cargo.toml domain::score
 ```
 
-Expected: `classify` **16 条**、`score` **11 条**，全 PASS。
+Expected: `classify` **23 条**、`score` **15 条**，全 PASS。
 
 > **必须先注册再跑测试**：没在 `mod.rs` 里 `pub mod` 声明的 `.rs` 文件
 > **根本不会被 rustc 编译**，测试命令会匹配到 **0 条测试**、打印 `ok`——
@@ -1300,7 +1574,7 @@ Expected: `classify` **16 条**、`score` **11 条**，全 PASS。
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Expected: 全绿（基线 92 + 本任务 27 = **119 条**）
+Expected: 全绿（基线 92 + 本任务 38 = **130 条**）
 
 - [ ] **Step 6: 提交**
 
@@ -1507,7 +1781,13 @@ pub fn add_manual(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| classify::classify(&title, content.unwrap_or("")).to_string());
+        .unwrap_or_else(|| {
+            classify::classify(
+                classify::PlainText(&title),
+                classify::PlainText(content.unwrap_or("")),
+            )
+            .to_string()
+        });
 
     let m = Material {
         id: 0,
@@ -1915,7 +2195,7 @@ Expected: PASS（15 条）
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Expected: 全绿（基线 119 + 本任务 15 = **134 条**）
+Expected: 全绿（基线 130 + 本任务 15 = **145 条**）
 
 - [ ] **Step 5: 提交**
 
@@ -2424,7 +2704,7 @@ git add src-tauri/src/domain/source_config.rs src-tauri/src/domain/task_run.rs s
 git commit -m "feat(domain): 采集源与任务记录的 SQL"
 ```
 
-Expected: 全绿（基线 134 + 本任务 12 = **146 条**）
+Expected: 全绿（基线 145 + 本任务 12 = **157 条**）
 
 ---
 
@@ -2760,7 +3040,7 @@ git add src-tauri/src/infra/http.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): HTTP 客户端 + 单域名限速（并发 1、间隔 2 秒）"
 ```
 
-Expected: 全绿（基线 146 + 本任务 7 = **153 条**）
+Expected: 全绿（基线 157 + 本任务 7 = **164 条**）
 
 ---
 
@@ -3071,7 +3351,7 @@ git add src-tauri/src/infra/robots.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): robots.txt 解析与判定"
 ```
 
-Expected: 全绿（基线 153 + 本任务 11 = **164 条**）
+Expected: 全绿（基线 164 + 本任务 11 = **175 条**）
 
 ---
 
@@ -3227,7 +3507,12 @@ pub fn build_materials(
         .iter()
         .take(MAX_ENTRIES_PER_SOURCE)
         .map(|e| {
-            let category = classify::classify(&e.title, e.summary.as_deref().unwrap_or(""));
+            // 标题与摘要都已是**纯文本**（`parse_feed` 用 `plain_text` 剥过），
+            // 所以走纯文本入口——类型上不能传 HTML 进来。
+            let category = classify::classify(
+                classify::PlainText(&e.title),
+                classify::PlainText(e.summary.as_deref().unwrap_or("")),
+            );
             let hot = score::hot_score(source.weight, e.published_at.as_deref(), now);
             Material {
                 id: 0,
@@ -3596,7 +3881,7 @@ git add src-tauri/src/domain/collector.rs src-tauri/src/domain/mod.rs src-tauri/
 git commit -m "feat(domain): 采集编排（robots 判定、限速、限长、幂等落库）"
 ```
 
-Expected: 全绿（基线 164 + 本任务 8 = **172 条**）
+Expected: 全绿（基线 175 + 本任务 8 = **183 条**）
 
 ---
 
@@ -5558,7 +5843,11 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] v1 → v2 的**增量升级路径**有测试，升级既不丢老素材的**行**，也不**改写**它的字段值（fingerprint / hot_score / used_count）
 - [ ] 指纹公式与 `001_init.sql` 的规格表**逐字一致**（`None` 与 `Some(0)` 不撞）
 - [ ] `classify` 是**纯文本**入口、`classify_html` 是 HTML 入口——纯文本里的尖括号内容不丢字
+- [ ] 两个入口用 `PlainText` / `Markup` **newtype** 分开——传错类型**编译不过**
+- [ ] 空白（`&nbsp;`、换行）**不会**把多字中文关键词切开（匹配前要去空白）
+- [ ] 小数点与连字符词**不会**被标签边界切开（`3.14`、`well-known`）
 - [ ] 时效按**小数天**连续衰减（跨 24 小时边界不跳变），`format_local` 用 `earliest()` 不用 `single()`
+- [ ] `hot_score` 遇到 NaN 权重返回 0.0 而不是 NaN（NaN 存进 SQLite 会变成 NULL）
 - [ ] upsert 走 `ON CONFLICT`，**没有**「先 SELECT 查重再 INSERT」
 - [ ] upsert 的 `DO UPDATE` **不碰** `used_count`
 - [ ] `domain/**` 里**没有** `use tauri::`

@@ -18,6 +18,13 @@ pub const MAX_WEIGHT: f64 = 3.0;
 /// 时间戳的存储格式（**本地时间**，与 DB 的 `datetime('now','localtime')` 对齐）。
 pub const TS_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
+/// 解析用的格式：比 `TS_FORMAT` 多一段**可选**的小数秒。
+///
+/// `%.f` 的「可选」是关键：它既能吃下 `2026-12-10 12:00:00.123`，
+/// 也能吃下不带小数秒的 `2026-12-10 12:00:00`——
+/// 所以解析只用这一个格式就够，不必先试标准格式再试带小数的。
+const TS_PARSE_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.f";
+
 /// 热度分保留的小数位数的缩放因子（`10^4`）。
 ///
 /// 用来把分数四舍五入到 4 位小数，避免浮点噪声
@@ -27,9 +34,18 @@ const SCORE_SCALE: f64 = 10_000.0;
 /// 一天有多少秒。算「小数天」时用。
 const SECS_PER_DAY: f64 = 86_400.0;
 
-/// 解析 `%Y-%m-%d %H:%M:%S` 格式的时间戳。解析不了返回 `None`。
+/// 解析时间戳。解析不了返回 `None`。
+///
+/// 接受 `%Y-%m-%d %H:%M:%S` 与 `%Y-%m-%d %H:%M:%S%.f` 两种形态。
+///
+/// **不接受 RFC 3339**（`2026-12-10T12:00:00Z`）：那是带时区的，
+/// 与库里存的**本地时间**不是一个基准，混着算会让热度整体偏一个时区。
+/// 要用 RFC 3339 就先转成本地时间再存。
+///
+/// **解析失败与「没有时间」同归 `UNKNOWN_RECENCY`，且不报错**——
+/// 所以写入方必须用本模块的 `format_local` 产出时间戳，别自己拼字符串。
 pub fn parse_published_at(s: &str) -> Option<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(s.trim(), TS_FORMAT).ok()
+    NaiveDateTime::parse_from_str(s.trim(), TS_PARSE_FORMAT).ok()
 }
 
 /// 把 Unix 秒级时间戳格式化成本地时间字符串。
@@ -55,6 +71,10 @@ pub fn format_local(secs: i64) -> Option<String> {
 /// 于是「昨天 23:00 发布」和「今天 12:00 发布」得到同一个系数（都算 0 天 → 1.0），
 /// 而且曲线在每天 0 点会突然掉 9.4%，按天跳成阶梯。
 ///
+/// **夏令时切换当天有 ±1 小时误差**：`now` 与 `t` 都是**墙钟**时间，
+/// 夏令时回拨的那一小时里同一个墙钟对应两个真实瞬间，naive 相减分不清。
+/// 影响 <1%（半衰期 7 天，1 小时只占 0.6%），不值得为此引入时区库。
+///
 /// `now` 必须是**本地时间**（`Local::now().naive_local()`）——
 /// 传 UTC 会整体偏一个时区，热度排序静默错乱。
 pub fn recency(published_at: Option<&str>, now: NaiveDateTime) -> f64 {
@@ -76,8 +96,18 @@ pub fn recency(published_at: Option<&str>, now: NaiveDateTime) -> f64 {
 /// 权重被夹到 `[0.1, 3.0]`——用户可能填 0 或 100，前者会让素材永远沉底，
 /// 后者会让它永远置顶。
 ///
+/// **NaN 单独挡掉**：`clamp` 挡不住 NaN（NaN 与任何数的比较都返回 false），
+/// 而 NaN 一路传下去会被 SQLite 存成 NULL——「已打分」就变成了「未打分」。
+/// `±inf` 仍由 `clamp` 正常处理（→ 0.1 / 3.0）。
+///
+/// **返回 0.0 是「有效分数」**，与「未打分」（`None`）语义不同：
+/// 写入路径必须显式列出 `hot_score` 列，未打分就写 NULL。
+///
 /// `now` 必须是**本地时间**（`Local::now().naive_local()`）。
 pub fn hot_score(weight: f64, published_at: Option<&str>, now: NaiveDateTime) -> f64 {
+    if weight.is_nan() {
+        return 0.0;
+    }
     let w = weight.clamp(MIN_WEIGHT, MAX_WEIGHT);
     (w * recency(published_at, now) * SCORE_SCALE).round() / SCORE_SCALE
 }
@@ -183,6 +213,38 @@ mod tests {
         assert!((s - 1.0).abs() < 1e-6, "2.0 × 0.5 = 1.0，实际: {s}");
     }
 
+    /// 时间未知时，`hot_score` 也要走中性系数（0.5），而不是别的分支。
+    #[test]
+    fn hot_score_with_unknown_published_at_uses_half_recency() {
+        // 2.0 × 0.5 = 1.0
+        let s = hot_score(2.0, None, now());
+        assert!((s - 1.0).abs() < 1e-9, "未知时间的热度应折半，实际: {s}");
+        let s = hot_score(2.0, Some("不是时间"), now());
+        assert!((s - 1.0).abs() < 1e-9, "解析失败的时刻同样折半，实际: {s}");
+    }
+
+    /// 分数的**具体值**必须钉死。
+    ///
+    /// 只断言「小数位 ≤ 4」区分不出四舍五入与截断，也不校验任何数值。
+    /// 这条用黄金值把整条计算链（时效 × 权重 × 舍入）钉死：
+    /// recency(3 天) = 0.5^(3/7) ≈ 0.742997，
+    /// 0.742997 × 1.23456 ≈ 0.917274 → 四舍五入到 4 位 = 0.9173。
+    #[test]
+    fn hot_score_has_a_pinned_golden_value() {
+        let s = hot_score(1.23456, Some(&ts(3)), now());
+        assert!((s - 0.9173).abs() < 1e-9, "热度分应等于 0.9173，实际: {s}");
+    }
+
+    /// NaN 权重不能变成 NaN 分数。
+    ///
+    /// NaN 存进 SQLite 会变成 NULL，「已打分」就变成了「未打分」。
+    #[test]
+    fn nan_weight_does_not_produce_nan_score() {
+        let s = hot_score(f64::NAN, Some(&ts(0)), now());
+        assert!(!s.is_nan(), "NaN 权重不应产出 NaN 分数，实际: {s}");
+        assert_eq!(s, 0.0, "NaN 权重的分数应是 0.0，实际: {s}");
+    }
+
     /// 分数保留 4 位小数，避免浮点噪声写进库里。
     #[test]
     fn hot_score_is_rounded_to_four_decimals() {
@@ -196,11 +258,32 @@ mod tests {
         assert!(parse_published_at("2026/12/10").is_none());
         assert!(parse_published_at("").is_none());
         assert!(parse_published_at("2026-12-10 12:00:00").is_some());
+        // RFC 3339 带时区，与库里的本地时间不是一个基准，不接受。
+        assert!(
+            parse_published_at("2026-12-10T12:00:00Z").is_none(),
+            "RFC 3339 不该被接受"
+        );
         // 前后空白要能被 trim 掉——从 DB 读出来的 TEXT 是可能带空白的。
         assert!(
             parse_published_at("  2026-12-10 12:00:00  ").is_some(),
             "前后空白应被 trim 掉"
         );
+    }
+
+    /// 带小数秒的时间戳也要能解析。
+    ///
+    /// `chrono` 的 `NaiveDateTime` 默认 `Display` 就带毫秒——
+    /// 解析不了它，整批素材的时效系数会恒为 0.5（静默降级）。
+    #[test]
+    fn parse_accepts_fractional_seconds() {
+        let t = parse_published_at("2026-12-10 12:00:00.123").expect("带小数秒的时间戳应能解析");
+        assert_eq!(
+            t.format(TS_FORMAT).to_string(),
+            "2026-12-10 12:00:00",
+            "小数秒部分应被丢弃——存储格式是秒级精度"
+        );
+        // 不带小数秒的老格式依然能解析。
+        assert!(parse_published_at("2026-12-10 12:00:00").is_some());
     }
 
     /// Unix 秒 → 本地时间字符串。跨时区时也必须能跑通。
