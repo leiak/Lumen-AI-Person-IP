@@ -13,14 +13,14 @@ pub const STATUS_SUCCESS: &str = "success";
 /// 任务状态：失败。
 pub const STATUS_FAILED: &str = "failed";
 
-/// 列出的默认条数。
-pub const DEFAULT_LIMIT: i64 = 20;
+/// 列表默认条数。
+pub const DEFAULT_LIMIT: i64 = 200;
 
-/// 列出的条数上限。
+/// 列表条数上限。
 ///
 /// 上限存在的理由：`limit` 是前端传进来的，一个 `limit = 1000000`
 /// 会把整库任务记录拉进内存——任务记录是随每次采集不断增长的单表。
-pub const MAX_LIMIT: i64 = 200;
+pub const MAX_LIMIT: i64 = 1000;
 
 /// 新建一条任务记录，返回**落库后**的那份。
 ///
@@ -44,7 +44,7 @@ pub fn mark_running(conn: &DbConn, id: i64) -> Result<(), String> {
     let n = conn
         .execute(
             "UPDATE task_run SET status = ?2, started_at = datetime('now','localtime'),
-             attempt = attempt + 1 WHERE id = ?1",
+             attempt = COALESCE(attempt, 0) + 1 WHERE id = ?1",
             params![id, STATUS_RUNNING],
         )
         .map_err(|e| format!("更新任务状态失败: {}", brief_error(&e)))?;
@@ -81,19 +81,30 @@ pub fn finish(conn: &DbConn, id: i64, status: &str, message: Option<&str>) -> Re
 }
 
 /// 列出最近的任务记录，按 id 降序。
-pub fn list(conn: &DbConn, limit: i64) -> Result<Vec<TaskRun>, String> {
+///
+/// `limit` 为 `None` 用默认条数。
+pub fn list(conn: &DbConn, limit: Option<i64>) -> Result<Vec<TaskRun>, String> {
+    let limit = effective_limit(limit);
     let sql = format!("SELECT {COLUMNS} FROM task_run ORDER BY id DESC LIMIT ?1");
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| format!("准备任务查询失败: {}", brief_error(&e)))?;
     let rows = stmt
-        .query_map(params![limit.clamp(1, MAX_LIMIT)], row_to_task)
+        .query_map(params![limit], row_to_task)
         .map_err(|e| format!("查询任务失败: {}", brief_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r.map_err(|e| format!("读取任务出错: {}", brief_error(&e)))?);
     }
     Ok(out)
+}
+
+/// 把传入的 limit 夹到 `[1, MAX_LIMIT]`；`None` 用默认条数。
+///
+/// 抽成纯函数是为了能**直接测这张表**——在 SQL 层只看得到「返回了几行」，
+/// 「夹到 1」和「夹到 2」不造够数据区分不出来。
+fn effective_limit(limit: Option<i64>) -> i64 {
+    limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
 
 /// 读取单条任务（复用传入的连接）。
@@ -156,7 +167,7 @@ mod tests {
         mark_running(&conn, t.id).expect("标记运行");
         finish(&conn, t.id, STATUS_SUCCESS, Some("采到 3 条")).expect("标记完成");
 
-        let rows = list(&conn, 10).expect("列出");
+        let rows = list(&conn, Some(10)).expect("列出");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, STATUS_SUCCESS);
         assert_eq!(rows[0].message.as_deref(), Some("采到 3 条"));
@@ -171,7 +182,7 @@ mod tests {
         let conn = conn(&pool).expect("取连接");
         start(&conn, "a").expect("创建");
         start(&conn, "b").expect("创建");
-        let rows = list(&conn, 10).expect("列出");
+        let rows = list(&conn, Some(10)).expect("列出");
         assert_eq!(rows[0].job, "b");
         assert_eq!(rows[1].job, "a");
     }
@@ -183,7 +194,7 @@ mod tests {
         for i in 0..5 {
             start(&conn, &format!("job{i}")).expect("创建");
         }
-        assert_eq!(list(&conn, 2).expect("列出").len(), 2);
+        assert_eq!(list(&conn, Some(2)).expect("列出").len(), 2);
     }
 
     /// 标记不存在的任务必须报错，不能静默返回 Ok。
@@ -214,7 +225,7 @@ mod tests {
         let err = finish(&conn, t.id, "bogus", None).expect_err("非法状态应被拒绝");
         assert!(err.contains("状态"), "实际: {err}");
         // 状态没被改坏
-        let rows = list(&conn, 10).expect("列出");
+        let rows = list(&conn, Some(10)).expect("列出");
         assert_eq!(rows[0].status, STATUS_QUEUED);
     }
 
@@ -226,7 +237,48 @@ mod tests {
         let t = start(&conn, "collect").expect("创建");
         finish(&conn, t.id, STATUS_SUCCESS, Some("采到 3 条")).expect("第一次");
         finish(&conn, t.id, STATUS_SUCCESS, None).expect("第二次");
-        let rows = list(&conn, 10).expect("列出");
+        let rows = list(&conn, Some(10)).expect("列出");
         assert_eq!(rows[0].message.as_deref(), Some("采到 3 条"));
+    }
+
+    /// `effective_limit` 这张表必须钉死——
+    /// 夹取逻辑一旦被改写，SQL 层只看得见「返回了几行」，很难发现。
+    #[test]
+    fn effective_limit_clamps_into_range() {
+        assert_eq!(effective_limit(None), DEFAULT_LIMIT);
+        assert_eq!(effective_limit(Some(0)), 1, "limit=0 必须夹到 1");
+        assert_eq!(effective_limit(Some(-5)), 1, "负数必须夹到 1");
+        assert_eq!(effective_limit(Some(500)), 500);
+        assert_eq!(effective_limit(Some(100_000)), MAX_LIMIT, "超上限必须夹到上限");
+        assert_eq!(effective_limit(Some(999_999)), MAX_LIMIT);
+    }
+
+    /// DB 层确实应用了夹取：`limit = 0` 必须只回 **1 行**，不是 0 行、也不是全部行。
+    ///
+    /// 造 2 行数据是必要的：库里只有 1 行时，「夹到 1」和「夹到 2」返回的行数一样，
+    /// 区分不出来。
+    #[test]
+    fn list_limit_zero_returns_exactly_one_of_two_rows() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        start(&conn, "a").expect("创建");
+        start(&conn, "b").expect("创建");
+        assert_eq!(list(&conn, Some(0)).expect("列出").len(), 1);
+        assert_eq!(list(&conn, None).expect("列出").len(), 2, "None 用默认条数");
+    }
+
+    /// 库里有一行 `attempt IS NULL` 时读回来必须是 0，不能整行报错。
+    #[test]
+    fn null_attempt_reads_back_as_zero() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "collect").expect("创建");
+        conn.execute(
+            "UPDATE task_run SET attempt = NULL WHERE id = ?1",
+            params![t.id],
+        )
+        .expect("把尝试次数置空");
+        let rows = list(&conn, Some(10)).expect("列出");
+        assert_eq!(rows[0].attempt, 0, "NULL 应回落到 0");
     }
 }

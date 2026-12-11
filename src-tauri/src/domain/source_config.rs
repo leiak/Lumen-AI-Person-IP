@@ -178,7 +178,8 @@ pub fn delete(pool: &DbPool, id: i64) -> Result<(), String> {
             // 竞态窗口：查完之后、删之前，采集器给这个源插了素材。
             // 外键是最终裁决——DELETE 必然撞约束。这时再回查条数给人话，
             // 而不是把 SQLite 原文抛给用户。
-            if matches!(e, rusqlite::Error::SqliteFailure(_, _))
+            if let rusqlite::Error::SqliteFailure(err, _) = &e
+                && err.code == rusqlite::ErrorCode::ConstraintViolation
                 && let Ok(m) = crate::domain::material::count_by_source(&conn, id)
                 && m > 0
             {
@@ -397,5 +398,52 @@ mod tests {
         s.name = "  ".into();
         assert!(save(&pool, &s).is_err(), "空名称应被拒绝");
         assert!(list(&pool).expect("列出").is_empty(), "被拒的源不该落库");
+    }
+
+    /// 负 id 既不是「新建」（0）也不是「更新」（>0），必须报错，不能静默新建一条。
+    #[test]
+    fn save_rejects_negative_id() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.id = -1;
+        let err = save(&pool, &s).expect_err("负 id 应被拒绝");
+        assert!(err.contains("非法"), "实际: {err}");
+        assert!(list(&pool).expect("列出").is_empty(), "被拒的源不该落库");
+    }
+
+    /// 分类名要去首尾空白；全空当「没填」，存成 NULL。
+    #[test]
+    fn category_is_normalized_on_save() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.category = Some("   ".into());
+        let saved = save(&pool, &s).expect("保存");
+        assert_eq!(saved.category, None, "全空应存成 NULL");
+
+        let mut s = source();
+        s.category = Some("  技术  ".into());
+        let saved = save(&pool, &s).expect("保存");
+        assert_eq!(saved.category.as_deref(), Some("技术"), "首尾空白应被去掉");
+    }
+
+    /// 库里有一行 `weight IS NULL` 时，**整个列表**都要能打开——
+    /// 读可空列必须用 `Option` 读，否则一行坏数据能把整张表拖垮。
+    #[test]
+    fn null_weight_does_not_break_list() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let saved = save(&pool, &source()).expect("保存");
+        conn.execute(
+            "UPDATE source_config SET weight = NULL WHERE id = ?1",
+            params![saved.id],
+        )
+        .expect("把权重置空");
+        let rows = list(&pool).expect("列表不该被一行 NULL 拖垮");
+        assert_eq!(rows.len(), 1);
+        assert!(
+            (rows[0].weight - 1.0).abs() < 1e-9,
+            "应回落到列的默认值 1.0，实际: {}",
+            rows[0].weight
+        );
     }
 }

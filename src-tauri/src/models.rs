@@ -263,7 +263,7 @@ pub struct TaskRun {
     ///
     /// `None` = 还没开始（排队中）；`Some(s)` = `datetime('now','localtime')` 形状的真实时间。
     ///
-    /// 一般情况下（`ended_at` 那一类带 DEFAULT 的列）**插入时不要显式写**——
+    /// 一般情况下（**有 DB 默认值的列**，如 `source_config.created_at`）**插入时不要显式写**——
     /// 写空串会覆盖掉 DB 的默认值，列表页就会出现空的时间，且没有任何测试会红。
     ///
     /// **但 `started_at` 是例外**：排队中的任务要**显式写 NULL**，
@@ -271,12 +271,10 @@ pub struct TaskRun {
     /// 「还没开始」的任务看起来已经开始了。真正的开始时间留到
     /// `mark_running` 时再写。
     pub started_at: Option<String>,
-    /// 由数据库默认值填充（`datetime('now','localtime')`）。
+    /// 任务结束的时间。
     ///
-    /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
-    ///
-    /// **插入时不要显式写这一列**——写空串会覆盖掉 DB 的默认值，
-    /// 列表页就会出现空的创建时间，且没有任何测试会红。
+    /// 这一列**没有 DB 默认值**——由 `finish` 显式写入 `datetime('now','localtime')`；
+    /// 任务没结束时就是 `None`。
     pub ended_at: Option<String>,
 }
 
