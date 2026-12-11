@@ -160,6 +160,19 @@ src-tauri/tauri.conf.json    ← 改：CSP
 在 `src-tauri/src/infra/db.rs` 的 `mod tests` 里追加：
 
 ```rust
+    /// 读 `material` 表的列名（按物理顺序）。
+    ///
+    /// 两处测试都要读列——抽成辅助函数，免得两段 PRAGMA 各写一遍、改一处漏一处。
+    fn material_columns(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(material)")
+            .expect("准备 PRAGMA");
+        stmt.query_map([], |r| r.get::<_, String>(1))
+            .expect("执行 PRAGMA")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("读取列名")
+    }
+
     /// `material` 表必须有 `published_at` 列。
     ///
     /// 热度分按**发布时间**衰减，`created_at` 是入库时间，不能顶替。
@@ -169,17 +182,18 @@ src-tauri/tauri.conf.json    ← 改：CSP
     fn material_has_published_at_column() {
         let (_dir, pool) = temp_db();
         let conn = conn(&pool).expect("取连接");
-        let mut stmt = conn
-            .prepare("PRAGMA table_info(material)")
-            .expect("准备 PRAGMA");
-        let cols: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(1))
-            .expect("执行 PRAGMA")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("读取列名");
+        let cols = material_columns(&conn);
         assert!(
             cols.iter().any(|c| c == "published_at"),
             "material 表缺少 published_at 列，实际列: {cols:?}"
+        );
+        // `published_at` 必须在**物理表末尾**——`ALTER TABLE ADD COLUMN` 是追加的。
+        // `Material` 结构体的 doc 注释把这条当依据（按下标取值会错位），
+        // 所以这条性质本身也得被钉住，不能只靠文档撑着。
+        assert_eq!(
+            cols.last().map(String::as_str),
+            Some("published_at"),
+            "published_at 应在表末尾（后续迁移再加列会往后排，届时需同步更新此断言）"
         );
     }
 ```
@@ -209,16 +223,23 @@ src-tauri/tauri.conf.json    ← 改：CSP
     /// 前端就分不出「没打过」和「打了 0 分」，这个类型改动就白做了。
     #[test]
     fn unscored_and_zero_score_serialize_differently() {
-        let mut unscored = Material::default();
-        unscored.hot_score = None;
-        let mut zero = Material::default();
-        zero.hot_score = Some(0.0);
+        // 用结构体更新语法而不是「先 default 再赋值」：
+        // 后者会触发 clippy::field_reassign_with_default，且读起来更像「事后改」。
+        let unscored = Material { hot_score: None, ..Default::default() };
+        let zero = Material { hot_score: Some(0.0), ..Default::default() };
 
         let a = serde_json::to_value(&unscored).expect("序列化未打分");
         let b = serde_json::to_value(&zero).expect("序列化 0 分");
-        assert!(
-            a["hotScore"].is_null(),
-            "未打分应序列化为 null，实际: {a}"
+        // **不能用 `a["hotScore"].is_null()`**：`serde_json::Value` 的
+        // `Index<&str>` 对**不存在的键返回 `&Value::Null`**（不是 panic），
+        // 所以旧写法在「键整个缺失」时也判绿——将来谁给 hot_score 加了
+        // `#[serde(skip_serializing_if = "Option::is_none")]`，
+        // 前端拿到的就是 `undefined` 而不是 `null`，`x === null` 不成立，
+        // 这个回归会静默溜过去。必须用 `get()` 把「键缺失」和「值为 null」分开。
+        assert_eq!(
+            a.as_object().expect("应是对象").get("hotScore"),
+            Some(&serde_json::Value::Null),
+            "未打分应序列化为显式的 null（键必须存在），实际: {a}"
         );
         assert_eq!(
             b["hotScore"],
@@ -240,8 +261,8 @@ src-tauri/tauri.conf.json    ← 改：CSP
     /// - 省略该列 → 存成 0.0（「打了 0 分」）——**这是坑，不是目标行为**。
     ///
     /// 写素材的路径（`domain::material::upsert`）必须**始终显式列出**这一列。
-    /// 这条测试就是那个约定的执行者：将来谁写了省略该列的 INSERT，
-    /// 看到这条测试的注释就会想起来。
+    /// 这条测试只钉住**schema 的坑**，它不检查应用的写入路径——
+    /// 真正守写入路径的是 Task 4 的 `upsert_keeps_unscored_hot_score_as_null`。
     ///
     /// **为什么不去改 `001_init.sql` 把默认值改成 NULL**：
     /// `001_init.sql` 已定稿，后续切片只能通过新增 `002_*.sql` 迁移改结构；
@@ -330,9 +351,13 @@ src-tauri/tauri.conf.json    ← 改：CSP
             )
             .expect("插人设");
             let ip_id = raw.last_insert_rowid();
+            // **显式写非默认值**：省略 `hot_score` 会命中 `DEFAULT 0`，
+            // 那条「老素材」落库就变成「打了 0 分」而不是「未打分」——
+            // 同一个坑在另一条测试里被警告，在这里却没人断言。
+            // 写 12.5 / 3 是为了让升级前后有可比对的「真实数据」。
             raw.execute(
-                "INSERT INTO material (ip_id, source, title, fingerprint)
-                 VALUES (?1, 'rss', '老素材', 'fp-old')",
+                "INSERT INTO material (ip_id, source, title, fingerprint, hot_score, used_count)
+                 VALUES (?1, 'rss', '老素材', 'fp-old', 12.5, 3)",
                 rusqlite::params![ip_id],
             )
             .expect("插素材");
@@ -342,17 +367,10 @@ src-tauri/tauri.conf.json    ← 改：CSP
         let pool = open(&path).expect("打开数据库");
         let conn = conn(&pool).expect("取连接");
 
-        let versions = applied_versions(&conn).expect("读版本");
+        let versions = applied_versions_sorted(&conn).expect("读版本");
         assert_eq!(versions, vec![1, 2], "应记录版本 1 与 2");
 
-        let mut stmt = conn
-            .prepare("PRAGMA table_info(material)")
-            .expect("准备 PRAGMA");
-        let cols: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(1))
-            .expect("执行 PRAGMA")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("读取列名");
+        let cols = material_columns(&conn);
         assert!(
             cols.iter().any(|c| c == "published_at"),
             "升级后 material 表应有 published_at 列，实际列: {cols:?}"
@@ -361,7 +379,27 @@ src-tauri/tauri.conf.json    ← 改：CSP
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM material", [], |r| r.get(0))
             .expect("计数");
-        assert_eq!(n, 1, "升级不能丢数据");
+        assert_eq!(n, 1, "升级不能丢行：老素材这一行必须还在");
+
+        // 只查行数不够：迁移可能改写字段值而不改行数。
+        // fingerprint 是去重键（001_init.sql 上有唯一索引 idx_material_ip_fp），
+        // 被静默清空会让老素材集体失去去重保护，而行数断言照样是 1。
+        // fingerprint 用 Option<String> 读：被改写成 NULL 时 rusqlite 会抛
+        // InvalidColumnType，读不到值，断言也就无从谈起。
+        let (fp, hs, uc): (Option<String>, Option<f64>, i64) = conn
+            .query_row(
+                "SELECT fingerprint, hot_score, used_count FROM material WHERE title = '老素材'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("读老素材字段");
+        assert_eq!(
+            fp.as_deref(),
+            Some("fp-old"),
+            "升级不能改写老素材的 fingerprint"
+        );
+        assert_eq!(hs, Some(12.5), "升级不能改写老素材的 hot_score");
+        assert_eq!(uc, 3, "升级不能改写老素材的 used_count");
 
         let published_at: Option<String> = conn
             .query_row(
@@ -445,7 +483,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
     /// **写入时必须显式列出这一列**，未打分就写 `NULL`。
     /// 省略它会命中 `001_init.sql` 里的 `DEFAULT 0`，存成 `0.0`——
     /// 读回来就成了「打了 0 分」，与「未打分」混为一谈，而且不报任何错。
-    /// 护栏见 `infra::db::tests::hot_score_default_zero_is_a_trap_for_omitted_columns`。
+    /// 护栏见 `crate::infra::db` 里的 `hot_score_default_zero_is_a_trap_for_omitted_columns`
+    /// （钉 schema 的坑），写入路径由 Task 4 的 `upsert_keeps_unscored_hot_score_as_null` 守。
     pub hot_score: Option<f64>,
 ```
 
@@ -459,6 +498,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ///
     /// SQL 里这一列的**物理位置在表末尾**（`ALTER TABLE ADD COLUMN` 是追加的），
     /// 与本结构体里的字段顺序不一致。按列名取值没问题，按下标取值会错位。
+    /// 后续迁移再加列会往后排，届时需同步更新这里的说明与
+    /// `material_has_published_at_column` 里的「应在表末尾」断言。
     pub published_at: Option<String>,
 ```
 
@@ -663,7 +704,7 @@ git commit -m "feat(domain): 素材指纹计算，严格对齐 001_init.sql 的�
 创建 `src-tauri/src/domain/classify.rs`：
 
 ```rust
-use scraper::Html;
+use scraper::{Html, Node};
 
 /// 五个分类桶。取值即写进 `material.category` 列。
 pub const CATEGORY_HOT: &str = "热点选题";
@@ -692,15 +733,66 @@ const WORDS_HOT: &[&str] = &[
     "热点", "最新", "发布", "上线", "首发", "官宣", "新版本", "重磅", "突发", "刷屏", "爆火",
 ];
 
+/// 整棵摘掉的子树：这些标签里的文字不是正文。
+const SKIP_TAGS: &[&str] = &["script", "style"];
+
 /// 把 HTML 摘要转成纯文本。
 ///
 /// **用 scraper 而不是自己剥标签**：手写标签剥离器会漏掉 `<script>` 里的内容、
 /// 实体（`&amp;`）也不会解码，RSS 摘要里这两样都不罕见。
+///
+/// **必须摘掉 script / style 子树**：scraper 的 `ElementRef::text()` 遍历**所有**后代文本节点，
+/// 而 html5ever 把 `<script>` 的内容也存成文本节点——不摘掉的话，
+/// `<script>var x = '避雷';</script>` 会把「避雷」算进正文，直接误判分类。
+/// （scraper 0.29 的 `Text` 迭代器只判断 `Node::Text`，不做 script/style 过滤——
+/// 见 `scraper-0.29.0/src/element_ref/mod.rs` 的 `impl Iterator for Text`。）
+///
+/// **中文之间不插空格**：标签边界经常落在词中间（`<b>怎么</b>办`），
+/// 插空格会把「怎么办」切成「怎么 办」，分类就漏判了。
+/// 但两边都是 ASCII 字母数字时必须插空格，否则 "hello" + "world" 会粘成 "helloworld"。
 pub fn plain_text(html: &str) -> String {
-    let doc = Html::parse_document(html);
-    let joined = doc.root_element().text().collect::<Vec<_>>().join(" ");
-    // 折叠连续空白，但**保留中文之间的连续字**（split_whitespace 不会切开中文词）。
-    joined.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut doc = Html::parse_document(html);
+
+    // 摘掉 script / style 子树
+    let skip_ids: Vec<_> = doc
+        .tree
+        .nodes()
+        .filter(|n| match n.value() {
+            Node::Element(el) => SKIP_TAGS.contains(&el.name()),
+            _ => false,
+        })
+        .map(|n| n.id())
+        .collect();
+    for id in skip_ids {
+        if let Some(mut node) = doc.tree.get_mut(id) {
+            node.detach();
+        }
+    }
+
+    // 逐个文本节点拼接（各自折叠连续空白，去掉纯空白的节点）
+    let chunks: Vec<String> = doc
+        .root_element()
+        .text()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut out = String::new();
+    for (i, chunk) in chunks.iter().enumerate() {
+        if i > 0 && needs_space(&chunks[i - 1], chunk) {
+            out.push(' ');
+        }
+        out.push_str(chunk);
+    }
+    out
+}
+
+/// 两个相邻文本块之间要不要插空格。
+fn needs_space(prev: &str, next: &str) -> bool {
+    match (prev.chars().last(), next.chars().next()) {
+        (Some(a), Some(b)) => a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric(),
+        _ => false,
+    }
 }
 
 /// 判定素材分类。
@@ -806,6 +898,25 @@ mod tests {
         let text = plain_text(html);
         assert!(!text.contains("避雷"), "script 内容不应进入正文，实际: {text}");
     }
+
+    /// 标签边界落在词中间时，中文**不能**被切开。
+    ///
+    /// `<b>怎么</b>办` 若被拼成「怎么 办」，「怎么办」这个词就匹配不到了——
+    /// 用户痛点桶会漏判。而英文相反：`hello` + `world` 必须留空格，
+    /// 否则粘成 "helloworld"。
+    #[test]
+    fn tag_boundaries_do_not_split_chinese_words() {
+        assert_eq!(
+            plain_text("<b>怎么</b>办"),
+            "怎么办",
+            "中文词不应被标签边界切开"
+        );
+        assert_eq!(
+            plain_text("<b>hello</b>world"),
+            "hello world",
+            "英文单词之间应留空格"
+        );
+    }
 }
 ```
 
@@ -815,9 +926,15 @@ mod tests {
 cargo test --manifest-path src-tauri/Cargo.toml domain::classify
 ```
 
-Expected: PASS（9 条）
+Expected: PASS（10 条）
 
 > `plain_text_ignores_script_content` 这条若失败，说明 scraper 的行为与预期不同——**先查证再改测试**，不要直接删断言。
+>
+> **这条已经查证过了**（结论已写进上面的 `plain_text` 实现）：scraper 0.29 的
+> `ElementRef::text()` **不过滤 script/style**——它的 `Text` 迭代器只判断 `Node::Text`，
+> 而 html5ever 把 `<script>` 内容也存成文本节点。所以**只靠 `root_element().text()` 一定漏**，
+> 必须显式把 script / style 子树摘掉（`Html.tree` 是公开字段，`Tree::nodes()` + `Tree::get_mut()` +
+> `NodeMut::detach()` 都可用）。若你改了 `plain_text` 的实现又让这条红了，**改实现，不要删断言**。
 
 - [ ] **Step 3: 写 `domain/score.rs`**
 
@@ -5017,7 +5134,7 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] `material` 表有 `published_at` 列，`hot_score` 在 Rust 侧是 `Option<f64>`
 - [ ] 「未打分」在**库里**存成 NULL（不是 0.0）——写入路径必须显式列出 `hot_score` 列
 - [ ] 「未打分」与「0 分」在**序列化后**仍是两回事（`null` vs `0`）
-- [ ] v1 → v2 的**增量升级路径**有测试，且升级不丢老数据
+- [ ] v1 → v2 的**增量升级路径**有测试，升级既不丢老素材的**行**，也不**改写**它的字段值（fingerprint / hot_score / used_count）
 - [ ] 指纹公式与 `001_init.sql` 的规格表**逐字一致**（`None` 与 `Some(0)` 不撞）
 - [ ] upsert 走 `ON CONFLICT`，**没有**「先 SELECT 查重再 INSERT」
 - [ ] upsert 的 `DO UPDATE` **不碰** `used_count`
