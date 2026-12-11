@@ -39,7 +39,7 @@ pub fn open(path: &Path) -> Result<DbPool, String> {
     // 先探测一次：r2d2 建池失败会一直重试到 connection_timeout 才报错，
     // 数据路径不可用时不能让应用白等 30 秒。
     Connection::open(path)
-        .map_err(|e| format!("打开数据库文件失败 ({}): {e}", path.display()))?;
+        .map_err(|e| format!("打开数据库文件失败 ({}): {}", path.display(), brief_db_error(&e)))?;
 
     // foreign_keys 与 busy_timeout 是**连接级**设置，必须每条新建连接都设；
     // journal_mode=WAL 是**库文件级**设置，持久生效，只需设一次（在 configure 里）。
@@ -54,9 +54,9 @@ pub fn open(path: &Path) -> Result<DbPool, String> {
         .max_size(8)
         .connection_timeout(Duration::from_secs(5))
         .build(manager)
-        .map_err(|e| format!("数据库连接池创建失败 ({}): {e}", path.display()))?;
+        .map_err(|e| format!("数据库连接池创建失败 ({}): {}", path.display(), brief_pool_error(&e)))?;
     {
-        let conn = pool.get().map_err(|e| format!("取数据库连接失败: {e}"))?;
+        let conn = pool.get().map_err(|e| brief_pool_error(&e))?;
         configure(&conn)?;
         migrate(&conn)?;
     }
@@ -73,7 +73,7 @@ pub fn open(path: &Path) -> Result<DbPool, String> {
 ///   恰好兜住了，但那是编译期默认值兜底，不是显式保证——换系统 SQLite 就会静默失效。）
 fn configure(conn: &Connection) -> Result<(), String> {
     conn.execute_batch("PRAGMA journal_mode = WAL;")
-        .map_err(|e| format!("设置 WAL 模式失败: {e}"))
+        .map_err(|e| format!("设置 WAL 模式失败: {}", brief_db_error(&e)))
 }
 
 /// 按 schema_version 顺序执行未应用的迁移，可重复调用。
@@ -220,6 +220,9 @@ pub fn brief_error(e: &rusqlite::Error) -> String {
 ///   要用**它**判断——扩展码（`SQLITE_BUSY_SNAPSHOT` = 517 等）对不上主码。
 /// - `ffi::Error.extended_code` 是**扩展错误码**，约束类才用它细分：
 ///   外键 787、唯一 2067、主键 1555、非空 1299、CHECK 275。
+/// - `ErrorCode::CannotOpen`（`SQLITE_CANTOPEN`）表示**库文件打不开**：
+///   路径不可写、拿目录当文件用、文件被独占……这类错误在启动路径上
+///   直接冒泡成 Tauri 启动错误，用户一定看得见，必须单独一档。
 pub fn brief_db_error(e: &rusqlite::Error) -> String {
     // 英文原文只进日志，不进用户可见文案。
     tracing::debug!(error = %e, "数据库操作失败");
@@ -245,6 +248,12 @@ pub fn brief_db_error(e: &rusqlite::Error) -> String {
                     // 与其余约束类型（触发器、行 id、类型…）都归到这一档。
                     "数据不符合约束要求".to_string()
                 };
+            }
+            // 库文件打不开：路径不存在/不可写、目录当文件用、文件被独占…
+            // 兜底的「数据库操作失败」对「路径不可写」这个场景太笼统，
+            // 用户看不出问题出在**数据目录**而不是数据库内容。
+            rusqlite::ErrorCode::CannotOpen => {
+                return "数据库文件打不开（路径不可写或被占用）".to_string();
             }
             _ => {}
         }
@@ -746,6 +755,35 @@ mod tests {
         assert_eq!(n, 0, "回滚后不应留下数据");
     }
 
+    /// **启动路径的报错不许把英文原文漏给用户**。
+    ///
+    /// `open()` 的错误经 `src/lib.rs` 的 `?` 直接冒泡成 **Tauri 启动错误**——
+    /// 用户一定看得见（数据目录在只读介质上 → 启动即弹窗）。
+    /// 所以这里断言错误里没有 SQLite 的英文原文（"unable to open database file"）。
+    #[test]
+    fn open_failure_message_is_chinese() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let as_dir = dir.path().join("not_a_file");
+        std::fs::create_dir_all(&as_dir).expect("建目录");
+        let err = open(&as_dir).expect_err("路径是目录时应报错");
+        assert!(
+            err.contains("数据库"),
+            "错误文案应为中文，实际: {err}"
+        );
+        assert!(
+            err.contains("打不开"),
+            "「路径不可写」应命中 CannotOpen 那一档，实际: {err}"
+        );
+        assert!(
+            !err.contains("unable to open database file"),
+            "SQLite 英文原文不许外泄给用户，实际: {err}"
+        );
+        assert!(
+            !err.contains("SqliteFailure"),
+            "SQLite 英文原文不许外泄给用户，实际: {err}"
+        );
+    }
+
     /// 数据路径不可用时应快速失败，而不是让 r2d2 重试到 30 秒超时。
     #[test]
     fn open_fails_fast_on_unusable_path() {
@@ -991,36 +1029,246 @@ mod tests {
         );
     }
 
-    /// domain 层不得再直接用 `brief_error`——那会把 SQLite 英文原文漏给用户。
-    ///
-    /// 用 `std::fs::read_dir` 扫 `CARGO_MANIFEST_DIR/domain/*.rs`。
-    /// （`brief_db_error(` 不含子串 `brief_error(`，所以这个匹配不会误伤新函数。）
-    #[test]
-    fn domain_layer_does_not_use_raw_sqlite_error_text() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/domain");
-        let mut offenders: Vec<String> = Vec::new();
-        for entry in std::fs::read_dir(&dir).expect("读 domain 目录").flatten() {
+    /// 递归收集目录下的所有 `.rs` 文件（按路径排序，保证报错顺序稳定）。
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-                continue;
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(path);
             }
-            let src = std::fs::read_to_string(&path).expect("读 domain 源文件");
-            for (i, line) in src.lines().enumerate() {
-                // 跳过纯注释行：注释里提到函数名不算「用了」。
-                let t = line.trim();
-                if t.starts_with("//") {
+        }
+        out.sort();
+    }
+
+    /// 逐行剥离注释，只留下「代码部分」。
+    ///
+    /// 注释里的 `brief_error(` **不算**「用了这个函数」——
+    /// 文档注释里提到函数名是常事，把它们当违规会逼着人删注释。
+    ///
+    /// 处理：行注释 `//`（含 `///` 与 `//!`）、块注释 `/* … */`（可跨行）。
+    /// 字符串字面量里的内容**保留**（含 `//` 的 URL 不能被当成行注释）。
+    fn strip_comments(src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut in_block = false;
+        for line in src.lines() {
+            let mut code = String::new();
+            let mut chars = line.chars().peekable();
+            let mut in_string = false;
+            let mut escaped = false;
+            while let Some(c) = chars.next() {
+                if in_block {
+                    // 块注释里找 `*/` 收尾。
+                    if c == '*' && chars.peek() == Some(&'/') {
+                        chars.next();
+                        in_block = false;
+                    }
                     continue;
                 }
-                if t.contains("brief_error(") {
-                    offenders.push(format!("{}:{}: {}", path.display(), i + 1, t));
+                if in_string {
+                    code.push(c);
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == '"' {
+                        in_string = false;
+                    }
+                    continue;
+                }
+                match c {
+                    '/' if chars.peek() == Some(&'/') => {
+                        // 行注释：这一行剩下的都不要了。
+                        break;
+                    }
+                    '/' if chars.peek() == Some(&'*') => {
+                        chars.next();
+                        in_block = true;
+                    }
+                    '"' => {
+                        in_string = true;
+                        code.push(c);
+                    }
+                    _ => code.push(c),
+                }
+            }
+            out.push(code);
+        }
+        out
+    }
+
+    /// 标识符字符（字母、数字、下划线）。
+    fn is_ident_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    /// 在一行「已剥离注释的代码」里找 `brief_error` 的**调用**。
+    ///
+    /// 规则：标识符 `brief_error`（前一个字符不是标识符字符）后跟
+    /// **可选空白**再跟 `(`。
+    ///
+    /// - `brief_error(&e)` 与 `brief_error (&e)` 都能抓住；
+    /// - `brief_db_error(&e)` **不会**被误伤（它不含子串 `brief_error(`）；
+    /// - `x_brief_error(...)` 不会被误伤（那不是同一个标识符）。
+    fn find_brief_error_calls(code: &str) -> bool {
+        let chars: Vec<char> = code.chars().collect();
+        let target: Vec<char> = "brief_error".chars().collect();
+        let mut i = 0usize;
+        while i + target.len() <= chars.len() {
+            if chars[i..i + target.len()] != target[..] {
+                i += 1;
+                continue;
+            }
+            if i > 0 && is_ident_char(chars[i - 1]) {
+                i += 1;
+                continue;
+            }
+            let mut j = i + target.len();
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '(' {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// domain 层与命令层都不得再直接用 `brief_error`——那会把 SQLite 英文原文漏给用户。
+    ///
+    /// **扫描范围**：`src/domain/**` 与 `src/commands/**`（**递归**）。
+    /// 目录不存在就跳过（不 panic）——某个切片还没建目录时，这条守卫
+    /// 仍应照常跑完，而不是让整条测试失败。
+    ///
+    /// **匹配**：标识符 `brief_error` + 可选空白 + `(`。
+    /// **注释不算违规**：文档注释里提到函数名是常事。
+    #[test]
+    fn domain_layer_does_not_use_raw_sqlite_error_text() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders: Vec<String> = Vec::new();
+        let mut scanned = 0usize;
+        for sub in ["domain", "commands"] {
+            let dir = root.join(sub);
+            if !dir.is_dir() {
+                // 目录不存在就跳过，不 panic。
+                continue;
+            }
+            let mut files = Vec::new();
+            collect_rs_files(&dir, &mut files);
+            for path in files {
+                scanned += 1;
+                let src = std::fs::read_to_string(&path).expect("读源文件");
+                let lines: Vec<&str> = src.lines().collect();
+                for (i, code) in strip_comments(&src).iter().enumerate() {
+                    if find_brief_error_calls(code) {
+                        offenders.push(format!(
+                            "{}:{}: {}",
+                            path.display(),
+                            i + 1,
+                            lines.get(i).copied().unwrap_or("").trim()
+                        ));
+                    }
                 }
             }
         }
+        assert!(scanned > 0, "守卫本身失效：一个源文件都没扫到");
         assert!(
             offenders.is_empty(),
-            "domain 层不得直接用 brief_error（会把 SQLite 英文原文漏给用户），\
+            "domain 层与命令层不得直接用 brief_error（会把 SQLite 英文原文漏给用户），\
              应改用 brief_db_error。违规处:\n{}",
             offenders.join("\n")
+        );
+
+        // **不得误报**：`brief_db_error(` 不含子串 `brief_error(`，不能被当成违规。
+        // 拿 `domain/material.rs` 显式钉住：它满篇都是 `brief_db_error(`。
+        let material = root.join("domain/material.rs");
+        assert!(material.is_file(), "domain/material.rs 应存在");
+        let src = std::fs::read_to_string(&material).expect("读 material.rs");
+        assert!(
+            src.contains("brief_db_error("),
+            "material.rs 里应有 brief_db_error 调用，否则下面这条断言没有意义"
+        );
+        let hits: Vec<usize> = strip_comments(&src)
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| find_brief_error_calls(c))
+            .map(|(i, _)| i + 1)
+            .collect();
+        assert!(
+            hits.is_empty(),
+            "domain/material.rs 只用 brief_db_error，不该被判成违规，行: {hits:?}"
+        );
+    }
+
+    /// **守卫本身的正确性**：注释里的 `brief_error(` 不算违规，
+    /// 代码里的（哪怕 `brief_error (` 中间有空格）必须抓住。
+    ///
+    /// 这条守的是「扫描器本身」——扫描器写错了，上面那条守卫就形同虚设：
+    /// 匹配太松会满屏误报（大家会习惯性忽略它），
+    /// 匹配太紧会漏掉真正的违规。
+    #[test]
+    fn guard_scanner_distinguishes_code_from_comments() {
+        // 应抓住：真实调用。
+        assert!(
+            find_brief_error_calls("let s = brief_error(&e);"),
+            "直接调用应被抓住"
+        );
+        assert!(
+            find_brief_error_calls("let s = brief_error (&e);"),
+            "括号前有空格也应被抓住"
+        );
+        assert!(
+            find_brief_error_calls("let s = brief_error\t(&e);"),
+            "括号前有制表符也应被抓住"
+        );
+        // 不该抓住：另一个函数名。
+        assert!(
+            !find_brief_error_calls("let s = brief_db_error(&e);"),
+            "brief_db_error 不该被误判"
+        );
+        assert!(
+            !find_brief_error_calls("let s = my_brief_error(&e);"),
+            "另一个标识符不该被误判"
+        );
+        // 不该抓住：注释里的。
+        let commented = "\
+// brief_error(&e)
+/// brief_error(&e)
+fn f() {}
+/* brief_error(&e) */
+";
+        for (i, code) in strip_comments(commented).iter().enumerate() {
+            assert!(
+                !find_brief_error_calls(code),
+                "第 {} 行是注释，不该被判违规：{}",
+                i + 1,
+                code
+            );
+        }
+        // 跨行块注释：中间那行也要被剥掉。
+        let spanning = "\
+/* 开头
+   brief_error(&e)
+   结尾 */
+let x = 1;
+";
+        let codes = strip_comments(spanning);
+        assert!(
+            !codes.iter().any(|c| find_brief_error_calls(c)),
+            "跨行块注释里的调用不该被判违规：{codes:?}"
+        );
+        // 字符串字面量里的 `//` 不能被当成行注释。
+        let url = "let u = \"https://example.com/feed.xml\"; brief_error(&e);";
+        let codes = strip_comments(url);
+        assert!(
+            codes[0].contains("brief_error"),
+            "字符串里的 // 不该截断这一行：{}",
+            codes[0]
         );
     }
 
@@ -1072,6 +1320,14 @@ mod tests {
                     None,
                 ),
                 "数据库正忙，请稍后重试",
+            ),
+            // 库文件打不开（路径不可写 / 被占用）
+            (
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                    None,
+                ),
+                "数据库文件打不开（路径不可写或被占用）",
             ),
             // 查无此行
             (rusqlite::Error::QueryReturnedNoRows, "记录不存在"),

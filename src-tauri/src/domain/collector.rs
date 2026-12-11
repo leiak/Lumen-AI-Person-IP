@@ -193,10 +193,16 @@ async fn fetch_source(source: &SourceConfig) -> Result<Vec<FeedEntry>, String> {
 /// **进度事件契约**（`on_progress` 收到 `(百分比, 说明)`）：
 ///
 /// - **正常结束** → `(100, "采集完成")`；
+/// - **一条 RSS 源都没有** → `(100, "没有可采集的源")`；
+/// - **撞上总时长上限** → `(100, "采集已停止：达到总时长上限")`；
+/// - **有源出错** → `(100, "采集结束：有 N 个源出错")`；
 /// - **读源列表失败** → `(0, "采集未能开始：读取采集源失败")` /
 ///   `(0, "采集未能开始：读取采集源任务失败")`。
 ///
-/// **这两条的 `done` 都是 `false`**——终态的 `done = true` 事件**由调用方
+/// **百分比一律停在 100**——前端靠 `done` 标志判断结束（`Progress.done` 的语义是
+/// 「最后一条」），不靠百分比；所以中途撞上限、被掐断，也照样是 100。
+///
+/// **这几条的 `done` 都是 `false`**——终态的 `done = true` 事件**由调用方
 /// （命令层）发**，因为只有调用方知道任务结果（成功还是失败、采到几条）。
 /// 本函数只负责把「进度走到哪儿了」讲清楚。
 ///
@@ -211,6 +217,14 @@ where
 {
     let start = Instant::now();
     let mut report = CollectReport::default();
+    // 是否因总时长上限被中途掐断——收尾文案要按它区分「采集完成」与「被停止」。
+    let mut hit_time_limit = false;
+    // 出错的**源**数。
+    //
+    // 不能拿 `report.errors.len()` 当它：`errors` 里混着**非源级**错误
+    // （读源列表失败、撞时长上限这两条也进 `errors`），
+    // 拿总数报出来会把「系统级问题」说成「N 个源出错」。
+    let mut failed_sources = 0usize;
 
     // 列出全部源（含停用的）——处理每个源之前再复查它的当前状态。
     let sources: Vec<SourceConfig> = {
@@ -249,6 +263,7 @@ where
             report.errors.push(format!(
                 "采集已达总时长上限（{COLLECT_TIME_LIMIT_SECS} 秒），已停止"
             ));
+            hit_time_limit = true;
             break;
         }
         // 「处理过的源」——被停用而跳过的也算处理过（`skipped` 另计）。
@@ -283,10 +298,15 @@ where
             }
             Err(e) => {
                 // 读不到源的状态——**记错误**，不算「跳过」。
+                //
+                // 这个源**没有**被计入 `report.skipped`（只有「读到且确实被停用」
+                // 才算跳过），所以进度文案也不能说「已跳过」——进度说跳过、
+                // 报告说 skipped = 0，两边对不上。改说「已放弃该源」。
                 report.errors.push(format!("{}：读取源状态失败——{e}", source.name));
+                failed_sources += 1;
                 done += 1;
                 let pct = ((done * 100) / total) as u8;
-                on_progress(pct, &format!("读取源状态失败，已跳过：{}", source.name));
+                on_progress(pct, &format!("读取源状态失败，已放弃该源：{}", source.name));
                 continue;
             }
         }
@@ -302,7 +322,7 @@ where
                 let materials = build_materials(ip_id, &source, &entries, now);
                 // 单源条数上限砍掉的部分必须**报出来**：
                 // 否则报告会写「抓到 300 条，新增 50 条」，用户以为丢了 250 条。
-                report.truncated += (entries.len() - materials.len()) as i64;
+                report.truncated += truncated_count(entries.len(), materials.len());
                 let p = pool.clone();
                 let m = materials;
                 match tokio::task::spawn_blocking(move || persist(&p, &m)).await {
@@ -312,16 +332,50 @@ where
                     }
                     // `e` 本身已经是完整的人话（"写入素材失败: 引用的数据不存在或已被删除"），
                     // 再套一层 "写入失败 " 就成了「写入失败 写入素材失败: …」。
-                    Ok(Err(e)) => report.errors.push(format!("{}：{e}", source.name)),
-                    Err(e) => report.errors.push(format!("{}：写入任务失败 {e}", source.name)),
+                    Ok(Err(e)) => {
+                        report.errors.push(format!("{}：{e}", source.name));
+                        failed_sources += 1;
+                    }
+                    Err(e) => {
+                        report.errors.push(format!("{}：写入任务失败 {e}", source.name));
+                        failed_sources += 1;
+                    }
                 }
             }
-            Err(e) => report.errors.push(format!("{}：{e}", source.name)),
+            Err(e) => {
+                report.errors.push(format!("{}：{e}", source.name));
+                failed_sources += 1;
+            }
         }
     }
 
-    on_progress(100, "采集完成");
+    // 收尾文案按**状态**取，不能一律「采集完成」：
+    // - 一条源都没有 → 用户根本没配源，说「采集完成」是误导；
+    // - 撞上总时长上限 → 是被**掐断**的，不是采完了；
+    // - 有源出错 → 也得让用户知道有几个源没采成。
+    //
+    // 「撞上限」优先于「没有源」：源列表读得极慢（>180 秒）而撞上限时，
+    // `report.sources` 还是 0（源还没轮到处理），此时说「没有可采集的源」
+    // 会把「被掐断」说成「没配源」，比原来更糟。
+    let final_text = if hit_time_limit {
+        "采集已停止：达到总时长上限".to_string()
+    } else if report.sources == 0 {
+        "没有可采集的源".to_string()
+    } else if failed_sources > 0 {
+        format!("采集结束：有 {failed_sources} 个源出错")
+    } else {
+        "采集完成".to_string()
+    };
+    on_progress(100, &final_text);
     report
+}
+
+/// 被单源条数上限砍掉的条目数。
+///
+/// 报告里必须有这个数：否则用户看到「抓到 300 条，新增 50 条」，
+/// 会以为另外 250 条丢了。
+fn truncated_count(entries_len: usize, materials_len: usize) -> i64 {
+    entries_len.saturating_sub(materials_len) as i64
 }
 
 #[cfg(test)]
@@ -527,6 +581,22 @@ mod tests {
             .collect();
         let mats = build_materials(1, &source, &entries, now());
         assert_eq!(mats.len(), MAX_ENTRIES_PER_SOURCE);
+    }
+
+    /// **被上限砍掉的条目数要算对**。
+    ///
+    /// 报告里必须有这个数：否则用户看到「抓到 60 条，新增 50 条」，
+    /// 会以为另外 10 条丢了。
+    ///
+    /// 这条只守**算术本身**；`report.truncated` 在真实采集里的非零值，
+    /// 由 `tests/collect_pipeline.rs`（端到端）用假 HTTP 服务喂 60 条条目来断言。
+    #[test]
+    fn truncated_count_is_the_difference_between_entries_and_materials() {
+        assert_eq!(truncated_count(60, 50), 10, "砍掉 10 条");
+        assert_eq!(truncated_count(50, 50), 0, "没砍就不该有数");
+        // 防御：素材数不可能多于条目数（上限只会砍），
+        // 但 `saturating_sub` 保证即使传反了也不会变成负数（负数会让报告自相矛盾）。
+        assert_eq!(truncated_count(10, 50), 0, "不该算出负数");
     }
 
     /// 一段 Atom 样本：标题、`rel="alternate"` 链接、HTML 摘要与正文、
@@ -845,6 +915,10 @@ mod tests {
     /// `collect_all` 在**一个源都没有**时也要走完流程并发终态进度。
     ///
     /// 这条路径**不联网**（没有源可采）。
+    ///
+    /// 收尾文案必须是「没有可采集的源」而不是「采集完成」——
+    /// 用户没配源就点了采集，进度条瞬间 100% 还写着「采集完成」，
+    /// 会以为已经采到东西了。
     #[tokio::test]
     async fn collect_all_with_no_sources_finishes_with_a_final_progress() {
         let (_dir, pool) = temp_pool();
@@ -872,8 +946,8 @@ mod tests {
         let last = seen.last().expect("应有最后一条进度");
         assert_eq!(
             *last,
-            (100, "采集完成".to_string()),
-            "最后一条进度必须是终态 (100, 采集完成)"
+            (100, "没有可采集的源".to_string()),
+            "最后一条进度必须是终态 (100, 没有可采集的源)"
         );
     }
 
@@ -1132,8 +1206,20 @@ mod tests {
             "A 应被记成「跳过停用的源」，实际: {seen:?}"
         );
         assert!(
-            seen.iter().any(|(_, m)| m.contains("读取源状态失败，已跳过：源B")),
-            "B 应被记成「读取源状态失败」，实际: {seen:?}"
+            seen.iter().any(|(_, m)| m.contains("读取源状态失败，已放弃该源：源B")),
+            "B 应被记成「读取源状态失败，已放弃该源」，实际: {seen:?}"
+        );
+        // B 读不到状态 → **没**被计入 skipped（`skipped` 只算「确实被停用」），
+        // 所以进度文案也不许说「已跳过」——两处口径必须一致。
+        assert!(
+            !seen.iter().any(|(_, m)| m.contains("读取源状态失败，已跳过")),
+            "读不到状态的源没进 skipped，文案不该说「已跳过」，实际: {seen:?}"
+        );
+        // 收尾文案：有一个源出错 → 不能说「采集完成」。
+        assert_eq!(
+            *seen.last().expect("应有最后一条进度"),
+            (100, "采集结束：有 1 个源出错".to_string()),
+            "有源出错时收尾文案应报出出错源数"
         );
     }
 

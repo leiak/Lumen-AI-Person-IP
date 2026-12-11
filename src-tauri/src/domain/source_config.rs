@@ -155,11 +155,13 @@ pub fn get(pool: &DbPool, id: i64) -> Result<SourceConfig, String> {
 
 /// 读取单个采集源（复用传入的连接）。
 ///
-/// **数据库错误只给「原因」，不加「动作」前缀**：
-/// `brief_db_error` 返回的已经是完整人话（"数据库操作失败"、"记录不存在"…），
-/// 再套一层 "读取采集源失败: " 就成了「读取采集源失败: 数据库操作失败」——
-/// 「失败」出现两次，读起来像绕口令。**动作的上下文由调用方补**：
-/// 采集器拼成「{源名}：读取源状态失败——{原因}」，用户一眼看得懂。
+/// **数据库错误要带「动作」前缀**：
+/// `brief_db_error` 返回的只是「原因」（"数据库操作失败"、"记录不存在"…），
+/// 光有原因没有主语（「数据库操作失败」），用户看不懂是谁失败了。
+/// 所以这里统一拼成「读取采集源失败: {原因}」。
+///
+/// 调用方（采集器）还会再加一层上下文，拼成「{源名}：读取源状态失败——{原因}」，
+/// 两层不冲突：一层说**动作**，一层说**是哪个源**。
 fn get_with(conn: &DbConn, id: i64) -> Result<SourceConfig, String> {
     let sql = format!("SELECT {COLUMNS} FROM source_config WHERE id = ?1");
     let mut stmt = conn
@@ -169,7 +171,7 @@ fn get_with(conn: &DbConn, id: i64) -> Result<SourceConfig, String> {
         .query_row(params![id], row_to_source)
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => "采集源不存在".to_string(),
-            other => brief_db_error(&other),
+            other => format!("读取采集源失败: {}", brief_db_error(&other)),
         })?;
     Ok(row)
 }
