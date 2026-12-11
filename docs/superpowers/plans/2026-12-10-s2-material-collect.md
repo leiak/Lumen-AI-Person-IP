@@ -2929,6 +2929,7 @@ pub fn build_materials(
             let category = classify::classify(&e.title, e.summary.as_deref().unwrap_or(""));
             let hot = score::hot_score(source.weight, e.published_at.as_deref(), now);
             Material {
+                id: 0,
                 ip_id,
                 source: "rss".to_string(),
                 source_id: Some(source.id),
