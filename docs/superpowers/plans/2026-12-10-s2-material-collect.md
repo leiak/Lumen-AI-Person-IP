@@ -146,7 +146,11 @@ SQL 只允许出现在 `domain/<entity>.rs` 里。`infra/db.rs` 只负责连接�
   Task 9b 就是干这个的：`domain/ip_profile.rs` 曾有 7 处裸插值。
 - **错误文案要有「动作」前缀**：`brief_db_error` 给的是**原因**（"数据库操作失败"），光有原因没有主语——用户看不懂是谁失败了。所以调用处统一拼成「读取采集源失败: {原因}」。调用方（采集器）再叠一层源名：「{源名}：读取源状态失败——{原因}」，两层不冲突。
 - `infra/db.rs` 里有一条守卫测试（`domain_layer_does_not_use_raw_sqlite_error_text`）会**递归扫描** `src/domain/**` 与 `src/commands/**`，注释里的函数名不算违规（只剥离注释后再匹配标识符 `brief_error` + 可选空白 + `(`）。别绕过它。
-- `spawn_blocking` 的 `JoinError`（"task join failed" / panic 载荷）**沿用既有惯例内联在中文前缀后面**（如「读取素材列表任务失败: task join failed」）——它不是 SQLite 原文，不属于本条约束；这条路径只在阻塞任务 panic 时才出现。
+- `spawn_blocking` 的 `JoinError`（"task 3 panicked with message ..." / "task join failed"）**也是英文原文**，同样不许进用户可见文案。统一走 `crate::error::blocked_task_failed(ctx, &e)`：返回中文「{ctx}的任务失败」，原始信息只进 `tracing::debug!`。Task 9c 把 `commands/**` 与 `domain/collector.rs` 里剩下的 8 处裸插值全换掉。
+- **用户可见文案的冒号分两类，不要混**：
+  - **错误文案**（「动作: 原因」这一类，如「读取采集源失败: 数据库正忙」）→ **半角「: 」**（冒号 + 一个空格）。`domain/ip_profile.rs` / `source_config.rs` / `task_run.rs` / `material.rs` 本来都是半角，`domain/collector.rs` 原来混着全角「：」，Task 9c 统一成半角。
+  - **进度文案**（「状态：细节」这一类，如「正在采集：阮一峰周刊」）→ **保持全角「：」**。这类句子不是「动作: 原因」，改半角反而别扭。
+  判据：**冒号后面是「出了什么问题」就用半角，是「具体是什么」就用全角。**
 - **前端是最后一道防线**：`src/api/client.ts` 的 `withToast` 原本把 `String(e)` **原文**弹给用户。Tauri 框架自己产生的错误（`invalid args ... missing field \`kind\``）是英文，会直接糊在用户脸上。收紧成：**含中文才原样显示，否则显示「未知原因」**，原始错误只进 `console.error`。
 
 ### 10. 任务状态机、进度事件与「缺字段」的契约
@@ -181,8 +185,9 @@ src-tauri/src/
 │   ├── material.rs         ← 新建：素材与采集源命令
 │   └── task.rs             ← 新建：任务列表命令
 ├── models.rs               ← 改：Material 加 published_at、hot_score 改 Option<f64>；加 Progress / SourceConfig 相关
+├── error.rs                ← 新建：用户可见错误的统一措辞（blocked_task_failed）
 ├── state.rs                ← 不改
-└── lib.rs                  ← 改：注册 7 个新命令
+└── lib.rs                  ← 改：注册 7 个新命令 + `mod error;`
 src-tauri/migrations/
 └── 002_material_published_at.sql   ← 新建
 src-tauri/tests/
@@ -7698,6 +7703,503 @@ git commit -m "fix(app): 人设与采集的错误文案不再泄漏英文原文�
 
 ---
 
+## Task 9c: 代码质量评审的修复轮（JoinError 文案 / 人设校验 / 兜底标失败）
+
+Task 9 与 Task 9b 的**代码质量评审**提了 1 个 Critical、3 个 Important、若干 Minor。
+这一轮把它们修掉。评审意见逐条列在下面，实现时逐条对照。
+
+### 评审结论摘要
+
+| 编号 | 位置 | 问题 | 严重度 |
+|---|---|---|---|
+| C1 | `commands/material.rs` 人设预检 | `JoinError` 的英文原文被插进**用户可见**的错误文案 | Critical |
+| I1 | `commands/material.rs` 人设预检 | `map_err(\|_\| "人设不存在")` 把「数据库正忙」也报成「人设不存在」 | Important |
+| I2 | `commands/material.rs` 「任务结果未能写入数据库」分支 | 这条**唯一**会把数据库错误写进用户文案的分支**零覆盖** | Important |
+| I3 | `commands/material.rs` 整个文件 | 一个文件同时干两件事（Tauri 命令适配 + 任务编排） | Important |
+| M1 | `commands/material.rs` 顶部注释 | 指向尚不存在的 `src/api/material.ts` | Minor |
+| M2 | `commands/**` 共 7 处 | 其余 `JoinError` 裸插值（与 C1 同一类） | Minor |
+| M3 | `commands/material.rs` | `mark_task_running` 与 `write_task_result` 结构完全一样 | Minor |
+| M4 | `domain/collector.rs` 3 处 | 同一段 `JoinError` 处理抄了三遍 | Minor |
+| M5 | `commands/material.rs` 后台任务 | `JoinHandle` 被丢弃，任务体 panic 时任务行永远停在 `running` | Minor |
+| M7 | `commands/task.rs` | `let conn = conn(&pool)?;` 把函数名遮蔽掉了 | Minor |
+| M10 | 四个文件 | 用户可见文案里半角「: 」与全角「：」混用 | Minor |
+
+**明确不在这一轮做**（记到「本切片明确不做的事」表里）：M6（`SourceConfig` 的 `#[serde(default)]` 把缺省的 `id` 补成 0，可能把一次「更新」变成「新建」）、M8（`cargo fmt`——仓库整体不是 fmt-clean 的，本仓库不把 fmt 当门禁）、M9（`domain/collector.rs` 里提到 `tests/collect_pipeline.rs` 的注释——**Task 14 会真的建这个文件**，到那时就成立了）。
+
+### Step 1: 新建 `src-tauri/src/error.rs`
+
+**Files:**
+- Create: `src-tauri/src/error.rs`
+- Modify: `src-tauri/src/lib.rs`（加 `mod error;`）
+
+```rust
+//! 用户可见错误的**统一措辞**。
+//!
+//! 只放「把底层错误翻译成一句能直接给用户看的中文」这类函数，
+//! 不放业务逻辑，也**不碰 Tauri**——`domain/**` 与 `commands/**` 都要用它。
+
+/// 把阻塞任务的错误换成一句中文。
+///
+/// **底层错误的类型有两种**，但原文都是英文：
+/// - `tauri::async_runtime::spawn_blocking(...).await` → `Err(tauri::Error)`，
+///   它的 `JoinError` 变体是 `#[error(transparent)]`，`Display` 就是 tokio 那个；
+/// - `tokio::task::spawn_blocking(...).await` → `Err(tokio::task::JoinError)`。
+///
+/// 两者原文都是 `"task 3 panicked with message \"...\""` / `"task join failed"`，
+/// 直接插进用户可见文案就是把英文糊到用户脸上。
+/// 原始信息只进日志（`tracing::debug!`），用户看到的是「{ctx}的任务失败」。
+///
+/// `ctx` 写**动作**（「读取素材列表」），不写主语——
+/// 主语由调用方那层补（「读取素材列表的任务失败」）。
+///
+/// 泛型参数只要求 `Display`——两种错误类型都能传进来。
+pub fn blocked_task_failed<E: std::fmt::Display>(ctx: &str, e: &E) -> String {
+    tracing::debug!(error = %e, "{}", ctx);
+    format!("{ctx}的任务失败")
+}
+```
+
+在 `src-tauri/src/lib.rs` 的模块声明区加一行 `mod error;`（**放在 `mod models;` 附近**，保持字母序附近即可）。
+
+### Step 2: `commands/material.rs` 的 7 处 `JoinError` 裸插值全部换掉
+
+**Files:**
+- Modify: `src-tauri/src/commands/material.rs`
+
+涉及的 7 处（现状）：
+
+| 行 | 现状 | 改成 |
+|---|---|---|
+| 35 | `format!("读取素材列表任务失败: {e}")` | `crate::error::blocked_task_failed("读取素材列表", &e)` |
+| 60 | `format!("录入素材任务失败: {e}")` | `crate::error::blocked_task_failed("录入素材", &e)` |
+| 79 | `format!("校验人设的任务失败: {e}")` | `crate::error::blocked_task_failed("校验人设", &e)` |
+| 92 | `format!("创建采集任务失败: {e}")` | `crate::error::blocked_task_failed("创建采集任务", &e)` |
+| 288 | `format!("读取采集源列表任务失败: {e}")` | `crate::error::blocked_task_failed("读取采集源列表", &e)` |
+| 300 | `format!("保存采集源任务失败: {e}")` | `crate::error::blocked_task_failed("保存采集源", &e)` |
+| 312 | `format!("删除采集源任务失败: {e}")` | `crate::error::blocked_task_failed("删除采集源", &e)` |
+
+写法统一成：
+
+```rust
+    tauri::async_runtime::spawn_blocking(move || {
+        material::list(&pool, ip_id, category.as_deref(), limit)
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("读取素材列表", &e))?
+```
+
+> `map_err` 的闭包拿到的错误类型：`tauri::async_runtime::spawn_blocking(...).await`
+> 给出的是 `tauri::Error`（它的 `JoinError` 变体是 `#[error(transparent)]`，
+> `Display` 就是 tokio 那个英文原文）；`tokio::task::spawn_blocking(...).await`
+> 给出的是 `tokio::task::JoinError`。`blocked_task_failed` 只要求 `Display`，
+> 两种都传得进去。
+
+### Step 3: `commands/task.rs` 的 1 处 + 顺手改掉遮蔽
+
+**Files:**
+- Modify: `src-tauri/src/commands/task.rs`
+
+```rust
+use crate::domain::task_run;
+use crate::infra::db::conn;
+use crate::models::TaskRun;
+use crate::state::AppState;
+
+/// 列出最近的任务记录。
+#[tauri::command]
+pub async fn list_task_runs(
+    state: tauri::State<'_, AppState>,
+    limit: Option<i64>,
+) -> Result<Vec<TaskRun>, String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // `conn()` 返回的已经是中文 `String`，不用再 `map_err` 包一层。
+        let c = conn(&pool)?;
+        task_run::list(&c, limit)
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("读取任务列表", &e))?
+}
+```
+
+两处变化：`let conn = conn(&pool)?;` 改成 `let c = conn(&pool)?;`（别把函数名遮蔽掉），
+`format!("读取任务列表任务失败: {e}")` 换成 `crate::error::blocked_task_failed("读取任务列表", &e)`。
+
+### Step 4: `domain/collector.rs` 的 3 处抄写改成调用共用函数
+
+**Files:**
+- Modify: `src-tauri/src/domain/collector.rs`
+
+三处的现状都是「`tracing::debug!` + 一句中文」，形状一样、只有措辞不同：
+
+- 第 249 行附近：`tracing::debug!(error = %e, "读取采集源列表的阻塞任务失败"); report.errors.push("读取采集源任务失败".to_string());`
+- 第 297 行附近：`tracing::debug!(error = %e, "读取源状态的阻塞任务失败"); Err("读取源状态任务失败".to_string())`
+- 第 354 行附近：`tracing::debug!(error = %e, source = %source.name, "写入素材的阻塞任务失败"); report.errors.push(format!("{}：写入任务失败", source.name));`
+
+改成调用共用函数（**保留各自的措辞**，只是不再抄 `tracing::debug!` 那几行）：
+
+```rust
+                Err(e) => {
+                    // `JoinError` 的原文是英文的，不许进用户可见的 `errors`——
+                    // 它会被 `summarize` 串成一整句给用户看。原始信息只进日志。
+                    report.errors.push(crate::error::blocked_task_failed("读取采集源", &e));
+                    on_progress(0, "采集未能开始：读取采集源任务失败");
+                    report.failed_sources = failed_sources as i64;
+                    return report;
+                }
+```
+
+```rust
+                Err(e) => {
+                    Err(crate::error::blocked_task_failed("读取源状态", &e))
+                }
+```
+
+```rust
+                    Err(e) => {
+                        report.errors.push(format!(
+                            "{}: {}",
+                            source.name,
+                            crate::error::blocked_task_failed("写入素材", &e)
+                        ));
+                        failed_sources += 1;
+                    }
+```
+
+### Step 5: 人设预检要区分「不存在」与「数据库出错」
+
+**Files:**
+- Modify: `src-tauri/src/domain/ip_profile.rs`（加 `exists`）
+- Modify: `src-tauri/src/commands/material.rs`（改用 `exists`）
+
+**问题**：`ip_profile::get` 对「查无此行」和「数据库正忙」返回的是**两种**错误，
+但命令层用 `map_err(|_| "人设不存在，可能已被删除")` 把它们**一起**吞成了「人设不存在」。
+用户看到「数据库正忙，请稍后重试」被报成「你选的人设没了」，方向完全错了。
+
+在 `src-tauri/src/domain/ip_profile.rs` 加一个只回答「在不在」的函数
+（SQL 放在 `domain/<实体>.rs` 里，符合分层规则）：
+
+```rust
+/// 人设是否存在。
+///
+/// **与 `get` 分开**：`get` 把「查无此行」和「数据库出错」都变成 `Err`，
+/// 调用方分不清「人设没了」与「数据库正忙」——后者报成「人设不存在」会把用户带偏。
+/// 这里只回答「在不在」，出错仍然是中文的错误（`brief_db_error`）。
+pub fn exists(pool: &DbPool, id: i64) -> Result<bool, String> {
+    let conn = conn(pool)?;
+    let sql = "SELECT 1 FROM ip_profile WHERE id = ?1 LIMIT 1";
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| format!("准备人设存在性查询失败: {}", brief_db_error(&e)))?;
+    let mut rows = stmt
+        .query(params![id])
+        .map_err(|e| format!("查询人设存在性失败: {}", brief_db_error(&e)))?;
+    Ok(rows.next().is_some())
+}
+```
+
+（`ip_profile.rs` 已经 `use rusqlite::params;` 了吗？没确认的话要补上。）
+
+`src-tauri/src/commands/material.rs` 里改成：
+
+```rust
+    // **先确认人设还在**：否则采集会白跑 180 秒、联网抓完所有源，
+    // 最后每个源都撞外键（`material.ip_id → ip_profile(id)`），
+    // 用户看到的是「抓到 45 条却一条没入库」，而不是「你选的人设不存在」。
+    {
+        let p = pool.clone();
+        let exists = tauri::async_runtime::spawn_blocking(move || ip_profile::exists(&p, ip_id))
+            .await
+            .map_err(|e| crate::error::blocked_task_failed("校验人设", &e))??;
+        if !exists {
+            return Err("人设不存在，可能已被删除".to_string());
+        }
+    }
+```
+
+`??` 的两个 `?` 分别是：外层 `JoinError` → 中文（`blocked_task_failed`），
+内层 `Result<bool, String>` → 已经是中文（`ip_profile::exists` 内部走 `brief_db_error`），直接透传。
+
+### Step 6: 抽出「写库 + 重试一次」的共用函数
+
+**Files:**
+- Modify: `src-tauri/src/commands/material.rs`
+
+`mark_task_running` 与 `write_task_result` 的形状完全一样（取连接 → 调 domain → 成功就返回 →
+失败重试一次 → 返回最后一次的错误），只有闭包体与兜底文案不同。合成一个：
+
+```rust
+/// 在阻塞任务里写库，**失败重试一次**。
+///
+/// 本地 SQLite 偶发「数据库正忙」（采集器正用写锁写素材）是常态，
+/// 写失败不重试 = 这条任务永远停在 queued，用户在任务中心看不到它在跑。
+///
+/// **用 `tokio::task::spawn_blocking` 而不是 `tauri::async_runtime::spawn_blocking`**：
+/// 这段编排本就不该依赖 Tauri（进度出口是注入的 sink），留着 `tauri::` 符号
+/// 就等于把「不依赖 Tauri」的承诺又漏了一半。
+///
+/// `op` 拿到的连接来自连接池（`PRAGMA foreign_keys = ON`）。
+///
+/// `op` 用 `Arc<dyn Fn(..)>` 而不是泛型 `FnOnce`：重试要把闭包**再搬一次**，
+/// `FnOnce` 只能搬一次。`Arc` 克隆的是指针，闭包本体不动。
+async fn write_with_retry(
+    pool: DbPool,
+    ctx: &'static str,
+    op: Arc<dyn Fn(&DbConn) -> Result<(), String> + Send + Sync>,
+) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 1..=2 {
+        let p = pool.clone();
+        let op = op.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            let c = conn(&p)?;
+            op(&c)
+        })
+        .await;
+        match r {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, attempt, "{}", ctx);
+                last = e;
+            }
+            Err(e) => {
+                // `JoinError` 的原文是英文的，**不许进用户可见文案**——
+                // 原始信息已经进上面的日志了。
+                tracing::warn!(error = %e, attempt, "{}", ctx);
+                last = crate::error::blocked_task_failed(ctx, &e);
+            }
+        }
+    }
+    Err(last)
+}
+```
+
+两个调用点变成：
+
+```rust
+/// 标记任务开始执行。**失败重试一次**。
+async fn mark_task_running(pool: DbPool, task_id: i64) -> Result<(), String> {
+    write_with_retry(
+        pool,
+        "标记任务状态",
+        Arc::new(move |c: &DbConn| task_run::mark_running(c, task_id)),
+    )
+    .await
+}
+
+/// 写任务的最终状态。**失败重试一次**。
+async fn write_task_result(
+    pool: DbPool,
+    task_id: i64,
+    status: &str,
+    message: &str,
+) -> Result<(), String> {
+    let s = status.to_string();
+    let m = message.to_string();
+    write_with_retry(
+        pool,
+        "写入任务结果",
+        Arc::new(move |c: &DbConn| task_run::finish(c, task_id, &s, Some(&m))),
+    )
+    .await
+}
+```
+
+> `ctx` 必须是 `'static`（它要进 `tracing` 的日志，并且闭包要 `'static`），
+> 所以传字符串字面量。
+> `commands/material.rs` 顶部的 import 要加 `DbConn`：
+> `use crate::infra::db::{conn, DbConn, DbPool};`
+
+### Step 7: 后台任务 panic 时把任务标成失败（别永远停在 `running`）
+
+**Files:**
+- Modify: `src-tauri/src/commands/material.rs`
+
+**问题**：`tauri::async_runtime::spawn(...)` 的返回值（`JoinHandle`）被丢掉了。
+任务体一旦 panic，**没有任何人知道**——任务行永远停在 `running`，
+前端也永远收不到 `done = true`，转圈停不下来。
+这正是 Task 9 要消灭的那类缺陷（「任务行不会永远停在 `running`」）。
+
+办法：把任务体放进 `tokio::spawn`，panic 会被 tokio 接成 `JoinError`，
+外层再据此把任务标成失败。
+
+```rust
+    tauri::async_runtime::spawn(async move {
+        // 后台任务的**主体**放在 `run_collect_job` 里——它不依赖 Tauri，
+        // 所以能被单测直接驱动（这里只把 `AppHandle::emit` 适配成 sink）。
+        //
+        // **再套一层 `tokio::spawn`**：tokio 会把任务体的 panic 接成 `JoinError`，
+        // 外层据此把任务标成失败——否则任务体一 panic，任务行就永远停在 `running`，
+        // 前端也永远收不到 `done = true`。
+        let handle = tokio::spawn(run_collect_job(work_pool, ip_id, task_id, Arc::new(move |p: Progress| {
+            let _ = emit_app.emit(PROGRESS_EVENT, p);
+        })));
+        if let Err(e) = handle.await {
+            tracing::error!(error = %e, "采集任务异常中断");
+            let _ = write_with_retry(
+                pool_for_failure.clone(),
+                "标记任务失败",
+                Arc::new(move |c: &DbConn| {
+                    task_run::finish(c, task_id, task_run::STATUS_FAILED, Some("任务异常中断"))
+                }),
+            )
+            .await;
+        }
+    });
+```
+
+`pool` 在闭包里已经被 `move` 走了，所以要**在进闭包之前**多克隆一份：
+
+```rust
+    let work_pool = pool.clone();
+    let pool_for_failure = pool.clone();
+    let task_id = task.id;
+    let emit_app = app.clone();
+```
+
+> `tokio::spawn` 需要调用方在 tokio 运行时里——`tauri::async_runtime::spawn`
+> 内部就是 `let _guard = r.enter(); tokio::spawn(task)`，运行时上下文是有的。
+
+### Step 8: 给「任务结果未能写入数据库」这条分支加测试
+
+**Files:**
+- Modify: `src-tauri/src/commands/material.rs`（`#[cfg(test)] mod tests`）
+
+**为什么必须加**：这是**唯一**一处把数据库错误拼进用户可见文案的地方，
+现在**零覆盖**——没人保证用户看到的是「结果没记上」，也没人保证拼进去的那段是中文。
+
+在 `mod tests` 里加：
+
+```rust
+    /// 任务结果写不进库时，用户看到的话必须说清楚「结果没记上」，
+    /// 而且**不能漏出 SQLite 的英文原文**。
+    ///
+    /// 做法：把 `task_run` 表删掉，让写库真的失败一次。
+    #[tokio::test]
+    async fn finish_collect_job_reports_a_failed_write_in_chinese() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+        c.execute("DROP TABLE task_run", []).expect("删掉任务表");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Progress>::new()));
+        let sink_seen = seen.clone();
+        let sink: ProgressSink = Arc::new(move |p: Progress| {
+            sink_seen.lock().expect("锁进度").push(p);
+        });
+
+        finish_collect_job(pool.clone(), task.id, &CollectReport::default(), sink).await;
+
+        let msgs = seen.lock().expect("锁进度").clone();
+        let last = msgs.last().expect("应该有一条终态进度");
+        assert!(last.done, "最后一条应该是终态进度");
+        assert!(
+            last.msg.contains("任务结果未能写入数据库"),
+            "用户应该被告知结果没记上，实际: {}",
+            last.msg
+        );
+        assert!(
+            !last.msg.contains("no such table") && !last.msg.contains("SQL"),
+            "不该漏出 SQLite 英文原文，实际: {}",
+            last.msg
+        );
+    }
+```
+
+> 现有的 `mod tests` 里已经有一个收集进度用的 sink 辅助函数的话，
+> **复用它**，别再写一份新的。
+
+### Step 9: 文件头注释说清职责（M1 + I3）
+
+**Files:**
+- Modify: `src-tauri/src/commands/material.rs`
+
+文件顶部（`use tauri::Emitter;` 之后）加一段注释：
+
+```rust
+// **本文件同时承担两件事**：Tauri 命令的适配层（6 个 `#[tauri::command]`），
+// 以及采集任务的状态机编排（`run_collect_job` / `finish_collect_job` /
+// `mark_task_running` / `write_task_result`）与报告文案（`summarize`）。
+//
+// 编排部分**刻意不依赖 Tauri**——进度出口是注入的 sink，所以它能被单测直接驱动；
+// 命令层只负责把 `AppHandle::emit` 适配成 sink。
+// 把编排抽到独立模块是 S3 的事（任务中心要复用同一套状态机），本切片先留在这里。
+```
+
+顺手改掉 M1：顶部那句
+
+```rust
+/// 进度事件名。与前端 `src/api/material.ts` 的 `PROGRESS_EVENT` 保持一致。
+```
+
+改成
+
+```rust
+/// 进度事件名。**前端必须用同一个字符串**（前端那侧叫 `PROGRESS_EVENT`，
+/// 见 `src/api/material.ts`——Task 10 建）。
+pub const PROGRESS_EVENT: &str = "task://progress";
+```
+
+### Step 10: 错误文案的冒号统一成半角「: 」（M10）
+
+**Files:**
+- Modify: `src-tauri/src/commands/material.rs`
+- Modify: `src-tauri/src/domain/collector.rs`
+
+**判据**（见规则第 9 条）：冒号后面是「**出了什么问题**」→ 半角「: 」；
+是「**具体是什么**」→ 保持全角「：」。
+
+所以**只改错误文案**，**不动进度文案**：
+
+`src-tauri/src/domain/collector.rs` 里要改的（这些都进 `report.errors`，会被 `summarize` 串给用户看）：
+
+- `"robots.txt 不允许抓取该路径，已跳过：{}"` → `"robots.txt 不允许抓取该路径，已跳过: {}"`
+- `"采集源返回状态码 {}：{}"` → `"采集源返回状态码 {}: {}"`
+- `format!("{}：读取源状态失败——{e}", source.name)` → `format!("{}: 读取源状态失败——{e}", source.name)`
+- `format!("{}：{e}", source.name)`（两处：写入素材失败、抓取失败）→ `format!("{}: {e}", source.name)`
+- `format!("{}：写入任务失败", source.name)` → `format!("{}: 写入任务失败", source.name)`
+
+`src-tauri/src/commands/material.rs` 里要改的：
+
+- `format!("{message}（任务结果未能写入数据库：{e}）")` → `format!("{message}（任务结果未能写入数据库: {e}）")`
+- 测试里的样例错误 `"源A：连接超时"` / `"源B：返回状态码 404"` 改成半角
+  （`"源A: 连接超时"` / `"源B: 返回状态码 404"`），**断言里跟着一起改**。
+
+**不要动**的：
+
+- 进度文案里的全角「：」——`"正在采集：{源名}"`、`"已跳过停用的源：{源名}"`、
+  `"采集未能开始：读取采集源失败"`、`"采集结束：有 N 个源出错"` 等，全部保持原样。
+- 代码注释里的中文标点。
+- `domain/prompt.rs` 的提示词模板、`domain/classify.rs` 的测试输入——
+  那些**不是**用户可见的运行时文案，改了会动到提示词的内容。
+
+### Step 11: 跑测试与 clippy
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
+
+Expected: 全绿，**≥ 277 条**（Task 9b 之后的 274 条 + 本轮新增的 3 条左右）；
+clippy 零告警。
+
+> **变异验证**（必须做，做完还原）：
+> 1. 把 `commands/material.rs` 里某一处 `blocked_task_failed("读取素材列表", &e)`
+>    改回 `format!("读取素材列表任务失败: {e}")`，确认没有任何测试变红——
+>    **这说明 C1 这一类目前没有运行时测试钉住**，要在提交说明里写清楚，
+>    并在本轮的测试里补上一条「用户可见文案里没有英文原文」的断言。
+> 2. 把 `ip_profile::exists` 的 `Ok(rows.next().is_some())` 改成 `Ok(true)`，
+>    确认「人设不存在」的分支测试会红。
+
+### Step 12: 提交
+
+```bash
+git add src-tauri/src/error.rs src-tauri/src/lib.rs src-tauri/src/commands/material.rs src-tauri/src/commands/task.rs src-tauri/src/domain/collector.rs src-tauri/src/domain/ip_profile.rs
+git commit -m "fix(app): 阻塞任务错误统一中文，人设校验区分不存在与数据库故障"
+```
+
+---
+
 ## Task 10: 前端类型 + API 封装
 
 **Files:**
@@ -9624,11 +10126,13 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 
 | 事项 | 为什么现在不做 | 什么时候做 |
 |---|---|---|
-| **僵死 `running` 任务的回收**（进程被杀 / 后台任务 panic，任务行永远停在 `running`） | 需要一个「应用启动时把上次遗留的 `running` 任务标记为失败」的启动钩子，属于任务中心的生命周期管理，不属于「采集」这条线 | S3 做任务中心时 |
+| **僵死 `running` 任务的回收**（进程被杀 / 后台任务 panic，任务行永远停在 `running`） | 需要一个「应用启动时把上次遗留的 `running` 任务标记为失败」的启动钩子，属于任务中心的生命周期管理，不属于「采集」这条线。（**任务体 panic 这一半已在 Task 9c 修掉**：后台任务套一层 `tokio::spawn`，panic 被接成 `JoinError`，随即把任务标成 failed。剩下的只有「进程被杀」这一种） | S3 做任务中心时 |
 | `IpProfile` 的**serde** 问题（缺字段时 serde 英文原文漏给用户） | `IpProfile` 是 S1 既有代码，本切片只碰 `SourceConfig`。顺手改它会让 S1 的既有断言受影响，收益不抵风险。（**它的错误文案泄漏已在 Task 9b 修掉**——那是另一回事） | 单独一条 S1 修补 |
 | 采集源名称里含「；」「，」导致汇总文案有歧义 | 文案是「；」分隔的纯文本，源名带分隔符会读起来断句。改成结构化展示会动到整个文案层 | 与「任务中心」一起重做文案层 |
 | 命令层直接调 `infra::db::conn` | 分层洁癖：`commands/**` 理论上该调 `domain/**` 的函数。但 `conn()` 只是取连接、不是 SQL，Task 9 的命令都是「取连接 → 调 domain 函数」的形状，再包一层收益不大 | 分层规则统一调整时 |
-| 静态守卫抓不住裸插值 | `domain_layer_does_not_use_raw_sqlite_error_text` 只查 `brief_error(` 标识符。写成「扫 `format!` 里的 `{e}`」会**误报** `commands/**` 里合法的 `JoinError` 惯例（中文前缀 + 英文原文，规则第 9 条明确允许）。所以这类位置靠运行时测试钉，不靠扫描 | 有人想到一个既能区分 `rusqlite::Error` 又不误伤 `JoinError` 的静态办法时 |
+| 静态守卫抓不住裸插值 | `domain_layer_does_not_use_raw_sqlite_error_text` 只查 `brief_error(` 标识符。写成「扫 `format!` 里的 `{e}`」会**误报** `commands/**` 里合法的 `JoinError` 惯例——**但 Task 9c 之后这个惯例已经取消了**（`JoinError` 也走 `crate::error::blocked_task_failed`），所以现在可以考虑加一条静态守卫：扫 `domain/**` 与 `commands/**` 里 `format!` 的裸 `{e}`，白名单只有 `crate::error::blocked_task_failed` | 有人想到一个既能区分 `rusqlite::Error` 又不误伤 `JoinError` 的静态办法时 |
+| **`SourceConfig` 的 `#[serde(default)]` 把缺省的 `id` 补成 0** | `source_config::save` 里 `id == 0` 表示「新建」。前端若发来一个**漏了 `id`** 的编辑表单，后端会**新建一条**而不是更新，旧的那条还在——用户看到采集源被复制了一份。以前 serde 会直接拒掉整个请求。修它要么给 `id` 单独保留「必填」（改成手写 `Deserialize` 或拆一个 wire 类型），要么让 `save_source` 区分「显式新建」与「缺 id」。前端 `SourceConfig` 的 `id` 是必填字段，正常路径不会触发 | Task 13 的 IPC 契约测试补上「漏 id 的编辑请求」这一条时一起改 |
+| `cargo fmt` 没跑 | 仓库**整体**不是 fmt-clean 的（19 个文件有偏差，多是本切片没碰过的），说明本仓库不把 fmt 当门禁。只格式化本切片碰过的文件会让 diff 变噪、掩盖实质改动 | 单独一条「全仓库 fmt」清理 |
 | 「`errors` 非空 ⇒ 任务失败」这条业务规则该放哪一层 | 现在放在命令层（`finish_collect_job` 里判 `report.errors.is_empty()`），规则本身没错，只是「判定成功/失败属于业务规则还是编排细节」可以再讨论 | 做任务中心时统一 |
 | `Progress` 加 `Deserialize` | 进度事件只从后端**发**给前端，前端不会反序列化它。`Deserialize` 目前只是为了让 `Progress` 与其他模型形状一致 | 无 |
 
@@ -9674,6 +10178,11 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] 给用户的错误**一律中文**：SQLite 英文原文只进 `tracing::debug!`；`domain/**` 与 `commands/**` 不得调用 `brief_error`（守卫测试守着）
 - [ ] **裸插值也没有英文外泄**：`format!("...{e}")` 里的 `e` 若来自 `rusqlite::Error`，一律经 `brief_db_error(&e)`；静态守卫看不见这类位置，靠运行时测试钉住
 - [ ] `domain/ip_profile.rs` 的 7 处数据库错误全部走 `brief_db_error`
+- [ ] **所有 `JoinError` 都不进用户可见文案**：11 处（`commands/material.rs` 7 + `commands/task.rs` 1 + `domain/collector.rs` 3）统一走 `crate::error::blocked_task_failed`，英文原文只进 `tracing::debug!`
+- [ ] `collect_materials` 的人设预检**区分**「人设不存在」与「数据库出错」——数据库正忙不会被报成「人设不存在」
+- [ ] 「任务结果未能写入数据库」这条分支**有测试**覆盖，断言文案是中文、不含 SQLite 英文原文
+- [ ] 后台任务体 panic 时，任务行会被标成 `failed`（不会永远停在 `running`）
+- [ ] 用户可见文案的冒号分两类且不混：**错误文案**（「出了什么问题」）用半角「: 」，**进度文案**（「具体是什么」）保持全角「：」
 - [ ] **没有**自动发布、**没有**登录态抓取、**没有**携带 Cookie
 - [ ] API key 仍然只走 keyring，配置里只有 `keyring_service` / `keyring_user`
 - [ ] CSP 已落（`csp` + `devCsp`）
