@@ -652,7 +652,7 @@ mod tests {
 cargo test --manifest-path src-tauri/Cargo.toml domain::fingerprint
 ```
 
-Expected: PASS（6 条）
+Expected: PASS（7 条）
 
 > 这一步先不注册模块也能跑——`mod tests` 在文件内。但下一步要注册。
 
@@ -1292,6 +1292,7 @@ pub fn add_manual(
         .unwrap_or_else(|| classify::classify(&title, content.unwrap_or("")).to_string());
 
     let m = Material {
+        id: 0,
         ip_id,
         source: "manual".to_string(),
         source_id: None,
@@ -1358,6 +1359,7 @@ mod tests {
 
     fn rss_material(ip_id: i64, title: &str, score: f64) -> Material {
         Material {
+            id: 0,
             ip_id,
             source: "rss".into(),
             source_id: Some(1),
