@@ -9521,12 +9521,13 @@ git commit -m "fix(app): panic 与写库失败都要落到任务终态，并补�
 
 **规则**（Task 9c 定的）：**错误文案**用半角「: 」，**进度文案**用全角「：」。
 
-`infra/http.rs` 里有 4 处错误文案要改（**先改文案，Step 2 再改名**——
+`infra/http.rs` 里有 **5 处**错误文案要改（**先改文案，Step 2 再改名**——
 两处调用点此时还叫 `brief_error`）：
 
 | 现在 | 改成 |
 |---|---|
 | `format!("地址格式不正确：{url}")` | `format!("地址格式不正确: {url}")` |
+| `format!("地址缺少主机名：{url}")` | `format!("地址缺少主机名: {url}")` |
 | `"创建 HTTP 客户端失败：无法初始化网络组件".to_string()` | `"创建 HTTP 客户端失败: 无法初始化网络组件".to_string()` |
 | `format!("请求 {url} 失败：{}", brief_error(&e))` | `format!("请求 {url} 失败: {}", brief_error(&e))` |
 | `format!("读取响应体失败：{}", brief_error(&e))` | `format!("读取响应体失败: {}", brief_error(&e))` |
@@ -9601,14 +9602,153 @@ mod tests {
 守卫要扫的目录从 `src/domain` + `src/commands` 扩到
 **再加 `src/state.rs`**（它也会返回用户可见的错误文案）。
 
-改完之后，守卫的**自检**也要跟着扩（它现在自带一批合成样本，
-用来证明「代码里的必被抓住、注释里的不算」）：
+**Step 3a：加两个辅助函数**（放在 `infra/db.rs` 的 `#[cfg(test)] mod tests` 里，
+紧挨着现有的 `strip_comments` / `find_brief_error_calls`）：
 
-- `format!("读取失败: {err}")` → **必须**被判违规
-- `format!("读取失败: {error}")` → **必须**被判违规
-- `format!("读取失败: {cause}")` → **必须**被判违规
-- `assert!(x, "实际: {err}")` **写在 `mod tests {` 之后** → **必须**不算违规
-- `assert!(x, "实际: {err}")` **写在 `mod tests {` 之前**（即生产代码里） → **必须**被判违规
+```rust
+    /// 会被守卫盯住的**裸插值变量名**。
+    ///
+    /// 都是「错误变量」的常见叫法：`e` / `err` / `error` / `cause`。
+    /// 已翻好的错误请改名叫 `msg` / `reason`——那些名字不在名单里。
+    const BARE_ERROR_VARS: [&str; 4] = ["e", "err", "error", "cause"];
+
+    /// 在一行「已剥离注释的代码」里找裸插值。
+    ///
+    /// 匹配 `{e}` / `{err}` / `{error}` / `{cause}`。
+    ///
+    /// **为什么按名字盯**：用户可见文案里的错误一律应当**先翻成中文**再插值；
+    /// 插值时用 `msg` / `reason` 这样的名字，一眼就能看出它已经是文案。
+    fn find_bare_error_interpolations(code: &str) -> bool {
+        BARE_ERROR_VARS
+            .iter()
+            .any(|name| code.contains(&format!("{{{name}}}")))
+    }
+
+    /// 掐掉文件里的**测试模块**（从第一个 `mod tests {` 开始的后半截）。
+    ///
+    /// **为什么**：仓库里大量 `{err}` 出现在**测试的断言消息**里
+    /// （`assert!(err.contains("名称"), "实际: {err}")`）——
+    /// 那是断言失败时的说明，**不是用户可见文案**。
+    /// 判成违规就成了误报；误报一多，守卫会被稀释，最后谁都不看它。
+    ///
+    /// **保持行号不变**：截断点之后的行**内容清空**、行号照旧，
+    /// 这样报出来的行号仍然对得上。
+    ///
+    /// 判据用的是**已剥离注释**的代码——文档注释里提到 `mod tests` 不算数。
+    fn strip_test_module(lines: &[String]) -> Vec<String> {
+        let cut = lines
+            .iter()
+            .position(|l| l.contains("mod tests {"))
+            .unwrap_or(lines.len());
+        let mut out = lines.to_vec();
+        for l in out.iter_mut().skip(cut) {
+            l.clear();
+        }
+        out
+    }
+```
+
+**Step 3b：改守卫的扫描逻辑**。
+
+把 `domain_and_command_layers_do_not_interpolate_bare_error_variables` 里
+「扫目录 + 找 `{e}`」那段改成：
+
+```rust
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders: Vec<String> = Vec::new();
+        let mut scanned = 0usize;
+        // **目录**：domain / commands（递归）。
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        for sub in ["domain", "commands"] {
+            let dir = root.join(sub);
+            if !dir.is_dir() {
+                continue;
+            }
+            collect_rs_files(&dir, &mut files);
+        }
+        // **单文件**：`state.rs` 也会返回用户可见的错误文案。
+        let state_file = root.join("state.rs");
+        if state_file.is_file() {
+            files.push(state_file);
+        }
+        for path in files {
+            scanned += 1;
+            let src = std::fs::read_to_string(&path).expect("读源文件");
+            let lines: Vec<&str> = src.lines().collect();
+            // **只扫生产代码**：测试模块里的断言消息不算违规。
+            let code_lines = strip_test_module(&strip_comments(&src));
+            for (i, code) in code_lines.iter().enumerate() {
+                if find_bare_error_interpolations(code) {
+                    offenders.push(format!(
+                        "{}:{}: {}",
+                        path.display(),
+                        i + 1,
+                        lines.get(i).copied().unwrap_or("").trim()
+                    ));
+                }
+            }
+        }
+```
+
+> `scanned > 0` 那条断言**保留**（守卫本身失效时要能发现）。
+>
+> **注意**：`strip_test_module` 返回的是 `Vec<String>`（`strip_comments` 的返回类型），
+> 所以 `code_lines.iter().enumerate()` 里的 `code` 是 `&String`——
+> `find_bare_error_interpolations(code)` 传 `&String` 会自动解引用成 `&str`，能编译。
+
+**Step 3c：扩自检样本**。
+
+在**同一条用例**（`domain_and_command_layers_do_not_interpolate_bare_error_variables`）
+末尾追加：
+
+```rust
+        // 变量名集合扩到 err / error / cause 之后，这三个也必须被抓住。
+        for name in ["err", "error", "cause"] {
+            let sample = format!("fn f({name}: &str) -> String {{ format!(\"失败: {{{name}}}\") }}");
+            let codes = strip_comments(&sample);
+            assert!(
+                codes.iter().any(|c| find_bare_error_interpolations(c)),
+                "代码里的裸插值 {{{name}}} 必须被抓住"
+            );
+        }
+
+        // **测试模块里的 `{err}` 不算违规**——那是断言消息，不是用户可见文案。
+        let in_tests = r#"
+fn production() -> i32 { 1 }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() {
+        let err = "x";
+        assert!(err.contains("a"), "实际: {err}");
+    }
+}
+"#;
+        let codes = strip_test_module(&strip_comments(in_tests));
+        assert!(
+            !codes.iter().any(|c| find_bare_error_interpolations(c)),
+            "测试模块里的断言消息不该被判违规"
+        );
+
+        // 反过来：写在 `mod tests {` **之前**的 `{err}` 必须被抓住。
+        let in_production = r#"
+fn production(err: &str) -> String {
+    format!("失败: {err}")
+}
+#[cfg(test)]
+mod tests {
+}
+"#;
+        let codes = strip_test_module(&strip_comments(in_production));
+        assert!(
+            codes.iter().any(|c| find_bare_error_interpolations(c)),
+            "生产代码里的裸插值必须被抓住"
+        );
+```
+
+> **现有那条自检（`ip_profile.rs` 的 `{e}` 在注释里不算违规）保留不动**——
+> 它用的是**纯 `strip_comments`**（不截断），守的仍是「注释不算违规」这一层。
+> 新的截断是**另一层**（测试模块不算），两者都要在。
 
 ### Step 4: 跑测试与 clippy
 
@@ -9623,13 +9763,17 @@ Expected: 全绿，条数**不变**（Task 9g 之后的 286 条——本轮只�
 > **注意**：改 `infra/http.rs` 的文案后，**要检查有没有别的测试断言了旧文案**
 > （比如「请求 … 失败：」这种带全角冒号的）。
 > 有的话**一并改成半角**——断言的是文案，改文案就得改断言。
+>
+> 已知：`infra/http.rs` 自己的测试断言的是 `contains("地址格式不正确")`
+> （**不含冒号**），所以那几处不用改。
 
 **变异验证**（必须做，做完还原）：
 
 | 变异 | 期望变红的用例 |
 |---|---|
 | 在 `src/domain/` 某个文件里加一行 `format!("读取失败: {err}")` | 守卫测试 |
-| 把守卫里的 `mod tests {` 截断规则去掉 | 守卫测试（因为仓库里已有的断言消息会变成误报 → 守卫报违规 → 用例红） |
+| 把守卫里的 `mod tests {` 截断规则去掉（`strip_test_module` 直接返回原数组） | 守卫测试（因为仓库里已有的断言消息会变成误报 → 守卫报违规 → 用例红） |
+| 把 `BARE_ERROR_VARS` 里的 `"err"` 删掉 | 守卫测试（自检样本 `{err}` 抓不到了） |
 
 ### Step 5: 提交
 
