@@ -12,9 +12,9 @@ pub async fn list_task_runs(
     let pool = state.db().clone();
     tauri::async_runtime::spawn_blocking(move || {
         // `conn()` 返回的已经是中文 `String`，不用再 `map_err` 包一层。
-        let conn = conn(&pool)?;
-        task_run::list(&conn, limit)
+        let c = conn(&pool)?;
+        task_run::list(&c, limit)
     })
     .await
-    .map_err(|e| format!("读取任务列表任务失败: {e}"))?
+    .map_err(|e| crate::error::blocked_task_failed("读取任务列表", &e))?
 }

@@ -3,11 +3,20 @@ use tauri::Emitter;
 use std::sync::Arc;
 
 use crate::domain::{collector, ip_profile, material, source_config, task_run};
-use crate::infra::db::{conn, DbPool};
+use crate::infra::db::{conn, DbConn, DbPool};
 use crate::models::{CollectReport, Material, Progress, SourceConfig, TaskRun};
 use crate::state::AppState;
 
-/// 进度事件名。与前端 `src/api/material.ts` 的 `PROGRESS_EVENT` 保持一致。
+// **本文件同时承担两件事**：Tauri 命令的适配层（6 个 `#[tauri::command]`），
+// 以及采集任务的状态机编排（`run_collect_job` / `finish_collect_job` /
+// `mark_task_running` / `write_task_result`）与报告文案（`summarize`）。
+//
+// 编排部分**刻意不依赖 Tauri**——进度出口是注入的 sink，所以它能被单测直接驱动；
+// 命令层只负责把 `AppHandle::emit` 适配成 sink。
+// 把编排抽到独立模块是 S3 的事（任务中心要复用同一套状态机），本切片先留在这里。
+
+/// 进度事件名。**前端必须用同一个字符串**（前端那侧叫 `PROGRESS_EVENT`，
+/// 见 `src/api/material.ts`——Task 10 建）。
 pub const PROGRESS_EVENT: &str = "task://progress";
 
 /// 采集任务名。
@@ -18,6 +27,12 @@ const JOB_COLLECT: &str = "collect_materials";
 /// **做成注入的 sink**（而不是在采集流程里直接 `app.emit`）是为了让后台任务
 /// 主体不依赖 Tauri——这样它能被单测直接驱动，任务状态机才有覆盖。
 type ProgressSink = Arc<dyn Fn(Progress) + Send + Sync>;
+
+/// 写库操作：拿一条连接，做一次写库。
+///
+/// **用 `Arc<dyn Fn(..)>` 而不是泛型 `FnOnce`**：重试要把闭包**再搬一次**，
+/// `FnOnce` 只能搬一次；`Arc` 克隆的是指针，闭包本体不动。
+type WriteOp = Arc<dyn Fn(&DbConn) -> Result<(), String> + Send + Sync>;
 
 /// 列出某人设的素材。
 #[tauri::command]
@@ -32,7 +47,7 @@ pub async fn list_materials(
         material::list(&pool, ip_id, category.as_deref(), limit)
     })
     .await
-    .map_err(|e| format!("读取素材列表任务失败: {e}"))?
+    .map_err(|e| crate::error::blocked_task_failed("读取素材列表", &e))?
 }
 
 /// 手动录入一条素材。
@@ -57,7 +72,7 @@ pub async fn add_material(
         )
     })
     .await
-    .map_err(|e| format!("录入素材任务失败: {e}"))?
+    .map_err(|e| crate::error::blocked_task_failed("录入素材", &e))?
 }
 
 /// 触发一次采集。**立刻返回**任务记录，实际抓取在后台跑。
@@ -72,13 +87,7 @@ pub async fn collect_materials(
     // **先确认人设还在**：否则采集会白跑 180 秒、联网抓完所有源，
     // 最后每个源都撞外键（`material.ip_id → ip_profile(id)`），
     // 用户看到的是「抓到 45 条却一条没入库」，而不是「你选的人设不存在」。
-    {
-        let p = pool.clone();
-        tauri::async_runtime::spawn_blocking(move || ip_profile::get(&p, ip_id))
-            .await
-            .map_err(|e| format!("校验人设的任务失败: {e}"))?
-            .map_err(|_| "人设不存在，可能已被删除".to_string())?;
-    }
+    ensure_persona_exists(pool.clone(), ip_id).await?;
 
     // 先落一条 queued 任务记录——前端马上就能看到「任务已创建」。
     let task = tauri::async_runtime::spawn_blocking({
@@ -89,22 +98,54 @@ pub async fn collect_materials(
         }
     })
     .await
-    .map_err(|e| format!("创建采集任务失败: {e}"))??;
+    .map_err(|e| crate::error::blocked_task_failed("创建采集任务", &e))??;
 
     let work_pool = pool.clone();
+    let pool_for_failure = pool.clone();
     let task_id = task.id;
     let emit_app = app.clone();
 
     tauri::async_runtime::spawn(async move {
         // 后台任务的**主体**放在 `run_collect_job` 里——它不依赖 Tauri，
         // 所以能被单测直接驱动（这里只把 `AppHandle::emit` 适配成 sink）。
-        run_collect_job(work_pool, ip_id, task_id, Arc::new(move |p: Progress| {
+        //
+        // **再套一层 `tokio::spawn`**：tokio 会把任务体的 panic 接成 `JoinError`，
+        // 外层据此把任务标成失败——否则任务体一 panic，任务行就永远停在 `running`，
+        // 前端也永远收不到 `done = true`。
+        let handle = tokio::spawn(run_collect_job(work_pool, ip_id, task_id, Arc::new(move |p: Progress| {
             let _ = emit_app.emit(PROGRESS_EVENT, p);
-        }))
-        .await;
+        })));
+        if let Err(e) = handle.await {
+            tracing::error!(error = %e, "采集任务异常中断");
+            let _ = write_with_retry(
+                pool_for_failure.clone(),
+                "标记任务失败",
+                Arc::new(move |c: &DbConn| {
+                    task_run::finish(c, task_id, task_run::STATUS_FAILED, Some("任务异常中断"))
+                }),
+            )
+            .await;
+        }
     });
 
     Ok(task)
+}
+
+/// 确认人设还在，否则拒绝开始采集。
+///
+/// **单独抽出来是为了能直接测**：这句错误文案是用户唯一能看到的线索，
+/// 必须钉住「它是中文的『人设不存在，可能已被删除』」，
+/// 而且**不能**把「数据库正忙」也报成「人设不存在」——
+/// `ip_profile::exists` 把这两种情况分开，命令层原样区分。
+async fn ensure_persona_exists(pool: DbPool, ip_id: i64) -> Result<(), String> {
+    let p = pool.clone();
+    let exists = tauri::async_runtime::spawn_blocking(move || ip_profile::exists(&p, ip_id))
+        .await
+        .map_err(|e| crate::error::blocked_task_failed("校验人设", &e))??;
+    if !exists {
+        return Err("人设不存在，可能已被删除".to_string());
+    }
+    Ok(())
 }
 
 /// 跑一轮采集：标记任务开始 → 采集 → 写任务结果 → 发终态进度。
@@ -155,7 +196,7 @@ async fn finish_collect_job(
             tracing::error!(error = %e, "写入采集任务结果失败");
             // 状态写不进去 → 这条任务会永远停在 running。
             // 至少要让用户从文案里知道「结果没记上」，不能还报喜。
-            format!("{message}（任务结果未能写入数据库：{e}）")
+            format!("{message}（任务结果未能写入数据库: {e}）")
         }
     };
     sink(Progress {
@@ -167,7 +208,7 @@ async fn finish_collect_job(
     });
 }
 
-/// 标记任务开始执行。**失败重试一次**。
+/// 在阻塞任务里写库，**失败重试一次**。
 ///
 /// 本地 SQLite 偶发「数据库正忙」（采集器正用写锁写素材）是常态，
 /// 写失败不重试 = 这条任务永远停在 queued，用户在任务中心看不到它在跑。
@@ -175,65 +216,67 @@ async fn finish_collect_job(
 /// **用 `tokio::task::spawn_blocking` 而不是 `tauri::async_runtime::spawn_blocking`**：
 /// 这段编排本就不该依赖 Tauri（进度出口是注入的 sink），留着 `tauri::` 符号
 /// 就等于把「不依赖 Tauri」的承诺又漏了一半。
-async fn mark_task_running(pool: DbPool, task_id: i64) -> Result<(), String> {
+///
+/// `op` 拿到的连接来自连接池（`PRAGMA foreign_keys = ON`）。
+///
+/// `op` 用 `Arc<dyn Fn(..)>` 而不是泛型 `FnOnce`：重试要把闭包**再搬一次**，
+/// `FnOnce` 只能搬一次。`Arc` 克隆的是指针，闭包本体不动。
+async fn write_with_retry(
+    pool: DbPool,
+    ctx: &'static str,
+    op: WriteOp,
+) -> Result<(), String> {
     let mut last = String::new();
     for attempt in 1..=2 {
         let p = pool.clone();
-        let r = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let op = op.clone();
+        let r = tokio::task::spawn_blocking(move || {
             let c = conn(&p)?;
-            task_run::mark_running(&c, task_id)
+            op(&c)
         })
         .await;
         match r {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(e)) => {
-                tracing::warn!(error = %e, attempt, "标记采集任务开始执行失败，准备重试");
+                tracing::warn!(error = %e, attempt, "{}", ctx);
                 last = e;
             }
             Err(e) => {
-                tracing::warn!(error = %e, attempt, "标记采集任务开始执行失败，准备重试");
                 // `JoinError` 的原文是英文的，**不许进用户可见文案**——
                 // 原始信息已经进上面的日志了。
-                last = "标记任务状态的任务失败".to_string();
+                tracing::warn!(error = %e, attempt, "{}", ctx);
+                last = crate::error::blocked_task_failed(ctx, &e);
             }
         }
     }
     Err(last)
 }
 
+/// 标记任务开始执行。**失败重试一次**。
+async fn mark_task_running(pool: DbPool, task_id: i64) -> Result<(), String> {
+    write_with_retry(
+        pool,
+        "标记任务状态",
+        Arc::new(move |c: &DbConn| task_run::mark_running(c, task_id)),
+    )
+    .await
+}
+
 /// 写任务的最终状态。**失败重试一次**。
-///
-/// 同 `mark_task_running`：编排层不依赖 Tauri，用 `tokio::task::spawn_blocking`。
 async fn write_task_result(
     pool: DbPool,
     task_id: i64,
     status: &str,
     message: &str,
 ) -> Result<(), String> {
-    let mut last = String::new();
-    for attempt in 1..=2 {
-        let p = pool.clone();
-        let s = status.to_string();
-        let m = message.to_string();
-        let r = tokio::task::spawn_blocking(move || -> Result<(), String> {
-            let c = conn(&p)?;
-            task_run::finish(&c, task_id, &s, Some(&m))
-        })
-        .await;
-        match r {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, attempt, "写入采集任务结果失败，准备重试");
-                last = e;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, attempt, "写入采集任务结果失败，准备重试");
-                // 同上：`JoinError` 的英文原文只进日志，不进用户可见文案。
-                last = "写入任务结果的任务失败".to_string();
-            }
-        }
-    }
-    Err(last)
+    let s = status.to_string();
+    let m = message.to_string();
+    write_with_retry(
+        pool,
+        "写入任务结果",
+        Arc::new(move |c: &DbConn| task_run::finish(c, task_id, &s, Some(&m))),
+    )
+    .await
 }
 
 /// 把采集报告压成一句话。
@@ -285,7 +328,7 @@ pub async fn list_sources(state: tauri::State<'_, AppState>) -> Result<Vec<Sourc
     let pool = state.db().clone();
     tauri::async_runtime::spawn_blocking(move || source_config::list(&pool))
         .await
-        .map_err(|e| format!("读取采集源列表任务失败: {e}"))?
+        .map_err(|e| crate::error::blocked_task_failed("读取采集源列表", &e))?
 }
 
 /// 新建或更新采集源，返回**落库后**的那份。
@@ -297,7 +340,7 @@ pub async fn save_source(
     let pool = state.db().clone();
     tauri::async_runtime::spawn_blocking(move || source_config::save(&pool, &source))
         .await
-        .map_err(|e| format!("保存采集源任务失败: {e}"))?
+        .map_err(|e| crate::error::blocked_task_failed("保存采集源", &e))?
 }
 
 /// 删除采集源。源下还有素材时拒绝。
@@ -309,7 +352,7 @@ pub async fn delete_source(
     let pool = state.db().clone();
     tauri::async_runtime::spawn_blocking(move || source_config::delete(&pool, id))
         .await
-        .map_err(|e| format!("删除采集源任务失败: {e}"))?
+        .map_err(|e| crate::error::blocked_task_failed("删除采集源", &e))?
 }
 
 #[cfg(test)]
@@ -328,6 +371,23 @@ mod tests {
     fn temp_pool() -> (tempfile::TempDir, DbPool) {
         let dir = tempfile::tempdir().expect("创建临时目录");
         let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        (dir, pool)
+    }
+
+    /// 造一个**没迁移过**的连接池：里面一张表都没有。
+    ///
+    /// 用来制造「写库真的失败一次」的 SQLite 错误——
+    /// `task_run::finish` 会撞 "no such table: task_run"。
+    ///
+    /// **不写任何 SQL**：命令层不写 SQL（SQL 只在 `domain/<entity>.rs`），
+    /// 测试也不例外——空库是靠「不迁移」得到的，不是靠 `DROP TABLE`。
+    fn unmigrated_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let manager = r2d2_sqlite::SqliteConnectionManager::file(dir.path().join("empty.db"));
+        let pool = r2d2::Pool::builder()
+            .max_size(4)
+            .build(manager)
+            .expect("建连接池");
         (dir, pool)
     }
 
@@ -449,8 +509,8 @@ mod tests {
         r.sources = 2;
         r.failed_sources = 2;
         r.errors = vec![
-            "源A：连接超时".to_string(),
-            "源B：返回状态码 404".to_string(),
+            "源A: 连接超时".to_string(),
+            "源B: 返回状态码 404".to_string(),
             "读取采集源失败: 数据库正忙".to_string(),
         ];
         let s = summarize(&r);
@@ -459,7 +519,7 @@ mod tests {
             s.contains("1 处系统级问题"),
             "系统级问题要单独报，实际: {s}"
         );
-        assert!(s.contains("源A：连接超时"), "应带上错误原因，实际: {s}");
+        assert!(s.contains("源A: 连接超时"), "应带上错误原因，实际: {s}");
     }
 
     /// 超过 3 条错误时只列前 3 条，其余用「其余 N 条错误未列出」概括。
@@ -568,7 +628,7 @@ mod tests {
 
         let r = CollectReport {
             failed_sources: 1,
-            errors: vec!["源A：连接超时".to_string()],
+            errors: vec!["源A: 连接超时".to_string()],
             ..Default::default()
         };
         finish_collect_job(pool.clone(), t.id, &r, sink).await;
@@ -630,5 +690,118 @@ mod tests {
                 t.id
             );
         }
+    }
+
+    /// 任务结果写不进库时，用户看到的话必须说清楚「结果没记上」，
+    /// 而且**不能漏出 SQLite 的英文原文**。
+    ///
+    /// 做法：让写库真的失败一次——**用一张没迁移过的库**（里面根本没有
+    /// `task_run` 表），于是 `task_run::finish` 会撞上真正的 SQLite 错误。
+    ///
+    /// **不在这里写 `DROP TABLE`**：命令层不写 SQL（SQL 只在
+    /// `domain/<entity>.rs`），测试也不例外——空库是靠「不迁移」得到的。
+    #[tokio::test]
+    async fn finish_collect_job_reports_a_failed_write_in_chinese() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+
+        // 一个**没迁移过**的库：写任务结果必然失败。
+        let (_empty_dir, broken_pool) = unmigrated_pool();
+        let (seen, sink) = progress_sink();
+
+        finish_collect_job(broken_pool, task.id, &CollectReport::default(), sink).await;
+
+        let msgs = seen.lock().expect("锁进度").clone();
+        let last = msgs.last().expect("应该有一条终态进度");
+        assert!(last.done, "最后一条应该是终态进度");
+        assert!(
+            last.msg.contains("任务结果未能写入数据库"),
+            "用户应该被告知结果没记上，实际: {}",
+            last.msg
+        );
+        assert!(
+            !last.msg.contains("no such table") && !last.msg.contains("SQL"),
+            "不该漏出 SQLite 英文原文，实际: {}",
+            last.msg
+        );
+    }
+
+    /// `JoinError` 的原文是英文的，**不许进用户可见文案**。
+    #[tokio::test]
+    async fn blocked_task_error_text_is_chinese() {
+        // 造一个真实的 `JoinError`：让一个阻塞任务 panic。
+        let e = tokio::spawn(async { panic!("boom") })
+            .await
+            .expect_err("panic 的任务应该返回 Err");
+        let msg = crate::error::blocked_task_failed("读取素材列表", &e);
+        assert!(msg.contains("读取素材列表"), "实际: {msg}");
+        assert!(
+            !msg.contains("panicked") && !msg.contains("boom"),
+            "不该漏出英文原文，实际: {msg}"
+        );
+    }
+
+    /// 人设不存在时，**必须**用中文告诉用户「人设不存在」，而且**不能**启动采集。
+    ///
+    /// 这条守的是「预检真的有效果」：以前预检用的是 `ip_profile::get`，
+    /// 它把「查无此行」与「数据库出错」都变成 `Err`，命令层一律报成
+    /// 「人设不存在」——于是「数据库正忙」也被说成「人设没了」。
+    /// 现在预检走 `ip_profile::exists`，**「不存在」与「数据库故障」分开**：
+    /// 不存在 → 中文提示；数据库故障 → 数据库自己的中文错误，原样透出。
+    #[tokio::test]
+    async fn collect_refuses_to_start_when_the_persona_does_not_exist() {
+        let (_dir, pool) = temp_pool();
+        // 库里一个人设都没有——id = 1 一定不存在。
+        let err = ensure_persona_exists(pool.clone(), 1)
+            .await
+            .expect_err("人设不存在时必须报错");
+        assert!(
+            err.contains("人设不存在"),
+            "用户应该被告知人设不存在，实际: {err}"
+        );
+        assert!(
+            !err.contains("no such table") && !err.contains("SQL"),
+            "不该漏出 SQLite 英文原文，实际: {err}"
+        );
+    }
+
+    /// 人设存在时，预检必须放行。
+    ///
+    /// 「存在性检查」一旦写反（永远返回 false / 永远返回 true），
+    /// 采集要么永远起不来，要么永远拦不住不存在的人设——
+    /// 这条把两个方向都钉住。
+    #[tokio::test]
+    async fn collect_starts_when_the_persona_exists() {
+        let (_dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        ensure_persona_exists(pool.clone(), ip_id)
+            .await
+            .expect("人设存在时应放行");
+    }
+
+    /// 「数据库出故障」与「人设不存在」**必须**是两种不同的结果。
+    ///
+    /// 用一个**没迁移过**的库 → 存在性查询直接失败（不是「查无此行」）。
+    /// 这时**不能**报「人设不存在」——那会把用户带偏（用户会去检查人设列表，
+    /// 而真正的原因是数据库坏了）。
+    ///
+    /// **不在这里写 `DROP TABLE`**：命令层不写 SQL（SQL 只在
+    /// `domain/<entity>.rs`），测试也不例外——空库是靠「不迁移」得到的。
+    #[tokio::test]
+    async fn a_database_failure_is_not_reported_as_a_missing_persona() {
+        let (_dir, broken_pool) = unmigrated_pool();
+
+        let err = ensure_persona_exists(broken_pool, 1)
+            .await
+            .expect_err("表没了，预检应该失败");
+        assert!(
+            !err.contains("人设不存在"),
+            "数据库故障不该报成「人设不存在」，实际: {err}"
+        );
+        assert!(
+            !err.contains("no such table") && !err.contains("SQL"),
+            "不该漏出 SQLite 英文原文，实际: {err}"
+        );
     }
 }

@@ -110,6 +110,29 @@ pub fn get(pool: &DbPool, id: i64) -> Result<IpProfile, String> {
     get_with(&conn, id)
 }
 
+/// 人设是否存在。
+///
+/// **与 `get` 分开**：`get` 把「查无此行」和「数据库出错」都变成 `Err`，
+/// 调用方分不清「人设没了」与「数据库正忙」——后者报成「人设不存在」会把用户带偏。
+/// 这里只回答「在不在」，出错仍然是中文的错误（`brief_db_error`）。
+pub fn exists(pool: &DbPool, id: i64) -> Result<bool, String> {
+    let conn = conn(pool)?;
+    let sql = "SELECT 1 FROM ip_profile WHERE id = ?1 LIMIT 1";
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| format!("准备人设存在性查询失败: {}", brief_db_error(&e)))?;
+    let mut rows = stmt
+        .query(params![id])
+        .map_err(|e| format!("查询人设存在性失败: {}", brief_db_error(&e)))?;
+    // `rusqlite 0.43` 的 `Rows::next` 返回 `Result<Option<&Row>>`——
+    // 读行本身也可能出错，所以错误也要走 `brief_db_error`（不许漏英文原文）。
+    let found = rows
+        .next()
+        .map_err(|e| format!("读取人设存在性结果失败: {}", brief_db_error(&e)))?
+        .is_some();
+    Ok(found)
+}
+
 /// 新建或更新人设，返回**落库后**的那份（含 id 与数据库填的时间戳）。
 ///
 /// `id == 0` 表示新建；`id > 0` 表示更新。

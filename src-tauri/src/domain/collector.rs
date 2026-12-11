@@ -174,14 +174,14 @@ pub fn persist(pool: &DbPool, materials: &[Material]) -> Result<(usize, usize), 
 async fn fetch_source(source: &SourceConfig) -> Result<Vec<FeedEntry>, String> {
     if !robots::check(&source.url).await? {
         return Err(format!(
-            "robots.txt 不允许抓取该路径，已跳过：{}",
+            "robots.txt 不允许抓取该路径，已跳过: {}",
             source.url
         ));
     }
     let resp = http::get(&source.url).await?;
     if resp.status >= 400 {
         return Err(format!(
-            "采集源返回状态码 {}：{}",
+            "采集源返回状态码 {}: {}",
             resp.status, source.url
         ));
     }
@@ -243,11 +243,9 @@ where
                 return report;
             }
             Err(e) => {
-                // `JoinError` 的原文是英文的（"task 3 panicked with message ..."），
-                // 不许进用户可见的 `errors`——它会被 `summarize` 串成一整句给用户看。
-                // 原始信息只进日志。
-                tracing::debug!(error = %e, "读取采集源列表的阻塞任务失败");
-                report.errors.push("读取采集源任务失败".to_string());
+                // `JoinError` 的原文是英文的，不许进用户可见的 `errors`——
+                // 它会被 `summarize` 串成一整句给用户看。原始信息只进日志。
+                report.errors.push(crate::error::blocked_task_failed("读取采集源", &e));
                 on_progress(0, "采集未能开始：读取采集源任务失败");
                 report.failed_sources = failed_sources as i64;
                 return report;
@@ -294,8 +292,7 @@ where
                 // blocking 任务本身失败（线程池炸了、任务被取消）也是「读不到」。
                 // `JoinError` 的原文是英文的，不许进用户可见文案；原始信息只进日志。
                 Err(e) => {
-                    tracing::debug!(error = %e, "读取源状态的阻塞任务失败");
-                    Err("读取源状态任务失败".to_string())
+                    Err(crate::error::blocked_task_failed("读取源状态", &e))
                 }
             }
         };
@@ -315,7 +312,7 @@ where
                 // 这个源**没有**被计入 `report.skipped`（只有「读到且确实被停用」
                 // 才算跳过），所以进度文案也不能说「已跳过」——进度说跳过、
                 // 报告说 skipped = 0，两边对不上。改说「已放弃该源」。
-                report.errors.push(format!("{}：读取源状态失败——{e}", source.name));
+                report.errors.push(format!("{}: 读取源状态失败——{e}", source.name));
                 failed_sources += 1;
                 done += 1;
                 let pct = ((done * 100) / total) as u8;
@@ -346,19 +343,22 @@ where
                     // `e` 本身已经是完整的人话（"写入素材失败: 引用的数据不存在或已被删除"），
                     // 再套一层 "写入失败 " 就成了「写入失败 写入素材失败: …」。
                     Ok(Err(e)) => {
-                        report.errors.push(format!("{}：{e}", source.name));
+                        report.errors.push(format!("{}: {e}", source.name));
                         failed_sources += 1;
                     }
                     Err(e) => {
                         // 同上：`JoinError` 的英文原文只进日志，不进用户可见文案。
-                        tracing::debug!(error = %e, source = %source.name, "写入素材的阻塞任务失败");
-                        report.errors.push(format!("{}：写入任务失败", source.name));
+                        report.errors.push(format!(
+                            "{}: {}",
+                            source.name,
+                            crate::error::blocked_task_failed("写入素材", &e)
+                        ));
                         failed_sources += 1;
                     }
                 }
             }
             Err(e) => {
-                report.errors.push(format!("{}：{e}", source.name));
+                report.errors.push(format!("{}: {e}", source.name));
                 failed_sources += 1;
             }
         }
