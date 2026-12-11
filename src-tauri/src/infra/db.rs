@@ -1367,12 +1367,16 @@ let x = 1;
         let dir = tempfile::tempdir().expect("创建临时目录");
         let path = dir.path().join("pool.db");
         let manager = SqliteConnectionManager::file(&path);
+        // 用 `build_unchecked` 而不是 `build`：`build` 会拿**同一个** 50ms 超时去
+        // 等首条连接建立，机器负载高时就会在建池这一步直接 panic（假失败）。
+        // `build_unchecked` 不等连接建立，所以建池这一步不可能超时。
+        // `connection_timeout` 仍是 50ms——这正是下面 `get()` 故意要的超时。
         let pool = Pool::builder()
             .max_size(1)
             .connection_timeout(Duration::from_millis(50))
-            .build(manager)
-            .expect("建池");
-        let held = pool.get().expect("取连接");
+            .build_unchecked(manager);
+        // 预热：连接还在后台建立中，先用宽松超时把那条连接取出来占住。
+        let held = pool.get_timeout(Duration::from_secs(5)).expect("预热取连接");
         let err = pool.get().expect_err("连接被占满，应超时");
         let msg = brief_pool_error(&err);
         assert_eq!(msg, "数据库连接忙，请稍后重试");

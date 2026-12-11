@@ -1090,11 +1090,18 @@ mod tests {
         let manager = r2d2_sqlite::SqliteConnectionManager::file(path).with_init(|c| {
             c.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
         });
-        r2d2::Pool::builder()
+        let pool = r2d2::Pool::builder()
             .max_size(max_size)
             .connection_timeout(timeout)
-            .build(manager)
-            .expect("建池")
+            .build_unchecked(manager);
+        // 预热：build_unchecked 不等连接建立，先用宽松超时拿一条再放回池里。
+        // 不预热的话，机器负载高时第一次 get() 会在短超时内直接超时——
+        // 于是「故意制造的超时」和「连接还没建好」混在一起，测试就 flaky 了。
+        {
+            let warm = pool.get_timeout(std::time::Duration::from_secs(5)).expect("预热取连接");
+            drop(warm);
+        }
+        pool
     }
 
     /// **读源列表失败时也必须发一条终态进度**。
