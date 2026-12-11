@@ -101,6 +101,10 @@ SQL 只允许出现在 `domain/<entity>.rs` 里。`infra/db.rs` 只负责连接�
 
 `domain` 里可以 `use crate::models;` 与 `use crate::infra::db;`。
 
+**写库的连接必须来自连接池**（`infra::db::conn`），或自行开过 `PRAGMA foreign_keys = ON`：
+`foreign_keys` 与 `busy_timeout` 都是**连接级**设置，裸 `rusqlite::Connection` 默认不开外键，
+`material.ip_id → ip_profile(id)` 的外键保护会被静默放松。
+
 ### 6. 时间戳约定
 
 - **插入语句一律不列 `created_at` / `updated_at`**（交给 DB 的 `datetime('now','localtime')` 默认值）。
@@ -1877,6 +1881,11 @@ fn effective_limit(limit: Option<i64>) -> i64 {
 /// **「是否新增」标志位是尽力而为**：它来自写库**前**的一次预读 SELECT，
 /// 与随后的 INSERT 之间没有事务，极端并发下可能把「更新」报成「新增」。
 /// 它只用来填采集报表的计数，**不影响数据正确性**（去重靠 `ON CONFLICT` 保证）。
+///
+/// **传入的连接必须来自连接池**（`infra::db::conn`），或自行开过
+/// `PRAGMA foreign_keys = ON`：`foreign_keys` 与 `busy_timeout` 都是**连接级**设置，
+/// 裸 `rusqlite::Connection` 默认**不开外键**，`material.ip_id → ip_profile(id)`
+/// 的外键保护会被静默放松。
 ///
 /// 返回 `(落库后的行, 是否新增)`。
 pub fn upsert(conn: &rusqlite::Connection, m: &Material) -> Result<(Material, bool), String> {

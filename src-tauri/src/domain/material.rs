@@ -77,6 +77,11 @@ fn effective_limit(limit: Option<i64>) -> i64 {
 /// 与随后的 INSERT 之间没有事务，极端并发下可能把「更新」报成「新增」。
 /// 它只用来填采集报表的计数，**不影响数据正确性**（去重靠 `ON CONFLICT` 保证）。
 ///
+/// **传入的连接必须来自连接池**（`infra::db::conn`），或自行开过
+/// `PRAGMA foreign_keys = ON`：`foreign_keys` 与 `busy_timeout` 都是**连接级**设置，
+/// 裸 `rusqlite::Connection` 默认**不开外键**，`material.ip_id → ip_profile(id)`
+/// 的外键保护会被静默放松。
+///
 /// 返回 `(落库后的行, 是否新增)`。
 pub fn upsert(conn: &rusqlite::Connection, m: &Material) -> Result<(Material, bool), String> {
     let fp = m
