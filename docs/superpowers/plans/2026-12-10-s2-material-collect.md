@@ -707,6 +707,16 @@ git commit -m "feat(domain): 素材指纹计算，严格对齐 001_init.sql 的�
 
 **签名保持稳定**：`classify(title: &str, summary: &str) -> &'static str`。S3 要换成 LLM 打标时，只换实现、不换调用点。
 
+**两个入口，别混用**：
+- `classify(title, summary)`——**入参是纯文本**。库里读出来的摘要、用户手打的标题都是纯文本。
+- `classify_html(title, summary)`——**入参是 HTML**，先剥标签再判定。
+
+为什么 `classify` 不做 HTML 解析：html5ever 会把 `<T>` 当成未知标签，
+**标签名里的字符凭空消失**——`"Rust<T> 泛型"` 被读成 `"Rust 泛型"`。
+把纯文本硬塞进 HTML 解析器，只会白白丢字。RSS 那条链路上 HTML 在
+`collector::parse_feed` 里已经被 `plain_text` 剥过一次了，
+`classify` 再剥一遍是**重复处理**，而且第二次会把 `<` 后面的字吃掉。
+
 **Files:**
 - Create: `src-tauri/src/domain/classify.rs`
 - Create: `src-tauri/src/domain/score.rs`
@@ -747,7 +757,11 @@ const WORDS_HOT: &[&str] = &[
 ];
 
 /// 整棵摘掉的子树：这些标签里的文字不是正文。
-const SKIP_TAGS: &[&str] = &["script", "style"];
+///
+/// `title` / `iframe` / `noscript` / `template` 也在内——
+/// 有些 RSS 源直接塞整页 HTML，`<title>` 里的站点名、`iframe` 里的嵌入内容
+/// 混进正文会误判分类。
+const SKIP_TAGS: &[&str] = &["script", "style", "title", "iframe", "noscript", "template"];
 
 /// 把 HTML 摘要转成纯文本。
 ///
@@ -801,20 +815,43 @@ pub fn plain_text(html: &str) -> String {
 }
 
 /// 两个相邻文本块之间要不要插空格。
+///
+/// **中文标点不受影响**：中文标点（`，。！？`）不是 ASCII，
+/// `is_ascii_punctuation()` 对它们返回 false，中文词不会被切开。
 fn needs_space(prev: &str, next: &str) -> bool {
     match (prev.chars().last(), next.chars().next()) {
-        (Some(a), Some(b)) => a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric(),
+        (Some(a), Some(b)) => {
+            (a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric())
+                || (a.is_ascii_punctuation() && b.is_ascii_alphanumeric())
+        }
         _ => false,
     }
 }
 
-/// 判定素材分类。
+/// 判定素材分类（**入参是纯文本**）。
 ///
-/// 入参可以是 HTML（内部会先转纯文本），但调用方最好直接传纯文本。
+/// **为什么不做 HTML 解析**：html5ever 会把 `<T>` 当成未知标签，
+/// 标签名里的字符就凭空消失了——`"Rust<T> 泛型"` 会被读成 `"Rust 泛型"`。
+/// 用户手打的标题、库里读出来的摘要**都是纯文本**，塞进 HTML 解析器只会丢字。
+///
+/// 需要 HTML 入口时用 `classify_html`。
+///
 /// 返回值是 `'static str`——桶是编译期固定的五个常量。
 pub fn classify(title: &str, summary: &str) -> &'static str {
-    let text = format!("{} {}", plain_text(title), plain_text(summary));
+    bucket_of(&format!("{title} {summary}"))
+}
 
+/// 判定素材分类（**入参是 HTML**）。
+///
+/// 与 `classify` 的区别只有一处：先剥掉 HTML（含 `<script>` / `<style>` 子树）。
+/// RSS 那条链路已经在 `collector::parse_feed` 里剥过一次了，
+/// 这里给**别的**入口留个口子。
+pub fn classify_html(title: &str, summary: &str) -> &'static str {
+    classify(&plain_text(title), &plain_text(summary))
+}
+
+/// 按关键词把一段文本归到某个桶。优先级：避雷 > 痛点 > 争议 > 热点 > 干货（兜底）。
+fn bucket_of(text: &str) -> &'static str {
     if WORDS_AVOID.iter().any(|w| text.contains(w)) {
         return CATEGORY_AVOID;
     }
@@ -867,10 +904,13 @@ mod tests {
         assert_eq!(classify("标题很普通", "正文提到了踩坑"), CATEGORY_AVOID);
     }
 
-    /// 五张词表必须**两两不相交**。
+    /// 四张词表必须**两两不相交**（干货是兜底桶，本来就没有词表）。
     ///
     /// 相交的话同一条素材可能被两个桶命中，分类结果取决于词表顺序——
     /// 而词表顺序是没有业务含义的，改一次词表就会静默改变一批老素材的分类。
+    ///
+    /// 注意这条只查「子串包含」关系，查不出同义近义的重叠
+    /// （比如避雷的「翻车」与争议的「打脸」）——近义重叠靠人工看。
     #[test]
     fn word_lists_are_pairwise_disjoint() {
         let lists: [(&str, &[&str]); 4] = [
@@ -930,6 +970,68 @@ mod tests {
             "英文单词之间应留空格"
         );
     }
+
+    /// 英文标点后面要留空格——`end.` + `Next` 不该粘成 "end.Next"。
+    #[test]
+    fn ascii_punctuation_boundary_keeps_a_space() {
+        assert_eq!(
+            plain_text("<p>end.<b>Next</b></p>"),
+            "end. Next",
+            "英文标点后应留空格"
+        );
+    }
+
+    /// `<style>` 里的文字同样不是正文——CSS 里出现关键词会误判分类。
+    #[test]
+    fn plain_text_ignores_style_content() {
+        let html = "<style>.a{content:'避雷'}</style><p>正文</p>";
+        let text = plain_text(html);
+        assert!(!text.contains("避雷"), "style 内容不应进入正文，实际: {text}");
+    }
+
+    /// `<title>` / `<iframe>` 里的文字也不是正文。
+    ///
+    /// 有些 RSS 源直接塞整页 HTML，`<title>` 里的站点名会混进正文。
+    #[test]
+    fn plain_text_ignores_title_and_iframe_content() {
+        let html = "<title>避雷</title><iframe>内嵌避雷</iframe><p>正文</p>";
+        let text = plain_text(html);
+        assert!(!text.contains("避雷"), "title/iframe 内容不应进入正文，实际: {text}");
+    }
+
+    /// `classify` 是**纯文本**入口：它不剥 HTML，也不该丢字。
+    ///
+    /// 这条同时钉住两个语义：`<script>` 里的字**算**正文
+    /// （调用方自己负责先剥 HTML），而纯文本里的尖括号内容**不丢**。
+    #[test]
+    fn classify_treats_input_as_plain_text() {
+        // 纯文本入口不做 HTML 解析：`<script>` 里的字照样参与判定。
+        assert_eq!(
+            classify("标题", "<script>var x='避雷'</script>"),
+            CATEGORY_AVOID,
+            "纯文本入口不剥标签"
+        );
+        // 而 HTML 入口要先剥——同一段输入，两个入口结论不同。
+        assert_eq!(
+            classify_html("标题", "<script>var x='避雷'</script>"),
+            CATEGORY_DRY,
+            "HTML 入口要剥掉 script 子树"
+        );
+    }
+
+    /// HTML 入口必须先剥标签再判定。
+    ///
+    /// 这条守一个变异：把 `classify_html` 里的 `plain_text` 调用去掉
+    /// （直接拿原始 HTML 匹配），本条会红。
+    #[test]
+    fn classify_html_strips_html_before_matching() {
+        assert_eq!(classify_html("<p>踩坑指南</p>", ""), CATEGORY_AVOID);
+        assert_eq!(
+            classify_html("标题很普通", "<div><script>var x='避雷'</script>正文</div>"),
+            CATEGORY_DRY,
+            "script 里的词不能算进正文"
+        );
+    }
 }
 ```
 
@@ -958,24 +1060,45 @@ pub const MAX_WEIGHT: f64 = 3.0;
 /// 时间戳的存储格式（**本地时间**，与 DB 的 `datetime('now','localtime')` 对齐）。
 pub const TS_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
+/// 热度分保留的小数位数的缩放因子（`10^4`）。
+///
+/// 用来把分数四舍五入到 4 位小数，避免浮点噪声
+/// （`0.30000000000000004` 这种）写进库里。
+const SCORE_SCALE: f64 = 10_000.0;
+
+/// 一天有多少秒。算「小数天」时用。
+const SECS_PER_DAY: f64 = 86_400.0;
+
 /// 解析 `%Y-%m-%d %H:%M:%S` 格式的时间戳。解析不了返回 `None`。
 pub fn parse_published_at(s: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(s.trim(), TS_FORMAT).ok()
 }
 
 /// 把 Unix 秒级时间戳格式化成本地时间字符串。
+///
+/// **不能用 `single()`**：夏令时回拨的那一小时里，同一个 Unix 秒对应
+/// 两个合法本地时间，`single()` 会返回 `None`——调用方分不清
+/// 「没有时间戳」和「这个时刻有两个解释」。`earliest()` 取第一个。
+/// 返回 `None` 只剩一种情况：这个本地时刻**不存在**（夏令时前跳跳过的那一小时）。
 pub fn format_local(secs: i64) -> Option<String> {
     Local
         .timestamp_opt(secs, 0)
-        .single()
+        .earliest()
         .map(|dt| dt.format(TS_FORMAT).to_string())
 }
 
-/// 时效系数：`0.5 ^ (age_days / 7)`。
+/// 时效系数：`0.5 ^ (age_days / 7)`，**age_days 是小数天**。
 ///
 /// - 未来时间 → 1.0（不是 >1）
-/// - 今天 → 1.0
+/// - 不足 24 小时 → 接近 1.0（随时间连续下降，不是满血）
 /// - 解析不了或为 `None` → `UNKNOWN_RECENCY`
+///
+/// **为什么用小数天而不是 `num_days()`**：`num_days()` 是向零截断，
+/// 于是「昨天 23:00 发布」和「今天 12:00 发布」得到同一个系数（都算 0 天 → 1.0），
+/// 而且曲线在每天 0 点会突然掉 9.4%，按天跳成阶梯。
+///
+/// `now` 必须是**本地时间**（`Local::now().naive_local()`）——
+/// 传 UTC 会整体偏一个时区，热度排序静默错乱。
 pub fn recency(published_at: Option<&str>, now: NaiveDateTime) -> f64 {
     let Some(raw) = published_at else {
         return UNKNOWN_RECENCY;
@@ -983,20 +1106,22 @@ pub fn recency(published_at: Option<&str>, now: NaiveDateTime) -> f64 {
     let Some(t) = parse_published_at(raw) else {
         return UNKNOWN_RECENCY;
     };
-    let age_days = (now - t).num_days();
-    if age_days <= 0 {
+    let age_days = (now - t).num_seconds() as f64 / SECS_PER_DAY;
+    if age_days <= 0.0 {
         return 1.0;
     }
-    0.5f64.powf(age_days as f64 / HALF_LIFE_DAYS)
+    0.5f64.powf(age_days / HALF_LIFE_DAYS)
 }
 
 /// 热度分 = 来源权重 × 时效系数。
 ///
 /// 权重被夹到 `[0.1, 3.0]`——用户可能填 0 或 100，前者会让素材永远沉底，
 /// 后者会让它永远置顶。
+///
+/// `now` 必须是**本地时间**（`Local::now().naive_local()`）。
 pub fn hot_score(weight: f64, published_at: Option<&str>, now: NaiveDateTime) -> f64 {
     let w = weight.clamp(MIN_WEIGHT, MAX_WEIGHT);
-    (w * recency(published_at, now) * 10_000.0).round() / 10_000.0
+    (w * recency(published_at, now) * SCORE_SCALE).round() / SCORE_SCALE
 }
 
 #[cfg(test)]
@@ -1015,8 +1140,10 @@ mod tests {
 
     #[test]
     fn unknown_published_at_uses_neutral_recency() {
-        assert_eq!(recency(None, now()), UNKNOWN_RECENCY);
-        assert_eq!(recency(Some("不是时间"), now()), UNKNOWN_RECENCY);
+        // 0.5 是**字面量**：时间未知取中位数，既不占便宜也不吃亏。
+        // 若改成断言 UNKNOWN_RECENCY 自身，改常量这条测试就抓不住了。
+        assert_eq!(recency(None, now()), 0.5);
+        assert_eq!(recency(Some("不是时间"), now()), 0.5);
     }
 
     #[test]
@@ -1037,13 +1164,59 @@ mod tests {
         assert_eq!(recency(Some(&ts(-3)), now()), 1.0);
     }
 
+    /// 时效按**小数天**连续衰减，不能按整天截断。
+    ///
+    /// 12 小时前发布的素材不该和「刚刚发布」一样满血——
+    /// 截断成整天的话两者都是 0 天 → 1.0。
+    #[test]
+    fn recency_uses_fractional_days() {
+        let half_day_ago = (now() - chrono::Duration::hours(12))
+            .format(TS_FORMAT)
+            .to_string();
+        let r = recency(Some(&half_day_ago), now());
+        let expected = 0.5f64.powf(0.5 / HALF_LIFE_DAYS);
+        assert!((r - expected).abs() < 1e-9, "12 小时前应约等于 {expected}，实际: {r}");
+        assert!(
+            r < 1.0,
+            "12 小时前不应与刚刚发布同分（整天截断的坑），实际: {r}"
+        );
+    }
+
+    /// 跨过 24 小时的那一分钟，不该让分数突然掉一截。
+    ///
+    /// 截断成整天的话：23 小时 58 分前 → 0 天 → 1.0；
+    /// 24 小时 2 分前 → 1 天 → 0.9057。**差 2 分钟掉 9.4%**。
+    #[test]
+    fn recency_does_not_step_at_day_boundary() {
+        let just_under = (now() - chrono::Duration::hours(24) + chrono::Duration::minutes(2))
+            .format(TS_FORMAT)
+            .to_string();
+        let just_over = (now() - chrono::Duration::hours(24) - chrono::Duration::minutes(2))
+            .format(TS_FORMAT)
+            .to_string();
+        let a = recency(Some(&just_under), now());
+        let b = recency(Some(&just_over), now());
+        assert!(a > b, "更近的应更热，实际: {a} vs {b}");
+        assert!(
+            (a - b).abs() < 0.01,
+            "跨 24 小时边界不应有跳变，实际差: {}",
+            (a - b).abs()
+        );
+    }
+
     #[test]
     fn weight_is_clamped() {
+        // 期望值写**字面量**：断言 MIN_WEIGHT / MAX_WEIGHT 自身的话，
+        // 改常量这条测试就抓不住了。
         let s = hot_score(0.0, Some(&ts(0)), now());
-        assert!((s - MIN_WEIGHT).abs() < 1e-9, "权重下界应夹到 0.1，实际: {s}");
+        assert!((s - 0.1).abs() < 1e-9, "权重下界应夹到 0.1，实际: {s}");
 
         let s = hot_score(100.0, Some(&ts(0)), now());
-        assert!((s - MAX_WEIGHT).abs() < 1e-9, "权重上界应夹到 3.0，实际: {s}");
+        assert!((s - 3.0).abs() < 1e-9, "权重上界应夹到 3.0，实际: {s}");
+
+        // 区间内**不夹**——这一支没被上面两条覆盖。
+        let s = hot_score(1.5, Some(&ts(0)), now());
+        assert!((s - 1.5).abs() < 1e-9, "区间内的权重不该被夹，实际: {s}");
     }
 
     #[test]
@@ -1065,6 +1238,11 @@ mod tests {
         assert!(parse_published_at("2026/12/10").is_none());
         assert!(parse_published_at("").is_none());
         assert!(parse_published_at("2026-12-10 12:00:00").is_some());
+        // 前后空白要能被 trim 掉——从 DB 读出来的 TEXT 是可能带空白的。
+        assert!(
+            parse_published_at("  2026-12-10 12:00:00  ").is_some(),
+            "前后空白应被 trim 掉"
+        );
     }
 
     /// Unix 秒 → 本地时间字符串。跨时区时也必须能跑通。
@@ -1072,6 +1250,11 @@ mod tests {
     fn format_local_round_trips() {
         let s = format_local(1_700_000_000).expect("格式化");
         assert_eq!(s.len(), 19, "格式应为 YYYY-MM-DD HH:MM:SS，实际: {s}");
+        // 真 round trip：自己解析得回来。
+        assert!(
+            parse_published_at(&s).is_some(),
+            "格式化结果应能被自己解析回来: {s}"
+        );
     }
 }
 ```
@@ -1095,7 +1278,7 @@ cargo test --manifest-path src-tauri/Cargo.toml domain::classify
 cargo test --manifest-path src-tauri/Cargo.toml domain::score
 ```
 
-Expected: `classify` **10 条**、`score` **9 条**，全 PASS。
+Expected: `classify` **16 条**、`score` **11 条**，全 PASS。
 
 > **必须先注册再跑测试**：没在 `mod.rs` 里 `pub mod` 声明的 `.rs` 文件
 > **根本不会被 rustc 编译**，测试命令会匹配到 **0 条测试**、打印 `ok`——
@@ -1117,7 +1300,7 @@ Expected: `classify` **10 条**、`score` **9 条**，全 PASS。
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Expected: 全绿（基线 92 + 本任务 19 = **111 条**）
+Expected: 全绿（基线 92 + 本任务 27 = **119 条**）
 
 - [ ] **Step 6: 提交**
 
@@ -1732,7 +1915,7 @@ Expected: PASS（15 条）
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Expected: 全绿（基线 111 + 本任务 15 = **126 条**）
+Expected: 全绿（基线 119 + 本任务 15 = **134 条**）
 
 - [ ] **Step 5: 提交**
 
@@ -2241,7 +2424,7 @@ git add src-tauri/src/domain/source_config.rs src-tauri/src/domain/task_run.rs s
 git commit -m "feat(domain): 采集源与任务记录的 SQL"
 ```
 
-Expected: 全绿（基线 126 + 本任务 12 = **138 条**）
+Expected: 全绿（基线 134 + 本任务 12 = **146 条**）
 
 ---
 
@@ -2577,7 +2760,7 @@ git add src-tauri/src/infra/http.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): HTTP 客户端 + 单域名限速（并发 1、间隔 2 秒）"
 ```
 
-Expected: 全绿（基线 138 + 本任务 7 = **145 条**）
+Expected: 全绿（基线 146 + 本任务 7 = **153 条**）
 
 ---
 
@@ -2888,7 +3071,7 @@ git add src-tauri/src/infra/robots.rs src-tauri/src/infra/mod.rs
 git commit -m "feat(infra): robots.txt 解析与判定"
 ```
 
-Expected: 全绿（基线 145 + 本任务 11 = **156 条**）
+Expected: 全绿（基线 153 + 本任务 11 = **164 条**）
 
 ---
 
@@ -3413,7 +3596,7 @@ git add src-tauri/src/domain/collector.rs src-tauri/src/domain/mod.rs src-tauri/
 git commit -m "feat(domain): 采集编排（robots 判定、限速、限长、幂等落库）"
 ```
 
-Expected: 全绿（基线 156 + 本任务 8 = **164 条**）
+Expected: 全绿（基线 164 + 本任务 8 = **172 条**）
 
 ---
 
