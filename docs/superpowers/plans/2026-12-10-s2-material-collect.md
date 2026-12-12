@@ -10735,7 +10735,9 @@ cargo test --manifest-path src-tauri/Cargo.toml --all-targets
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
-Expected: 全绿，**298 条**（Task 9g 之后的 287 条 + 本轮**新增** 11 条：
+Expected: 全绿，**297 条**（Task 9g 之后的 287 条 − 本轮**删掉** 1 条
+`source_config_deserializes_with_missing_fields`（`SourceConfig` 摘掉
+`Deserialize` 之后它不再成立，见 Step 2）+ 本轮**新增** 11 条：
 `source_config_input_keeps_missing_fields_as_none`、
 `source_config_input_distinguishes_absent_category_from_null`、
 `save_input_partial_update_keeps_enabled_and_weight`、
