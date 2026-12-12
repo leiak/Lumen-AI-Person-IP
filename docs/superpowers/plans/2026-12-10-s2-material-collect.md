@@ -2733,7 +2733,7 @@ git commit -m "feat(domain): 素材列表/upsert/手动录入，upsert 走 ON CO
 ```rust
 use crate::domain::score::{MAX_WEIGHT, MIN_WEIGHT};
 use crate::infra::db::{brief_db_error, conn, DbConn, DbPool};
-use crate::models::SourceConfig;
+use crate::models::{SourceConfig, SourceConfigInput};
 use rusqlite::params;
 
 const COLUMNS: &str = "id, kind, name, url, category, weight, enabled, created_at";
@@ -2829,7 +2829,101 @@ pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
     if src.id < 0 {
         return Err("采集源 id 非法".to_string());
     }
-    let conn = conn(pool)?;
+    write_source(pool, src)
+}
+
+/// 保存采集源：**缺哪个字段就不改哪个字段**。
+///
+/// 与 `save`（全量覆盖）的区别：
+/// - `save` 收的是**完整实体**——每个字段都会被写进去。
+/// - `save_input` 收的是**前端发来的形状**——它可能只带 `id` + `name`。
+///   这时 `enabled` / `weight` / `category` / `kind` / `url`
+///   **沿用库里原来的值**，而不是被默认值覆盖。
+///
+/// **新建**（`id == 0`）：缺的字段才用默认值——
+/// `kind` 用 `rss`、`weight` 用 `1.0`、`enabled` 用 `true`。
+///
+/// **更新**（`id > 0`）：先读出库里那一行，逐字段用输入覆盖。
+///
+/// **`id` 没传 → 报错**：分不清是「新建」还是「更新」。
+/// 以前这里会静默新建一条——用户以为在编辑，系统给他**复制**了一个源。
+///
+/// **落库走 `write_source`**（不是 `save`）——`save` 与 `save_input`
+/// 的差别只在「怎么把字段凑齐」，凑齐之后都写同一份实体。
+/// 若这里调 `save`、而 `save` 又转调 `save_input`，就成了**互相递归**。
+pub fn save_input(pool: &DbPool, input: &SourceConfigInput) -> Result<SourceConfig, String> {
+    let id = input
+        .id
+        .ok_or_else(|| "缺少采集源 id，无法确定是新建还是更新".to_string())?;
+    if id < 0 {
+        return Err("采集源 id 非法".to_string());
+    }
+    if id == 0 {
+        // 新建：缺的字段才用默认值。
+        let src = SourceConfig {
+            id: 0,
+            kind: input.kind.clone().unwrap_or_else(|| KIND_RSS.to_string()),
+            name: input.name.clone().unwrap_or_default(),
+            url: input.url.clone().unwrap_or_default(),
+            category: input.category.clone().flatten(),
+            weight: input.weight.unwrap_or(1.0),
+            enabled: input.enabled.unwrap_or(true),
+            created_at: None,
+        };
+        // **校验照旧**：合并出来的实体也要过 `validate`——
+        // 「名字为空」「权重是 NaN」不能因为走的是部分更新路径就被放过去。
+        validate(&src)?;
+        return write_source(pool, &src);
+    }
+
+    // **更新：读-改-写放在同一个事务里**——
+    // 读与写分成两条连接时，中间有一个窗口：
+    // 别人在这期间改了同一行，我们会把他的改动**用旧值覆盖回去**（丢更新）。
+    //
+    // **用 IMMEDIATE**：一上来就拿写锁，避免「先读快照、后升级写锁」
+    // 撞上别的写者时冒出 `SQLITE_BUSY_SNAPSHOT`（那种错误 `busy_timeout` 等不来）。
+    let mut c = conn(pool)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("更新采集源失败: {}", brief_db_error(&e)))?;
+    // 先把库里那一行读出来，**缺的字段沿用旧值**。
+    let current = match get_with(&tx, id) {
+        Ok(cur) => cur,
+        Err(msg) if msg.contains("不存在") => {
+            return Err("采集源不存在，可能已被删除".to_string());
+        }
+        Err(msg) => return Err(msg),
+    };
+    let src = SourceConfig {
+        id,
+        kind: input.kind.clone().unwrap_or(current.kind),
+        name: input.name.clone().unwrap_or(current.name),
+        url: input.url.clone().unwrap_or(current.url),
+        // `category` 是两层：外层 `None` = 没传（沿用旧值），
+        // `Some(None)` = 显式清空，`Some(Some(v))` = 设成 v。
+        category: match &input.category {
+            Some(v) => v.clone(),
+            None => current.category,
+        },
+        weight: input.weight.unwrap_or(current.weight),
+        enabled: input.enabled.unwrap_or(current.enabled),
+        created_at: current.created_at,
+    };
+    validate(&src)?;
+    let saved = write_source_on(&tx, &src)?;
+    tx.commit()
+        .map_err(|e| format!("更新采集源失败: {}", brief_db_error(&e)))?;
+    Ok(saved)
+}
+
+/// 落库那一步：把一份**已经凑齐**的实体写进去（**复用传入的连接**）。
+///
+/// **私有**：`save`（全量）与 `save_input`（部分更新）共用它——
+/// 两者的差别只在「怎么把字段凑齐」，落库这一步是同一件事。
+///
+/// **为什么要收连接而不是自己取**：部分更新路径的「读-改-写」必须
+/// 在**同一个事务**里，所以落库这一步得能用调用方给的那条连接。
+fn write_source_on(conn: &rusqlite::Connection, src: &SourceConfig) -> Result<SourceConfig, String> {
     let weight = src.weight.clamp(MIN_WEIGHT, MAX_WEIGHT);
     // 与 ip_profile 的 `opt()` 同口径：去首尾空白，全空当「没填」。
     let category = src
@@ -2874,7 +2968,13 @@ pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
         .map_err(|e| format!("新建采集源失败: {}", brief_db_error(&e)))?;
         conn.last_insert_rowid()
     };
-    get_with(&conn, id)
+    get_with(conn, id)
+}
+
+/// 落库那一步（自己取连接）。
+fn write_source(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
+    let conn = conn(pool)?;
+    write_source_on(&conn, src)
 }
 
 /// 读取单个采集源。
@@ -2895,7 +2995,7 @@ pub fn get(pool: &DbPool, id: i64) -> Result<SourceConfig, String> {
 ///
 /// 调用方（采集器）还会再加一层上下文，拼成「{源名}：读取源状态失败——{原因}」，
 /// 两层不冲突：一层说**动作**，一层说**是哪个源**。
-fn get_with(conn: &DbConn, id: i64) -> Result<SourceConfig, String> {
+fn get_with(conn: &rusqlite::Connection, id: i64) -> Result<SourceConfig, String> {
     let sql = format!("SELECT {COLUMNS} FROM source_config WHERE id = ?1");
     let mut stmt = conn
         .prepare(&sql)
@@ -3195,6 +3295,212 @@ mod tests {
             "应回落到列的默认值 1.0，实际: {}",
             rows[0].weight
         );
+    }
+
+    /// **只改名字，不许动别的字段**。
+    ///
+    /// 这是 I-1 的正面测试：前端编辑表单常常只发 `{ id, name, url }`。
+    /// 以前 `enabled` 会被重置成 `true`（用户刚停用的源又活过来）、
+    /// `weight` 会被重置成 `1.0`——**静默的**数据损坏。
+    ///
+    /// 样本刻意先把源**停用**并把权重改成 `2.5`：
+    /// 用了默认值的话，`enabled` 会变 `true`、`weight` 会变 `1.0`，
+    /// 两个都跟期望不一样，测试红。
+    #[test]
+    fn save_input_partial_update_keeps_enabled_weight_and_category() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.enabled = false;
+        s.weight = 2.5;
+        s.category = Some("干货".into());
+        let saved = save(&pool, &s).expect("保存");
+
+        // 只改名字，其他字段一个都不传。
+        let input = SourceConfigInput {
+            id: Some(saved.id),
+            name: Some("新名字".into()),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("更新");
+
+        assert_eq!(got.name, "新名字");
+        assert!(
+            !got.enabled,
+            "没传 enabled 不该把它改回启用——这正是 I-1 的静默重置，实际: {}",
+            got.enabled
+        );
+        assert!(
+            (got.weight - 2.5).abs() < 1e-9,
+            "没传 weight 不该被重置成 1.0，实际: {}",
+            got.weight
+        );
+        assert_eq!(
+            got.category.as_deref(),
+            Some("干货"),
+            "没传 category 不该把它清空，实际: {:?}",
+            got.category
+        );
+    }
+
+    /// **显式传 `enabled: false` 必须真的停用**。
+    ///
+    /// 这是上一条的反面：`Some(false)` 与 `None` 意思相反，
+    /// 改错任一个都会红。
+    #[test]
+    fn save_input_can_disable_a_source_explicitly() {
+        let (_dir, pool) = temp_pool();
+        let saved = save(&pool, &source()).expect("保存");
+        assert!(saved.enabled);
+
+        let input = SourceConfigInput {
+            id: Some(saved.id),
+            enabled: Some(false),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("更新");
+        assert!(!got.enabled, "显式传 false 应停用该源");
+    }
+
+    /// **显式传 `category: null` 必须真的清空分类**。
+    ///
+    /// 与「没传 category」方向相反，两条都要测。
+    #[test]
+    fn save_input_can_clear_the_category_explicitly() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.category = Some("干货".into());
+        let saved = save(&pool, &s).expect("保存");
+
+        let input = SourceConfigInput {
+            id: Some(saved.id),
+            category: Some(None),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("更新");
+        assert_eq!(got.category, None, "显式传 null 应清空分类");
+    }
+
+    /// **没传 `id` 必须报错，而且不许偷偷新建一条**。
+    ///
+    /// 「没传 id」分不清是新建还是更新。以前 `id == 0` 走新建分支，
+    /// 用户以为在编辑、系统给他**复制**了一个源。
+    /// 报错必须是**中文**（不许漏 serde 的英文原文）。
+    #[test]
+    fn save_input_without_id_is_refused_in_chinese() {
+        let (_dir, pool) = temp_pool();
+        let input = SourceConfigInput {
+            name: Some("源".into()),
+            url: Some("https://a.com/rss".into()),
+            ..Default::default()
+        };
+        let err = save_input(&pool, &input).expect_err("没传 id 应报错");
+        assert!(
+            err.contains("缺少采集源 id"),
+            "应说明缺的是 id，实际: {err}"
+        );
+        assert!(
+            !err.contains("missing field") && !err.contains("serde"),
+            "不该漏出 serde 的英文原文，实际: {err}"
+        );
+        assert!(
+            list(&pool).expect("列出").is_empty(),
+            "没传 id 时不许偷偷新建一条"
+        );
+    }
+
+    /// **新建时缺的字段走默认值**——这才是默认值该用的地方。
+    #[test]
+    fn save_input_creates_with_defaults() {
+        let (_dir, pool) = temp_pool();
+        let input = SourceConfigInput {
+            id: Some(0),
+            name: Some("源".into()),
+            url: Some("https://a.com/rss".into()),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("新建");
+        assert!(got.id > 0);
+        assert_eq!(got.kind, KIND_RSS, "没传 kind 应默认 rss");
+        assert_eq!(got.name, "源", "name 必须落库");
+        assert_eq!(got.url, "https://a.com/rss", "url 必须落库");
+        assert_eq!(got.category, None, "没传 category 应为空");
+        assert!((got.weight - 1.0).abs() < 1e-9, "没传 weight 应默认 1.0");
+        assert!(got.enabled, "没传 enabled 应默认启用");
+        assert_eq!(list(&pool).expect("列出").len(), 1);
+    }
+
+    /// **新建时填的分类必须落库**。
+    ///
+    /// 创建分支的 `category` 走的是 `input.category.clone().flatten()`
+    /// ——这一句**曾经**没有任何断言守着：
+    /// 把它改成 `None`（分类一律不落库），287 条测试照样全绿。
+    /// 用户新建源时填的分类会**悄悄丢掉**，列表页显示空分类。
+    #[test]
+    fn save_input_creates_with_the_given_category() {
+        let (_dir, pool) = temp_pool();
+        let input = SourceConfigInput {
+            id: Some(0),
+            name: Some("源".into()),
+            url: Some("https://a.com/rss".into()),
+            category: Some(Some("干货".into())),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("新建");
+        assert_eq!(
+            got.category.as_deref(),
+            Some("干货"),
+            "新建时填的分类必须落库"
+        );
+        // **再查一次库**：返回值可能来自内存里的实体，得确认真的落库了。
+        let rows = list(&pool).expect("列出");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].category.as_deref(), Some("干货"));
+    }
+
+    /// **负 id 必须报错**（不许静默新建一条）。
+    ///
+    /// 负 id 既不是「新建」（0）也不是「更新」（>0）——
+    /// 落到新建分支会静默复制出一个新源。
+    #[test]
+    fn save_input_rejects_a_negative_id() {
+        let (_dir, pool) = temp_pool();
+        let input = SourceConfigInput {
+            id: Some(-1),
+            name: Some("源".into()),
+            url: Some("https://a.com/rss".into()),
+            ..Default::default()
+        };
+        let err = save_input(&pool, &input).expect_err("负 id 应报错");
+        assert!(err.contains("非法"), "应说明 id 非法，实际: {err}");
+        assert!(
+            list(&pool).expect("列出").is_empty(),
+            "负 id 时不许偷偷新建一条"
+        );
+    }
+
+    /// **部分更新路径也要过校验**——
+    /// 「名字是空白」不能因为走的是部分更新就被放过去。
+    ///
+    /// **这条守的是 `save_input` 里的 `validate(&src)?`**：
+    /// 合并出来的实体必须**过一遍** `validate`，
+    /// 否则「全量保存会拦、空名字」这条规则在部分更新路径上就漏了。
+    #[test]
+    fn save_input_partial_update_still_validates() {
+        let (_dir, pool) = temp_pool();
+        let saved = save(&pool, &source()).expect("保存");
+
+        let input = SourceConfigInput {
+            id: Some(saved.id),
+            // 全空白——`validate` 会 trim，空名字必须被拒。
+            name: Some("   ".into()),
+            ..Default::default()
+        };
+        let err = save_input(&pool, &input).expect_err("空名字应被拒");
+        assert!(err.contains("名称"), "应说明名称有问题，实际: {err}");
+        // **库里那一行没被动过**——校验失败不能改坏已有数据。
+        let rows = list(&pool).expect("列出");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, saved.name, "名字不该被改成空白的");
     }
 }
 ```
@@ -3611,7 +3917,11 @@ pub const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 ///
 /// **不把底层英文原文抛给用户**：这些 `Err` 会被 `domain/collector.rs`
 /// 原样写进 `task_run.message` 推给前端，用户一定看得见。
-pub fn brief_error(e: &reqwest::Error) -> String {
+///
+/// **名字里带 `http`**：仓库里还有另一个 `brief_error`
+/// （`infra/db.rs` 的，产出**英文** SQLite 原文）。
+/// 同名反义最容易挑错——所以这个叫 `brief_http_error`。
+pub fn brief_http_error(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "网络请求超时".to_string()
     } else if e.is_connect() {
@@ -3654,7 +3964,7 @@ pub fn split_url(url: &str) -> Result<(String, String, String), String> {
     let u = reqwest::Url::parse(url).map_err(|e| {
         // 英文原文只进日志，不进用户可见文案。
         tracing::debug!(error = %e, "解析地址失败");
-        format!("地址格式不正确：{url}")
+        format!("地址格式不正确: {url}")
     })?;
     let scheme = u.scheme().to_string();
     if scheme != "http" && scheme != "https" {
@@ -3662,7 +3972,7 @@ pub fn split_url(url: &str) -> Result<(String, String, String), String> {
     }
     let host = u
         .host_str()
-        .ok_or_else(|| format!("地址缺少主机名：{url}"))?
+        .ok_or_else(|| format!("地址缺少主机名: {url}"))?
         .to_string();
     let origin = match u.port() {
         Some(p) => format!("{scheme}://{host}:{p}"),
@@ -3780,7 +4090,7 @@ pub(in crate::infra) fn client() -> Result<&'static Client, String> {
                 .build()
                 .map_err(|e| {
                     tracing::debug!(error = %e, "创建 HTTP 客户端失败");
-                    "创建 HTTP 客户端失败：无法初始化网络组件".to_string()
+                    "创建 HTTP 客户端失败: 无法初始化网络组件".to_string()
                 })
         })
         .as_ref()
@@ -3797,7 +4107,7 @@ pub async fn get(url: &str) -> Result<HttpResponse, String> {
     let c = client()?;
     let mut resp = c.get(url).send().await.map_err(|e| {
         tracing::debug!(error = %e, url = url, "请求失败");
-        format!("请求 {url} 失败：{}", brief_error(&e))
+        format!("请求 {url} 失败: {}", brief_http_error(&e))
     })?;
     let status = resp.status().as_u16();
 
@@ -3817,7 +4127,7 @@ pub async fn get(url: &str) -> Result<HttpResponse, String> {
             .await
             .map_err(|e| {
                 tracing::debug!(error = %e, url = url, "读取响应体失败");
-                format!("读取响应体失败：{}", brief_error(&e))
+                format!("读取响应体失败: {}", brief_http_error(&e))
             })?;
         let Some(chunk) = chunk else { break };
         if bytes.len() + chunk.len() > MAX_BODY_BYTES {
@@ -6931,16 +7241,18 @@ fn source_config_deserializes_with_missing_fields() {
 ```rust
 use tauri::Emitter;
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::domain::{collector, ip_profile, material, source_config, task_run};
 use crate::infra::db::{conn, DbConn, DbPool};
-use crate::models::{CollectReport, Material, Progress, SourceConfig, TaskRun};
+use crate::models::{CollectReport, Material, Progress, SourceConfig, SourceConfigInput, TaskRun};
 use crate::state::AppState;
 
-// **本文件同时承担两件事**：Tauri 命令的适配层（6 个 `#[tauri::command]`），
-// 以及采集任务的状态机编排（`run_collect_job` / `finish_collect_job` /
-// `mark_task_running` / `write_task_result`）与报告文案（`summarize`）。
+// **本文件同时承担三件事**：Tauri 命令的适配层（6 个 `#[tauri::command]`），
+// 采集任务的状态机编排（`run_collect_job` / `finish_collect_job` /
+// `mark_task_running` / `write_task_result`）与报告文案（`summarize`），
+// 以及**进程级的采集位注册表**（`RUNNING_COLLECTS` / `CollectSlot`）。
 //
 // 编排部分**刻意不依赖 Tauri**——进度出口是注入的 sink，所以它能被单测直接驱动；
 // 命令层只负责把 `AppHandle::emit` 适配成 sink。
@@ -6949,6 +7261,55 @@ use crate::state::AppState;
 /// 进度事件名。**前端必须用同一个字符串**（前端那侧叫 `PROGRESS_EVENT`，
 /// 见 `src/api/material.ts`——Task 10 建）。
 pub const PROGRESS_EVENT: &str = "task://progress";
+
+/// **正在进行中的采集**（按人设 id 记）。
+///
+/// 用来挡住「用户连点两次采集」——两个任务同时抓同一批 RSS，
+/// 白白翻倍的网络请求；而且限速器 `http::set_min_interval` 是**全局**的，
+/// 两个任务会互相抢配额。
+///
+/// **只存在内存里**：进程重启后集合自然清空——这正是我们要的。
+/// 若把「正在跑」记进数据库，进程被杀留下的那条 `running` 记录
+/// 会**永久挡住**这个人的所有后续采集，而用户根本没有清理它的入口
+/// （那属于 S3 的任务中心）。
+static RUNNING_COLLECTS: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+
+/// 取全局的「正在采集」集合。
+fn running_collects() -> &'static Mutex<HashSet<i64>> {
+    RUNNING_COLLECTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// 采集占用标记。**Drop 时自动释放**——
+/// 任务体 panic 时也会被释放（栈展开会跑 `Drop`）。
+#[derive(Debug)]
+struct CollectSlot(i64);
+
+impl Drop for CollectSlot {
+    fn drop(&mut self) {
+        // **毒化也要把锁拿回来**：否则这个人设的采集位**永久泄漏**。
+        // 这里可以安全地 recovering——临界区里只有 `HashSet::insert/remove`，
+        // 它们不会 panic，也不会把集合弄坏。
+        let mut set = running_collects().lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.0);
+    }
+}
+
+/// 占用「这个人设的采集位」。**成功返回守卫对象，Drop 时自动释放。**
+///
+/// **为什么要单独抽出来**：占用逻辑写在 `collect_materials` 里就没法测
+/// （那个命令要 `AppHandle`）。抽出来之后，
+/// 「同一个人设不能同时采两次」这条就能直接测。
+///
+/// **锁中毒当作可恢复**：理由同 `CollectSlot::drop`——临界区里只有
+/// `HashSet::insert`，不会 panic、也不会把集合弄坏。原来的写法是
+/// 「一条报错、一条静默不释放」，后者会让那个人的采集位**永久泄漏**。
+fn acquire_collect_slot(ip_id: i64) -> Result<CollectSlot, String> {
+    let mut set = running_collects().lock().unwrap_or_else(|e| e.into_inner());
+    if !set.insert(ip_id) {
+        return Err("已有一个采集任务在运行，请等它结束后再试".to_string());
+    }
+    Ok(CollectSlot(ip_id))
+}
 
 /// 采集任务名。
 const JOB_COLLECT: &str = "collect_materials";
@@ -7020,6 +7381,11 @@ pub async fn collect_materials(
     // 用户看到的是「抓到 45 条却一条没入库」，而不是「你选的人设不存在」。
     ensure_persona_exists(pool.clone(), ip_id).await?;
 
+    // **占住这个人的采集位**：连点两次时，第二次要立刻被拒，
+    // 而不是开两个任务去抓同一批源。
+    // 守卫对象一路搬进后台任务，任务结束（**含 panic**）时自动释放。
+    let slot = acquire_collect_slot(ip_id)?;
+
     // 先落一条 queued 任务记录——前端马上就能看到「任务已创建」。
     let task = tauri::async_runtime::spawn_blocking({
         let p = pool.clone();
@@ -7050,7 +7416,10 @@ pub async fn collect_materials(
         // 克隆的是指针，两边发的是同一条通道。
         let panic_sink = sink.clone();
         let guard_pool = work_pool.clone();
-        run_guarded(
+        // **`slot` 传进去，由 `run_collect_guarded` 持有到任务结束**
+        // （含 panic 时的栈展开）。
+        run_collect_guarded(
+            slot,
             guard_pool,
             task_id,
             run_collect_job(work_pool, ip_id, task_id, sink),
@@ -7132,6 +7501,28 @@ async fn run_guarded(
     }
 }
 
+/// 跑一次采集任务，**并把采集位守卫持有到任务结束**。
+///
+/// **为什么要单独抽一层**：`collect_materials` 命令要 `AppHandle`，
+/// 单测驱动不了——于是「守卫活到后台任务结束」这条**零覆盖**：
+/// 把 `let _slot = slot;` 写成 `let _ = slot;`（一进门就释放），
+/// 287 条测试照样全绿，而守卫已经**静默失效**了。
+///
+/// **`_slot` 是参数、不是局部变量**：参数在函数返回前一定活着
+/// （带 `Drop` 的局部变量按作用域结束时析构，不会被提前释放），
+/// 于是「持有」这件事由**签名**保证，而不是靠某一行代码记得别 drop。
+/// 写成局部变量的话，一行「顺手清理」就能把它提前释放——
+/// 而 `let _slot = slot;` 在读者眼里极像一句废话。
+async fn run_collect_guarded(
+    _slot: CollectSlot,
+    pool: DbPool,
+    task_id: i64,
+    job: impl std::future::Future<Output = ()> + Send + 'static,
+    sink: ProgressSink,
+) {
+    run_guarded(pool, task_id, job, sink).await;
+}
+
 /// 跑一轮采集：标记任务开始 → 采集 → 写任务结果 → 发终态进度。
 ///
 /// **不依赖 Tauri**：进度出口是注入的 sink，所以这段编排能被单测直接驱动。
@@ -7178,6 +7569,11 @@ async fn finish_collect_job(
         Ok(()) => message,
         Err(msg) => {
             tracing::error!(error = %msg, "写入采集任务结果失败");
+            // **原因写进任务行**：任务行是**错误文案**（半角冒号），
+            // 原因本身也是错误文案（半角冒号）——同一条里口径一致。
+            // 进度文案那边**不嵌**原因：进度文案该用全角冒号，
+            // 两者混在一条消息里会看到一半一半的冒号。
+            let failure = format!("任务结果未能写入数据库: {msg}");
             // 状态写不进去 → 这条任务会永远停在 running。
             // **再尽力把它标成失败**：这一次写也可能失败（库真的坏了），
             // 但至少不会留下一条永远「执行中」的行。
@@ -7189,14 +7585,16 @@ async fn finish_collect_job(
                         c,
                         task_id,
                         task_run::STATUS_FAILED,
-                        Some("任务结果未能写入数据库"),
+                        Some(&failure),
                     )
                     .map(|_| ())
                 }),
             )
             .await;
             // 至少要让用户从文案里知道「结果没记上」，不能还报喜。
-            format!("{message}（任务结果未能写入数据库: {msg}）")
+            // **不把 `{msg}` 拼进来**：它是**错误文案**（半角冒号），
+            // 拼进**进度文案**（全角冒号）会让同一条消息里两种冒号混用。
+            format!("{message}（任务结果未能写入数据库）")
         }
     };
     sink(Progress {
@@ -7332,13 +7730,19 @@ pub async fn list_sources(state: tauri::State<'_, AppState>) -> Result<Vec<Sourc
 }
 
 /// 新建或更新采集源，返回**落库后**的那份。
+///
+/// **收的是 `SourceConfigInput` 而不是 `SourceConfig`**：
+/// 前端编辑表单常常只发 `{ id, name, url }`——
+/// 若按「实体」反序列化，缺的字段会被**默默重置成默认值**
+/// （`enabled` 变回 `true`、`weight` 变回 `1.0`）。
+/// 输入类型的 `Option` 表达「没传 = 不改它」。
 #[tauri::command]
 pub async fn save_source(
     state: tauri::State<'_, AppState>,
-    source: SourceConfig,
+    source: SourceConfigInput,
 ) -> Result<SourceConfig, String> {
     let pool = state.db().clone();
-    tauri::async_runtime::spawn_blocking(move || source_config::save(&pool, &source))
+    tauri::async_runtime::spawn_blocking(move || source_config::save_input(&pool, &source))
         .await
         .map_err(|e| crate::error::blocked_task_failed("保存采集源", &e))?
 }
@@ -7725,6 +8129,24 @@ mod tests {
             "不该漏出 SQLite 英文原文，实际: {}",
             last.msg
         );
+        // **进度文案的后缀里不许嵌错误详情**——
+        // 错误文案用半角冒号、进度文案用全角，
+        // 两者混在同一条消息里会看到一半一半的冒号。
+        //
+        // **钉后缀，不钉整条消息**：整条消息的前半截来自 `summarize()`，
+        // 它**可能**包含别的源报错的半角冒号（那是错误文案，本就该是半角）——
+        // 钉整条会误伤。后缀是我们自己拼的，钉它最准。
+        //
+        // **为什么不用「不含半角冒号」来判**：只有当错误详情那一支恰好带冒号
+        // （「更新任务状态失败: …」）时才抓得住；换成不带冒号的那一支
+        // （「任务不存在，可能已被删除」）就会**漏**——
+        // 断言看着在，其实在放行。
+        let suffix = last.msg.rsplit_once('（').map(|(_, s)| s).unwrap_or("");
+        assert_eq!(
+            suffix, "任务结果未能写入数据库）",
+            "进度文案的后缀不该嵌错误详情（错误文案用半角冒号、进度文案用全角，混在一起一条消息里两种冒号并存），实际: {}",
+            last.msg
+        );
     }
 
     /// `JoinError` 的原文是英文的，**不许进用户可见文案**。
@@ -7891,6 +8313,107 @@ mod tests {
         assert!(
             !err.contains("no such table") && !err.contains("SQL"),
             "不该漏出 SQLite 英文原文，实际: {err}"
+        );
+    }
+
+    /// **同一个人设不能同时采两次**。
+    ///
+    /// 这条守的是「连点两次采集」：以前两个任务会一起跑，
+    /// 白白翻倍的网络请求，还互相抢全局限速器的配额。
+    ///
+    /// **用专门的 id**（9001/9002/…）：这些用例在同一个进程里
+    /// **并行**跑，共用一个全局集合——共用 id 会互相干扰。
+    #[test]
+    fn a_second_collect_for_the_same_persona_is_refused() {
+        let _slot = acquire_collect_slot(9001).expect("第一次占用应成功");
+        let err = acquire_collect_slot(9001).expect_err("同一个人设不该能同时采两次");
+        assert!(
+            err.contains("采集任务在运行"),
+            "应说明已有一个任务在跑，实际: {err}"
+        );
+    }
+
+    /// **不同的人设可以同时采**。
+    ///
+    /// 守卫挡的是「同一人设重复采」，不是「全局只能采一个」——
+    /// 方向反了就会把用户完全堵死。
+    #[test]
+    fn different_personas_can_collect_at_the_same_time() {
+        let _a = acquire_collect_slot(9002).expect("人设甲应成功");
+        let _b = acquire_collect_slot(9003).expect("人设乙应成功");
+    }
+
+    /// **释放之后要能再占**。
+    ///
+    /// 释放靠 `Drop`——而 `Drop` 在**任务体 panic** 时也会跑（栈展开）。
+    /// 这条不测 panic，只测「守卫析构后能重新占用」；
+    /// 守的是「占用位不会泄漏」——
+    /// 泄漏一次，这个人的采集就**永久**被挡住了。
+    #[test]
+    fn the_collect_slot_is_released_when_the_guard_is_dropped() {
+        {
+            let _slot = acquire_collect_slot(9004).expect("占用");
+            assert!(
+                acquire_collect_slot(9004).is_err(),
+                "占用期间不该能再占"
+            );
+        }
+        assert!(
+            acquire_collect_slot(9004).is_ok(),
+            "守卫析构后应能重新占用"
+        );
+    }
+
+    /// **采集位必须活到后台任务结束**——
+    /// 任务还在跑的时候，同一个人设不能开始第二次采集。
+    ///
+    /// 这条守的是「守卫有没有被搬进后台任务」这段**接线**：
+    /// 命令 `collect_materials` 要 `AppHandle`，单测驱动不了，
+    /// 所以这段接线由 `run_collect_guarded` 承担、由本条用例直接驱动。
+    ///
+    /// **为什么不能只用一个永不结束的 job**：还得保证后台任务**真的被 poll 过**
+    /// ——否则「守卫提前释放」这个变异可能还没来得及发生，断言就绿了（假绿）。
+    /// 所以这里用一个 `Notify` 等到任务体真的启动，再断言。
+    #[tokio::test]
+    async fn the_collect_slot_is_held_until_the_background_job_finishes() {
+        let slot = acquire_collect_slot(9005).expect("占用");
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+        let sink: ProgressSink = Arc::new(|_| {});
+
+        // 任务体启动的信号 + 让任务体一直等下去的信号。
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started2 = started.clone();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let handle = tokio::spawn(run_collect_guarded(
+            slot,
+            pool.clone(),
+            task.id,
+            async move {
+                started2.notify_one();
+                let _ = finish_rx.await;
+            },
+            sink,
+        ));
+
+        // **必须等到任务体真的跑起来**：否则「提前释放」还没发生，断言会假绿。
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .expect("后台任务应在 5 秒内启动");
+
+        assert!(
+            acquire_collect_slot(9005).is_err(),
+            "后台任务还在跑时，同一个人设不该能开始第二次采集"
+        );
+
+        // 让任务结束 → 守卫随函数结束被释放 → 能再占。
+        let _ = finish_tx.send(());
+        handle.await.expect("后台任务应正常结束");
+        assert!(
+            acquire_collect_slot(9005).is_ok(),
+            "后台任务结束后，采集位必须被释放"
         );
     }
 }
@@ -11435,6 +11958,179 @@ git add src-tauri/src/models.rs src-tauri/src/domain/source_config.rs src-tauri/
 git commit -m "fix(app): 守卫接线可测，采集源读改写放进事务"
 ```
 
+### Step 14: 代码质量复审的第二轮修复 —— 更新路径的持久化断言 + 三处注释纠错
+
+**复审结论**：F1–F10 **全部修好**且被变异验证过（F1 的接线覆盖是真的了——
+`drop(_slot)` 与「删掉 `_slot` 参数」两个变异都能杀掉那条用例；
+删掉 `started.notified()` 等待会**假绿**，证明那条等待是承重的）。
+
+但复审又挖出**一条 Important + 一条 Minor + 两条 Nit**，本步修掉。
+
+#### 本轮要修的四条
+
+| 编号 | 严重度 | 问题 | 后果 |
+|---|---|---|---|
+| **F11** | Important | 更新路径**没有任何「真的落库了」的断言**：F3 把「提交后读」换成了「提交前读」，返回值不再能证明持久化 | 把 `tx.commit()` 换成 `drop(tx)`（回滚）→ **290 条测试全绿**，而用户点「保存」看到新名字、库里还是旧值，刷新一下改动就没了 |
+| **F12** | Minor | `run_collect_guarded` 的文档注释里写着一**错误的 Rust 事实**（「`let _ = slot;` 一进门就释放」） | 把一条错的析构规则写进仓库记忆；后来者据此会把刚补上的接线覆盖合回去，或据此写出**真正危险**的 `drop(...)` |
+| **F13** | Nit | 锁中毒被**静默**吞掉，没有任何日志 | 将来临界区若真出现 panic，守卫会在**零痕迹**的情况下带着一个可能不一致的集合继续跑 |
+| **F14** | Nit | `save_input` 的文档注释仍说「落库走 `write_source`」，更新路径其实走的是 `write_source_on(&tx, ..)` | 措辞与代码不符，读代码的人会找错地方 |
+
+> **F11 的根因要记清楚**：F3 之前，`write_source` 的收尾 `get_with` 跑在
+> autocommit 下，读到的是**已提交**的行；F3 之后 `write_source_on(&tx, …)`
+> 的收尾读在**事务内**，读到的是**未提交**的行——
+> 于是「返回值对」**不再等于**「库里对」。
+> F3 是对的（它修的是丢更新），但它顺手**拆掉了一个隐式的持久化断言**。
+
+#### F11: 补一条「二次查库」的断言
+
+在 `src-tauri/src/domain/source_config.rs` 的 `mod tests` 里加：
+
+```rust
+    /// **更新必须真的落库**——返回值不算数。
+    ///
+    /// **守的是哪一步**：`save_input` 的更新路径在事务里写完就 `tx.commit()`。
+    /// 而返回值里的字段是**事务内**读出来的（还没提交就读到了自己写的），
+    /// 所以「返回值对」**证明不了**「库里对」。
+    ///
+    /// **失败场景**：哪天有人把 `tx.commit()` 换成 `drop(tx)`（回滚），
+    /// 用户点「保存」看到新名字、弹出成功提示，**库里还是旧值**——
+    /// 刷新一下改动就没了，而**一条测试都不会红**。
+    #[test]
+    fn save_input_update_is_persisted_to_the_database() {
+        let (_dir, pool) = temp_pool();
+        let saved = save(&pool, &source()).expect("保存");
+        let old_name = saved.name.clone();
+
+        let input = SourceConfigInput {
+            id: Some(saved.id),
+            name: Some("新名字".into()),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("更新");
+        assert_eq!(got.name, "新名字", "返回值应是新名字");
+
+        // **二次查库**：用 `get` 从库里读，而不是看返回值。
+        // `get` 自己从连接池取一条连接，读到的是**已提交**的数据。
+        let row = get(&pool, saved.id).expect("更新后应仍能查到这一行");
+        assert_eq!(row.name, "新名字", "库里必须真的是新名字");
+        assert_ne!(row.name, old_name, "这条断言要能区分「新」与「旧」");
+    }
+```
+
+> **为什么用 `get(&pool, id)` 而不是 `list(&pool)`**：`get` 走的是**另一条连接**
+> （自己从连接池取），读到的必然是**已提交**的数据；
+> 用同一条事务内的连接读就又回到「读到自己没提交的写」了。
+>
+> `get` 在库里没有这一行时返回 `Err`（「采集源不存在」），所以
+> `.expect("更新后应仍能查到这一行")` 本身也是一条断言。
+
+#### F12: 改掉 `run_collect_guarded` 的错误注释
+
+把 `src-tauri/src/commands/material.rs` 里 `run_collect_guarded` 的**整段**
+文档注释换成：
+
+```rust
+/// 跑一次采集任务，**并把采集位守卫持有到任务结束**。
+///
+/// **为什么要单独抽一层**：`collect_materials` 命令要 `AppHandle`，
+/// 单测驱动不了——于是「守卫活到后台任务结束」这条**零覆盖**：
+/// 守卫只要没被交进后台任务，`drop` 会在**函数一进门**就把它释放掉，
+/// 而**全部单测照样全绿**，守卫已经**静默失效**了。
+///
+/// **`_slot` 是参数、不是局部变量**：所有权在**签名里交接**，
+/// 读代码时一眼看得见「这个守卫被交出去了」；
+/// 写成局部变量（`let _slot = slot;`）时，一行「顺手清理」
+/// 就能把它提前释放——而 `let _slot = slot;` 在读者眼里极像一句废话。
+///
+/// **注意**：参数**也一样能被显式 `drop`**——
+/// 签名交接所有权是**降低误写概率**，**不是**语法保证。
+/// 真正兜住这条的是那条用例（把 `drop(_slot)` 提前释放，用例会红）。
+```
+
+> **不要再写「287 条测试」这种具体数字**——数字会过期（本切片已经改了
+> 三轮条数）。写「全部单测照样全绿」即可。
+>
+> **也不要再写「`let _ = slot;` 一进门就释放」**——那是**假的**：
+> Rust 对**占位表达式**的 `let _ = x;` **既不移动也不析构** `x`，
+> 它仍然活到作用域结束。真正能提前释放的是**显式的** `drop(x);`。
+
+#### F13: 锁中毒记一条日志
+
+`src-tauri/src/commands/material.rs` 里 `CollectSlot::drop` 与
+`acquire_collect_slot` **两处**的
+`running_collects().lock().unwrap_or_else(|e| e.into_inner())`
+**都**换成：
+
+```rust
+    let mut set = match running_collects().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            // 锁中毒：把锁拿回来继续用（临界区里只做集合增删，不会写坏），
+            // 但**要留痕**——否则将来真出事时，这里是零痕迹的。
+            tracing::warn!("采集状态锁中毒，已取回锁继续使用");
+            poisoned.into_inner()
+        }
+    };
+```
+
+> `tracing` 在 `commands/material.rs` 里**已经在用**了（`tracing::error!`）。
+> `tracing::warn!` 是同一个 crate 的宏，**不需要**改 `Cargo.toml`。
+
+#### F14: 改准 `save_input` 的文档注释
+
+把 `src-tauri/src/domain/source_config.rs` 里 `save_input` 文档注释中的这一段：
+
+```
+/// **落库走 `write_source`**（不是 `save`）——`save` 与 `save_input`
+/// 的差别只在「怎么把字段凑齐」，凑齐之后都写同一份实体。
+/// 若这里调 `save`、而 `save` 又转调 `save_input`，就成了**互相递归**。
+```
+
+换成：
+
+```
+/// **落库走 `write_source`（新建）/ `write_source_on`（更新）**——
+/// `save`（全量）与 `save_input`（部分更新）最终都落进 `write_source_on`，
+/// 差别只在「怎么把字段凑齐」。
+/// 若这里调 `save`、而 `save` 又转调 `save_input`，就成了**互相递归**。
+///
+/// **更新的读-改-写在同一个事务里**（`IMMEDIATE`）：
+/// 分成两条连接时，中间有一个窗口——别人在这期间改了同一行，
+/// 我们会把他的改动**用旧值覆盖回去**（丢更新）。
+```
+
+#### Step 14 的验证
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
+
+Expected: 全绿，**301 条**（300 + F11 一条）。
+
+**变异验证**（必须做，做完还原）：
+
+| 变异 | 期望变红的用例 |
+|---|---|
+| 把更新路径的 `tx.commit()` 换成 `drop(tx)`（**回滚**） | `save_input_update_is_persisted_to_the_database` |
+| 把 `run_collect_guarded` 里的 `_slot` 改成入口处 `drop(_slot)`（提前释放） | `the_collect_slot_is_held_until_the_background_job_finishes` |
+
+> **第一个变异是本轮的核心**：它是上一轮**漏网**的那条——
+> 上轮所有变异都杀不死它，说明「更新路径的持久化」当时**零覆盖**。
+
+**一条已知杀不掉的变异**（**记录在案，不必修**）：
+
+| 变异 | 结论 |
+|---|---|
+| 把更新分支的 `get_with(&tx, id)` 改成读**事务外**的连接 | **杀不掉**：丢更新需要「读与写之间夹进一个并发写者」，而 `IMMEDIATE` 事务一上来就拿了写锁，单线程测试里**无法确定性复现**。代码里读与写**确实在同一个 `tx` 上**（人工核对即可） |
+
+#### Step 14 的提交
+
+```bash
+git add src-tauri/src/domain/source_config.rs src-tauri/src/commands/material.rs
+git commit -m "fix(app): 更新路径补持久化断言，纠正采集守卫注释"
+```
+
 ---
 
 ## Task 10: 前端类型 + API 封装
@@ -13509,6 +14205,7 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 | **`brief_error` 守卫现在不扫测试模块了**（覆盖面收窄，9h 复审 N3） | F3 让两条守卫都走 `strip_test_module`。**今天没有实际损失**（被扫范围内没有任何测试模块调用 `brief_error(`，只有 `domain/ip_profile.rs` 的文档注释提到它），而且测试代码本就不进用户文案 | 与「守卫搬家」一起做（搬的时候顺手重新确认覆盖面） |
 | **规则分不清「日志宏」与「用户可见文案」**（9h 复审 N4） | `tracing::debug!("…{e}")` 会被裸插值守卫判违规。`src/lib.rs:44` 现在正好是这样一行（**不在扫描范围**，所以没报）。要扩大扫描范围（比如扫 `src/` 根下全部 `.rs`）就得先给 `tracing::` 宏开豁免 | 与「守卫搬家」一起做 |
 | **进度文案断言只钉**后缀**，错误详情塞进**前缀**仍会漏**（9h 复审第二轮，N1 的残余） | 复审建议再加一条 `assert_eq!(last.msg.matches('（').count(), 1, …)`。**没加**：`summarize()` 的错误文案里带着**用户自己起的源名**，源名里可以有全角括号（`我的源（测试）`）→ 全角括号个数会变成 2 → 这条断言**误伤**合法输入。而且真正的泄漏风险（英文原文）已经被 `material.rs:800` 那条断言盖住了；「中文原因跑进前缀」只是假设性的变异形态，不是真实缺陷 | 与「守卫搬家」一起做（那时把断言改成数**精确后缀**的出现次数，而不是数全角括号） |
+| **更新路径的「丢更新」杀不掉**（9i 复审第二轮记录） | 把更新分支的 `get_with(&tx, id)` 改成读**事务外**的连接，这条变异**杀不掉**：丢更新需要「读与写之间夹进一个并发写者」，而 `IMMEDIATE` 事务一上来就拿了写锁，单线程测试里**无法确定性复现**。代码里读与写**确实在同一个 `tx` 上**（人工核对即可）。要它可测，得往 `save_input` 里插一个测试钩子——那是为了一条断言改生产代码的形状，不划算 | 若将来采集源支持**多窗口并发编辑**，再回来设计这条用例 |
 
 ---
 
