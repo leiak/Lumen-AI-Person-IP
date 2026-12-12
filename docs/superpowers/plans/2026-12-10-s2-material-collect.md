@@ -13041,6 +13041,441 @@ git commit -m "feat(ui): 素材 store，含进度事件订阅与退订"
 
 ---
 
+## Task 11b: 代码质量复审的修复轮 —— 退订、并发、乱序
+
+**背景**：Task 11 实现完成后，代码质量复审给出「⚠️ 有问题（必改）」。
+三个严重问题 + 三个中等问题，**全部是竞态**，而且**全都是静默的**：
+界面上看不出任何异样，只是状态或数据悄悄对不上。
+
+| 编号 | 位置 | 问题 | 后果 |
+|---|---|---|---|
+| **S-1** | `material.ts` `stopListening()` | 退订只退监听，**不复位 `runningTaskIds`** | 退订之后 `collecting` 永久为 true——用户看到的转圈**永远不消失**，而且没有任何报错 |
+| **S-2** | `material.test.ts`「组件卸载后不再监听进度」 | 用例名说「组件卸载」，实际调的是 `store.stopListening()`；把 `onScopeDispose(stopListening)` 那一行删掉，**全部用例照样绿** | 卸载路径**零覆盖**。谁把 `onScopeDispose` 删了，没人会发现 |
+| **S-3** | `material.ts` `onScopeDispose(stopListening)` | `onScopeDispose` **在本应用从不触发**：`main.ts` 只 `app.use(createPinia())`，全项目没有 `pinia.dispose()`，也没有人调 `$dispose()` | 注释承诺的「组件卸载后事件还在往一个没人看的 ref 里写」这个守卫**根本不存在**。真正的卸载清理得由**页面侧**做（Task 12） |
+| **S-4** | `material.ts` `stopListening()` | 退订发生在 `listen()` **resolve 之前**时，那一刻 `unlisten` 还是 `null`，退订被**静默丢弃**，随后订阅照样装上 | 事件继续往一个没人看的 ref 里写；「退订后不监听」的承诺不成立 |
+| **M-1** | `material.ts` `onProgress()` | 收到终态后按**全局 `currentIpId`** 刷素材，而不是按**刚结束的那个任务属于哪个人设** | 后端按 ipId 加锁（`acquire_collect_slot`），所以「并发两条流」必然是**两个人设**。人设甲的任务结束时用户可能正在看人设乙 → 甲的素材被写进当前列表 → 界面上「筛选条件是乙、内容是甲」 |
+| **M-2** | `material.ts` `loadMaterials()` | 快速切分类时两个请求都在飞，先发的可能后到，**没有请求序号** | 旧筛选条件的响应后到 → 列表被覆盖 → 筛选条件与列表内容对不上，**没有任何报错**（仓库里 `stores/ip.ts` 的 `selectSeq` 是同一类问题的先例） |
+| **M-3** | `material.ts` `loadMaterials()` | `finally` 里无条件 `loading = false` | 第二个请求还在飞，转圈却已经消失 |
+
+**非必修（记下来，S3 页面接线时一并处理）**：`progressByTask` 会随任务数增长。
+`finishedTaskIds` 在本轮**加了上限**（Step 3），不再无限增长。
+
+**根因归并**：S-1、S-2、S-3、S-4 都在「退订」这一件事上，
+一起改最省事——`stopListening()` 一个函数同时解决四个问题。
+M-1 要多存一张「任务 id → 人设 id」的表；M-2 与 M-3 是同一处
+（`loadMaterials`）的两次请求保护，一个序号一起解决。
+
+**Files:**
+- Modify: `src/stores/material.ts`
+- Modify: `src/stores/__tests__/material.test.ts`
+
+### Step 1: 先写会失败的用例
+
+> **顺序不能反**：这轮的每一条都对应一个具体的失效场景，
+> 先写用例、再改实现，才能确认每条用例真的在守东西。
+> 改完之后要回头确认「把修复删掉，用例会红」——不红的用例等于没写。
+
+**改** `src/stores/__tests__/material.test.ts`：
+
+1. **并发采集那条用例改成两个人设**（`collect(1)` → `collect(2)`）。
+   理由写在用例注释里：后端按 ipId 加锁，同一个人设的第二次采集会被直接拒绝，
+   所以「并发」在生产上必然是**跨人设**的。原来那条（同一个人设采两次）
+   测的是一个**生产上不可能发生**的场景。
+
+2. **把「组件卸载后不再监听进度」换成两条**：
+
+   - 「退订后状态要复位，否则转圈永远不消失」——直接调 `store.stopListening()`，
+     断言 `unlisten` 被调用、**`runningTaskIds` 清空**、`collecting` 变 false。
+   - 「store 被 dispose 时会退订进度监听」——用 `store.$dispose()`。
+     Pinia 的 `$dispose()` 会 `scope.stop()`（`pinia/dist/pinia.js`），
+     从而触发 `onScopeDispose` 里的回调——这是那条注册**唯一**会真正执行的路径
+     （S-3：本应用的 pinia 从不被 dispose）。**把 `onScopeDispose(stopListening)`
+     那一行删掉，本用例立刻变红。**
+
+3. **新增三条**：
+
+   - 「订阅在途时退订，不会留下监听」（S-4）
+   - 「分类快速切换时只认最后一次响应」（M-2）
+   - 「结束的任务不属于当前人设时，不刷新列表」（M-1）
+
+具体代码见 Step 2。
+
+### Step 2: 改测试文件
+
+`src/stores/__tests__/material.test.ts` 改成：
+
+```ts
+  /**
+   * **并发采集要按 `taskId` 分流**：用户连点两次「采集」，
+   * 两条进度流的 `job` 一样，只能靠 `taskId` 区分。
+   * 第一条流结束**不能**把第二条流也判成结束。
+   *
+   * **两次采集必须是两个人设**：后端按 ipId 加锁
+   * （`acquire_collect_slot`），同一个人设的第二次采集会被直接拒绝。
+   * 所以「并发」在生产上必然是**跨人设**的——这条用例按真实场景写。
+   */
+  it('并发采集时按 taskId 分流，两条流互不干扰', async () => {
+    const store = useMaterialStore()
+    // `mockReset` 把之前用例排队的 `once` 值一并清掉，别串味。
+    api.collectMaterials.mockReset()
+    api.collectMaterials
+      .mockResolvedValueOnce({ id: 9, job: 'collect_materials', status: 'queued', message: null, attempt: 0, startedAt: null, endedAt: null })
+      .mockResolvedValueOnce({ id: 10, job: 'collect_materials', status: 'queued', message: null, attempt: 0, startedAt: null, endedAt: null })
+
+    await store.collect(1)
+    await store.collect(2)
+    expect(store.runningTaskIds).toEqual([9, 10])
+
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '甲完成', done: true })
+    // 说明文字挂在 `expect()` 上：`toBe(expected)` 不收第二个参数。
+    expect(store.collecting, '第二条流还在跑，不该退出 collecting').toBe(true)
+    expect(store.progressByTask[9].msg).toBe('甲完成')
+
+    handler?.({ job: 'collect_materials', taskId: 10, pct: 100, msg: '乙完成', done: true })
+    expect(store.collecting, '两条流都结束了才退出 collecting').toBe(false)
+  })
+
+  /**
+   * **退订必须复位状态**：退订之后这些任务的终态永远收不到，
+   * 不清 `runningTaskIds` 的话 `collecting` 永久为 true——
+   * 转圈永远不消失，而且没有任何报错。
+   */
+  it('退订后状态要复位，否则转圈永远不消失', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    expect(store.collecting).toBe(true)
+    store.stopListening()
+    expect(unlisten).toHaveBeenCalled()
+    expect(store.runningTaskIds).toEqual([])
+    expect(store.collecting).toBe(false)
+  })
+
+  /**
+   * `onScopeDispose(stopListening)` 那一行必须有人守着。
+   *
+   * Pinia 的 `$dispose()` 会 `scope.stop()`，从而触发 `onScopeDispose`
+   * 里的回调——这是这条注册**唯一**会真正执行的路径
+   * （本应用的 pinia 从不被 dispose，组件卸载走不到这里，见 S-3）。
+   * 把那行 `onScopeDispose` 删掉，本用例立刻变红。
+   */
+  it('store 被 dispose 时会退订进度监听', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    store.$dispose()
+    expect(unlisten).toHaveBeenCalled()
+  })
+
+  /**
+   * **订阅在途时退订**：退订发生在 `listen()` resolve 之前时，
+   * 那一刻 `unlisten` 还是 null，退订会被**静默丢弃**，
+   * 随后订阅照样装上——事件继续往一个没人看的 ref 里写。
+   * 用「代」计数器把这次订阅作废。
+   */
+  it('订阅在途时退订，不会留下监听', async () => {
+    let resolveListen: (u: () => void) => void = () => {}
+    vi.mocked(onEvent).mockImplementationOnce(
+      () => new Promise((r) => { resolveListen = r }),
+    )
+    const store = useMaterialStore()
+    const p = store.collect(1)
+    // 订阅还没 resolve 就退订
+    store.stopListening()
+    resolveListen(unlisten)
+    await p
+    // 这次订阅已经作废，必须被立刻退掉
+    expect(unlisten).toHaveBeenCalled()
+    // 收不到终态 → 不能把任务算成「正在采集」，否则转圈永远不消失
+    expect(store.collecting).toBe(false)
+  })
+
+  /**
+   * **分类快速切换**：两个请求都在飞，先发的可能后到。
+   * 旧筛选条件的响应后到时会把列表覆盖掉——界面上
+   * 筛选条件与列表内容对不上，而且没有任何报错。
+   */
+  it('分类快速切换时只认最后一次响应', async () => {
+    let resolveFirst: (v: unknown) => void = () => {}
+    const first = new Promise((r) => { resolveFirst = r })
+    api.listMaterials.mockReset()
+    api.listMaterials
+      .mockImplementationOnce(() => first)
+      .mockResolvedValueOnce([
+        { id: 2, ipId: 1, source: 'rss', sourceId: 1, url: null, title: '乙', summary: null, content: null, category: '避雷内容', hotScore: 1, usedCount: 0, fingerprint: 'fp2', publishedAt: null, createdAt: null },
+      ])
+    const store = useMaterialStore()
+    const p1 = store.setCategory(1, '干货素材')
+    const p2 = store.setCategory(1, '避雷内容')
+    // 第二次先返回
+    await p2
+    expect(store.materials[0].title).toBe('乙')
+    // 第一次这时才返回（过期）
+    resolveFirst([
+      { id: 1, ipId: 1, source: 'rss', sourceId: 1, url: null, title: '甲', summary: null, content: null, category: '干货素材', hotScore: 1, usedCount: 0, fingerprint: 'fp1', publishedAt: null, createdAt: null },
+    ])
+    await p1
+    expect(store.materials[0].title).toBe('乙')
+    expect(store.category).toBe('避雷内容')
+  })
+
+  /**
+   * **结束的任务不属于当前人设时不刷新列表**：
+   * 后端按 ipId 加锁，「并发两条流」必然是两个人设。
+   * 人设甲的任务结束时用户可能正在看人设乙——这时把甲的素材
+   * 写进列表，界面上就是「筛选条件是乙、内容是甲」。
+   */
+  it('结束的任务不属于当前人设时，不刷新列表', async () => {
+    const store = useMaterialStore()
+    api.collectMaterials.mockReset()
+    api.collectMaterials
+      .mockResolvedValueOnce({ id: 9, job: 'collect_materials', status: 'queued', message: null, attempt: 0, startedAt: null, endedAt: null })
+      .mockResolvedValueOnce({ id: 10, job: 'collect_materials', status: 'queued', message: null, attempt: 0, startedAt: null, endedAt: null })
+
+    await store.collect(1)
+    await store.collect(2)
+    api.listMaterials.mockClear()
+    // 甲的任务结束，但当前看的是乙
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '甲完成', done: true })
+    expect(api.listMaterials).not.toHaveBeenCalled()
+    // 乙的任务结束 → 刷新
+    handler?.({ job: 'collect_materials', taskId: 10, pct: 100, msg: '乙完成', done: true })
+    expect(api.listMaterials).toHaveBeenCalled()
+  })
+```
+
+> **原来那条「组件卸载后不再监听进度」整条删掉**（S-2）：
+> 它的名字承诺了一件它没验的事，留着就是误导。
+> 它的意图由上面两条新用例接手。
+
+### Step 3: 改 store
+
+`src/stores/material.ts` 改五处。
+
+**（1）模块级状态：加「代」计数器、任务与人设的映射表、列表请求序号**
+
+```ts
+  /** 进度事件的退订函数。 */
+  let unlisten: (() => void) | null = null
+  /** 正在进行的订阅动作。用来防止并发时重复订阅。 */
+  let listening: Promise<boolean> | null = null
+  /**
+   * 订阅的「代」。
+   *
+   * `listen()` 是异步的：`ensureListening()` 发出订阅后、它 resolve 之前，
+   * 调 `stopListening()` 是**退不掉的**——那一刻 `unlisten` 还是 `null`，
+   * 退订被静默丢弃，随后订阅照样装上。
+   *
+   * 退订时把代 +1；在途的订阅 resolve 后发现自己过期，就**立刻退掉**
+   * 并报告「没订上」。
+   */
+  let listenGeneration = 0
+  /** 已经收到终态的任务 id。用来处理「终态先于 invoke 返回」的竞态。 */
+  const finishedTaskIds = new Set<number>()
+  /** `finishedTaskIds` 的上限：超过就把最早的那个丢掉，防止无限增长。 */
+  const FINISHED_TASK_IDS_MAX = 64
+  /** 任务 id → 那次采集属于哪个人设。终态到来时靠它决定刷哪份列表。 */
+  const taskIpById = new Map<number, number>()
+  /** 素材列表的请求序号：只有最后一次请求的响应才允许写入列表。 */
+  let materialsSeq = 0
+```
+
+**（2）`stopListening()`：复位状态 + 作废在途的订阅**
+
+```ts
+  /**
+   * 退订进度监听。
+   *
+   * **退订 = 这些任务的终态我永远收不到**，所以必须**复位状态**：
+   * 不清 `runningTaskIds` 的话，`collecting` 会永久为 true——
+   * 用户看到的转圈永远不消失，而且没有任何报错。
+   */
+  function stopListening(): void {
+    listenGeneration += 1
+    runningTaskIds.value = []
+    if (unlisten) {
+      unlisten()
+      unlisten = null
+    }
+    listening = null
+  }
+```
+
+**（3）`onScopeDispose` 的注释改成真话**
+
+```ts
+  /**
+   * store 被 `$dispose()` 时退订。
+   *
+   * **注意**：本应用的 pinia 从不被 dispose（`main.ts` 只 `app.use(createPinia())`，
+   * 没有人调 `pinia.dispose()` 或 `$dispose()`），所以**组件卸载走不到这里**。
+   * 页面卸载要靠页面侧 `onUnmounted(() => store.stopListening())`（Task 12）。
+   * 这里留着是给「store 真的被销毁」兜底。
+   */
+  onScopeDispose(stopListening)
+```
+
+**（4）`onProgress()`：按任务自己的人设刷列表**
+
+```ts
+  /** 处理一条进度事件。 */
+  function onProgress(p: Progress): void {
+    progress.value = p
+    progressByTask.value = { ...progressByTask.value, [p.taskId]: p }
+    if (!p.done) return
+    finishedTaskIds.add(p.taskId)
+    // 这个集合只用来应对「终态先于 invoke 返回」那一种竞态，用完即可丢。
+    // 应用长时间开着时它会一直涨，所以留个上限：超过就把最早的丢掉。
+    while (finishedTaskIds.size > FINISHED_TASK_IDS_MAX) {
+      const oldest = finishedTaskIds.values().next().value
+      if (oldest === undefined) break
+      finishedTaskIds.delete(oldest)
+    }
+    runningTaskIds.value = runningTaskIds.value.filter((id) => id !== p.taskId)
+    void loadTasks()
+    // **按这个任务自己的 ip 刷**，不是按全局的 `currentIpId`：
+    // 后端按 ipId 加锁（`acquire_collect_slot`），所以「并发两条流」
+    // 必然是**两个人设**。人设 A 的任务结束时，用户可能正在看人设 B——
+    // 这时把 A 的素材写进列表，界面上就会出现「筛选条件是 B、内容是 A」。
+    // 只有「结束的任务就是当前人设」时才刷新列表。
+    const ip = taskIpById.get(p.taskId)
+    taskIpById.delete(p.taskId)
+    if (ip !== undefined && ip === currentIpId.value) void loadMaterials(ip)
+  }
+```
+
+**（5）`ensureListening()`：作废在途的订阅**
+
+```ts
+  async function ensureListening(): Promise<boolean> {
+    if (unlisten) return true
+    if (!listening) {
+      const gen = listenGeneration
+      listening = onEvent<Progress>(PROGRESS_EVENT, onProgress)
+        .then((u) => {
+          // 退订发生在订阅 resolve 之前 → 这次订阅作废，立刻退掉。
+          // 返回 false：没有订阅就没有终态，采集必须放弃（否则转圈永远不消失）。
+          if (gen !== listenGeneration) {
+            u()
+            return false
+          }
+          unlisten = u
+          return true
+        })
+        .catch((e) => {
+          // 订阅失败要能重试，不能把一个 rejected 的 promise 永久缓存住。
+          listening = null
+          throw e
+        })
+    }
+    return await listening
+  }
+```
+
+**（6）`loadMaterials()`：请求序号**
+
+```ts
+  /** 拉素材列表。 */
+  async function loadMaterials(ipId: number): Promise<void> {
+    // **in-flight 保护**：快速切分类时两个请求都在飞，先发的可能后到。
+    // 不看序号的话，列表会被**旧筛选条件**的结果覆盖——界面上
+    // 筛选条件与列表内容对不上，而且没有任何报错。
+    // （仓库里 `stores/ip.ts` 的 `selectSeq` 是同一类问题的先例。）
+    const seq = ++materialsSeq
+    currentIpId.value = ipId
+    loading.value = true
+    try {
+      const list = await withToast(
+        listMaterials(ipId, category.value),
+        '读取素材列表',
+      )
+      if (seq !== materialsSeq) return
+      if (list) materials.value = list
+    } finally {
+      // 同理：只有最后一次请求结束时才把 loading 收掉，
+      // 否则第二个请求还在飞、转圈却已经消失。
+      if (seq === materialsSeq) loading.value = false
+    }
+  }
+```
+
+**（7）`collect()`：记下任务属于哪个人设 + 退订期间不再计入「正在采集」**
+
+```ts
+  async function collect(ipId: number): Promise<void> {
+    currentIpId.value = ipId
+    // 记下「发起时的订阅代」：退订发生在下面 await 的期间时，
+    // 我们就再也收不到这个任务的终态了，那时不能再把它算成「正在采集」。
+    const gen = listenGeneration
+    const subscribed = await withToast(ensureListening(), '订阅采集进度')
+    if (!subscribed) return
+    pendingCollects.value += 1
+    try {
+      const task = await withToast(collectMaterials(ipId), '触发采集')
+      if (!task) return
+      // 记下这次采集属于哪个人设——终态到来时按它决定刷哪份列表。
+      taskIpById.set(task.id, ipId)
+      if (finishedTaskIds.has(task.id)) {
+        // **终态可能比 invoke 返回先到**（后端先起后台任务、再返回任务记录，
+        // 一个源都没有时任务瞬间就完成了）。这时不能再把它算成「正在采集」，
+        // 否则转圈永远不消失；反过来要把列表刷一次（任务可能已经收进素材了）。
+        finishedTaskIds.delete(task.id)
+        taskIpById.delete(task.id)
+        if (ipId === currentIpId.value) void loadMaterials(ipId)
+      } else if (gen === listenGeneration) {
+        runningTaskIds.value = [...runningTaskIds.value, task.id]
+      }
+      await loadTasks()
+    } finally {
+      pendingCollects.value -= 1
+    }
+  }
+```
+
+### Step 4: 跑测试
+
+```bash
+pnpm test
+```
+
+Expected: PASS，**素材 store 那一个文件共 14 条用例**（原来 10 条：删 1 加 5）。
+
+### Step 5: 回头确认每条用例真的在守东西（变异测试）
+
+**这一步不能省**。「用例绿了」不等于「用例在守东西」——
+S-2 就是这么漏过去的：删掉 `onScopeDispose` 那行，27 条用例照样全绿。
+
+逐条把修复改回去，确认对应的用例变红（改完立刻改回来）：
+
+| 变异 | 预期变红的用例 |
+|---|---|
+| 删掉 `stopListening()` 里的 `runningTaskIds.value = []` | 「退订后状态要复位，否则转圈永远不消失」 |
+| 删掉 `onScopeDispose(stopListening)` 那一行 | 「store 被 dispose 时会退订进度监听」 |
+| 删掉 `ensureListening()` 里的 `if (gen !== listenGeneration) { u(); return false }` | 「订阅在途时退订，不会留下监听」 |
+| 把 `onProgress()` 里的 `ip === currentIpId.value` 换回 `currentIpId.value !== null` | 「结束的任务不属于当前人设时，不刷新列表」 |
+| 删掉 `loadMaterials()` 里的 `if (seq !== materialsSeq) return` | 「分类快速切换时只认最后一次响应」 |
+
+**变异后工作区必须恢复干净**：`git diff` 为空、`git status` 干净。
+
+### Step 6: 同步计划里的代码块
+
+```bash
+python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s2-material-collect.md
+python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s2-material-collect.md --check
+```
+
+Expected: `--check` 退出码 0（Task 11 的 Create 块被换成仓库里的新内容）。
+
+> **只同步 Create 块**：本节的代码块标的是 `Modify`，**不会被同步**——
+> 它们是局部的、逐步演进的，整文件替换会把别的内容抹掉。
+
+### Step 7: 提交
+
+```bash
+git add src/stores/material.ts src/stores/__tests__/material.test.ts
+git commit -m "fix(ui): 素材 store 的退订复位、在途订阅作废与列表乱序保护"
+```
+
+---
+
 ## Task 12: `src/pages/Materials.vue` + 落 CSP
 
 **CSP 必须先落**（见「开工前必须知道的十条」第 1 条）。S2 开始渲染**来自互联网的标题与摘要**，
