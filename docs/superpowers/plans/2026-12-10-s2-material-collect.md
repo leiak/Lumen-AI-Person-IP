@@ -10061,6 +10061,29 @@ git commit -m "fix(app): 网络错误文案统一半角冒号，brief_error 改�
     }
 ```
 
+> **F1 必须配自检样本，否则等于没修**：改完实现才发现，
+> `domain/`、`commands/`、`state.rs`、`error.rs` 的**生产代码里一个 `{e:?}` 都没有**
+> （只有 `infra/keyring.rs` 有，而它不在扫描范围里）——
+> 于是把 `contains("{{{name}:")` 那一半删掉，**整条守卫仍然全绿**，
+> F1 完全没有回归保护。自检样本加在**同一条已有用例**里（**不新开用例**）：
+>
+> ```rust
+>         // **带格式说明符的形态同样算裸插值**：`{err:?}` 是最常见的违规写法
+>         // （Debug 形态的错误原文比 Display 更长，更容易把英文糊到用户脸上）。
+>         // 只判 `{err}` 会漏掉它——所以这一段是必须的。
+>         for sample in [
+>             r#"fn f(err: &str) -> String { format!("失败: {err:?}") }"#,
+>             r#"fn f(e: &str) -> String { format!("失败: {e:?}") }"#,
+>             r#"fn f(err: &str) -> String { format!("失败: {err:>10}") }"#,
+>         ] {
+>             let codes = strip_comments(sample);
+>             assert!(
+>                 codes.iter().any(|c| find_bare_error_interpolations(c)),
+>                 "带格式说明符的裸插值必须被抓住: {sample}"
+>             );
+>         }
+> ```
+
 **F2：把截断判据从「包含」收紧成「这一行就是一个 `mod tests` 声明」**
 
 ```rust
@@ -10176,6 +10199,15 @@ git commit -m "fix(app): 网络错误文案统一半角冒号，brief_error 改�
 - `brief_error` 守卫的断言消息与 doc 注释 → 范围补上 `state.rs` 与 `error.rs`。
 - 在 `guard_scanner_distinguishes_code_from_comments` 里补一条：
   `brief_http_error(` **不该**被当成 `brief_error(` 误伤。
+
+> **两处「照抄会编译不过 / 会被 clippy 拦下」的坑**（照抄本节代码时要注意）：
+> 1. F2 那条断言消息里的 `{` **必须转义成 `{{`**——
+>    写成 `"字符串里的 \"mod tests {\" ..."` 会报 `invalid format string: expected '}'`。
+>    输出仍然是 `{`。
+> 2. F5 里 `brief_error` 守卫的「扫描范围」若写成两行、第二行以 `+ ` 开头，
+>    Markdown 会把它当成**列表项**，紧随其后的行会触发 clippy 的
+>    `doc_lazy_continuation`（`-D warnings` 直接失败）——
+>    在列表项后补一行空 doc 行（`///`）断开列表即可，文字内容一字不用改。
 
 **F6：`collect_rs_files` 读目录失败就 panic**
 
