@@ -11100,7 +11100,7 @@ git commit -m "fix(app): 采集源改成部分更新语义，加并发采集守�
 
 | 编号 | 严重度 | 问题 | 后果 |
 |---|---|---|---|
-| **F1** | Important | 守卫「活到后台任务结束」这一环**零覆盖**——`let _slot = slot;` 改成 `let _ = slot;`（一进门就释放）时 287 条测试**全绿** | 用户连点两次采集 → 两个任务同时抓同一批源，m-6 原样回来，CI 一声不响 |
+| **F1** | Important | 守卫「活到后台任务结束」这一环**零覆盖**——复审的探测变异（把守卫改成提前释放）时 287 条测试**全绿** | 用户连点两次采集 → 两个任务同时抓同一批源，m-6 原样回来，CI 一声不响 |
 | **F2** | Important | 新建分支的 `category`（以及 `name`/`url`）**没有任何断言**——`category: input.category.clone().flatten()` 改成 `None` 时 287 条**全绿** | 用户新建源时填的分类**悄悄丢掉**（列表页显示空分类），没有测试会红 |
 | **F3** | Minor | 更新分支的读-改-写分成两条连接、**没有事务** → 丢更新 | 用户刚停用的源被并发的另一次部分更新「复活」——I-1 从另一扇门回来 |
 | **F4** | Minor | `save_input_without_id_is_refused_in_chinese` 的断言太松（`err.contains("id")`） | 文案改成 `invalid id` 也照样绿——用例名说「是中文」，实际没守住 |
@@ -11123,14 +11123,17 @@ git commit -m "fix(app): 采集源改成部分更新语义，加并发采集守�
 ///
 /// **为什么要单独抽一层**：`collect_materials` 命令要 `AppHandle`，
 /// 单测驱动不了——于是「守卫活到后台任务结束」这条**零覆盖**：
-/// 把 `let _slot = slot;` 写成 `let _ = slot;`（一进门就释放），
-/// 287 条测试照样全绿，而守卫已经**静默失效**了。
+/// 守卫要是被提前释放，287 条测试照样全绿，而守卫已经**静默失效**了。
 ///
 /// **`_slot` 是参数、不是局部变量**：参数在函数返回前一定活着
-/// （带 `Drop` 的局部变量按作用域结束时析构，不会被提前释放），
+/// （带 `Drop` 的参数在函数结束时析构，不会被提前释放），
 /// 于是「持有」这件事由**签名**保证，而不是靠某一行代码记得别 drop。
-/// 写成局部变量的话，一行「顺手清理」就能把它提前释放——
-/// 而 `let _slot = slot;` 在读者眼里极像一句废话。
+/// 写成局部变量的话，一行 `drop(slot);` 就能把它提前释放。
+///
+/// **注意 `let _ = slot;` 并不会提前释放**：`_` 不绑定任何东西，
+/// 而 Rust 对**占位表达式**（place expression）的 `let _ = x;`
+/// **不移动也不析构** `x`——它仍然活到作用域结束。
+/// 真正能提前释放的是显式的 `drop(slot);`。
 async fn run_collect_guarded(
     _slot: CollectSlot,
     pool: DbPool,
@@ -11403,18 +11406,27 @@ cargo test --manifest-path src-tauri/Cargo.toml --all-targets
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
-Expected: 全绿，**301 条**（297 + F1 一条 + F2 一条 + F7 一条）。
+Expected: 全绿，**300 条**（297 + F1 一条 + F2 一条 + F7 一条）。
 
 **变异验证**（必须做，做完还原）：
 
 | 变异 | 期望变红的用例 |
 |---|---|
-| 把 `run_collect_guarded` 的参数 `_slot: CollectSlot` 改成 `_slot: Option<CollectSlot>` 且函数体里 `let _ = slot;`（提前释放） | `the_collect_slot_is_held_until_the_background_job_finishes` |
+| 把 `run_collect_guarded` 的参数 `_slot: CollectSlot` 改成 `_slot: Option<CollectSlot>` 且函数体里 `drop(slot);`（提前释放） | `the_collect_slot_is_held_until_the_background_job_finishes` |
 | 把 `run_collect_guarded` 的 `_slot` 参数整个删掉（守卫一进门就没了） | 同上 |
 | 把新建分支的 `category: input.category.clone().flatten()` 改成 `None` | `save_input_creates_with_the_given_category` |
 | 把 `save_input` 更新分支的 `get_with(&tx, id)` 改成读**事务外**的连接（丢更新） | 难写用例——**至少确认代码里读与写在同一个 `tx` 上**（人工核对即可） |
 | 把 `CollectSlot::drop` 里的 `set.remove(&self.0)` 删掉 | `the_collect_slot_is_released_when_the_guard_is_dropped` |
 | 把 `save_input` 的 `if id < 0 { … }` 删掉 | `save_input_rejects_a_negative_id` |
+
+> **一条容易踩的坑**：`let _ = slot;` **不会**提前释放 `slot`。
+> `_` 不绑定任何东西，而 Rust 对**占位表达式**的 `let _ = x;`
+> **既不移动也不析构** `x`——它仍然活到作用域结束。
+> （实测：edition 2015 / 2021 / 2024，普通 `fn`、`async fn`、
+> `async move` 闭包四种形态下，`Drop` 都发生在作用域结束处。）
+> 真正能提前释放的是显式的 `drop(slot);`。
+> 写变异表时**别把 `let _ = x;` 当成「提前释放」**——那是个等价变异，
+> 用它验证会得到「变异杀不掉」的**假结论**。
 
 #### Step 13 的提交
 
