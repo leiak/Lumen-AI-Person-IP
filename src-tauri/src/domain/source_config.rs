@@ -125,9 +125,9 @@ pub fn save_input(pool: &DbPool, input: &SourceConfigInput) -> Result<SourceConf
     if id < 0 {
         return Err("采集源 id 非法".to_string());
     }
-    let src = if id == 0 {
+    if id == 0 {
         // 新建：缺的字段才用默认值。
-        SourceConfig {
+        let src = SourceConfig {
             id: 0,
             kind: input.kind.clone().unwrap_or_else(|| KIND_RSS.to_string()),
             name: input.name.clone().unwrap_or_default(),
@@ -136,44 +136,61 @@ pub fn save_input(pool: &DbPool, input: &SourceConfigInput) -> Result<SourceConf
             weight: input.weight.unwrap_or(1.0),
             enabled: input.enabled.unwrap_or(true),
             created_at: None,
-        }
-    } else {
-        // 更新：先把库里那一行读出来，**缺的字段沿用旧值**。
-        let current = match get(pool, id) {
-            Ok(c) => c,
-            Err(msg) if msg.contains("不存在") => {
-                return Err("采集源不存在，可能已被删除".to_string());
-            }
-            Err(msg) => return Err(msg),
         };
-        SourceConfig {
-            id,
-            kind: input.kind.clone().unwrap_or(current.kind),
-            name: input.name.clone().unwrap_or(current.name),
-            url: input.url.clone().unwrap_or(current.url),
-            // `category` 是两层：外层 `None` = 没传（沿用旧值），
-            // `Some(None)` = 显式清空，`Some(Some(v))` = 设成 v。
-            category: match &input.category {
-                Some(v) => v.clone(),
-                None => current.category,
-            },
-            weight: input.weight.unwrap_or(current.weight),
-            enabled: input.enabled.unwrap_or(current.enabled),
-            created_at: current.created_at,
+        // **校验照旧**：合并出来的实体也要过 `validate`——
+        // 「名字为空」「权重是 NaN」不能因为走的是部分更新路径就被放过去。
+        validate(&src)?;
+        return write_source(pool, &src);
+    }
+
+    // **更新：读-改-写放在同一个事务里**——
+    // 读与写分成两条连接时，中间有一个窗口：
+    // 别人在这期间改了同一行，我们会把他的改动**用旧值覆盖回去**（丢更新）。
+    //
+    // **用 IMMEDIATE**：一上来就拿写锁，避免「先读快照、后升级写锁」
+    // 撞上别的写者时冒出 `SQLITE_BUSY_SNAPSHOT`（那种错误 `busy_timeout` 等不来）。
+    let mut c = conn(pool)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("更新采集源失败: {}", brief_db_error(&e)))?;
+    // 先把库里那一行读出来，**缺的字段沿用旧值**。
+    let current = match get_with(&tx, id) {
+        Ok(cur) => cur,
+        Err(msg) if msg.contains("不存在") => {
+            return Err("采集源不存在，可能已被删除".to_string());
         }
+        Err(msg) => return Err(msg),
     };
-    // **校验照旧**：合并出来的实体也要过 `validate`——
-    // 「名字为空」「权重是 NaN」不能因为走的是部分更新路径就被放过去。
+    let src = SourceConfig {
+        id,
+        kind: input.kind.clone().unwrap_or(current.kind),
+        name: input.name.clone().unwrap_or(current.name),
+        url: input.url.clone().unwrap_or(current.url),
+        // `category` 是两层：外层 `None` = 没传（沿用旧值），
+        // `Some(None)` = 显式清空，`Some(Some(v))` = 设成 v。
+        category: match &input.category {
+            Some(v) => v.clone(),
+            None => current.category,
+        },
+        weight: input.weight.unwrap_or(current.weight),
+        enabled: input.enabled.unwrap_or(current.enabled),
+        created_at: current.created_at,
+    };
     validate(&src)?;
-    write_source(pool, &src)
+    let saved = write_source_on(&tx, &src)?;
+    tx.commit()
+        .map_err(|e| format!("更新采集源失败: {}", brief_db_error(&e)))?;
+    Ok(saved)
 }
 
-/// 落库那一步：把一份**已经凑齐**的实体写进去。
+/// 落库那一步：把一份**已经凑齐**的实体写进去（**复用传入的连接**）。
 ///
 /// **私有**：`save`（全量）与 `save_input`（部分更新）共用它——
 /// 两者的差别只在「怎么把字段凑齐」，落库这一步是同一件事。
-fn write_source(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
-    let conn = conn(pool)?;
+///
+/// **为什么要收连接而不是自己取**：部分更新路径的「读-改-写」必须
+/// 在**同一个事务**里，所以落库这一步得能用调用方给的那条连接。
+fn write_source_on(conn: &rusqlite::Connection, src: &SourceConfig) -> Result<SourceConfig, String> {
     let weight = src.weight.clamp(MIN_WEIGHT, MAX_WEIGHT);
     // 与 ip_profile 的 `opt()` 同口径：去首尾空白，全空当「没填」。
     let category = src
@@ -218,7 +235,13 @@ fn write_source(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, Strin
         .map_err(|e| format!("新建采集源失败: {}", brief_db_error(&e)))?;
         conn.last_insert_rowid()
     };
-    get_with(&conn, id)
+    get_with(conn, id)
+}
+
+/// 落库那一步（自己取连接）。
+fn write_source(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
+    let conn = conn(pool)?;
+    write_source_on(&conn, src)
 }
 
 /// 读取单个采集源。
@@ -239,7 +262,7 @@ pub fn get(pool: &DbPool, id: i64) -> Result<SourceConfig, String> {
 ///
 /// 调用方（采集器）还会再加一层上下文，拼成「{源名}：读取源状态失败——{原因}」，
 /// 两层不冲突：一层说**动作**，一层说**是哪个源**。
-fn get_with(conn: &DbConn, id: i64) -> Result<SourceConfig, String> {
+fn get_with(conn: &rusqlite::Connection, id: i64) -> Result<SourceConfig, String> {
     let sql = format!("SELECT {COLUMNS} FROM source_config WHERE id = ?1");
     let mut stmt = conn
         .prepare(&sql)
@@ -551,7 +574,7 @@ mod tests {
     /// 用了默认值的话，`enabled` 会变 `true`、`weight` 会变 `1.0`，
     /// 两个都跟期望不一样，测试红。
     #[test]
-    fn save_input_partial_update_keeps_enabled_and_weight() {
+    fn save_input_partial_update_keeps_enabled_weight_and_category() {
         let (_dir, pool) = temp_pool();
         let mut s = source();
         s.enabled = false;
@@ -638,7 +661,10 @@ mod tests {
             ..Default::default()
         };
         let err = save_input(&pool, &input).expect_err("没传 id 应报错");
-        assert!(err.contains("id"), "应说明缺的是 id，实际: {err}");
+        assert!(
+            err.contains("缺少采集源 id"),
+            "应说明缺的是 id，实际: {err}"
+        );
         assert!(
             !err.contains("missing field") && !err.contains("serde"),
             "不该漏出 serde 的英文原文，实际: {err}"
@@ -662,9 +688,61 @@ mod tests {
         let got = save_input(&pool, &input).expect("新建");
         assert!(got.id > 0);
         assert_eq!(got.kind, KIND_RSS, "没传 kind 应默认 rss");
+        assert_eq!(got.name, "源", "name 必须落库");
+        assert_eq!(got.url, "https://a.com/rss", "url 必须落库");
+        assert_eq!(got.category, None, "没传 category 应为空");
         assert!((got.weight - 1.0).abs() < 1e-9, "没传 weight 应默认 1.0");
         assert!(got.enabled, "没传 enabled 应默认启用");
         assert_eq!(list(&pool).expect("列出").len(), 1);
+    }
+
+    /// **新建时填的分类必须落库**。
+    ///
+    /// 创建分支的 `category` 走的是 `input.category.clone().flatten()`
+    /// ——这一句**曾经**没有任何断言守着：
+    /// 把它改成 `None`（分类一律不落库），287 条测试照样全绿。
+    /// 用户新建源时填的分类会**悄悄丢掉**，列表页显示空分类。
+    #[test]
+    fn save_input_creates_with_the_given_category() {
+        let (_dir, pool) = temp_pool();
+        let input = SourceConfigInput {
+            id: Some(0),
+            name: Some("源".into()),
+            url: Some("https://a.com/rss".into()),
+            category: Some(Some("干货".into())),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("新建");
+        assert_eq!(
+            got.category.as_deref(),
+            Some("干货"),
+            "新建时填的分类必须落库"
+        );
+        // **再查一次库**：返回值可能来自内存里的实体，得确认真的落库了。
+        let rows = list(&pool).expect("列出");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].category.as_deref(), Some("干货"));
+    }
+
+    /// **负 id 必须报错**（不许静默新建一条）。
+    ///
+    /// 负 id 既不是「新建」（0）也不是「更新」（>0）——
+    /// 落到新建分支会静默复制出一个新源。
+    #[test]
+    fn save_input_rejects_a_negative_id() {
+        let (_dir, pool) = temp_pool();
+        let input = SourceConfigInput {
+            id: Some(-1),
+            name: Some("源".into()),
+            url: Some("https://a.com/rss".into()),
+            ..Default::default()
+        };
+        let err = save_input(&pool, &input).expect_err("负 id 应报错");
+        assert!(err.contains("非法"), "应说明 id 非法，实际: {err}");
+        assert!(
+            list(&pool).expect("列出").is_empty(),
+            "负 id 时不许偷偷新建一条"
+        );
     }
 
     /// **部分更新路径也要过校验**——

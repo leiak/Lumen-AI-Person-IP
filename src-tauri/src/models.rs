@@ -400,17 +400,26 @@ impl Default for SourceConfig {
 /// - `SourceConfigInput` 是**输入**：字段是 `Option`，`None` = **没传 = 不改它**。
 ///
 /// **为什么不能拿 `SourceConfig` 直接反序列化**：
-/// 它上面有容器级 `#[serde(default)]`（为了让 `{ id, name, url }`
+/// 它**以前**上面有容器级 `#[serde(default)]`（为了让 `{ id, name, url }`
 /// 这种残缺表单不报 serde 的英文原文）。可同一个 `default` 会让
 /// **缺的字段被默默重置成默认值**——前端发 `{ id, name, url }`
 /// 去编辑一个已停用的源，`enabled` 会被重置回 `true`（用户刚停用的源
 /// 又活过来了）、`weight` 会被重置回 `1.0`。
 /// 那是**静默的数据损坏**：不报错、不留痕，用户事后才发现。
 ///
+/// （`SourceConfig` 现在已经**摘掉了** `Deserialize` 与那个容器级 `default`
+/// ——这段说明留着，是为了记住「为什么不能回退到那条路上」。）
+///
 /// `Option` 把「没传」和「传了」区分开：
 /// - `enabled: Some(false)` → 停用；
 /// - `enabled: None` → 保持原样。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+///
+/// **刻意没有 `Serialize`**：这个类型**只用来接收**前端的输入。
+/// 它的 `category` 是两层 `Option`，序列化成 JSON 时
+/// 「没传」与「显式 null」会**分不清**（`None` 会被写成 `null`，
+/// 再读回来就成了「显式清空分类」）——一次 JSON 往返就把
+/// 「没传分类」变成「清空分类」。
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SourceConfigInput {
     /// `None` = 没传 id。**新建也必须传 `0`**——

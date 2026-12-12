@@ -8,9 +8,10 @@ use crate::infra::db::{conn, DbConn, DbPool};
 use crate::models::{CollectReport, Material, Progress, SourceConfig, SourceConfigInput, TaskRun};
 use crate::state::AppState;
 
-// **本文件同时承担两件事**：Tauri 命令的适配层（6 个 `#[tauri::command]`），
-// 以及采集任务的状态机编排（`run_collect_job` / `finish_collect_job` /
-// `mark_task_running` / `write_task_result`）与报告文案（`summarize`）。
+// **本文件同时承担三件事**：Tauri 命令的适配层（6 个 `#[tauri::command]`），
+// 采集任务的状态机编排（`run_collect_job` / `finish_collect_job` /
+// `mark_task_running` / `write_task_result`）与报告文案（`summarize`），
+// 以及**进程级的采集位注册表**（`RUNNING_COLLECTS` / `CollectSlot`）。
 //
 // 编排部分**刻意不依赖 Tauri**——进度出口是注入的 sink，所以它能被单测直接驱动；
 // 命令层只负责把 `AppHandle::emit` 适配成 sink。
@@ -44,9 +45,11 @@ struct CollectSlot(i64);
 
 impl Drop for CollectSlot {
     fn drop(&mut self) {
-        if let Ok(mut set) = running_collects().lock() {
-            set.remove(&self.0);
-        }
+        // **毒化也要把锁拿回来**：否则这个人设的采集位**永久泄漏**。
+        // 这里可以安全地 recovering——临界区里只有 `HashSet::insert/remove`，
+        // 它们不会 panic，也不会把集合弄坏。
+        let mut set = running_collects().lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.0);
     }
 }
 
@@ -55,10 +58,12 @@ impl Drop for CollectSlot {
 /// **为什么要单独抽出来**：占用逻辑写在 `collect_materials` 里就没法测
 /// （那个命令要 `AppHandle`）。抽出来之后，
 /// 「同一个人设不能同时采两次」这条就能直接测。
+///
+/// **锁中毒当作可恢复**：理由同 `CollectSlot::drop`——临界区里只有
+/// `HashSet::insert`，不会 panic、也不会把集合弄坏。原来的写法是
+/// 「一条报错、一条静默不释放」，后者会让那个人的采集位**永久泄漏**。
 fn acquire_collect_slot(ip_id: i64) -> Result<CollectSlot, String> {
-    let mut set = running_collects()
-        .lock()
-        .map_err(|_| "采集状态锁已损坏，无法继续采集".to_string())?;
+    let mut set = running_collects().lock().unwrap_or_else(|e| e.into_inner());
     if !set.insert(ip_id) {
         return Err("已有一个采集任务在运行，请等它结束后再试".to_string());
     }
@@ -156,9 +161,6 @@ pub async fn collect_materials(
     let emit_app = app.clone();
 
     tauri::async_runtime::spawn(async move {
-        // **这个守卫活到后台任务结束**：任务体 panic 时栈展开会跑 `Drop`，
-        // 于是采集位照样被释放——不会因为一次崩溃就把这个人的采集永久锁死。
-        let _slot = slot;
         // 后台任务的**主体**放在 `run_collect_job` 里——它不依赖 Tauri，
         // 所以能被单测直接驱动（这里只把 `AppHandle::emit` 适配成 sink）。
         //
@@ -173,7 +175,10 @@ pub async fn collect_materials(
         // 克隆的是指针，两边发的是同一条通道。
         let panic_sink = sink.clone();
         let guard_pool = work_pool.clone();
-        run_guarded(
+        // **`slot` 传进去，由 `run_collect_guarded` 持有到任务结束**
+        // （含 panic 时的栈展开）。
+        run_collect_guarded(
+            slot,
             guard_pool,
             task_id,
             run_collect_job(work_pool, ip_id, task_id, sink),
@@ -253,6 +258,28 @@ async fn run_guarded(
         )
         .await;
     }
+}
+
+/// 跑一次采集任务，**并把采集位守卫持有到任务结束**。
+///
+/// **为什么要单独抽一层**：`collect_materials` 命令要 `AppHandle`，
+/// 单测驱动不了——于是「守卫活到后台任务结束」这条**零覆盖**：
+/// 把 `let _slot = slot;` 写成 `let _ = slot;`（一进门就释放），
+/// 287 条测试照样全绿，而守卫已经**静默失效**了。
+///
+/// **`_slot` 是参数、不是局部变量**：参数在函数返回前一定活着
+/// （带 `Drop` 的局部变量按作用域结束时析构，不会被提前释放），
+/// 于是「持有」这件事由**签名**保证，而不是靠某一行代码记得别 drop。
+/// 写成局部变量的话，一行「顺手清理」就能把它提前释放——
+/// 而 `let _slot = slot;` 在读者眼里极像一句废话。
+async fn run_collect_guarded(
+    _slot: CollectSlot,
+    pool: DbPool,
+    task_id: i64,
+    job: impl std::future::Future<Output = ()> + Send + 'static,
+    sink: ProgressSink,
+) {
+    run_guarded(pool, task_id, job, sink).await;
 }
 
 /// 跑一轮采集：标记任务开始 → 采集 → 写任务结果 → 发终态进度。
@@ -1093,6 +1120,59 @@ mod tests {
         assert!(
             acquire_collect_slot(9004).is_ok(),
             "守卫析构后应能重新占用"
+        );
+    }
+
+    /// **采集位必须活到后台任务结束**——
+    /// 任务还在跑的时候，同一个人设不能开始第二次采集。
+    ///
+    /// 这条守的是「守卫有没有被搬进后台任务」这段**接线**：
+    /// 命令 `collect_materials` 要 `AppHandle`，单测驱动不了，
+    /// 所以这段接线由 `run_collect_guarded` 承担、由本条用例直接驱动。
+    ///
+    /// **为什么不能只用一个永不结束的 job**：还得保证后台任务**真的被 poll 过**
+    /// ——否则「守卫提前释放」这个变异可能还没来得及发生，断言就绿了（假绿）。
+    /// 所以这里用一个 `Notify` 等到任务体真的启动，再断言。
+    #[tokio::test]
+    async fn the_collect_slot_is_held_until_the_background_job_finishes() {
+        let slot = acquire_collect_slot(9005).expect("占用");
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+        let sink: ProgressSink = Arc::new(|_| {});
+
+        // 任务体启动的信号 + 让任务体一直等下去的信号。
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started2 = started.clone();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let handle = tokio::spawn(run_collect_guarded(
+            slot,
+            pool.clone(),
+            task.id,
+            async move {
+                started2.notify_one();
+                let _ = finish_rx.await;
+            },
+            sink,
+        ));
+
+        // **必须等到任务体真的跑起来**：否则「提前释放」还没发生，断言会假绿。
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .expect("后台任务应在 5 秒内启动");
+
+        assert!(
+            acquire_collect_slot(9005).is_err(),
+            "后台任务还在跑时，同一个人设不该能开始第二次采集"
+        );
+
+        // 让任务结束 → 守卫随函数结束被释放 → 能再占。
+        let _ = finish_tx.send(());
+        handle.await.expect("后台任务应正常结束");
+        assert!(
+            acquire_collect_slot(9005).is_ok(),
+            "后台任务结束后，采集位必须被释放"
         );
     }
 }
