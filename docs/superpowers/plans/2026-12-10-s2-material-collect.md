@@ -9583,10 +9583,11 @@ cargo test --manifest-path src-tauri/Cargo.toml --all-targets
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
-Expected: 全绿，**286 条**（Task 9f 之后的 283 条 + 本轮**新增** 3 条：
+Expected: 全绿，**287 条**（Task 9f 之后的 283 条 + 本轮**新增** 4 条：
 `finish_if_not_finished_does_not_overwrite_a_finished_task`、
 `finish_if_not_finished_marks_a_running_task_failed`、
-`panicking_job_marks_task_failed_and_emits_terminal_progress`）。
+`panicking_job_marks_task_failed_and_emits_terminal_progress`、
+`panic_after_a_successful_write_keeps_the_task_successful`）。
 
 **变异验证**（必须做，做完还原）：
 
@@ -9594,7 +9595,75 @@ Expected: 全绿，**286 条**（Task 9f 之后的 283 条 + 本轮**新增** 3 
 |---|---|
 | 把 `run_guarded` 里的 `sink(Progress { … done: true … })` 删掉 | `panicking_job_marks_task_failed_and_emits_terminal_progress` |
 | 把 `finish_if_not_finished` 的 SQL 里的 `AND status IN ('queued', 'running')` 删掉 | `finish_if_not_finished_does_not_overwrite_a_finished_task` |
-| 把 `run_guarded` 里的 `task_run::finish_if_not_finished` 改回 `task_run::finish` | `finish_if_not_finished_does_not_overwrite_a_finished_task`（**间接**：靠 `run_guarded` 走的那条路；这条可能杀不掉，若杀不掉就如实说明） |
+| 把 `run_guarded` 里的 `task_run::finish_if_not_finished` 改回 `task_run::finish` | `panic_after_a_successful_write_keeps_the_task_successful` |
+
+> **第三条变异是代码质量复审补上的**（第一轮实现时它**杀不掉**——
+> 两条已有用例的作用域不相交，见下面那条用例的文档注释）。
+> 这条变异守的正是 m-1 的全部内容，**必须有变红的用例**。
+
+#### Step 7b: 补「panic 发生在成功落库之后」的守卫回归用例
+
+代码质量复审指出：m-1 的守卫在 `run_guarded` 这个**调用点**上零回归保护。
+在 `mod tests` 里加（紧跟 `panicking_job_marks_task_failed_and_emits_terminal_progress` 之后）：
+
+```rust
+    /// panic 发生在**任务已经写完 success 之后**时，那条任务必须**保持成功**——
+    /// 不能被改回 failed，原来那条采集汇总文案也不能被抹掉。
+    ///
+    /// **这个时序是真的**：panic 发生在**最后一次进度发送**里
+    /// （`finish_collect_job` 写完 success 之后、发终态进度时炸了）。
+    ///
+    /// **这条守的是 `run_guarded` 选用哪个写库函数**：
+    /// - `domain` 层那条同名测试直接调 domain 函数，**绕过**了 `run_guarded`；
+    /// - 「panic 标失败」那条测试的任务还在 `running` 态——
+    ///   带守卫与不带守卫的结果**完全一样**（都标成 failed）。
+    ///
+    /// 两条现有用例都杀不掉「把 `finish_if_not_finished` 换成 `finish`」这个变异，
+    /// 只能靠这条。
+    ///
+    /// **注意**：任务行**预先处于终态**是本用例的**前提**，不是异常——
+    /// `run_guarded` 在 `tokio::spawn` 之前不碰任务行，所以这是合法入参状态。
+    #[tokio::test]
+    async fn panic_after_a_successful_write_keeps_the_task_successful() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+        task_run::mark_running(&c, task.id).expect("标记运行");
+        // 采集已经跑完，结果也已经写进库了。
+        task_run::finish(&c, task.id, task_run::STATUS_SUCCESS, Some("采到 3 条")).expect("写成功");
+
+        let (seen, sink) = progress_sink();
+        // 最后那次进度发送里炸了。
+        run_guarded(
+            pool.clone(),
+            task.id,
+            async { panic!("最后一条进度炸了") },
+            sink,
+        )
+        .await;
+
+        let row = task_row(&pool, task.id);
+        assert_eq!(
+            row.status,
+            task_run::STATUS_SUCCESS,
+            "已经成功的任务不该被改回失败"
+        );
+        assert_eq!(
+            row.message.as_deref(),
+            Some("采到 3 条"),
+            "原来的采集汇总文案不该被抹掉"
+        );
+        // 前端仍然要收到一条终态进度，否则进度条永远转圈。
+        let seen = seen.lock().expect("锁进度");
+        assert!(
+            seen.iter().any(|p| p.done),
+            "panic 后仍必须发一条 done = true 的终态进度"
+        );
+    }
+```
+
+> 顺带把 `panicking_job_marks_task_failed_and_emits_terminal_progress` 里
+> 手写的 sink 换成文件里已有的 `progress_sink()` 助手（同文件另有 6 条用例在用它）。
 
 ### Step 8: 提交
 
@@ -9620,6 +9689,7 @@ git commit -m "fix(app): panic 与写库失败都要落到任务终态，并补�
 - Modify: `src-tauri/src/infra/http.rs`
 - Modify: `src-tauri/src/infra/db.rs`
 - Modify: `src-tauri/src/domain/task_run.rs`
+- Modify: `src-tauri/src/commands/material.rs`（E-2：进度文案里的半角冒号）
 
 ### Step 1: 错误文案的冒号统一成半角
 
@@ -9641,6 +9711,20 @@ git commit -m "fix(app): panic 与写库失败都要落到任务终态，并补�
 | 现在 | 改成 |
 |---|---|
 | `return Err(format!("未知的任务状态：{status}"));` | `return Err(format!("未知的任务状态: {status}"));` |
+
+`commands/material.rs` 里还有 1 处（**方向相反**——它是**进度文案**，
+却用了半角冒号；代码质量复审发现的既有问题 E-2）：
+
+| 现在 | 改成 |
+|---|---|
+| `format!("{message}（任务结果未能写入数据库: {msg}）")` | `format!("{message}（任务结果未能写入数据库：{msg}）")` |
+
+> 这句是 `finish_collect_job` 的返回值——它会**原样**进 `task_run.message`
+> 并作为 `done = true` 的进度文案发给前端，所以按规则算**进度文案**，
+> 该用**全角「：」**。
+>
+> 里面的 `{msg}` 是**已经翻好中文的错误详情**（`brief_db_error` 的产物），
+> 本身不含冒号，不用动。
 
 > 「仅支持 http:// 或 https:// 地址」这句没有冒号，**不用动**。
 >
@@ -9861,7 +9945,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --all-targets
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
-Expected: 全绿，条数**不变**（Task 9g 之后的 286 条——本轮只改文案与守卫，
+Expected: 全绿，条数**不变**（Task 9g 之后的 287 条——本轮只改文案与守卫，
 不加新用例；守卫的自检样本是**同一条用例**里的断言，不是新用例）。
 
 > **注意**：改 `infra/http.rs` 的文案后，**要检查有没有别的测试断言了旧文案**
@@ -9882,7 +9966,7 @@ Expected: 全绿，条数**不变**（Task 9g 之后的 286 条——本轮只�
 ### Step 5: 提交
 
 ```bash
-git add src-tauri/src/infra/http.rs src-tauri/src/infra/db.rs src-tauri/src/domain/task_run.rs
+git add src-tauri/src/infra/http.rs src-tauri/src/infra/db.rs src-tauri/src/domain/task_run.rs src-tauri/src/commands/material.rs
 git commit -m "fix(app): 网络错误文案统一半角冒号，brief_error 改名避免同名反义"
 ```
 
@@ -10464,7 +10548,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --all-targets
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
-Expected: 全绿，**296 条**（Task 9g 之后的 286 条 + 本轮**新增** 10 条：
+Expected: 全绿，**297 条**（Task 9g 之后的 287 条 + 本轮**新增** 10 条：
 `source_config_input_keeps_missing_fields_as_none`、
 `source_config_input_distinguishes_absent_category_from_null`、
 `save_input_partial_update_keeps_enabled_and_weight`、
@@ -12565,6 +12649,8 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 | ~~同一个源可以被并发采集~~（代码质量复审 m-6） | **Task 9i 已解决**：`acquire_collect_slot` 按人设 id 占位，**同一个人设**不能同时采两次，不同的人设可以。守卫**只存在内存里**——进程重启自然清空；记进数据库反而会让「进程被杀留下的 `running` 行」**永久挡住**这个人的所有采集（那属于 S3 的任务中心） | 已完成 |
 | **`mark_task_running` 失败后仍然继续跑**（代码质量复审 m-5） | 失败要连续两次都失败才会走到这里（`write_with_retry` 已经重试过一次），实际影响只是那条任务「显示成功，但 `started_at` 为空、`attempt` 是 0」——纯外观不一致。为它改 `mark_running` 的 SQL 语义不值当 | S3 做任务中心时 |
 | **`tokio-cron-scheduler` 是未使用的依赖**（代码质量复审 m-7） | 这是**本切片之前就存在**的（本切片没碰 `Cargo.toml` 的依赖列表），从 manifest 里删它要重新解析依赖树，可能带出别的编译问题 | 单独一条依赖清理 |
+| **`run_guarded` 把任务名写死成 `JOB_COLLECT`**（代码质量复审 Q-4） | 函数签名是通用的（「跑一个后台任务」），但发出去的进度里 `job` 字段是硬编码的。今天**只有采集一个调用者**，加 `job: &str` 参数属于投机性泛化；S3 要复用这套状态机做任务中心时，那一轮自然会把它参数化 | S3 做任务中心时 |
+| **`finish_if_not_finished` 的 `bool` 返回值在生产路径上无人使用**（代码质量复审 Q-5） | 两处调用点都 `.map(|_| ())` 丢掉了它。留着的理由是**将来**要按「到底改没改」区分文案时不用改签名；现在透出来只会让 `WriteOp` 的返回类型跟着变，多一处改动没多一处收益 | S3 做任务中心时 |
 
 ---
 
@@ -12617,8 +12703,10 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] 后台任务体 panic 时，任务行会被标成 `failed`（不会永远停在 `running`）
 - [ ] 后台任务体 panic 时，**还补发了 `done = true` 的终态进度**——前端只等 `done = true`，不发的话采集页的进度条**永远转圈**（用户看到的是「界面卡住」而不是「任务失败」）；这条路径有**确定性回归测试**（`run_guarded` 注入一个 panic 的 job）
 - [ ] 任务行**不会**被 panic 处理器从 `success` **改回** `failed`——`finish_if_not_finished` 带 `AND status IN ('queued','running')` 守卫，已经写完的采集汇总文案也不被覆盖
+- [ ] **上面那条守卫在调用点上有回归保护**：把 `run_guarded` 里的 `finish_if_not_finished` 换回 `finish`，`panic_after_a_successful_write_keeps_the_task_successful` **必须变红**——（只测 domain 层那条不够：它绕过 `run_guarded`；只测「panic 标失败」那条也不够：任务还在 `running` 态，两个函数结果完全一样）
 - [ ] 写任务结果失败时，**再尽力把任务行标成 failed**——不会留下一条永远停在 `running` 的行
 - [ ] `infra/http.rs` 的错误文案冒号是**半角**「: 」，与全仓库「错误文案用半角、进度文案用全角」的口径一致
+- [ ] `commands/material.rs` 的**进度**文案「（任务结果未能写入数据库：…）」用的是**全角**「：」——它是进度文案，方向与错误文案相反（代码质量复审 E-2）
 - [ ] `infra/http.rs::brief_error` 已改名为 `brief_http_error`——`brief_error` 这个名字**只**指向 `infra/db.rs` 那个（产出英文的），静态守卫按名字扫时不会再误判中文那个
 - [ ] 静态守卫认得的错误变量名不止 `{e}`（还有 `err` / `error` / `cause`），且**只扫生产代码**——`mod tests {` 之后的内容不算（那里大量 `{err}` 是断言消息，不是用户可见文案）
 - [ ] `SourceConfig` **不能**被反序列化（摘掉了 `Deserialize`），输入走 `SourceConfigInput`——「**没传 = 不改它**」
