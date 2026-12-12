@@ -1054,21 +1054,21 @@ mod tests {
     /// **两条守卫共用同一份清单**：它们守的是**同一类问题**
     /// （英文原文外泄给用户），扫描范围不一样就是自相矛盾——
     /// 一条扫了 `state.rs`、另一条没扫，等于给 `state.rs` 开了个口子。
+    ///
+    /// **范围里的路径必须存在**：扫描范围**静默缩小**比误报危险得多——
+    /// 文件被改名（比如 `error.rs` → `errors.rs`）时，「存在才扫」会让守卫
+    /// 悄悄不再扫它，而违规照样溜过去，而且**没有任何症状**。
     fn guarded_source_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         let mut files = Vec::new();
         for sub in ["domain", "commands"] {
             let dir = root.join(sub);
-            // 目录不存在就跳过（不 panic）——某个切片还没建目录时，
-            // 这条守卫仍应照常跑完，而不是让整条测试失败。
-            if dir.is_dir() {
-                collect_rs_files(&dir, &mut files);
-            }
+            assert!(dir.is_dir(), "守卫要扫的目录必须存在: {}", dir.display());
+            collect_rs_files(&dir, &mut files);
         }
         for single in ["state.rs", "error.rs"] {
             let f = root.join(single);
-            if f.is_file() {
-                files.push(f);
-            }
+            assert!(f.is_file(), "守卫要扫的文件必须存在: {}", f.display());
+            files.push(f);
         }
         files.sort();
         files
@@ -1252,8 +1252,9 @@ mod tests {
     /// **扫描范围**：`src/domain/**` 与 `src/commands/**`（**递归**）
     /// + `src/state.rs` + `src/error.rs`（见 [`guarded_source_files`]）。
     ///
-    /// 目录不存在就跳过（不 panic）——某个切片还没建目录时，这条守卫
-    /// 仍应照常跑完，而不是让整条测试失败。
+    /// **范围里的路径必须存在**（见 [`guarded_source_files`]）：扫描范围
+    /// **静默缩小**比误报危险得多——文件被改名时，「存在才扫」会让守卫
+    /// 悄悄不再扫它，而违规照样溜过去，而且**没有任何症状**。
     ///
     /// **匹配**：标识符 `brief_error` + 可选空白 + `(`。
     /// **注释不算违规**：文档注释里提到函数名是常事。
