@@ -10243,11 +10243,90 @@ git commit -m "fix(app): 网络错误文案统一半角冒号，brief_error 改�
 | 在 `src/error.rs` 的生产段插入 `format!("失败: {err}")` | 裸插值守卫（证明 `error.rs` 确实在扫描范围里） |
 | 把进度行改回 `format!("{message}（任务结果未能写入数据库：{msg}）")` | `finish_collect_job_reports_a_failed_write_in_chinese` |
 
-**Step 6 的提交**：
+#### Step 6b：复审又提的两条（同样必须修）
+
+代码质量复审确认 F1–F6 都修好了，但**新提**了 2 条中等问题。
+
+**F7：F4 那条新断言守的是「这条用例的数据」，不是一条通则**
+
+`!last.msg.contains(':')` 有两个毛病：
+- **会假绿**：它能抓住「把 `{msg}` 拼回进度文案」，靠的是**当前这条错误文案恰好带半角冒号**
+  （`task_run::finish` 的「更新任务状态失败: …」）。`task_run::finish` 还有另一条分支
+  「任务不存在，可能已被删除」——**不含冒号**；若那才是 `{msg}`，断言**照样绿**。
+- **会假红**：整条消息的前半截来自 `summarize()`，而它**确实**会把带半角冒号的错误文案
+  塞进进度文案（`源A: 连接超时` 那种）——给这条用例加个错误就会误伤。
+
+**改法**：**钉后缀**（我们自己拼的那半截），不钉整条消息：
+
+```rust
+        // **进度文案的后缀里不许嵌错误详情**——
+        // 错误文案用半角冒号、进度文案用全角，
+        // 两者混在同一条消息里会看到一半一半的冒号。
+        //
+        // **钉后缀，不钉整条消息**：整条消息的前半截来自 `summarize()`，
+        // 它**可能**包含别的源报错的半角冒号（那是错误文案，本就该是半角）——
+        // 钉整条会误伤。后缀是我们自己拼的，钉它最准。
+        //
+        // **为什么不用「不含半角冒号」来判**：只有当错误详情那一支恰好带冒号
+        // （「更新任务状态失败: …」）时才抓得住；换成不带冒号的那一支
+        // （「任务不存在，可能已被删除」）就会**漏**——
+        // 断言看着在，其实在放行。
+        let suffix = last.msg.rsplit_once('（').map(|(_, s)| s).unwrap_or("");
+        assert_eq!(
+            suffix, "任务结果未能写入数据库）",
+            "进度文案的后缀不该嵌错误详情（错误文案用半角冒号、进度文案用全角，混在一起一条消息里两种冒号并存），实际: {}",
+            last.msg
+        );
+```
+
+**F8：守卫的扫描范围可以静默缩小**
+
+`guarded_source_files` 对四个路径都是「存在才扫、不存在就跳过」，而 `assert!(scanned > 0)`
+只保证至少扫到 1 个文件。**实测**：把 `src/error.rs` 改名成 `src/errors.rs`
+（同步改 `mod` 声明与 `crate::error::` 引用）并注入 `format!("失败: {err}")` →
+`277 passed; 0 failed`，守卫**静默地不再扫这个模块**。
+
+**改法**：范围里的路径**必须存在**，不存在就**断言失败**：
+
+```rust
+    /// …（原有说明）
+    ///
+    /// **范围里的路径必须存在**：扫描范围**静默缩小**比误报危险得多——
+    /// 文件被改名（比如 `error.rs` → `errors.rs`）时，「存在才扫」会让守卫
+    /// 悄悄不再扫它，而违规照样溜过去，而且**没有任何症状**。
+    fn guarded_source_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for sub in ["domain", "commands"] {
+            let dir = root.join(sub);
+            assert!(dir.is_dir(), "守卫要扫的目录必须存在: {}", dir.display());
+            collect_rs_files(&dir, &mut files);
+        }
+        for single in ["state.rs", "error.rs"] {
+            let f = root.join(single);
+            assert!(f.is_file(), "守卫要扫的文件必须存在: {}", f.display());
+            files.push(f);
+        }
+        files.sort();
+        files
+    }
+```
+
+`brief_error` 守卫的 doc 注释里那句「目录不存在就跳过（不 panic）」**也要一起改掉**——
+现在改成了「范围里的路径必须存在」。
+
+**Step 6b 的变异验证**：
+
+| 变异 | 期望 |
+|---|---|
+| 把 `guarded_source_files` 的 `assert!(f.is_file(), …)` 改回 `if f.is_file() { … }`，**并且**把 `src-tauri/src/error.rs` 改名成 `src-tauri/src/errors.rs`（同步改 `lib.rs` 的 `mod` 声明与所有 `crate::error::` 引用） | 守卫测试必须**红**（assert 触发，消息含「守卫要扫的文件必须存在」）。**先只改名不加 assert 跑一次**——那时应当是**绿**的（那正是「静默失效」的样子），再把 assert 加回去确认**红** |
+| 把 F7 的断言改回 `assert!(!last.msg.contains(':'), …)` | 用「把 `task_run::finish` 的错误文案临时换成不带冒号的那一支」验证：旧断言**绿**、新断言**红** |
+| 把进度行改回嵌 `{msg}` 的旧写法 | `finish_collect_job_reports_a_failed_write_in_chinese` 必须**红** |
+
+**Step 6b 的提交**：
 
 ```bash
 git add src-tauri/src/infra/db.rs src-tauri/src/commands/material.rs
-git commit -m "fix(app): 静态守卫补上 Debug 形态插值与测试模块误截断，两条守卫同范围"
+git commit -m "fix(app): 进度文案断言钉后缀，守卫扫描范围不许静默缩小"
 ```
 
 ---
@@ -13070,7 +13149,9 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 | **`tokio-cron-scheduler` 是未使用的依赖**（代码质量复审 m-7） | 这是**本切片之前就存在**的（本切片没碰 `Cargo.toml` 的依赖列表），从 manifest 里删它要重新解析依赖树，可能带出别的编译问题 | 单独一条依赖清理 |
 | **`run_guarded` 把任务名写死成 `JOB_COLLECT`**（代码质量复审 Q-4） | 函数签名是通用的（「跑一个后台任务」），但发出去的进度里 `job` 字段是硬编码的。今天**只有采集一个调用者**，加 `job: &str` 参数属于投机性泛化；S3 要复用这套状态机做任务中心时，那一轮自然会把它参数化 | S3 做任务中心时 |
 | **`finish_if_not_finished` 的 `bool` 返回值在生产路径上无人使用**（代码质量复审 Q-5） | 两处调用点都 `.map(|_| ())` 丢掉了它。留着的理由是**将来**要按「到底改没改」区分文案时不用改签名；现在透出来只会让 `WriteOp` 的返回类型跟着变，多一处改动没多一处收益 | S3 做任务中心时 |
-| **静态守卫的实现住在 `infra/db.rs` 的 `#[cfg(test)] mod tests` 里**（代码质量复审，9h 复审提出） | 守卫扫的是 `domain/` + `commands/` + `state.rs` + `error.rs`，**与数据库毫无关系**，住在 infra 层属于语义错位；而且 `infra/db.rs` 已经 1500+ 行了。搬家要动计数（单测数减、集成测试数加），且守卫读文件要用 `env!("CARGO_MANIFEST_DIR")` 而不是 crate 内部符号——**是一次独立的重构，不该混在「修文案」的轮次里** | 单独一条「把静态守卫搬成 `src-tauri/tests/style_guard.rs`」 |
+| **静态守卫的实现住在 `infra/db.rs` 的 `#[cfg(test)] mod tests` 里**（代码质量复审，9h 复审提出） | 守卫扫的是 `domain/` + `commands/` + `state.rs` + `error.rs`，**与数据库毫无关系**，住在 infra 层属于语义错位；而且 `infra/db.rs` 已经 1683 行了。**复审的结论是「判断成立，但本轮不必搬」**：搬家是纯机械改动，**总数不变**（要搬的是 3 条用例 + 9 个 helper；lib 277→274、集成 13，总数仍 287），集成测试里 `env!("CARGO_MANIFEST_DIR")` 依然可用、不用动 crate 可见性——但**helper 与自检样本要整体搬**，别只搬断言 | 单独一条「把静态守卫搬成 `src-tauri/tests/style_guard.rs`」（顺带改计划里写死的条数） |
+| **`brief_error` 守卫现在不扫测试模块了**（覆盖面收窄，9h 复审 N3） | F3 让两条守卫都走 `strip_test_module`。**今天没有实际损失**（被扫范围内没有任何测试模块调用 `brief_error(`，只有 `domain/ip_profile.rs` 的文档注释提到它），而且测试代码本就不进用户文案 | 与「守卫搬家」一起做（搬的时候顺手重新确认覆盖面） |
+| **规则分不清「日志宏」与「用户可见文案」**（9h 复审 N4） | `tracing::debug!("…{e}")` 会被裸插值守卫判违规。`src/lib.rs:44` 现在正好是这样一行（**不在扫描范围**，所以没报）。要扩大扫描范围（比如扫 `src/` 根下全部 `.rs`）就得先给 `tracing::` 宏开豁免 | 与「守卫搬家」一起做 |
 
 ---
 
