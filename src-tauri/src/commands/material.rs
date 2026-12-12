@@ -1,10 +1,11 @@
 use tauri::Emitter;
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::domain::{collector, ip_profile, material, source_config, task_run};
 use crate::infra::db::{conn, DbConn, DbPool};
-use crate::models::{CollectReport, Material, Progress, SourceConfig, TaskRun};
+use crate::models::{CollectReport, Material, Progress, SourceConfig, SourceConfigInput, TaskRun};
 use crate::state::AppState;
 
 // **本文件同时承担两件事**：Tauri 命令的适配层（6 个 `#[tauri::command]`），
@@ -18,6 +19,51 @@ use crate::state::AppState;
 /// 进度事件名。**前端必须用同一个字符串**（前端那侧叫 `PROGRESS_EVENT`，
 /// 见 `src/api/material.ts`——Task 10 建）。
 pub const PROGRESS_EVENT: &str = "task://progress";
+
+/// **正在进行中的采集**（按人设 id 记）。
+///
+/// 用来挡住「用户连点两次采集」——两个任务同时抓同一批 RSS，
+/// 白白翻倍的网络请求；而且限速器 `http::set_min_interval` 是**全局**的，
+/// 两个任务会互相抢配额。
+///
+/// **只存在内存里**：进程重启后集合自然清空——这正是我们要的。
+/// 若把「正在跑」记进数据库，进程被杀留下的那条 `running` 记录
+/// 会**永久挡住**这个人的所有后续采集，而用户根本没有清理它的入口
+/// （那属于 S3 的任务中心）。
+static RUNNING_COLLECTS: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+
+/// 取全局的「正在采集」集合。
+fn running_collects() -> &'static Mutex<HashSet<i64>> {
+    RUNNING_COLLECTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// 采集占用标记。**Drop 时自动释放**——
+/// 任务体 panic 时也会被释放（栈展开会跑 `Drop`）。
+#[derive(Debug)]
+struct CollectSlot(i64);
+
+impl Drop for CollectSlot {
+    fn drop(&mut self) {
+        if let Ok(mut set) = running_collects().lock() {
+            set.remove(&self.0);
+        }
+    }
+}
+
+/// 占用「这个人设的采集位」。**成功返回守卫对象，Drop 时自动释放。**
+///
+/// **为什么要单独抽出来**：占用逻辑写在 `collect_materials` 里就没法测
+/// （那个命令要 `AppHandle`）。抽出来之后，
+/// 「同一个人设不能同时采两次」这条就能直接测。
+fn acquire_collect_slot(ip_id: i64) -> Result<CollectSlot, String> {
+    let mut set = running_collects()
+        .lock()
+        .map_err(|_| "采集状态锁已损坏，无法继续采集".to_string())?;
+    if !set.insert(ip_id) {
+        return Err("已有一个采集任务在运行，请等它结束后再试".to_string());
+    }
+    Ok(CollectSlot(ip_id))
+}
 
 /// 采集任务名。
 const JOB_COLLECT: &str = "collect_materials";
@@ -89,6 +135,11 @@ pub async fn collect_materials(
     // 用户看到的是「抓到 45 条却一条没入库」，而不是「你选的人设不存在」。
     ensure_persona_exists(pool.clone(), ip_id).await?;
 
+    // **占住这个人的采集位**：连点两次时，第二次要立刻被拒，
+    // 而不是开两个任务去抓同一批源。
+    // 守卫对象一路搬进后台任务，任务结束（**含 panic**）时自动释放。
+    let slot = acquire_collect_slot(ip_id)?;
+
     // 先落一条 queued 任务记录——前端马上就能看到「任务已创建」。
     let task = tauri::async_runtime::spawn_blocking({
         let p = pool.clone();
@@ -105,6 +156,9 @@ pub async fn collect_materials(
     let emit_app = app.clone();
 
     tauri::async_runtime::spawn(async move {
+        // **这个守卫活到后台任务结束**：任务体 panic 时栈展开会跑 `Drop`，
+        // 于是采集位照样被释放——不会因为一次崩溃就把这个人的采集永久锁死。
+        let _slot = slot;
         // 后台任务的**主体**放在 `run_collect_job` 里——它不依赖 Tauri，
         // 所以能被单测直接驱动（这里只把 `AppHandle::emit` 适配成 sink）。
         //
@@ -408,13 +462,19 @@ pub async fn list_sources(state: tauri::State<'_, AppState>) -> Result<Vec<Sourc
 }
 
 /// 新建或更新采集源，返回**落库后**的那份。
+///
+/// **收的是 `SourceConfigInput` 而不是 `SourceConfig`**：
+/// 前端编辑表单常常只发 `{ id, name, url }`——
+/// 若按「实体」反序列化，缺的字段会被**默默重置成默认值**
+/// （`enabled` 变回 `true`、`weight` 变回 `1.0`）。
+/// 输入类型的 `Option` 表达「没传 = 不改它」。
 #[tauri::command]
 pub async fn save_source(
     state: tauri::State<'_, AppState>,
-    source: SourceConfig,
+    source: SourceConfigInput,
 ) -> Result<SourceConfig, String> {
     let pool = state.db().clone();
-    tauri::async_runtime::spawn_blocking(move || source_config::save(&pool, &source))
+    tauri::async_runtime::spawn_blocking(move || source_config::save_input(&pool, &source))
         .await
         .map_err(|e| crate::error::blocked_task_failed("保存采集源", &e))?
 }
@@ -985,6 +1045,54 @@ mod tests {
         assert!(
             !err.contains("no such table") && !err.contains("SQL"),
             "不该漏出 SQLite 英文原文，实际: {err}"
+        );
+    }
+
+    /// **同一个人设不能同时采两次**。
+    ///
+    /// 这条守的是「连点两次采集」：以前两个任务会一起跑，
+    /// 白白翻倍的网络请求，还互相抢全局限速器的配额。
+    ///
+    /// **用专门的 id**（9001/9002/…）：这些用例在同一个进程里
+    /// **并行**跑，共用一个全局集合——共用 id 会互相干扰。
+    #[test]
+    fn a_second_collect_for_the_same_persona_is_refused() {
+        let _slot = acquire_collect_slot(9001).expect("第一次占用应成功");
+        let err = acquire_collect_slot(9001).expect_err("同一个人设不该能同时采两次");
+        assert!(
+            err.contains("采集任务在运行"),
+            "应说明已有一个任务在跑，实际: {err}"
+        );
+    }
+
+    /// **不同的人设可以同时采**。
+    ///
+    /// 守卫挡的是「同一人设重复采」，不是「全局只能采一个」——
+    /// 方向反了就会把用户完全堵死。
+    #[test]
+    fn different_personas_can_collect_at_the_same_time() {
+        let _a = acquire_collect_slot(9002).expect("人设甲应成功");
+        let _b = acquire_collect_slot(9003).expect("人设乙应成功");
+    }
+
+    /// **释放之后要能再占**。
+    ///
+    /// 释放靠 `Drop`——而 `Drop` 在**任务体 panic** 时也会跑（栈展开）。
+    /// 这条不测 panic，只测「守卫析构后能重新占用」；
+    /// 守的是「占用位不会泄漏」——
+    /// 泄漏一次，这个人的采集就**永久**被挡住了。
+    #[test]
+    fn the_collect_slot_is_released_when_the_guard_is_dropped() {
+        {
+            let _slot = acquire_collect_slot(9004).expect("占用");
+            assert!(
+                acquire_collect_slot(9004).is_err(),
+                "占用期间不该能再占"
+            );
+        }
+        assert!(
+            acquire_collect_slot(9004).is_ok(),
+            "守卫析构后应能重新占用"
         );
     }
 }

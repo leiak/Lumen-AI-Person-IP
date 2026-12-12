@@ -351,17 +351,15 @@ impl Default for TaskRun {
     }
 }
 
-/// 一个采集源。
+/// 一个采集源（**落库后的实体**）。
 ///
-/// **容器级 `default`**：缺哪个字段就用 `Default::default()` 里的那个补上。
+/// **这里刻意没有 `Deserialize`**：这个类型只用来「从库里读出来」
+/// 与「往库里写回去」，**不用来接收前端的输入**。
 ///
-/// 为什么不能让它反序列化失败：前端写表单时最常见的第一版形状是
-/// `{ id, name, url }`（漏了 `kind`/`weight`/`enabled`）。若这里直接失败，
-/// Tauri 会把 serde 的**英文原文**（`missing field 'kind'`）直接抛给前端，
-/// 前端原样弹给用户——违反「给用户的错误必须是中文」这条硬约束。
-/// 补上默认值后，非法值交给 `domain::source_config::validate` 出中文错误。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", default)]
+/// 前端发来的那份是 [`SourceConfigInput`]——它的字段是 `Option`，
+/// 「没传」与「传了」分得开。为什么要拆开，见那里的说明。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct SourceConfig {
     pub id: i64,
     pub kind: String,
@@ -393,6 +391,60 @@ impl Default for SourceConfig {
             created_at: None,
         }
     }
+}
+
+/// 采集源的**输入形状**（前端发来的那份）。
+///
+/// **与 `SourceConfig` 分开，是因为两者的语义不同**：
+/// - `SourceConfig` 是**落库后的实体**：每个字段**都有值**。
+/// - `SourceConfigInput` 是**输入**：字段是 `Option`，`None` = **没传 = 不改它**。
+///
+/// **为什么不能拿 `SourceConfig` 直接反序列化**：
+/// 它上面有容器级 `#[serde(default)]`（为了让 `{ id, name, url }`
+/// 这种残缺表单不报 serde 的英文原文）。可同一个 `default` 会让
+/// **缺的字段被默默重置成默认值**——前端发 `{ id, name, url }`
+/// 去编辑一个已停用的源，`enabled` 会被重置回 `true`（用户刚停用的源
+/// 又活过来了）、`weight` 会被重置回 `1.0`。
+/// 那是**静默的数据损坏**：不报错、不留痕，用户事后才发现。
+///
+/// `Option` 把「没传」和「传了」区分开：
+/// - `enabled: Some(false)` → 停用；
+/// - `enabled: None` → 保持原样。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SourceConfigInput {
+    /// `None` = 没传 id。**新建也必须传 `0`**——
+    /// 「没传 id」分不清是「新建」还是「更新」，由 domain 层给中文错误。
+    pub id: Option<i64>,
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    pub url: Option<String>,
+    /// **两层 `Option`**：外层 `None` = 没传（不改）；内层 `None` = 显式置空。
+    ///
+    /// 单层 `Option<String>` 分不清这两种情况：
+    /// 「没传 `category`」和「传了 `category: null`（清空分类）」
+    /// 都是 `None`，而它们的**意图相反**。
+    #[serde(deserialize_with = "double_option")]
+    pub category: Option<Option<String>>,
+    pub weight: Option<f64>,
+    pub enabled: Option<bool>,
+}
+
+/// 把「字段在不在」和「字段的值是不是 null」分成两层。
+///
+/// `Option<Option<T>>` 直接用 serde 派生时，**显式的 `null` 也会得到外层 `None`**
+/// （serde 看到 `null` 就把整个 `Option` 变成 `None`），
+/// 于是「显式置空」和「没传」分不开。
+/// 这个函数把结果**再包一层**：
+/// - 字段缺失 → 走 `#[serde(default)]` → `None`（没传）
+/// - 字段是 `null` → `Some(None)`（显式置空）
+/// - 字段有值 → `Some(Some(v))`
+fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]
@@ -516,16 +568,42 @@ mod tests {
         assert!(text.contains("\"externalId\""), "实际: {text}");
     }
 
-    /// 缺字段的采集源必须**反序列化成功**（缺的部分用默认值补上），
-    /// 不能让 serde 的英文错误漏到用户面前。
+    /// 缺的字段 = `None`（= 不改它），**不是**被补成默认值。
+    ///
+    /// 这条守的正是 I-1：`{ id, name, url }` 这种形状
+    /// **不许**把 `enabled` 补成 `true`、`weight` 补成 `1.0`。
     #[test]
-    fn source_config_deserializes_with_missing_fields() {
-        let s: SourceConfig = serde_json::from_str(r#"{"name":"源","url":"https://a.com/f"}"#)
-            .expect("缺字段不该反序列化失败");
-        assert_eq!(s.kind, "rss");
-        assert!((s.weight - 1.0).abs() < 1e-9);
-        assert!(s.enabled);
-        assert_eq!(s.id, 0);
+    fn source_config_input_keeps_missing_fields_as_none() {
+        let input: SourceConfigInput =
+            serde_json::from_str(r#"{"id": 3, "name": "源", "url": "https://a.com/rss"}"#)
+                .expect("残缺表单不该反序列化失败");
+        assert_eq!(input.id, Some(3));
+        assert_eq!(input.name.as_deref(), Some("源"));
+        assert_eq!(input.enabled, None, "没传 enabled 不该被补成 true");
+        assert_eq!(input.weight, None, "没传 weight 不该被补成 1.0");
+        assert_eq!(input.kind, None, "没传 kind 不该被补成 rss");
+    }
+
+    /// 「没传 `category`」与「显式传 `category: null`」**必须分得开**。
+    ///
+    /// 两者的意图相反：前者是「别动它」，后者是「把它清空」。
+    /// 单层 `Option` 分不开，所以输入类型用了 `Option<Option<String>>`。
+    #[test]
+    fn source_config_input_distinguishes_absent_category_from_null() {
+        let absent: SourceConfigInput = serde_json::from_str(r#"{"id": 3}"#).expect("应成功");
+        assert_eq!(absent.category, None, "没传 category 应是「不改它」");
+
+        let nulled: SourceConfigInput =
+            serde_json::from_str(r#"{"id": 3, "category": null}"#).expect("应成功");
+        assert_eq!(
+            nulled.category,
+            Some(None),
+            "显式 null 应是「清空它」"
+        );
+
+        let filled: SourceConfigInput =
+            serde_json::from_str(r#"{"id": 3, "category": "干货"}"#).expect("应成功");
+        assert_eq!(filled.category, Some(Some("干货".to_string())));
     }
 
     /// 时间字段必须是 `Option`：`None` 表示「尚未持久化，交给 DB 默认值」，

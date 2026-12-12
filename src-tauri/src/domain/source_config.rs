@@ -1,6 +1,6 @@
 use crate::domain::score::{MAX_WEIGHT, MIN_WEIGHT};
 use crate::infra::db::{brief_db_error, conn, DbConn, DbPool};
-use crate::models::SourceConfig;
+use crate::models::{SourceConfig, SourceConfigInput};
 use rusqlite::params;
 
 const COLUMNS: &str = "id, kind, name, url, category, weight, enabled, created_at";
@@ -96,6 +96,83 @@ pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
     if src.id < 0 {
         return Err("采集源 id 非法".to_string());
     }
+    write_source(pool, src)
+}
+
+/// 保存采集源：**缺哪个字段就不改哪个字段**。
+///
+/// 与 `save`（全量覆盖）的区别：
+/// - `save` 收的是**完整实体**——每个字段都会被写进去。
+/// - `save_input` 收的是**前端发来的形状**——它可能只带 `id` + `name`。
+///   这时 `enabled` / `weight` / `category` / `kind` / `url`
+///   **沿用库里原来的值**，而不是被默认值覆盖。
+///
+/// **新建**（`id == 0`）：缺的字段才用默认值——
+/// `kind` 用 `rss`、`weight` 用 `1.0`、`enabled` 用 `true`。
+///
+/// **更新**（`id > 0`）：先读出库里那一行，逐字段用输入覆盖。
+///
+/// **`id` 没传 → 报错**：分不清是「新建」还是「更新」。
+/// 以前这里会静默新建一条——用户以为在编辑，系统给他**复制**了一个源。
+///
+/// **落库走 `write_source`**（不是 `save`）——`save` 与 `save_input`
+/// 的差别只在「怎么把字段凑齐」，凑齐之后都写同一份实体。
+/// 若这里调 `save`、而 `save` 又转调 `save_input`，就成了**互相递归**。
+pub fn save_input(pool: &DbPool, input: &SourceConfigInput) -> Result<SourceConfig, String> {
+    let id = input
+        .id
+        .ok_or_else(|| "缺少采集源 id，无法确定是新建还是更新".to_string())?;
+    if id < 0 {
+        return Err("采集源 id 非法".to_string());
+    }
+    let src = if id == 0 {
+        // 新建：缺的字段才用默认值。
+        SourceConfig {
+            id: 0,
+            kind: input.kind.clone().unwrap_or_else(|| KIND_RSS.to_string()),
+            name: input.name.clone().unwrap_or_default(),
+            url: input.url.clone().unwrap_or_default(),
+            category: input.category.clone().flatten(),
+            weight: input.weight.unwrap_or(1.0),
+            enabled: input.enabled.unwrap_or(true),
+            created_at: None,
+        }
+    } else {
+        // 更新：先把库里那一行读出来，**缺的字段沿用旧值**。
+        let current = match get(pool, id) {
+            Ok(c) => c,
+            Err(msg) if msg.contains("不存在") => {
+                return Err("采集源不存在，可能已被删除".to_string());
+            }
+            Err(msg) => return Err(msg),
+        };
+        SourceConfig {
+            id,
+            kind: input.kind.clone().unwrap_or(current.kind),
+            name: input.name.clone().unwrap_or(current.name),
+            url: input.url.clone().unwrap_or(current.url),
+            // `category` 是两层：外层 `None` = 没传（沿用旧值），
+            // `Some(None)` = 显式清空，`Some(Some(v))` = 设成 v。
+            category: match &input.category {
+                Some(v) => v.clone(),
+                None => current.category,
+            },
+            weight: input.weight.unwrap_or(current.weight),
+            enabled: input.enabled.unwrap_or(current.enabled),
+            created_at: current.created_at,
+        }
+    };
+    // **校验照旧**：合并出来的实体也要过 `validate`——
+    // 「名字为空」「权重是 NaN」不能因为走的是部分更新路径就被放过去。
+    validate(&src)?;
+    write_source(pool, &src)
+}
+
+/// 落库那一步：把一份**已经凑齐**的实体写进去。
+///
+/// **私有**：`save`（全量）与 `save_input`（部分更新）共用它——
+/// 两者的差别只在「怎么把字段凑齐」，落库这一步是同一件事。
+fn write_source(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
     let conn = conn(pool)?;
     let weight = src.weight.clamp(MIN_WEIGHT, MAX_WEIGHT);
     // 与 ip_profile 的 `opt()` 同口径：去首尾空白，全空当「没填」。
@@ -462,5 +539,156 @@ mod tests {
             "应回落到列的默认值 1.0，实际: {}",
             rows[0].weight
         );
+    }
+
+    /// **只改名字，不许动别的字段**。
+    ///
+    /// 这是 I-1 的正面测试：前端编辑表单常常只发 `{ id, name, url }`。
+    /// 以前 `enabled` 会被重置成 `true`（用户刚停用的源又活过来）、
+    /// `weight` 会被重置成 `1.0`——**静默的**数据损坏。
+    ///
+    /// 样本刻意先把源**停用**并把权重改成 `2.5`：
+    /// 用了默认值的话，`enabled` 会变 `true`、`weight` 会变 `1.0`，
+    /// 两个都跟期望不一样，测试红。
+    #[test]
+    fn save_input_partial_update_keeps_enabled_and_weight() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.enabled = false;
+        s.weight = 2.5;
+        s.category = Some("干货".into());
+        let saved = save(&pool, &s).expect("保存");
+
+        // 只改名字，其他字段一个都不传。
+        let input = SourceConfigInput {
+            id: Some(saved.id),
+            name: Some("新名字".into()),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("更新");
+
+        assert_eq!(got.name, "新名字");
+        assert!(
+            !got.enabled,
+            "没传 enabled 不该把它改回启用——这正是 I-1 的静默重置，实际: {}",
+            got.enabled
+        );
+        assert!(
+            (got.weight - 2.5).abs() < 1e-9,
+            "没传 weight 不该被重置成 1.0，实际: {}",
+            got.weight
+        );
+        assert_eq!(
+            got.category.as_deref(),
+            Some("干货"),
+            "没传 category 不该把它清空，实际: {:?}",
+            got.category
+        );
+    }
+
+    /// **显式传 `enabled: false` 必须真的停用**。
+    ///
+    /// 这是上一条的反面：`Some(false)` 与 `None` 意思相反，
+    /// 改错任一个都会红。
+    #[test]
+    fn save_input_can_disable_a_source_explicitly() {
+        let (_dir, pool) = temp_pool();
+        let saved = save(&pool, &source()).expect("保存");
+        assert!(saved.enabled);
+
+        let input = SourceConfigInput {
+            id: Some(saved.id),
+            enabled: Some(false),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("更新");
+        assert!(!got.enabled, "显式传 false 应停用该源");
+    }
+
+    /// **显式传 `category: null` 必须真的清空分类**。
+    ///
+    /// 与「没传 category」方向相反，两条都要测。
+    #[test]
+    fn save_input_can_clear_the_category_explicitly() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.category = Some("干货".into());
+        let saved = save(&pool, &s).expect("保存");
+
+        let input = SourceConfigInput {
+            id: Some(saved.id),
+            category: Some(None),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("更新");
+        assert_eq!(got.category, None, "显式传 null 应清空分类");
+    }
+
+    /// **没传 `id` 必须报错，而且不许偷偷新建一条**。
+    ///
+    /// 「没传 id」分不清是新建还是更新。以前 `id == 0` 走新建分支，
+    /// 用户以为在编辑、系统给他**复制**了一个源。
+    /// 报错必须是**中文**（不许漏 serde 的英文原文）。
+    #[test]
+    fn save_input_without_id_is_refused_in_chinese() {
+        let (_dir, pool) = temp_pool();
+        let input = SourceConfigInput {
+            name: Some("源".into()),
+            url: Some("https://a.com/rss".into()),
+            ..Default::default()
+        };
+        let err = save_input(&pool, &input).expect_err("没传 id 应报错");
+        assert!(err.contains("id"), "应说明缺的是 id，实际: {err}");
+        assert!(
+            !err.contains("missing field") && !err.contains("serde"),
+            "不该漏出 serde 的英文原文，实际: {err}"
+        );
+        assert!(
+            list(&pool).expect("列出").is_empty(),
+            "没传 id 时不许偷偷新建一条"
+        );
+    }
+
+    /// **新建时缺的字段走默认值**——这才是默认值该用的地方。
+    #[test]
+    fn save_input_creates_with_defaults() {
+        let (_dir, pool) = temp_pool();
+        let input = SourceConfigInput {
+            id: Some(0),
+            name: Some("源".into()),
+            url: Some("https://a.com/rss".into()),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("新建");
+        assert!(got.id > 0);
+        assert_eq!(got.kind, KIND_RSS, "没传 kind 应默认 rss");
+        assert!((got.weight - 1.0).abs() < 1e-9, "没传 weight 应默认 1.0");
+        assert!(got.enabled, "没传 enabled 应默认启用");
+        assert_eq!(list(&pool).expect("列出").len(), 1);
+    }
+
+    /// **部分更新路径也要过校验**——
+    /// 「名字是空白」不能因为走的是部分更新就被放过去。
+    ///
+    /// **这条守的是 `save_input` 里的 `validate(&src)?`**：
+    /// 合并出来的实体必须**过一遍** `validate`，
+    /// 否则「全量保存会拦、空名字」这条规则在部分更新路径上就漏了。
+    #[test]
+    fn save_input_partial_update_still_validates() {
+        let (_dir, pool) = temp_pool();
+        let saved = save(&pool, &source()).expect("保存");
+
+        let input = SourceConfigInput {
+            id: Some(saved.id),
+            // 全空白——`validate` 会 trim，空名字必须被拒。
+            name: Some("   ".into()),
+            ..Default::default()
+        };
+        let err = save_input(&pool, &input).expect_err("空名字应被拒");
+        assert!(err.contains("名称"), "应说明名称有问题，实际: {err}");
+        // **库里那一行没被动过**——校验失败不能改坏已有数据。
+        let rows = list(&pool).expect("列出");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, saved.name, "名字不该被改成空白的");
     }
 }
