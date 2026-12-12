@@ -169,7 +169,17 @@ export interface PromptPreview {
   full: string
 }
 
-/** 一次采集的结果汇总（后端 `models::CollectReport`）。 */
+/**
+ * 一次采集的结果汇总（后端 `models::CollectReport`）。
+ *
+ * **目前没有任何命令返回它**：后端把采集结果压成一句**中文**写进
+ * `task_run.message`（`commands::material::summarize`），
+ * `collect_materials` 只回 `TaskRun`（此刻 `message` 还是 `null`）。
+ * 所以前端**拿不到**这八个字段——
+ * 别去 `listTaskRuns()` 的中文里正则抠数字，文案一改就显示错数。
+ *
+ * 它留在 `types/models.ts` 只是为了**与 Rust 侧一一对应**（后端加字段时这里要跟）。
+ */
 export interface CollectReport {
   sources: number
   fetched: number
@@ -220,16 +230,29 @@ export interface Progress {
 export interface SourceConfigInput {
   /** `0` = 新建，`> 0` = 更新那一条。**新建也必须传 0**。 */
   id: number
-  kind?: string | null
-  name?: string | null
-  url?: string | null
+  /**
+   * 这五个字段**不许传 `null`**。
+   *
+   * 后端这五个是**单层** `Option<T>`：serde 看到 `null` 直接给 `None`，
+   * 与「不传这个键」**完全同义**（都是「不改它」）。
+   * 于是「把名称清空」写成 `name: null` 会**静默不生效**——
+   * 后端返回成功、界面提示成功，列表里的名字却纹丝不动。
+   *
+   * 要清空名称请传 `''`：后端会校验并给出**中文**错误
+   * （「采集源名称不能为空」），失败得**看得见**。
+   */
+  kind?: string
+  name?: string
+  url?: string
   /**
    * `null` = **显式清空分类**；**不传这个键** = 不动它。
    *
-   * 两者意思相反，别用 `category: undefined` 糊弄——
+   * **只有这一个字段是双层 `Option<Option<String>>`**，
+   * 后端才分得开「没传」与「传了 null」——两者意图相反。
+   * 别用 `category: undefined` 糊弄——
    * `undefined` 的键在 `JSON.stringify` 里会被丢掉，等于「不传」。
    */
   category?: string | null
-  weight?: number | null
-  enabled?: boolean | null
+  weight?: number
+  enabled?: boolean
 }

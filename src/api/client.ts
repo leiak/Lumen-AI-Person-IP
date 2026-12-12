@@ -38,14 +38,19 @@ function hasChinese(s: string): boolean {
  *
  * **英文原文只进控制台**：界面上要么显示后端给的中文原因，
  * 要么给一句兜底的中文，绝不把英文原文弹给用户。
+ *
+ * **冒号用半角「: 」**：这是**错误文案**（「动作: 原因」），
+ * 与后端文案口径一致——同屏上不会半角全角混用（M10）。
  */
 export async function withToast<T>(p: Promise<T>, label: string): Promise<T | null> {
   try {
     return await p
   } catch (e) {
-    const raw = String(e)
+    // `Error` 只取 `message`：`String(e)` 会带上 `Error: ` 前缀，
+    // 那是英文，会混进中文提示里。
+    const raw = e instanceof Error ? e.message : String(e)
     console.error(`[${label}] 调用失败`, e)
-    messageApi().error(`${label}失败：${hasChinese(raw) ? raw : '未知原因'}`)
+    messageApi().error(`${label}失败: ${hasChinese(raw) ? raw : '未知原因'}`)
     return null
   }
 }

@@ -1,6 +1,5 @@
 import { invokeApi } from './client'
 import type {
-  CollectReport,
   Material,
   Progress,
   SourceConfig,
@@ -75,4 +74,10 @@ export const deleteSource = async (id: number): Promise<boolean> => {
 export const listTaskRuns = (limit?: number | null) =>
   invokeApi<TaskRun[]>('list_task_runs', { limit: limit ?? null })
 
-export type { CollectReport, Progress }
+/**
+ * **只重导出 `Progress`**：`CollectReport` **不重导出**——
+ * 目前没有任何命令返回它（采集结果只落在 `task_run.message` 这一句中文里），
+ * 在这一层导出它会让人以为「API 能拿到结构化的采集统计」。
+ * 它留在 `types/models.ts` 当后端镜像即可。
+ */
+export type { Progress }
