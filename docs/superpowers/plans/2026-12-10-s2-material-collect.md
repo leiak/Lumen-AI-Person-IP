@@ -12942,11 +12942,12 @@ describe('素材 store', () => {
     expect(store.runningTaskIds).toEqual([9, 10])
 
     handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '甲完成', done: true })
-    expect(store.collecting).toBe(true, '第二条流还在跑，不该退出 collecting')
+    // 说明文字挂在 `expect()` 上：`toBe(expected)` 不收第二个参数。
+    expect(store.collecting, '第二条流还在跑，不该退出 collecting').toBe(true)
     expect(store.progressByTask[9].msg).toBe('甲完成')
 
     handler?.({ job: 'collect_materials', taskId: 10, pct: 100, msg: '乙完成', done: true })
-    expect(store.collecting).toBe(false, '两条流都结束了才退出 collecting')
+    expect(store.collecting, '两条流都结束了才退出 collecting').toBe(false)
   })
 
   /**
@@ -13229,13 +13230,18 @@ async function onCollect() {
 
 /** 新建采集源。 */
 async function onAddSource() {
+  // **权重兜底**：`NaN` 经 `JSON.stringify` 会变成 `null`，
+  // 后端 `Option<f64>` 收到 `null` = 「没传」→ 落库用默认值，
+  // 用户填的权重被**静默**丢掉。非有限的数一律按 1.0 处理。
+  const w = sourceDraft.value.weight
+  const weight = w != null && Number.isFinite(w) ? w : 1.0
   const ok = await mat.saveSource({
     id: 0,
     kind: 'rss',
     name: sourceDraft.value.name,
     url: sourceDraft.value.url,
     category: null,
-    weight: sourceDraft.value.weight ?? 1.0,
+    weight,
     enabled: true,
   })
   if (ok) {
