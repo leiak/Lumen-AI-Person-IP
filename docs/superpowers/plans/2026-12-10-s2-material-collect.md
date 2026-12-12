@@ -11092,6 +11092,337 @@ git add src-tauri/src/models.rs src-tauri/src/domain/source_config.rs src-tauri/
 git commit -m "fix(app): 采集源改成部分更新语义，加并发采集守卫"
 ```
 
+### Step 13: 代码质量复审的修复轮
+
+复审结论：**⚠️ 有问题（需修）**。实现本身是对的，规格里规定的 7 条变异全部被杀；
+但复审自己加的 3 条探测变异里，**两条杀不掉**——正是本仓库的头号问题
+「守卫静默失效」。本步修下面 F1–F10。
+
+| 编号 | 严重度 | 问题 | 后果 |
+|---|---|---|---|
+| **F1** | Important | 守卫「活到后台任务结束」这一环**零覆盖**——`let _slot = slot;` 改成 `let _ = slot;`（一进门就释放）时 287 条测试**全绿** | 用户连点两次采集 → 两个任务同时抓同一批源，m-6 原样回来，CI 一声不响 |
+| **F2** | Important | 新建分支的 `category`（以及 `name`/`url`）**没有任何断言**——`category: input.category.clone().flatten()` 改成 `None` 时 287 条**全绿** | 用户新建源时填的分类**悄悄丢掉**（列表页显示空分类），没有测试会红 |
+| **F3** | Minor | 更新分支的读-改-写分成两条连接、**没有事务** → 丢更新 | 用户刚停用的源被并发的另一次部分更新「复活」——I-1 从另一扇门回来 |
+| **F4** | Minor | `save_input_without_id_is_refused_in_chinese` 的断言太松（`err.contains("id")`） | 文案改成 `invalid id` 也照样绿——用例名说「是中文」，实际没守住 |
+| **F5** | Minor | `models.rs` 里 `SourceConfigInput` 的注释用**现在时**描述「`SourceConfig` 上面有容器级 `default`」——那个 `default` 本步已经被摘掉了 | 读者对着代码找不到对应物，以为文档写错了 |
+| **F6** | Minor | Mutex 毒化的两条路径处理不一致：`acquire` 报中文错（此后**所有**采集永久失败），`Drop` 里 `if let Ok` **静默不释放**（那条 id 永远泄漏） | 将来临界区里加了会 panic 的代码 → 某个人的采集位永久泄漏 + 全局采集死掉，只能重启应用 |
+| **F7** | Nit | `save_input` 的**负 id** 分支没有用例 | 删掉分支也只是文案变了，但「三条 id 路径」少一条没被守住 |
+| **F8** | Nit | `SourceConfigInput` 派生了 `Serialize` 却从不被序列化；而且 `category: Option<Option<String>>` 没有 `skip_serializing_if`，`None` 会序列化成 `null`，**一次 JSON 往返就把「没传分类」变成「显式清空分类」** | 谁把它放进某个 API 出参就会踩到 |
+| **F9** | Nit | 用例名 `save_input_partial_update_keeps_enabled_and_weight` 只提两个字段，实际还断言了 `category` | 谁删掉 `category` 那条断言，名字不会提醒他少了什么 |
+| **F10** | Nit | `commands/material.rs` 的文件头注释说「本文件同时承担两件事」，现在多了第三件（进程级采集位注册表） | 后来者会以为 `RUNNING_COLLECTS` 是别处的全局状态 |
+
+#### F1 —— 守卫的接线：抽成能单测驱动的函数
+
+**为什么要抽**：`collect_materials` 命令要 `AppHandle`，单测驱动不了——
+于是「守卫活到后台任务结束」这段**接线**零覆盖。
+
+**关键设计：把守卫做成 `_slot` 参数，而不是局部变量。**
+
+```rust
+/// 跑一次采集任务，**并把采集位守卫持有到任务结束**。
+///
+/// **为什么要单独抽一层**：`collect_materials` 命令要 `AppHandle`，
+/// 单测驱动不了——于是「守卫活到后台任务结束」这条**零覆盖**：
+/// 把 `let _slot = slot;` 写成 `let _ = slot;`（一进门就释放），
+/// 287 条测试照样全绿，而守卫已经**静默失效**了。
+///
+/// **`_slot` 是参数、不是局部变量**：参数在函数返回前一定活着
+/// （带 `Drop` 的局部变量按作用域结束时析构，不会被提前释放），
+/// 于是「持有」这件事由**签名**保证，而不是靠某一行代码记得别 drop。
+/// 写成局部变量的话，一行「顺手清理」就能把它提前释放——
+/// 而 `let _slot = slot;` 在读者眼里极像一句废话。
+async fn run_collect_guarded(
+    _slot: CollectSlot,
+    pool: DbPool,
+    task_id: i64,
+    job: impl std::future::Future<Output = ()> + Send + 'static,
+    sink: ProgressSink,
+) {
+    run_guarded(pool, task_id, job, sink).await;
+}
+```
+
+`collect_materials` 里那段 `tauri::async_runtime::spawn(async move { … })` 改成：
+
+```rust
+    tauri::async_runtime::spawn(async move {
+        // 后台任务的**主体**放在 `run_collect_job` 里——它不依赖 Tauri，
+        // 所以能被单测直接驱动（这里只把 `AppHandle::emit` 适配成 sink）。
+        let sink: ProgressSink = Arc::new(move |p: Progress| {
+            let _ = emit_app.emit(PROGRESS_EVENT, p);
+        });
+        // 同一个出口克隆一份给守卫用：`ProgressSink` 是 `Arc`，
+        // 克隆的是指针，两边发的是同一条通道。
+        let panic_sink = sink.clone();
+        let guard_pool = work_pool.clone();
+        // **`slot` 传进去，由 `run_collect_guarded` 持有到任务结束**
+        // （含 panic 时的栈展开）。
+        run_collect_guarded(
+            slot,
+            guard_pool,
+            task_id,
+            run_collect_job(work_pool, ip_id, task_id, sink),
+            panic_sink,
+        )
+        .await;
+    });
+```
+
+对应的用例（**F1 的核心**）：
+
+```rust
+    /// **采集位必须活到后台任务结束**——
+    /// 任务还在跑的时候，同一个人设不能开始第二次采集。
+    ///
+    /// 这条守的是「守卫有没有被搬进后台任务」这段**接线**：
+    /// 命令 `collect_materials` 要 `AppHandle`，单测驱动不了，
+    /// 所以这段接线由 `run_collect_guarded` 承担、由本条用例直接驱动。
+    ///
+    /// **为什么不能只用一个永不结束的 job**：还得保证后台任务**真的被 poll 过**
+    /// ——否则「守卫提前释放」这个变异可能还没来得及发生，断言就绿了（假绿）。
+    /// 所以这里用一个 `Notify` 等到任务体真的启动，再断言。
+    #[tokio::test]
+    async fn the_collect_slot_is_held_until_the_background_job_finishes() {
+        let slot = acquire_collect_slot(9005).expect("占用");
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+        let sink: ProgressSink = Arc::new(|_| {});
+
+        // 任务体启动的信号 + 让任务体一直等下去的信号。
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started2 = started.clone();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let handle = tokio::spawn(run_collect_guarded(
+            slot,
+            pool.clone(),
+            task.id,
+            async move {
+                started2.notify_one();
+                let _ = finish_rx.await;
+            },
+            sink,
+        ));
+
+        // **必须等到任务体真的跑起来**：否则「提前释放」还没发生，断言会假绿。
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .expect("后台任务应在 5 秒内启动");
+
+        assert!(
+            acquire_collect_slot(9005).is_err(),
+            "后台任务还在跑时，同一个人设不该能开始第二次采集"
+        );
+
+        // 让任务结束 → 守卫随函数结束被释放 → 能再占。
+        let _ = finish_tx.send(());
+        handle.await.expect("后台任务应正常结束");
+        assert!(
+            acquire_collect_slot(9005).is_ok(),
+            "后台任务结束后，采集位必须被释放"
+        );
+    }
+```
+
+#### F2 —— 新建分支的字段必须有断言
+
+在 `save_input_creates_with_defaults` 里补上 `name` / `url` / `category` 的断言，
+**再加一条独立用例**（专门守 `category`）：
+
+```rust
+    /// **新建时填的分类必须落库**。
+    ///
+    /// 创建分支的 `category` 走的是 `input.category.clone().flatten()`
+    /// ——这一句**曾经**没有任何断言守着：
+    /// 把它改成 `None`（分类一律不落库），287 条测试照样全绿。
+    /// 用户新建源时填的分类会**悄悄丢掉**，列表页显示空分类。
+    #[test]
+    fn save_input_creates_with_the_given_category() {
+        let (_dir, pool) = temp_pool();
+        let input = SourceConfigInput {
+            id: Some(0),
+            name: Some("源".into()),
+            url: Some("https://a.com/rss".into()),
+            category: Some(Some("干货".into())),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("新建");
+        assert_eq!(
+            got.category.as_deref(),
+            Some("干货"),
+            "新建时填的分类必须落库"
+        );
+        // **再查一次库**：返回值可能来自内存里的实体，得确认真的落库了。
+        let rows = list(&pool).expect("列出");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].category.as_deref(), Some("干货"));
+    }
+```
+
+#### F3 —— 更新分支的读-改-写放进同一个事务
+
+**为什么要修**：读与写如果分成两条连接，中间有一个窗口——
+别人在这期间改了同一行，我们会把他的改动**用旧值覆盖回去**（丢更新）。
+最典型的后果：用户刚停用的源，被另一个并发的部分更新「复活」——
+那正是 I-1 要根治的东西，不能从另一扇门回来。
+
+**做法**：`save_input` 的更新分支开一个 **`IMMEDIATE`** 事务
+（一上来就拿写锁，避免「先读快照、后升级写锁」撞上别的写者时冒出
+`SQLITE_BUSY_SNAPSHOT`——那种错误 `busy_timeout` 等不来）。
+
+为此，`write_source` 要拆成「收连接」与「自己取连接」两半：
+
+```rust
+/// 落库那一步：把一份**已经凑齐**的实体写进去（**复用传入的连接**）。
+///
+/// **私有**：`save`（全量）与 `save_input`（部分更新）共用它——
+/// 两者的差别只在「怎么把字段凑齐」，落库这一步是同一件事。
+///
+/// **为什么要收连接而不是自己取**：部分更新路径的「读-改-写」必须
+/// 在**同一个事务**里，所以落库这一步得能用调用方给的那条连接。
+fn write_source_on(conn: &rusqlite::Connection, src: &SourceConfig) -> Result<SourceConfig, String> {
+    // （原来 `write_source` 的函数体，**去掉** `let conn = conn(pool)?;` 那一行）
+}
+
+/// 落库那一步（自己取连接）。
+fn write_source(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
+    let conn = conn(pool)?;
+    write_source_on(&conn, src)
+}
+```
+
+`get_with` 的签名从 `&DbConn` 改成 `&rusqlite::Connection`
+（`PooledConnection` 与 `Transaction` 都能**解引用**成它，
+`&PooledConnection` → `&Connection` 的解引用自动转换照常生效，
+现有调用点不用改）：
+
+```rust
+fn get_with(conn: &rusqlite::Connection, id: i64) -> Result<SourceConfig, String> {
+```
+
+`save_input` 改成（**新建分支先返回，更新分支走事务**）：
+
+```rust
+pub fn save_input(pool: &DbPool, input: &SourceConfigInput) -> Result<SourceConfig, String> {
+    let id = input
+        .id
+        .ok_or_else(|| "缺少采集源 id，无法确定是新建还是更新".to_string())?;
+    if id < 0 {
+        return Err("采集源 id 非法".to_string());
+    }
+    if id == 0 {
+        // 新建：缺的字段才用默认值。
+        let src = SourceConfig {
+            id: 0,
+            kind: input.kind.clone().unwrap_or_else(|| KIND_RSS.to_string()),
+            name: input.name.clone().unwrap_or_default(),
+            url: input.url.clone().unwrap_or_default(),
+            category: input.category.clone().flatten(),
+            weight: input.weight.unwrap_or(1.0),
+            enabled: input.enabled.unwrap_or(true),
+            created_at: None,
+        };
+        // **校验照旧**：合并出来的实体也要过 `validate`——
+        // 「名字为空」「权重是 NaN」不能因为走的是部分更新路径就被放过去。
+        validate(&src)?;
+        return write_source(pool, &src);
+    }
+
+    // **更新：读-改-写放在同一个事务里**——
+    // 读与写分成两条连接时，中间有一个窗口：
+    // 别人在这期间改了同一行，我们会把他的改动**用旧值覆盖回去**（丢更新）。
+    //
+    // **用 IMMEDIATE**：一上来就拿写锁，避免「先读快照、后升级写锁」
+    // 撞上别的写者时冒出 `SQLITE_BUSY_SNAPSHOT`（那种错误 `busy_timeout` 等不来）。
+    let mut c = conn(pool)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("更新采集源失败: {}", brief_db_error(&e)))?;
+    // 先把库里那一行读出来，**缺的字段沿用旧值**。
+    let current = match get_with(&tx, id) {
+        Ok(cur) => cur,
+        Err(msg) if msg.contains("不存在") => {
+            return Err("采集源不存在，可能已被删除".to_string());
+        }
+        Err(msg) => return Err(msg),
+    };
+    let src = SourceConfig {
+        id,
+        kind: input.kind.clone().unwrap_or(current.kind),
+        name: input.name.clone().unwrap_or(current.name),
+        url: input.url.clone().unwrap_or(current.url),
+        // `category` 是两层：外层 `None` = 没传（沿用旧值），
+        // `Some(None)` = 显式清空，`Some(Some(v))` = 设成 v。
+        category: match &input.category {
+            Some(v) => v.clone(),
+            None => current.category,
+        },
+        weight: input.weight.unwrap_or(current.weight),
+        enabled: input.enabled.unwrap_or(current.enabled),
+        created_at: current.created_at,
+    };
+    validate(&src)?;
+    let saved = write_source_on(&tx, &src)?;
+    tx.commit()
+        .map_err(|e| format!("更新采集源失败: {}", brief_db_error(&e)))?;
+    Ok(saved)
+}
+```
+
+#### F4 / F5 / F6 / F7 / F8 / F9 / F10
+
+- **F4**：`save_input_without_id_is_refused_in_chinese` 里把
+  `assert!(err.contains("id"), …)` 改成 `assert!(err.contains("缺少采集源 id"), …)`
+  （仓库惯例是断言**中文子串**）。
+- **F5**：`models.rs` 里 `SourceConfigInput` 的文档注释，把
+  「它上面有容器级 `#[serde(default)]`」改成**过去时**（「它**以前**上面有……」），
+  并补一句「`SourceConfig` 现在已经摘掉了 `Deserialize` 与那个容器级 `default`」——
+  这段说明留着，是为了记住「为什么不能回退到那条路上」。
+- **F6**：`acquire_collect_slot` 与 `CollectSlot::drop` **两条路径统一**：
+  都用 `running_collects().lock().unwrap_or_else(|e| e.into_inner())`——
+  **毒化当作可恢复**。理由：临界区里只有 `HashSet::insert/remove`，
+  它们不会 panic、也不会把集合弄坏。原来的写法是「一条报错、一条静默不释放」，
+  后者会让那个人的采集位**永久泄漏**。
+  （于是「采集状态锁已损坏，无法继续采集」这句文案不再出现。）
+- **F7**：加一条 `save_input_rejects_a_negative_id`（负 id 报错 + 库里不许多出一条）。
+- **F8**：`SourceConfigInput` 的 derive **去掉 `Serialize`**
+  （`#[derive(Debug, Clone, Default, Deserialize, PartialEq)]`），
+  并在文档注释里说明为什么没有它（`category` 是两层 `Option`，
+  序列化成 JSON 时「没传」与「显式 null」分不清，
+  一次 JSON 往返就把「没传分类」变成「清空分类」）。
+- **F9**：把 `save_input_partial_update_keeps_enabled_and_weight`
+  改名成 `save_input_partial_update_keeps_enabled_weight_and_category`。
+- **F10**：`commands/material.rs` 的文件头注释改成「本文件同时承担**三件事**」，
+  补上「进程级的采集位注册表（`RUNNING_COLLECTS` / `CollectSlot`）」。
+
+#### Step 13 的验证
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
+
+Expected: 全绿，**301 条**（297 + F1 一条 + F2 一条 + F7 一条）。
+
+**变异验证**（必须做，做完还原）：
+
+| 变异 | 期望变红的用例 |
+|---|---|
+| 把 `run_collect_guarded` 的参数 `_slot: CollectSlot` 改成 `_slot: Option<CollectSlot>` 且函数体里 `let _ = slot;`（提前释放） | `the_collect_slot_is_held_until_the_background_job_finishes` |
+| 把 `run_collect_guarded` 的 `_slot` 参数整个删掉（守卫一进门就没了） | 同上 |
+| 把新建分支的 `category: input.category.clone().flatten()` 改成 `None` | `save_input_creates_with_the_given_category` |
+| 把 `save_input` 更新分支的 `get_with(&tx, id)` 改成读**事务外**的连接（丢更新） | 难写用例——**至少确认代码里读与写在同一个 `tx` 上**（人工核对即可） |
+| 把 `CollectSlot::drop` 里的 `set.remove(&self.0)` 删掉 | `the_collect_slot_is_released_when_the_guard_is_dropped` |
+| 把 `save_input` 的 `if id < 0 { … }` 删掉 | `save_input_rejects_a_negative_id` |
+
+#### Step 13 的提交
+
+```bash
+git add src-tauri/src/models.rs src-tauri/src/domain/source_config.rs src-tauri/src/commands/material.rs
+git commit -m "fix(app): 守卫接线可测，采集源读改写放进事务"
+```
+
 ---
 
 ## Task 10: 前端类型 + API 封装
