@@ -37,7 +37,11 @@ pub const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 ///
 /// **不把底层英文原文抛给用户**：这些 `Err` 会被 `domain/collector.rs`
 /// 原样写进 `task_run.message` 推给前端，用户一定看得见。
-pub fn brief_error(e: &reqwest::Error) -> String {
+///
+/// **名字里带 `http`**：仓库里还有另一个 `brief_error`
+/// （`infra/db.rs` 的，产出**英文** SQLite 原文）。
+/// 同名反义最容易挑错——所以这个叫 `brief_http_error`。
+pub fn brief_http_error(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "网络请求超时".to_string()
     } else if e.is_connect() {
@@ -80,7 +84,7 @@ pub fn split_url(url: &str) -> Result<(String, String, String), String> {
     let u = reqwest::Url::parse(url).map_err(|e| {
         // 英文原文只进日志，不进用户可见文案。
         tracing::debug!(error = %e, "解析地址失败");
-        format!("地址格式不正确：{url}")
+        format!("地址格式不正确: {url}")
     })?;
     let scheme = u.scheme().to_string();
     if scheme != "http" && scheme != "https" {
@@ -88,7 +92,7 @@ pub fn split_url(url: &str) -> Result<(String, String, String), String> {
     }
     let host = u
         .host_str()
-        .ok_or_else(|| format!("地址缺少主机名：{url}"))?
+        .ok_or_else(|| format!("地址缺少主机名: {url}"))?
         .to_string();
     let origin = match u.port() {
         Some(p) => format!("{scheme}://{host}:{p}"),
@@ -206,7 +210,7 @@ pub(in crate::infra) fn client() -> Result<&'static Client, String> {
                 .build()
                 .map_err(|e| {
                     tracing::debug!(error = %e, "创建 HTTP 客户端失败");
-                    "创建 HTTP 客户端失败：无法初始化网络组件".to_string()
+                    "创建 HTTP 客户端失败: 无法初始化网络组件".to_string()
                 })
         })
         .as_ref()
@@ -223,7 +227,7 @@ pub async fn get(url: &str) -> Result<HttpResponse, String> {
     let c = client()?;
     let mut resp = c.get(url).send().await.map_err(|e| {
         tracing::debug!(error = %e, url = url, "请求失败");
-        format!("请求 {url} 失败：{}", brief_error(&e))
+        format!("请求 {url} 失败: {}", brief_http_error(&e))
     })?;
     let status = resp.status().as_u16();
 
@@ -243,7 +247,7 @@ pub async fn get(url: &str) -> Result<HttpResponse, String> {
             .await
             .map_err(|e| {
                 tracing::debug!(error = %e, url = url, "读取响应体失败");
-                format!("读取响应体失败：{}", brief_error(&e))
+                format!("读取响应体失败: {}", brief_http_error(&e))
             })?;
         let Some(chunk) = chunk else { break };
         if bytes.len() + chunk.len() > MAX_BODY_BYTES {

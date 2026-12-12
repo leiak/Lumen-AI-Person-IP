@@ -265,7 +265,7 @@ async fn finish_collect_job(
             )
             .await;
             // 至少要让用户从文案里知道「结果没记上」，不能还报喜。
-            format!("{message}（任务结果未能写入数据库: {msg}）")
+            format!("{message}（任务结果未能写入数据库：{msg}）")
         }
     };
     sink(Progress {

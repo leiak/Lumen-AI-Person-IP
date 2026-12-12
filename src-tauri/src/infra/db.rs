@@ -1139,6 +1139,47 @@ mod tests {
         false
     }
 
+    /// 会被守卫盯住的**裸插值变量名**。
+    ///
+    /// 都是「错误变量」的常见叫法：`e` / `err` / `error` / `cause`。
+    /// 已翻好的错误请改名叫 `msg` / `reason`——那些名字不在名单里。
+    const BARE_ERROR_VARS: [&str; 4] = ["e", "err", "error", "cause"];
+
+    /// 在一行「已剥离注释的代码」里找裸插值。
+    ///
+    /// 匹配 `{e}` / `{err}` / `{error}` / `{cause}`。
+    ///
+    /// **为什么按名字盯**：用户可见文案里的错误一律应当**先翻成中文**再插值；
+    /// 插值时用 `msg` / `reason` 这样的名字，一眼就能看出它已经是文案。
+    fn find_bare_error_interpolations(code: &str) -> bool {
+        BARE_ERROR_VARS
+            .iter()
+            .any(|name| code.contains(&format!("{{{name}}}")))
+    }
+
+    /// 掐掉文件里的**测试模块**（从第一个 `mod tests {` 开始的后半截）。
+    ///
+    /// **为什么**：仓库里大量 `{err}` 出现在**测试的断言消息**里
+    /// （`assert!(err.contains("名称"), "实际: {err}")`）——
+    /// 那是断言失败时的说明，**不是用户可见文案**。
+    /// 判成违规就成了误报；误报一多，守卫会被稀释，最后谁都不看它。
+    ///
+    /// **保持行号不变**：截断点之后的行**内容清空**、行号照旧，
+    /// 这样报出来的行号仍然对得上。
+    ///
+    /// 判据用的是**已剥离注释**的代码——文档注释里提到 `mod tests` 不算数。
+    fn strip_test_module(lines: &[String]) -> Vec<String> {
+        let cut = lines
+            .iter()
+            .position(|l| l.contains("mod tests {"))
+            .unwrap_or(lines.len());
+        let mut out = lines.to_vec();
+        for l in out.iter_mut().skip(cut) {
+            l.clear();
+        }
+        out
+    }
+
     /// domain 层与命令层都不得再直接用 `brief_error`——那会把 SQLite 英文原文漏给用户。
     ///
     /// **扫描范围**：`src/domain/**` 与 `src/commands/**`（**递归**）。
@@ -1221,26 +1262,34 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut offenders: Vec<String> = Vec::new();
         let mut scanned = 0usize;
+        // **目录**：domain / commands（递归）。
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
         for sub in ["domain", "commands"] {
             let dir = root.join(sub);
             if !dir.is_dir() {
                 continue;
             }
-            let mut files = Vec::new();
             collect_rs_files(&dir, &mut files);
-            for path in files {
-                scanned += 1;
-                let src = std::fs::read_to_string(&path).expect("读源文件");
-                let lines: Vec<&str> = src.lines().collect();
-                for (i, code) in strip_comments(&src).iter().enumerate() {
-                    if code.contains("{e}") {
-                        offenders.push(format!(
-                            "{}:{}: {}",
-                            path.display(),
-                            i + 1,
-                            lines.get(i).copied().unwrap_or("").trim()
-                        ));
-                    }
+        }
+        // **单文件**：`state.rs` 也会返回用户可见的错误文案。
+        let state_file = root.join("state.rs");
+        if state_file.is_file() {
+            files.push(state_file);
+        }
+        for path in files {
+            scanned += 1;
+            let src = std::fs::read_to_string(&path).expect("读源文件");
+            let lines: Vec<&str> = src.lines().collect();
+            // **只扫生产代码**：测试模块里的断言消息不算违规。
+            let code_lines = strip_test_module(&strip_comments(&src));
+            for (i, code) in code_lines.iter().enumerate() {
+                if find_bare_error_interpolations(code) {
+                    offenders.push(format!(
+                        "{}:{}: {}",
+                        path.display(),
+                        i + 1,
+                        lines.get(i).copied().unwrap_or("").trim()
+                    ));
                 }
             }
         }
@@ -1286,6 +1335,49 @@ fn f(e: &str) -> String {
         assert!(
             codes.iter().any(|c| c.contains("{e}")),
             "代码里的裸插值必须被抓住：{codes:?}"
+        );
+
+        // 变量名集合扩到 err / error / cause 之后，这三个也必须被抓住。
+        for name in ["err", "error", "cause"] {
+            let sample = format!("fn f({name}: &str) -> String {{ format!(\"失败: {{{name}}}\") }}");
+            let codes = strip_comments(&sample);
+            assert!(
+                codes.iter().any(|c| find_bare_error_interpolations(c)),
+                "代码里的裸插值 {{{name}}} 必须被抓住"
+            );
+        }
+
+        // **测试模块里的 `{err}` 不算违规**——那是断言消息，不是用户可见文案。
+        let in_tests = r#"
+fn production() -> i32 { 1 }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() {
+        let err = "x";
+        assert!(err.contains("a"), "实际: {err}");
+    }
+}
+"#;
+        let codes = strip_test_module(&strip_comments(in_tests));
+        assert!(
+            !codes.iter().any(|c| find_bare_error_interpolations(c)),
+            "测试模块里的断言消息不该被判违规"
+        );
+
+        // 反过来：写在 `mod tests {` **之前**的 `{err}` 必须被抓住。
+        let in_production = r#"
+fn production(err: &str) -> String {
+    format!("失败: {err}")
+}
+#[cfg(test)]
+mod tests {
+}
+"#;
+        let codes = strip_test_module(&strip_comments(in_production));
+        assert!(
+            codes.iter().any(|c| find_bare_error_interpolations(c)),
+            "生产代码里的裸插值必须被抓住"
         );
     }
 

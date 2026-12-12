@@ -68,7 +68,7 @@ const TERMINAL_STATUSES: [&str; 2] = [STATUS_SUCCESS, STATUS_FAILED];
 /// 标记任务结束。
 pub fn finish(conn: &DbConn, id: i64, status: &str, message: Option<&str>) -> Result<(), String> {
     if !ALL_STATUSES.contains(&status) {
-        return Err(format!("未知的任务状态：{status}"));
+        return Err(format!("未知的任务状态: {status}"));
     }
     let n = conn
         .execute(
