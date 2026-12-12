@@ -12236,7 +12236,17 @@ export interface Material {
 在文件末尾追加：
 
 ```ts
-/** 一次采集的结果汇总（后端 `models::CollectReport`）。 */
+/**
+ * 一次采集的结果汇总（后端 `models::CollectReport`）。
+ *
+ * **目前没有任何命令返回它**：后端把采集结果压成一句**中文**写进
+ * `task_run.message`（`commands::material::summarize`），
+ * `collect_materials` 只回 `TaskRun`（此刻 `message` 还是 `null`）。
+ * 所以前端**拿不到**这八个字段——
+ * 别去 `listTaskRuns()` 的中文里正则抠数字，文案一改就显示错数。
+ *
+ * 它留在 `types/models.ts` 只是为了**与 Rust 侧一一对应**（后端加字段时这里要跟）。
+ */
 export interface CollectReport {
   sources: number
   fetched: number
@@ -12287,18 +12297,31 @@ export interface Progress {
 export interface SourceConfigInput {
   /** `0` = 新建，`> 0` = 更新那一条。**新建也必须传 0**。 */
   id: number
-  kind?: string | null
-  name?: string | null
-  url?: string | null
+  /**
+   * 这五个字段**不许传 `null`**。
+   *
+   * 后端这五个是**单层** `Option<T>`：serde 看到 `null` 直接给 `None`，
+   * 与「不传这个键」**完全同义**（都是「不改它」）。
+   * 于是「把名称清空」写成 `name: null` 会**静默不生效**——
+   * 后端返回成功、界面提示成功，列表里的名字却纹丝不动。
+   *
+   * 要清空名称请传 `''`：后端会校验并给出**中文**错误
+   * （「采集源名称不能为空」），失败得**看得见**。
+   */
+  kind?: string
+  name?: string
+  url?: string
   /**
    * `null` = **显式清空分类**；**不传这个键** = 不动它。
    *
-   * 两者意思相反，别用 `category: undefined` 糊弄——
+   * **只有这一个字段是双层 `Option<Option<String>>`**，
+   * 后端才分得开「没传」与「传了 null」——两者意图相反。
+   * 别用 `category: undefined` 糊弄——
    * `undefined` 的键在 `JSON.stringify` 里会被丢掉，等于「不传」。
    */
   category?: string | null
-  weight?: number | null
-  enabled?: boolean | null
+  weight?: number
+  enabled?: boolean
 }
 ```
 
@@ -12314,9 +12337,18 @@ import type { UnlistenFn } from '@tauri-apps/api/event'
  * **为什么要包一层**：测试里要能替换事件源。
  * 直接在 store 里 `import { listen } from '@tauri-apps/api/event'`，
  * 测试就得去 mock 整个 Tauri 包；包一层之后 mock 自己的一行就行。
+ *
+ * **订阅失败不许把英文原文抛出去**：框架产的异常是英文，
+ * 直接冒到界面上就是英文。这里换成一句**纯中文**抛出去，
+ * 原始异常只进控制台；调用方用 `withToast` 包一层就能弹中文提示。
  */
 export async function onEvent<T>(name: string, handler: (payload: T) => void): Promise<UnlistenFn> {
-  return listen<T>(name, (e) => handler(e.payload))
+  try {
+    return await listen<T>(name, (e) => handler(e.payload))
+  } catch (e) {
+    console.error(`[事件订阅] ${name} 订阅失败`, e)
+    throw new Error('无法订阅事件')
+  }
 }
 ```
 
@@ -12325,7 +12357,6 @@ export async function onEvent<T>(name: string, handler: (payload: T) => void): P
 ```ts
 import { invokeApi } from './client'
 import type {
-  CollectReport,
   Material,
   Progress,
   SourceConfig,
@@ -12400,7 +12431,13 @@ export const deleteSource = async (id: number): Promise<boolean> => {
 export const listTaskRuns = (limit?: number | null) =>
   invokeApi<TaskRun[]>('list_task_runs', { limit: limit ?? null })
 
-export type { CollectReport, Progress }
+/**
+ * **只重导出 `Progress`**：`CollectReport` **不重导出**——
+ * 目前没有任何命令返回它（采集结果只落在 `task_run.message` 这一句中文里），
+ * 在这一层导出它会让人以为「API 能拿到结构化的采集统计」。
+ * 它留在 `types/models.ts` 当后端镜像即可。
+ */
+export type { Progress }
 ```
 
 - [ ] **Step 4: 收紧 `withToast` 的错误文案**
@@ -12429,32 +12466,46 @@ function hasChinese(s: string): boolean {
  *
  * **英文原文只进控制台**：界面上要么显示后端给的中文原因，
  * 要么给一句兜底的中文，绝不把英文原文弹给用户。
+ *
+ * **冒号用半角「: 」**：这是**错误文案**（「动作: 原因」），
+ * 与后端文案口径一致——同屏上不会半角全角混用（M10）。
  */
 export async function withToast<T>(p: Promise<T>, label: string): Promise<T | null> {
   try {
     return await p
   } catch (e) {
-    const raw = String(e)
+    // `Error` 只取 `message`：`String(e)` 会带上 `Error: ` 前缀，
+    // 那是英文，会混进中文提示里。
+    const raw = e instanceof Error ? e.message : String(e)
     console.error(`[${label}] 调用失败`, e)
-    messageApi().error(`${label}失败：${hasChinese(raw) ? raw : '未知原因'}`)
+    messageApi().error(`${label}失败: ${hasChinese(raw) ? raw : '未知原因'}`)
     return null
   }
 }
 ```
 
-在 `src/api/__tests__/client.test.ts` 里追加一条：
+在 `src/api/__tests__/client.test.ts` 里追加两条：
 
 ```ts
   it('英文错误不原样弹给用户', async () => {
     vi.mocked(invoke).mockRejectedValue('invalid args `source` for command `save_source`: invalid type: string "x", expected i64')
     const r = await withToast(invoke('x'), '保存采集源')
     expect(r).toBeNull()
-    expect(errorMock).toHaveBeenCalledWith('保存采集源失败：未知原因')
+    expect(errorMock).toHaveBeenCalledWith('保存采集源失败: 未知原因')
+  })
+
+  it('Error 对象只取 message，不把 "Error: " 前缀混进提示', async () => {
+    vi.mocked(invoke).mockRejectedValue(new Error('无法订阅事件'))
+    const r = await withToast(invoke('x'), '订阅采集进度')
+    expect(r).toBeNull()
+    expect(errorMock).toHaveBeenCalledWith('订阅采集进度失败: 无法订阅事件')
   })
 ```
 
-> 已有那条「失败时弹出中文提示并返回 null」的用例**不用改**——
-> 它 mock 的错误是「连接失败」，含中文，原样显示。
+> 已有那条「失败时弹出中文提示并返回 null」的用例**要改一处**——
+> 它 mock 的错误是「连接失败」（含中文，原样显示），
+> 但冒号从**全角**改成**半角**了，断言要跟着改：
+> `'加载失败：连接失败'` → `'加载失败: 连接失败'`。
 
 - [ ] **Step 5: 跑类型检查**
 
@@ -12475,13 +12526,46 @@ Expected: 零错误
 pnpm test
 ```
 
-Expected: PASS（原有 4 个文件 15 条用例 + `client.test.ts` 新增 1 条 = 16 条）
+Expected: PASS（原有 4 个文件 15 条用例 + `client.test.ts` 新增 2 条 = 17 条）
 
 - [ ] **Step 7: 提交**
 
 ```bash
 git add src/types/models.ts src/api/material.ts src/api/events.ts src/api/client.ts src/api/__tests__/client.test.ts
 git commit -m "feat(ui): 素材相关类型与 API 封装，英文错误不再直出用户"
+```
+
+### Step 8: 代码质量复审的修复轮
+
+复审（规格符合性 ✅ 之后）提了 4 条，本步骤把它们改掉。**规格符合性的结论不变**——
+这 4 条都是「规格没写清/实现与意图不符」，不是「多做少做」。
+
+| # | 严重度 | 问题 | 失败场景 | 改法 |
+|---|---|---|---|---|
+| **Q1** | 中 | `SourceConfigInput` 的 `kind`/`name`/`url`/`weight`/`enabled` 允许传 `null` | 用户清空「名称」→ 页面按既有惯例发 `name: null` → 后端是**单层** `Option<String>`，serde 见 `null` 即 `None` = **没传** → **静默不改**；`save_source` 返回成功、store 返回 `true`、列表里名字纹丝不动，**没有任何报错**。而同一张表单清空「分类」→ `category: null` → 真的被清空了——两个字段的「清空」行为相反 | 这五个字段改成**不带 `\| null`**（`name?: string` 等）。清空名称请传 `''`，后端 `validate` 会给**中文**错误「采集源名称不能为空」，失败看得见。**只有 `category` 保留 `\| null`**（后端是双层 `Option<Option<String>>`，`null` 才是「显式清空」） |
+| **Q2** | 中 | 订阅进度事件失败时，异常一路冒到 Vue 的 errorHandler，用户点「采集」**毫无反应**（没有提示、没有转圈、按钮像坏了），而且异常是英文 | `listen('task://progress')` 失败（事件名写错 / IPC 失败）→ store 的 `ensureListening()` reject → 页面 `@click` 没 await → Vue 默认只 console 一下 | **分两层修**：(a) `api/events.ts` 把订阅失败换成一句**纯中文**的 `Error` 再抛（原始英文只进控制台）；(b) **store 侧**（Task 11）用 `withToast` 包住订阅、失败就**不发起采集**——没有进度事件就不知道任务何时结束，转圈会永远转下去 |
+| **Q3** | 中·建议 | `api/material.ts` 重导出了 `CollectReport`，但**没有任何命令返回它** | 后端把采集结果压成一句中文写进 `task_run.message`，`collect_materials` 只回 `TaskRun`。下一轮想显示「新增 12 条」的人会去 `listTaskRuns()` 的中文里**正则抠数字**——文案一改就显示错数 | `api/material.ts` 只重导出 `Progress`；`CollectReport` 留在 `types/models.ts` 当后端镜像，并**在注释里写明**「目前拿不到，别抠数字」 |
+| **Q4** | 低 | 错误 toast 用**全角**「：」，而后端错误文案是**半角**「: 」——同屏两种冒号并存（M10） | 弹窗是「保存采集源失败：未知原因」，后端给的是「读取采集源失败: 数据库正忙」 | toast 前缀改**半角** `${label}失败: `；同步改 `client.test.ts` 的两条断言 |
+
+> **Q2 的落点**：本任务（Task 10）改 `api/events.ts` 与 `api/client.ts`；
+> store 侧那一半落在 **Task 11**——`ensureListening()` 改成返回 `Promise<boolean>`，
+> `collect()` 用 `withToast` 包住它、订阅失败就**不发起采集**。
+> Task 11 的规格已按此改好。
+
+- [ ] **Step 9: 跑测试确认通过**
+
+```bash
+pnpm typecheck
+pnpm test
+```
+
+Expected: typecheck 零错误；test **17 条**全绿（4 个文件）。
+
+- [ ] **Step 10: 提交**
+
+```bash
+git add src/types/models.ts src/api/material.ts src/api/events.ts src/api/client.ts src/api/__tests__/client.test.ts
+git commit -m "fix(ui): 采集源输入的 null 语义收紧，错误文案统一半角冒号"
 ```
 
 ---
@@ -12550,7 +12634,7 @@ export const useMaterialStore = defineStore('material', () => {
   /** 进度事件的退订函数。 */
   let unlisten: (() => void) | null = null
   /** 正在进行的订阅动作。用来防止并发时重复订阅。 */
-  let listening: Promise<void> | null = null
+  let listening: Promise<boolean> | null = null
   /** 已经收到终态的任务 id。用来处理「终态先于 invoke 返回」的竞态。 */
   const finishedTaskIds = new Set<number>()
 
@@ -12584,13 +12668,17 @@ export const useMaterialStore = defineStore('material', () => {
    * 第二次会把第一次的监听退掉——第一条流的 `done = true` 永远收不到，
    * 于是「正在采集」的转圈永远不消失。
    * 改成「一个监听器 + 按 `taskId` 路由」之后，两条流互不干扰。
+   *
+   * **返回是否订阅成功**；订阅失败时**抛异常**（原始英文异常只进控制台），
+   * 由调用方用 `withToast` 弹一句**中文**提示。
    */
-  async function ensureListening(): Promise<void> {
-    if (unlisten) return
+  async function ensureListening(): Promise<boolean> {
+    if (unlisten) return true
     if (!listening) {
       listening = onEvent<Progress>(PROGRESS_EVENT, onProgress)
         .then((u) => {
           unlisten = u
+          return true
         })
         .catch((e) => {
           // 订阅失败要能重试，不能把一个 rejected 的 promise 永久缓存住。
@@ -12598,7 +12686,7 @@ export const useMaterialStore = defineStore('material', () => {
           throw e
         })
     }
-    await listening
+    return await listening
   }
 
   /** 拉素材列表。 */
@@ -12643,10 +12731,15 @@ export const useMaterialStore = defineStore('material', () => {
    * 进度事件会在这之后陆续到达。此处退订 = 前端一个进度都收不到。
    * 正确的时机是收到 `done = true` 那一条——而那条事件属于**哪个任务**
    * 要靠 `taskId` 判断，所以监听是全局的、不是每次采集一份。
+   *
+   * **订阅失败就不采集**：没有进度事件就不知道任务什么时候结束，
+   * 转圈会永远转下去——比「这次没采成」更糟。
+   * `withToast` 会把英文的原始异常换成一句**中文**提示。
    */
   async function collect(ipId: number): Promise<void> {
     currentIpId.value = ipId
-    await ensureListening()
+    const subscribed = await withToast(ensureListening(), '订阅采集进度')
+    if (!subscribed) return
     pendingCollects.value += 1
     try {
       const task = await withToast(collectMaterials(ipId), '触发采集')
@@ -12766,10 +12859,21 @@ vi.mock('../../api/events', () => ({
  * `createDiscreteApi`，而本机 vitest 是 `environment: 'node'`（没有 DOM），
  * 不 mock 的话整个 naive-ui 会被拖进来。
  *
+ * **语义要跟真的 `withToast` 一致**：失败时返回 `null`（不是把异常抛出去）。
+ * 真的那个会把英文的原始异常换成一句中文提示再返回 `null`。
+ * mock 只写 `async (p) => p` 的话，失败路径会**把异常抛出去**——
+ * 与生产行为对不上（生产是「返回 null，由调用方自己判」）。
+ *
  * 参考 `src/stores/__tests__/ip.test.ts` 的写法。
  */
 vi.mock('../../api/client', () => ({
-  withToast: async (p: Promise<unknown>) => p,
+  withToast: async (p: Promise<unknown>) => {
+    try {
+      return await p
+    } catch {
+      return null
+    }
+  },
 }))
 
 import { useMaterialStore } from '../material'
@@ -12896,6 +13000,21 @@ describe('素材 store', () => {
     expect(ok).toBe(true)
     expect(api.listSources).toHaveBeenCalled()
   })
+
+  /**
+   * **订阅进度失败不许静默**：点「采集」而进度订阅不上，
+   * 用户既看不到提示、也看不到转圈停止——按钮像坏了。
+   *
+   * 订阅失败时**不发起采集**：没有进度事件就不知道任务何时结束，
+   * 转圈会永远转下去——比「这次没采成」更糟。
+   */
+  it('订阅进度失败时不发起采集，也不进 collecting', async () => {
+    vi.mocked(onEvent).mockRejectedValueOnce(new Error('无法订阅事件'))
+    const store = useMaterialStore()
+    await store.collect(1)
+    expect(api.collectMaterials).not.toHaveBeenCalled()
+    expect(store.collecting).toBe(false)
+  })
 })
 ```
 
@@ -12905,7 +13024,7 @@ describe('素材 store', () => {
 pnpm test
 ```
 
-Expected: PASS（原有 4 个文件 + 新增 1 个文件，新文件共 9 条用例）
+Expected: PASS（原有 5 个文件 + 新增 1 个文件，新文件共 10 条用例）
 
 > 本机 vitest 是 `environment: 'node'`，**不要写组件测试**（jsdom 31 在本机是坏的）。
 > store 测试不需要 DOM——它只测状态与调用。
