@@ -23,14 +23,29 @@ function messageApi(): MessageApi {
 }
 
 /**
+ * 错误文案里有没有中文。
+ *
+ * 后端 `domain/**` 与 `commands/**` 给用户的都是中文，
+ * Tauri 框架自己产生的错误（参数键不对、命令找不到）是英文。
+ */
+function hasChinese(s: string): boolean {
+  return /[一-龥]/.test(s)
+}
+
+/**
  * 统一的 invoke 包装：成功返回结果，失败弹一次中文提示并返回 null。
  * 错误处理只写这一处，页面层不再重复 try/catch。
+ *
+ * **英文原文只进控制台**：界面上要么显示后端给的中文原因，
+ * 要么给一句兜底的中文，绝不把英文原文弹给用户。
  */
 export async function withToast<T>(p: Promise<T>, label: string): Promise<T | null> {
   try {
     return await p
   } catch (e) {
-    messageApi().error(`${label}失败：${String(e)}`)
+    const raw = String(e)
+    console.error(`[${label}] 调用失败`, e)
+    messageApi().error(`${label}失败：${hasChinese(raw) ? raw : '未知原因'}`)
     return null
   }
 }

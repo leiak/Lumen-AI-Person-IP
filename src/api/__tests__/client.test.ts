@@ -28,4 +28,11 @@ describe('withToast', () => {
     expect(r).toBeNull()
     expect(errorMock).toHaveBeenCalledWith('加载失败：连接失败')
   })
+
+  it('英文错误不原样弹给用户', async () => {
+    vi.mocked(invoke).mockRejectedValue('invalid args `source` for command `save_source`: invalid type: string "x", expected i64')
+    const r = await withToast(invoke('x'), '保存采集源')
+    expect(r).toBeNull()
+    expect(errorMock).toHaveBeenCalledWith('保存采集源失败：未知原因')
+  })
 })

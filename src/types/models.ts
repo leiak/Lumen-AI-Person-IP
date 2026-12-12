@@ -44,6 +44,17 @@ export interface IpProfile {
   updatedAt: string | null
 }
 
+/** 素材分类。取值来自后端 `domain::classify` 的五个桶。 */
+export const MATERIAL_CATEGORIES = [
+  '热点选题',
+  '干货素材',
+  '用户痛点',
+  '争议话题',
+  '避雷内容',
+] as const
+
+export type MaterialCategory = (typeof MATERIAL_CATEGORIES)[number]
+
 export interface Material {
   id: number
   ipId: number
@@ -55,9 +66,12 @@ export interface Material {
   summary: string | null
   content: string | null
   category: string | null
-  hotScore: number
+  /** `null` = **未打分**（手动录入），不是 0 分。 */
+  hotScore: number | null
   usedCount: number
   fingerprint: string | null
+  /** 原文发布时间。热度分按它衰减，不是入库时间。 */
+  publishedAt: string | null
   createdAt: string | null
 }
 
@@ -153,4 +167,69 @@ export interface PromptPreview {
   history: string
   current: string
   full: string
+}
+
+/** 一次采集的结果汇总（后端 `models::CollectReport`）。 */
+export interface CollectReport {
+  sources: number
+  fetched: number
+  inserted: number
+  updated: number
+  skipped: number
+  /** 被单源条数上限砍掉的条目数。 */
+  truncated: number
+  /**
+   * **出错的源**数量（不含系统级错误）。
+   *
+   * 与后端采集器的收尾文案同源同口径——用户会同时看到两条文案，
+   * 数字必须对得上。
+   */
+  failedSources: number
+  errors: string[]
+}
+
+/** 任务进度事件（后端 `models::Progress`）。 */
+export interface Progress {
+  job: string
+  /**
+   * 任务记录 id（`task_run.id`）。
+   *
+   * 用来区分并发跑的两条采集流——同一个 `job` 可能对应多个任务。
+   */
+  taskId: number
+  pct: number
+  msg: string
+  /** 最后一条进度。`done = false` 的事件后面可能还有。 */
+  done: boolean
+}
+
+/**
+ * 采集源的**输入形状**（发给后端的）。
+ *
+ * **与 `SourceConfig` 的区别**：`SourceConfig` 是「现在是什么样」——
+ * 每个字段都有值，还带着服务端自己填的 `createdAt`。
+ * 这个是「要改什么」——**字段可以不传**，不传 = **不改它**。
+ *
+ * **为什么不能直接发 `SourceConfig`**：那样缺字段会被后端补成默认值，
+ * 用户刚停用的源（`enabled = false`）会**默默变回启用**——
+ * 那是静默的数据损坏（Rust 侧 Task 9i 修的就是它）。
+ *
+ * `id` **必填**：`0` 表示新建。后端分不清「没传 id」是新建还是更新，
+ * 所以没传会直接报中文错。
+ */
+export interface SourceConfigInput {
+  /** `0` = 新建，`> 0` = 更新那一条。**新建也必须传 0**。 */
+  id: number
+  kind?: string | null
+  name?: string | null
+  url?: string | null
+  /**
+   * `null` = **显式清空分类**；**不传这个键** = 不动它。
+   *
+   * 两者意思相反，别用 `category: undefined` 糊弄——
+   * `undefined` 的键在 `JSON.stringify` 里会被丢掉，等于「不传」。
+   */
+  category?: string | null
+  weight?: number | null
+  enabled?: boolean | null
 }
