@@ -13517,7 +13517,7 @@ CSP 是这一层唯一的防线。
 
 ```vue
 <script setup lang="ts">
-import { computed, h, onMounted, ref, watch } from 'vue'
+import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   NButton, NCard, NDataTable, NEmpty, NForm, NFormItem, NInput,
   // **NInputNumber 不能漏**：模板里用了 `<n-input-number>`（权重输入）。
@@ -13711,6 +13711,22 @@ onMounted(async () => {
 
 // 切换人设后重新拉素材
 watch(currentIpId, () => void reload())
+
+/**
+ * 页面卸载时退订进度监听。
+ *
+ * **为什么必须在这里做**：store 里的 `onScopeDispose` 只在 `store.$dispose()`
+ * 时才触发，而本应用的 pinia 从不被 dispose（`main.ts` 只
+ * `app.use(createPinia())`，没有人调 `pinia.dispose()` 或 `$dispose()`）——
+ * 所以**组件卸载走不到那条注册**。真正的卸载清理只有页面能做。
+ *
+ * `stopListening()` 会一并复位 `runningTaskIds`：退订之后那些任务的终态
+ * 永远收不到，不复位的话转圈会永远转下去。
+ *
+ * 重新进页面时不用管订阅：下一次点「采集」会由 store 里的
+ * `ensureListening()` 重新订阅（`unlisten` 已经是 null）。
+ */
+onUnmounted(() => mat.stopListening())
 </script>
 
 <template>
