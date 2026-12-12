@@ -2848,9 +2848,14 @@ pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
 /// **`id` 没传 → 报错**：分不清是「新建」还是「更新」。
 /// 以前这里会静默新建一条——用户以为在编辑，系统给他**复制**了一个源。
 ///
-/// **落库走 `write_source`**（不是 `save`）——`save` 与 `save_input`
-/// 的差别只在「怎么把字段凑齐」，凑齐之后都写同一份实体。
+/// **落库走 `write_source`（新建）/ `write_source_on`（更新）**——
+/// `save`（全量）与 `save_input`（部分更新）最终都落进 `write_source_on`，
+/// 差别只在「怎么把字段凑齐」。
 /// 若这里调 `save`、而 `save` 又转调 `save_input`，就成了**互相递归**。
+///
+/// **更新的读-改-写在同一个事务里**（`IMMEDIATE`）：
+/// 分成两条连接时，中间有一个窗口——别人在这期间改了同一行，
+/// 我们会把他的改动**用旧值覆盖回去**（丢更新）。
 pub fn save_input(pool: &DbPool, input: &SourceConfigInput) -> Result<SourceConfig, String> {
     let id = input
         .id
@@ -3340,6 +3345,36 @@ mod tests {
             "没传 category 不该把它清空，实际: {:?}",
             got.category
         );
+    }
+
+    /// **更新必须真的落库**——返回值不算数。
+    ///
+    /// **守的是哪一步**：`save_input` 的更新路径在事务里写完就 `tx.commit()`。
+    /// 而返回值里的字段是**事务内**读出来的（还没提交就读到了自己写的），
+    /// 所以「返回值对」**证明不了**「库里对」。
+    ///
+    /// **失败场景**：哪天有人把 `tx.commit()` 换成 `drop(tx)`（回滚），
+    /// 用户点「保存」看到新名字、弹出成功提示，**库里还是旧值**——
+    /// 刷新一下改动就没了，而**一条测试都不会红**。
+    #[test]
+    fn save_input_update_is_persisted_to_the_database() {
+        let (_dir, pool) = temp_pool();
+        let saved = save(&pool, &source()).expect("保存");
+        let old_name = saved.name.clone();
+
+        let input = SourceConfigInput {
+            id: Some(saved.id),
+            name: Some("新名字".into()),
+            ..Default::default()
+        };
+        let got = save_input(&pool, &input).expect("更新");
+        assert_eq!(got.name, "新名字", "返回值应是新名字");
+
+        // **二次查库**：用 `get` 从库里读，而不是看返回值。
+        // `get` 自己从连接池取一条连接，读到的是**已提交**的数据。
+        let row = get(&pool, saved.id).expect("更新后应仍能查到这一行");
+        assert_eq!(row.name, "新名字", "库里必须真的是新名字");
+        assert_ne!(row.name, old_name, "这条断言要能区分「新」与「旧」");
     }
 
     /// **显式传 `enabled: false` 必须真的停用**。
@@ -7289,7 +7324,15 @@ impl Drop for CollectSlot {
         // **毒化也要把锁拿回来**：否则这个人设的采集位**永久泄漏**。
         // 这里可以安全地 recovering——临界区里只有 `HashSet::insert/remove`，
         // 它们不会 panic，也不会把集合弄坏。
-        let mut set = running_collects().lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = match running_collects().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                // 锁中毒：把锁拿回来继续用（临界区里只做集合增删，不会写坏），
+                // 但**要留痕**——否则将来真出事时，这里是零痕迹的。
+                tracing::warn!("采集状态锁中毒，已取回锁继续使用");
+                poisoned.into_inner()
+            }
+        };
         set.remove(&self.0);
     }
 }
@@ -7304,7 +7347,15 @@ impl Drop for CollectSlot {
 /// `HashSet::insert`，不会 panic、也不会把集合弄坏。原来的写法是
 /// 「一条报错、一条静默不释放」，后者会让那个人的采集位**永久泄漏**。
 fn acquire_collect_slot(ip_id: i64) -> Result<CollectSlot, String> {
-    let mut set = running_collects().lock().unwrap_or_else(|e| e.into_inner());
+    let mut set = match running_collects().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            // 锁中毒：把锁拿回来继续用（临界区里只做集合增删，不会写坏），
+            // 但**要留痕**——否则将来真出事时，这里是零痕迹的。
+            tracing::warn!("采集状态锁中毒，已取回锁继续使用");
+            poisoned.into_inner()
+        }
+    };
     if !set.insert(ip_id) {
         return Err("已有一个采集任务在运行，请等它结束后再试".to_string());
     }
@@ -7505,14 +7556,17 @@ async fn run_guarded(
 ///
 /// **为什么要单独抽一层**：`collect_materials` 命令要 `AppHandle`，
 /// 单测驱动不了——于是「守卫活到后台任务结束」这条**零覆盖**：
-/// 把 `let _slot = slot;` 写成 `let _ = slot;`（一进门就释放），
-/// 287 条测试照样全绿，而守卫已经**静默失效**了。
+/// 守卫只要没被交进后台任务，`drop` 会在**函数一进门**就把它释放掉，
+/// 而**全部单测照样全绿**，守卫已经**静默失效**了。
 ///
-/// **`_slot` 是参数、不是局部变量**：参数在函数返回前一定活着
-/// （带 `Drop` 的局部变量按作用域结束时析构，不会被提前释放），
-/// 于是「持有」这件事由**签名**保证，而不是靠某一行代码记得别 drop。
-/// 写成局部变量的话，一行「顺手清理」就能把它提前释放——
-/// 而 `let _slot = slot;` 在读者眼里极像一句废话。
+/// **`_slot` 是参数、不是局部变量**：所有权在**签名里交接**，
+/// 读代码时一眼看得见「这个守卫被交出去了」；
+/// 写成局部变量（`let _slot = slot;`）时，一行「顺手清理」
+/// 就能把它提前释放——而 `let _slot = slot;` 在读者眼里极像一句废话。
+///
+/// **注意**：参数**也一样能被显式 `drop`**——
+/// 签名交接所有权是**降低误写概率**，**不是**语法保证。
+/// 真正兜住这条的是那条用例（把 `drop(_slot)` 提前释放，用例会红）。
 async fn run_collect_guarded(
     _slot: CollectSlot,
     pool: DbPool,
