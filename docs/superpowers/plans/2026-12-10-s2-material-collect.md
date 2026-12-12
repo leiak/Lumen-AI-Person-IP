@@ -10193,6 +10193,10 @@ pub struct SourceConfig {
 ///
 /// **`id` 没传 → 报错**：分不清是「新建」还是「更新」。
 /// 以前这里会静默新建一条——用户以为在编辑，系统给他**复制**了一个源。
+///
+/// **落库走 `write_source`**（不是 `save`）——`save` 与 `save_input`
+/// 的差别只在「怎么把字段凑齐」，凑齐之后都写同一份实体。
+/// 若这里调 `save`、而 `save` 又转调 `save_input`，就成了**互相递归**。
 pub fn save_input(pool: &DbPool, input: &SourceConfigInput) -> Result<SourceConfig, String> {
     let id = input
         .id
@@ -10200,8 +10204,9 @@ pub fn save_input(pool: &DbPool, input: &SourceConfigInput) -> Result<SourceConf
     if id < 0 {
         return Err("采集源 id 非法".to_string());
     }
-    if id == 0 {
-        let src = SourceConfig {
+    let src = if id == 0 {
+        // 新建：缺的字段才用默认值。
+        SourceConfig {
             id: 0,
             kind: input.kind.clone().unwrap_or_else(|| KIND_RSS.to_string()),
             name: input.name.clone().unwrap_or_default(),
@@ -10210,63 +10215,119 @@ pub fn save_input(pool: &DbPool, input: &SourceConfigInput) -> Result<SourceConf
             weight: input.weight.unwrap_or(1.0),
             enabled: input.enabled.unwrap_or(true),
             created_at: None,
-        };
-        return save(pool, &src);
-    }
-    // 更新：先把库里那一行读出来，**缺的字段沿用旧值**。
-    let current = match get(pool, id) {
-        Ok(c) => c,
-        Err(msg) if msg.contains("不存在") => {
-            return Err("采集源不存在，可能已被删除".to_string());
         }
-        Err(msg) => return Err(msg),
+    } else {
+        // 更新：先把库里那一行读出来，**缺的字段沿用旧值**。
+        let current = match get(pool, id) {
+            Ok(c) => c,
+            Err(msg) if msg.contains("不存在") => {
+                return Err("采集源不存在，可能已被删除".to_string());
+            }
+            Err(msg) => return Err(msg),
+        };
+        SourceConfig {
+            id,
+            kind: input.kind.clone().unwrap_or(current.kind),
+            name: input.name.clone().unwrap_or(current.name),
+            url: input.url.clone().unwrap_or(current.url),
+            // `category` 是两层：外层 `None` = 没传（沿用旧值），
+            // `Some(None)` = 显式清空，`Some(Some(v))` = 设成 v。
+            category: match &input.category {
+                Some(v) => v.clone(),
+                None => current.category,
+            },
+            weight: input.weight.unwrap_or(current.weight),
+            enabled: input.enabled.unwrap_or(current.enabled),
+            created_at: current.created_at,
+        }
     };
-    let src = SourceConfig {
-        id,
-        kind: input.kind.clone().unwrap_or(current.kind),
-        name: input.name.clone().unwrap_or(current.name),
-        url: input.url.clone().unwrap_or(current.url),
-        // `category` 是两层：外层 `None` = 没传（沿用旧值），
-        // `Some(None)` = 显式清空，`Some(Some(v))` = 设成 v。
-        category: match &input.category {
-            Some(v) => v.clone(),
-            None => current.category,
-        },
-        weight: input.weight.unwrap_or(current.weight),
-        enabled: input.enabled.unwrap_or(current.enabled),
-        created_at: current.created_at,
-    };
-    save(pool, &src)
+    // **校验照旧**：合并出来的实体也要过 `validate`——
+    // 「名字为空」「权重是 NaN」不能因为走的是部分更新路径就被放过去。
+    validate(&src)?;
+    write_source(pool, &src)
 }
 ```
 
-### Step 5: `domain/source_config.rs` —— `save` 改成转调 `save_input`
+### Step 5: `domain/source_config.rs` —— 把落库那一步抽成 `write_source`
 
-**不是为了少写代码，是为了不写两套合并逻辑**。
-把 `save` 改成：
+**`save` 与 `save_input` 共用同一份落库逻辑**——
+它们的差别只在「怎么把字段凑齐」，凑齐之后都是「把这一份实体写进去」。
+落库逻辑**只留一份**，免得改了一处忘了另一处。
+
+把现在 `save` 的**函数体**（从 `let conn = conn(pool)?;` 那一行
+到末尾的 `get_with(&conn, id)`）原样搬进一个**私有**函数：
+
+```rust
+/// 落库那一步：把一份**已经凑齐**的实体写进去。
+///
+/// **私有**：`save`（全量）与 `save_input`（部分更新）共用它——
+/// 两者的差别只在「怎么把字段凑齐」，落库这一步是同一件事。
+fn write_source(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
+    let conn = conn(pool)?;
+    let weight = src.weight.clamp(MIN_WEIGHT, MAX_WEIGHT);
+    // 与 ip_profile 的 `opt()` 同口径：去首尾空白，全空当「没填」。
+    let category = src
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let id = if src.id > 0 {
+        let n = conn
+            .execute(
+                "UPDATE source_config SET kind = ?1, name = ?2, url = ?3, category = ?4,
+                 weight = ?5, enabled = ?6 WHERE id = ?7",
+                params![
+                    src.kind.trim(),
+                    src.name.trim(),
+                    src.url.trim(),
+                    category,
+                    weight,
+                    src.enabled,
+                    src.id,
+                ],
+            )
+            .map_err(|e| format!("更新采集源失败: {}", brief_db_error(&e)))?;
+        if n == 0 {
+            return Err("采集源不存在，可能已被删除".to_string());
+        }
+        src.id
+    } else {
+        conn.execute(
+            "INSERT INTO source_config (kind, name, url, category, weight, enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                src.kind.trim(),
+                src.name.trim(),
+                src.url.trim(),
+                category,
+                weight,
+                src.enabled,
+            ],
+        )
+        .map_err(|e| format!("新建采集源失败: {}", brief_db_error(&e)))?;
+        conn.last_insert_rowid()
+    };
+    get_with(&conn, id)
+}
+```
+
+`save` 本身改成：
 
 ```rust
 pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
-    let input = SourceConfigInput {
-        id: Some(src.id),
-        kind: Some(src.kind.clone()),
-        name: Some(src.name.clone()),
-        url: Some(src.url.clone()),
-        // `Some(None)` = 显式把分类清空——
-        // 全量保存的语义就是「这个字段就是空」。
-        category: Some(src.category.clone()),
-        weight: Some(src.weight),
-        enabled: Some(src.enabled),
-    };
-    save_input(pool, &input)
+    validate(src)?;
+    // 负 id 既不是「新建」（0）也不是「更新」（>0），落到 else 分支会静默新建一条。
+    if src.id < 0 {
+        return Err("采集源 id 非法".to_string());
+    }
+    write_source(pool, src)
 }
 ```
 
-> **注意**：`save` 原本的 `src.id < 0` 检查、`validate` 调用、
-> UPDATE / INSERT 的分支现在都在 `save_input` 里。
-> `save` 的**对外语义不变**：全量覆盖、校验照旧、负 id 照旧报错。
->
-> `save` 的 `impl` 里原有的注释（「`id == 0` 表示新建」等）保留即可。
+> **`save` 的对外语义不变**：全量覆盖、校验照旧、负 id 照旧报错、
+> 权重照样被夹到 `[0.1, 3.0]`、分类照样去空白、返回值照样是**落库后**的那份。
+> `save` 上面原有的文档注释（「`id == 0` 表示新建」等）保留即可。
 
 把 `use` 改成：
 
@@ -10403,6 +10464,31 @@ use crate::models::{SourceConfig, SourceConfigInput};
         assert!((got.weight - 1.0).abs() < 1e-9, "没传 weight 应默认 1.0");
         assert!(got.enabled, "没传 enabled 应默认启用");
         assert_eq!(list(&pool).expect("列出").len(), 1);
+    }
+
+    /// **部分更新路径也要过校验**——
+    /// 「名字是空白」不能因为走的是部分更新就被放过去。
+    ///
+    /// **这条守的是 `save_input` 里的 `validate(&src)?`**：
+    /// 合并出来的实体必须**过一遍** `validate`，
+    /// 否则「全量保存会拦、空名字」这条规则在部分更新路径上就漏了。
+    #[test]
+    fn save_input_partial_update_still_validates() {
+        let (_dir, pool) = temp_pool();
+        let saved = save(&pool, &source()).expect("保存");
+
+        let input = SourceConfigInput {
+            id: Some(saved.id),
+            // 全空白——`validate` 会 trim，空名字必须被拒。
+            name: Some("   ".into()),
+            ..Default::default()
+        };
+        let err = save_input(&pool, &input).expect_err("空名字应被拒");
+        assert!(err.contains("名称"), "应说明名称有问题，实际: {err}");
+        // **库里那一行没被动过**——校验失败不能改坏已有数据。
+        let rows = list(&pool).expect("列出");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, saved.name, "名字不该被改成空白的");
     }
 ```
 
@@ -10602,7 +10688,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --all-targets
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
-Expected: 全绿，**297 条**（Task 9g 之后的 287 条 + 本轮**新增** 10 条：
+Expected: 全绿，**298 条**（Task 9g 之后的 287 条 + 本轮**新增** 11 条：
 `source_config_input_keeps_missing_fields_as_none`、
 `source_config_input_distinguishes_absent_category_from_null`、
 `save_input_partial_update_keeps_enabled_and_weight`、
@@ -10610,6 +10696,7 @@ Expected: 全绿，**297 条**（Task 9g 之后的 287 条 + 本轮**新增** 10
 `save_input_can_clear_the_category_explicitly`、
 `save_input_without_id_is_refused_in_chinese`、
 `save_input_creates_with_defaults`、
+`save_input_partial_update_still_validates`、
 `a_second_collect_for_the_same_persona_is_refused`、
 `different_personas_can_collect_at_the_same_time`、
 `the_collect_slot_is_released_when_the_guard_is_dropped`）。
@@ -10628,6 +10715,8 @@ Expected: 全绿，**297 条**（Task 9g 之后的 287 条 + 本轮**新增** 10
 | 把 `acquire_collect_slot` 的 `if !set.insert(ip_id)` 改成 `set.insert(ip_id);` （即总是成功） | `a_second_collect_for_the_same_persona_is_refused` |
 | 删掉 `impl Drop for CollectSlot` | `the_collect_slot_is_released_when_the_guard_is_dropped` |
 | 把 `save_input` 的 `input.id.ok_or_else(...)` 改成 `input.id.unwrap_or(0)` | `save_input_without_id_is_refused_in_chinese` |
+| 把 `save_input` 里的 `validate(&src)?` 删掉 | `save_input_partial_update_still_validates` |
+| 把 `save_input` 更新分支末尾的 `write_source(pool, &src)` 改回 `save(pool, &src)`（`save` 又转调 `save_input` → **互相递归**） | 栈溢出（`cargo test` 直接崩）——这是**必须避免**的结构，不是靠用例守的 |
 
 ### Step 12: 提交
 
