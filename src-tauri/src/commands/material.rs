@@ -170,6 +170,10 @@ async fn run_guarded(
         // **必须补发终态进度**：前端只等 `done = true`，
         // 不发的话采集页的进度条会永远转圈——
         // 用户看到的是「界面卡住」，而不是「任务失败」。
+        //
+        // **文案说的是「任务体崩了」，不是「任务失败了」**：
+        // panic 可能发生在 success 已经写进库之后（最后那次进度发送里炸了），
+        // 此时任务行仍是「成功」——见 domain::task_run::finish_if_not_finished 的守卫。
         sink(Progress {
             job: JOB_COLLECT.to_string(),
             task_id,
@@ -181,7 +185,7 @@ async fn run_guarded(
         // success 之后（最后那次进度发送里炸了），
         // 无守卫的 finish 会把那条成功的任务改回 failed，还把采集汇总文案抹掉。
         let _ = write_with_retry(
-            pool.clone(),
+            pool,
             "标记任务失败",
             Arc::new(move |c: &DbConn| {
                 task_run::finish_if_not_finished(
@@ -825,11 +829,7 @@ mod tests {
         let task = task_run::start(&c, JOB_COLLECT).expect("创建任务");
         task_run::mark_running(&c, task.id).expect("标记运行");
 
-        let seen: Arc<Mutex<Vec<Progress>>> = Arc::new(Mutex::new(Vec::new()));
-        let seen_sink = seen.clone();
-        let sink: ProgressSink = Arc::new(move |p: Progress| {
-            seen_sink.lock().expect("取锁").push(p);
-        });
+        let (seen, sink) = progress_sink();
 
         run_guarded(pool.clone(), task.id, async { panic!("采集任务炸了") }, sink).await;
 
@@ -839,10 +839,64 @@ mod tests {
         assert_eq!(row.status, task_run::STATUS_FAILED, "panic 的任务应标成失败");
         assert!(row.ended_at.is_some(), "失败的任务应有结束时间");
 
-        let seen = seen.lock().expect("取锁");
+        let seen = seen.lock().expect("锁进度");
         assert!(
             seen.iter().any(|p| p.done),
             "panic 后必须发出 done = true 的终态进度，否则前端进度条永远转圈"
+        );
+    }
+
+    /// panic 发生在**任务已经写完 success 之后**时，那条任务必须**保持成功**——
+    /// 不能被改回 failed，原来那条采集汇总文案也不能被抹掉。
+    ///
+    /// **这个时序是真的**：panic 发生在**最后一次进度发送**里
+    /// （`finish_collect_job` 写完 success 之后、发终态进度时炸了）。
+    ///
+    /// **这条守的是 `run_guarded` 选用哪个写库函数**：
+    /// - `domain` 层那条同名测试直接调 domain 函数，**绕过**了 `run_guarded`；
+    /// - 「panic 标失败」那条测试的任务还在 `running` 态——
+    ///   带守卫与不带守卫的结果**完全一样**（都标成 failed）。
+    ///
+    /// 两条现有用例都杀不掉「把 `finish_if_not_finished` 换成 `finish`」这个变异，
+    /// 只能靠这条。
+    ///
+    /// **注意**：任务行**预先处于终态**是本用例的**前提**，不是异常——
+    /// `run_guarded` 在 `tokio::spawn` 之前不碰任务行，所以这是合法入参状态。
+    #[tokio::test]
+    async fn panic_after_a_successful_write_keeps_the_task_successful() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+        task_run::mark_running(&c, task.id).expect("标记运行");
+        // 采集已经跑完，结果也已经写进库了。
+        task_run::finish(&c, task.id, task_run::STATUS_SUCCESS, Some("采到 3 条")).expect("写成功");
+
+        let (seen, sink) = progress_sink();
+        // 最后那次进度发送里炸了。
+        run_guarded(
+            pool.clone(),
+            task.id,
+            async { panic!("最后一条进度炸了") },
+            sink,
+        )
+        .await;
+
+        let row = task_row(&pool, task.id);
+        assert_eq!(
+            row.status,
+            task_run::STATUS_SUCCESS,
+            "已经成功的任务不该被改回失败"
+        );
+        assert_eq!(
+            row.message.as_deref(),
+            Some("采到 3 条"),
+            "原来的采集汇总文案不该被抹掉"
+        );
+        // 前端仍然要收到一条终态进度，否则进度条永远转圈。
+        let seen = seen.lock().expect("锁进度");
+        assert!(
+            seen.iter().any(|p| p.done),
+            "panic 后仍必须发一条 done = true 的终态进度"
         );
     }
 
