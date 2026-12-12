@@ -1030,12 +1030,16 @@ mod tests {
     }
 
     /// 递归收集目录下的所有 `.rs` 文件（按路径排序，保证报错顺序稳定）。
+    ///
+    /// **读目录失败就 panic**：静默跳过会让守卫**悄悄少扫**——
+    /// 而 `assert!(scanned > 0)` 只保证「至少扫到一个」，扫到 1 个也算通过。
     fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
+        let entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("读目录失败 {}: {e}", dir.display()));
+        for entry in entries {
+            let path = entry
+                .unwrap_or_else(|e| panic!("读目录项失败 {}: {e}", dir.display()))
+                .path();
             if path.is_dir() {
                 collect_rs_files(&path, out);
             } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
@@ -1043,6 +1047,31 @@ mod tests {
             }
         }
         out.sort();
+    }
+
+    /// 守卫要扫的源文件清单：`domain/**` + `commands/**`（递归）+ `state.rs` + `error.rs`。
+    ///
+    /// **两条守卫共用同一份清单**：它们守的是**同一类问题**
+    /// （英文原文外泄给用户），扫描范围不一样就是自相矛盾——
+    /// 一条扫了 `state.rs`、另一条没扫，等于给 `state.rs` 开了个口子。
+    fn guarded_source_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for sub in ["domain", "commands"] {
+            let dir = root.join(sub);
+            // 目录不存在就跳过（不 panic）——某个切片还没建目录时，
+            // 这条守卫仍应照常跑完，而不是让整条测试失败。
+            if dir.is_dir() {
+                collect_rs_files(&dir, &mut files);
+            }
+        }
+        for single in ["state.rs", "error.rs"] {
+            let f = root.join(single);
+            if f.is_file() {
+                files.push(f);
+            }
+        }
+        files.sort();
+        files
     }
 
     /// 逐行剥离注释，只留下「代码部分」。
@@ -1147,14 +1176,51 @@ mod tests {
 
     /// 在一行「已剥离注释的代码」里找裸插值。
     ///
-    /// 匹配 `{e}` / `{err}` / `{error}` / `{cause}`。
+    /// 匹配 `{e}` / `{err}` / `{error}` / `{cause}`，
+    /// **以及它们的带格式说明符形态**（`{e:?}` / `{err:?}` / `{err:>10}`）。
     ///
     /// **为什么按名字盯**：用户可见文案里的错误一律应当**先翻成中文**再插值；
     /// 插值时用 `msg` / `reason` 这样的名字，一眼就能看出它已经是文案。
     fn find_bare_error_interpolations(code: &str) -> bool {
-        BARE_ERROR_VARS
-            .iter()
-            .any(|name| code.contains(&format!("{{{name}}}")))
+        BARE_ERROR_VARS.iter().any(|name| {
+            // `{err}` 与 `{err:?}` / `{err:>10}` 都要抓住——
+            // 只判 `{err}` 会漏掉最常见的 Debug 写法 `{err:?}`，
+            // 而那恰恰是把错误原文（Debug 形态）漏给用户的高发写法。
+            code.contains(&format!("{{{name}}}")) || code.contains(&format!("{{{name}:"))
+        })
+    }
+
+    /// 判据：这一行**就是一个 `mod tests` 声明**。
+    ///
+    /// **不能用 `contains("mod tests {")`**：字符串字面量里出现 `"mod tests {"`
+    /// 时，`contains` 会把那一行当成测试模块的起点，该行之后的**生产代码
+    /// 就再也不会被扫到**——守卫会**静默地**少扫半个文件。
+    ///
+    /// **残留风险（说明白，不夸大）**：本判据只认**单行**的 `mod tests` 声明；
+    /// 跨行的 raw string 里若正好有一行长得像声明，守卫会少扫那一段——
+    /// 那种写法在生产代码里不该出现。
+    fn is_test_module_start(line: &str) -> bool {
+        let mut t = line.trim();
+        // 跳过行首的属性：`#[cfg(test)]`。
+        while t.starts_with("#[") {
+            let Some(end) = t.find(']') else { break };
+            t = t[end + 1..].trim();
+        }
+        // 跳过可见性：`pub` / `pub(crate)`。
+        for prefix in ["pub(crate)", "pub"] {
+            if let Some(rest) = t.strip_prefix(prefix) {
+                t = rest.trim_start();
+                break;
+            }
+        }
+        let Some(rest) = t.strip_prefix("mod") else {
+            return false;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix("tests") else {
+            return false;
+        };
+        // `mod tests` 后面只允许空白 + `{`。
+        rest.trim_start().starts_with('{')
     }
 
     /// 掐掉文件里的**测试模块**（从第一个 `mod tests {` 开始的后半截）。
@@ -1167,11 +1233,12 @@ mod tests {
     /// **保持行号不变**：截断点之后的行**内容清空**、行号照旧，
     /// 这样报出来的行号仍然对得上。
     ///
-    /// 判据用的是**已剥离注释**的代码——文档注释里提到 `mod tests` 不算数。
+    /// 判据用的是**已剥离注释**的代码——文档注释里提到 `mod tests` 不算数；
+    /// 判据本身见 [`is_test_module_start`]。
     fn strip_test_module(lines: &[String]) -> Vec<String> {
         let cut = lines
             .iter()
-            .position(|l| l.contains("mod tests {"))
+            .position(|l| is_test_module_start(l))
             .unwrap_or(lines.len());
         let mut out = lines.to_vec();
         for l in out.iter_mut().skip(cut) {
@@ -1182,7 +1249,9 @@ mod tests {
 
     /// domain 层与命令层都不得再直接用 `brief_error`——那会把 SQLite 英文原文漏给用户。
     ///
-    /// **扫描范围**：`src/domain/**` 与 `src/commands/**`（**递归**）。
+    /// **扫描范围**：`src/domain/**` 与 `src/commands/**`（**递归**）
+    /// + `src/state.rs` + `src/error.rs`（见 [`guarded_source_files`]）。
+    ///
     /// 目录不存在就跳过（不 panic）——某个切片还没建目录时，这条守卫
     /// 仍应照常跑完，而不是让整条测试失败。
     ///
@@ -1193,34 +1262,28 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut offenders: Vec<String> = Vec::new();
         let mut scanned = 0usize;
-        for sub in ["domain", "commands"] {
-            let dir = root.join(sub);
-            if !dir.is_dir() {
-                // 目录不存在就跳过，不 panic。
-                continue;
-            }
-            let mut files = Vec::new();
-            collect_rs_files(&dir, &mut files);
-            for path in files {
-                scanned += 1;
-                let src = std::fs::read_to_string(&path).expect("读源文件");
-                let lines: Vec<&str> = src.lines().collect();
-                for (i, code) in strip_comments(&src).iter().enumerate() {
-                    if find_brief_error_calls(code) {
-                        offenders.push(format!(
-                            "{}:{}: {}",
-                            path.display(),
-                            i + 1,
-                            lines.get(i).copied().unwrap_or("").trim()
-                        ));
-                    }
+        let files = guarded_source_files(&root);
+        for path in files {
+            scanned += 1;
+            let src = std::fs::read_to_string(&path).expect("读源文件");
+            let lines: Vec<&str> = src.lines().collect();
+            // **只扫生产代码**：测试模块里的调用不算违规。
+            let code_lines = strip_test_module(&strip_comments(&src));
+            for (i, code) in code_lines.iter().enumerate() {
+                if find_brief_error_calls(code) {
+                    offenders.push(format!(
+                        "{}:{}: {}",
+                        path.display(),
+                        i + 1,
+                        lines.get(i).copied().unwrap_or("").trim()
+                    ));
                 }
             }
         }
         assert!(scanned > 0, "守卫本身失效：一个源文件都没扫到");
         assert!(
             offenders.is_empty(),
-            "domain 层与命令层不得直接用 brief_error（会把 SQLite 英文原文漏给用户），\
+            "domain 层、命令层、state.rs 与 error.rs 不得直接用 brief_error（会把 SQLite 英文原文漏给用户），\
              应改用 brief_db_error。违规处:\n{}",
             offenders.join("\n")
         );
@@ -1246,36 +1309,30 @@ mod tests {
         );
     }
 
-    /// **`domain/**` 与 `commands/**` 里不许出现 `{e}`。**
+    /// **`domain/**`、`commands/**`、`state.rs` 与 `error.rs` 里不许裸插值错误变量。**
     ///
-    /// `{e}` 是「我忘了把这个错误翻译成中文」的signature：
+    /// 名单见 [`BARE_ERROR_VARS`]：`e` / `err` / `error` / `cause`。
+    /// `{e}` 是「我忘了把这个错误翻译成中文」的签名：
     /// - `e` 若是 `rusqlite::Error` → SQLite 英文原文漏给用户；
     /// - `e` 若是 `JoinError` → tokio 的英文原文漏给用户；
     /// - `e` 已经是中文 `String` → 本身没问题，但**改名**（`msg` / `reason`）
     ///   就能一眼看出它是文案而不是原始错误。
     ///
+    /// `{e:?}` / `{err:?}` 这种**带格式说明符**的写法同样算裸插值——
+    /// Debug 形态的错误原文比 Display 更长，漏给用户的风险更大。
+    ///
     /// 所以规则很简单：**插值时用有语义的名字，不许用裸 `{e}`**。
     /// 上一条守卫只查 `brief_error(` 这个标识符，看不见裸插值——
     /// 这条把那个洞补上。
+    ///
+    /// **只扫生产代码**：测试模块里的断言消息（`"实际: {err}"`）不是用户可见文案，
+    /// 判成违规就是误报（见 [`strip_test_module`]）。
     #[test]
     fn domain_and_command_layers_do_not_interpolate_bare_error_variables() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut offenders: Vec<String> = Vec::new();
         let mut scanned = 0usize;
-        // **目录**：domain / commands（递归）。
-        let mut files: Vec<std::path::PathBuf> = Vec::new();
-        for sub in ["domain", "commands"] {
-            let dir = root.join(sub);
-            if !dir.is_dir() {
-                continue;
-            }
-            collect_rs_files(&dir, &mut files);
-        }
-        // **单文件**：`state.rs` 也会返回用户可见的错误文案。
-        let state_file = root.join("state.rs");
-        if state_file.is_file() {
-            files.push(state_file);
-        }
+        let files = guarded_source_files(&root);
         for path in files {
             scanned += 1;
             let src = std::fs::read_to_string(&path).expect("读源文件");
@@ -1296,7 +1353,7 @@ mod tests {
         assert!(scanned > 0, "守卫本身失效：一个源文件都没扫到");
         assert!(
             offenders.is_empty(),
-            "domain 层与命令层不许裸插值 {{e}}：\
+            "domain 层、命令层、state.rs 与 error.rs 不许裸插值 {{e}} / {{err}} / {{error}} / {{cause}}: \
              里面的错误多半还没翻译成中文（SQLite / tokio 的英文原文会漏给用户）。\
              已经翻好的错误请改名成 msg / reason 再插值。违规处:\n{}",
             offenders.join("\n")
@@ -1347,6 +1404,21 @@ fn f(e: &str) -> String {
             );
         }
 
+        // **带格式说明符的形态同样算裸插值**：`{err:?}` 是最常见的违规写法
+        // （Debug 形态的错误原文比 Display 更长，更容易把英文糊到用户脸上）。
+        // 只判 `{err}` 会漏掉它——所以这一段是必须的。
+        for sample in [
+            r#"fn f(err: &str) -> String { format!("失败: {err:?}") }"#,
+            r#"fn f(e: &str) -> String { format!("失败: {e:?}") }"#,
+            r#"fn f(err: &str) -> String { format!("失败: {err:>10}") }"#,
+        ] {
+            let codes = strip_comments(sample);
+            assert!(
+                codes.iter().any(|c| find_bare_error_interpolations(c)),
+                "带格式说明符的裸插值必须被抓住: {sample}"
+            );
+        }
+
         // **测试模块里的 `{err}` 不算违规**——那是断言消息，不是用户可见文案。
         let in_tests = r#"
 fn production() -> i32 { 1 }
@@ -1379,6 +1451,49 @@ mod tests {
             codes.iter().any(|c| find_bare_error_interpolations(c)),
             "生产代码里的裸插值必须被抓住"
         );
+
+        // 字符串字面量里的 "mod tests {" **不得**被当成测试模块的起点——
+        // 否则它之后的生产代码就再也不会被扫到（守卫静默地少扫半个文件）。
+        let literal_trap = r#"
+fn trap() {
+    let s = "mod tests {";
+    let _ = s;
+}
+fn production(err: &str) -> String {
+    format!("失败: {err}")
+}
+"#;
+        let codes = strip_test_module(&strip_comments(literal_trap));
+        assert!(
+            codes.iter().any(|c| find_bare_error_interpolations(c)),
+            "字符串里的 \"mod tests {{\" 不该把后面的生产代码截断掉"
+        );
+
+        // 真正的 `mod tests` 声明（各种写法）都要被认出来。
+        for decl in [
+            "mod tests {",
+            "mod tests{",
+            "pub mod tests {",
+            "pub(crate) mod tests {",
+            "#[cfg(test)] mod tests {",
+        ] {
+            assert!(
+                is_test_module_start(decl),
+                "这条声明应被认成测试模块起点: {decl}"
+            );
+        }
+
+        // 反例：不该被认成起点。
+        for decl in [
+            "let s = \"mod tests {\";",
+            "mod testing {",
+            "mod tests_extra {",
+        ] {
+            assert!(
+                !is_test_module_start(decl),
+                "不该被认成测试模块起点: {decl}"
+            );
+        }
     }
 
     /// **守卫本身的正确性**：注释里的 `brief_error(` 不算违规，
@@ -1410,6 +1525,12 @@ mod tests {
         assert!(
             !find_brief_error_calls("let s = my_brief_error(&e);"),
             "另一个标识符不该被误判"
+        );
+        // `brief_http_error(` 不该被当成 `brief_error(` 误伤——
+        // 那是 infra/http.rs 的**中文**错误映射（改名就是为了区分两者）。
+        assert!(
+            !find_brief_error_calls("let s = brief_http_error(&e);"),
+            "brief_http_error 不该被误判"
         );
         // 不该抓住：注释里的。
         let commented = "\

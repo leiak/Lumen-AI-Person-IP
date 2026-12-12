@@ -247,6 +247,11 @@ async fn finish_collect_job(
         Ok(()) => message,
         Err(msg) => {
             tracing::error!(error = %msg, "写入采集任务结果失败");
+            // **原因写进任务行**：任务行是**错误文案**（半角冒号），
+            // 原因本身也是错误文案（半角冒号）——同一条里口径一致。
+            // 进度文案那边**不嵌**原因：进度文案该用全角冒号，
+            // 两者混在一条消息里会看到一半一半的冒号。
+            let failure = format!("任务结果未能写入数据库: {msg}");
             // 状态写不进去 → 这条任务会永远停在 running。
             // **再尽力把它标成失败**：这一次写也可能失败（库真的坏了），
             // 但至少不会留下一条永远「执行中」的行。
@@ -258,14 +263,16 @@ async fn finish_collect_job(
                         c,
                         task_id,
                         task_run::STATUS_FAILED,
-                        Some("任务结果未能写入数据库"),
+                        Some(&failure),
                     )
                     .map(|_| ())
                 }),
             )
             .await;
             // 至少要让用户从文案里知道「结果没记上」，不能还报喜。
-            format!("{message}（任务结果未能写入数据库：{msg}）")
+            // **不把 `{msg}` 拼进来**：它是**错误文案**（半角冒号），
+            // 拼进**进度文案**（全角冒号）会让同一条消息里两种冒号混用。
+            format!("{message}（任务结果未能写入数据库）")
         }
     };
     sink(Progress {
@@ -792,6 +799,15 @@ mod tests {
         assert!(
             !last.msg.contains("no such table") && !last.msg.contains("SQL"),
             "不该漏出 SQLite 英文原文，实际: {}",
+            last.msg
+        );
+        // **这条终态进度里不许出现半角冒号**——
+        // 它的后半截是进度文案（该用全角），不该把错误文案原样塞进来。
+        // （这条用例里 `summarize` 出来的是「处理 0 个源，抓到 0 条……」，
+        // 本来就没有任何冒号，所以这个断言是干净的。）
+        assert!(
+            !last.msg.contains(':'),
+            "进度文案里不该出现半角冒号（错误文案混进进度文案会让一条消息里两种冒号并存），实际: {}",
             last.msg
         );
     }
