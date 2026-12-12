@@ -10129,6 +10129,53 @@ pub struct SourceConfig {
 > 容器级的 `default` 属性**一并删掉**——
 > 只有 `Serialize` 时它是多余的，留着容易误导下一个人。
 
+**同时把 `SourceConfig` 上方的文档注释改掉**——它现在还在为
+「容器级 `default`」的合理性辩护（理由已经不存在了，留着会误导下一个人）：
+
+```rust
+/// 一个采集源（**落库后的实体**）。
+///
+/// **这里刻意没有 `Deserialize`**：这个类型只用来「从库里读出来」
+/// 与「往库里写回去」，**不用来接收前端的输入**。
+///
+/// 前端发来的那份是 [`SourceConfigInput`]——它的字段是 `Option`，
+/// 「没传」与「传了」分得开。为什么要拆开，见那里的说明。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceConfig {
+```
+
+**同时删掉一条旧用例**（`models.rs` 的 `mod tests` 里）：
+
+```rust
+    /// 缺字段的采集源必须**反序列化成功**（缺的部分用默认值补上），
+    /// 不能让 serde 的英文错误漏到用户面前。
+    #[test]
+    fn source_config_deserializes_with_missing_fields() {
+        let s: SourceConfig = serde_json::from_str(r#"{"name":"源","url":"https://a.com/f"}"#)
+            .expect("缺字段不该反序列化失败");
+        assert_eq!(s.kind, "rss");
+        assert!((s.weight - 1.0).abs() < 1e-9);
+        assert!(s.enabled);
+        assert_eq!(s.id, 0);
+    }
+```
+
+> **为什么必须删**：这条用例的前提是 `SourceConfig` **能**被反序列化。
+> 摘掉 `Deserialize` 之后它连编译都过不去
+> （`serde_json::from_str::<SourceConfig>` 不再成立）。
+>
+> **它守的那条性质没有丢**，只是**换了地方守**：
+> 「缺字段的表单不许让 serde 的英文原文漏到用户面前」现在由
+> `SourceConfigInput` 担着——它带容器级 `#[serde(default)]`，
+> 缺的字段落成 `None`（**不是**补默认值），见 Step 3 的两条用例。
+>
+> **注意**：`impl Default for SourceConfig` **保留**
+> （`src-tauri/tests/model_defaults.rs` 与 domain 层的测试都在用
+> `SourceConfig { ..Default::default() }`）。
+> 摘掉的只是 **serde 的 `Deserialize`**，**不是 Rust 的 `Default`**——
+> 这两个是不同 trait，别一起摘。
+
 ### Step 3: `models.rs` —— 输入类型的测试
 
 在 `models.rs` 的 `mod tests` 里加：
