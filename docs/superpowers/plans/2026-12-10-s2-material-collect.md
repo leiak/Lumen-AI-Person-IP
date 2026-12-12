@@ -10896,6 +10896,12 @@ fn running_collects() -> &'static Mutex<HashSet<i64>> {
 
 /// 采集占用标记。**Drop 时自动释放**——
 /// 任务体 panic 时也会被释放（栈展开会跑 `Drop`）。
+///
+/// **`Debug` 是必需的**：`Result::expect_err` 的签名是
+/// `fn expect_err(self) -> E where T: Debug`——
+/// Step 10 的用例用 `acquire_collect_slot(9001).expect_err(…)`，
+/// 少了 `Debug` 就**编译不过**。
+#[derive(Debug)]
 struct CollectSlot(i64);
 
 impl Drop for CollectSlot {
@@ -11071,6 +11077,13 @@ Expected: 全绿，**297 条**（Task 9g 之后的 287 条 − 本轮**删掉** 
 | 把 `save_input` 的 `input.id.ok_or_else(...)` 改成 `input.id.unwrap_or(0)` | `save_input_without_id_is_refused_in_chinese` |
 | 把 `save_input` 里的 `validate(&src)?` 删掉 | `save_input_partial_update_still_validates` |
 | 把 `save_input` 更新分支末尾的 `write_source(pool, &src)` 改回 `save(pool, &src)`（`save` 又转调 `save_input` → **互相递归**） | 栈溢出（`cargo test` 直接崩）——这是**必须避免**的结构，不是靠用例守的 |
+
+> **「期望变红」不等于「只能红这一条」**：把 `acquire_collect_slot` 改成总是成功时，
+> `the_collect_slot_is_released_when_the_guard_is_dropped` 也会一起红
+> ——它内部那句「占用期间不该能再占」用的是同一个守卫。
+> 那是**同源**的连带红，不是误伤。
+>
+> **变异验证必须还原**：全部改回之后 `git diff` 要为空。
 
 ### Step 12: 提交
 
