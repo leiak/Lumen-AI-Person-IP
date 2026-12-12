@@ -9771,14 +9771,18 @@ git commit -m "fix(app): panic 与写库失败都要落到任务终态，并补�
 
 | 现在 | 改成 |
 |---|---|
-| `format!("{message}（任务结果未能写入数据库: {msg}）")` | `format!("{message}（任务结果未能写入数据库：{msg}）")` |
+| `format!("{message}（任务结果未能写入数据库: {msg}）")` | `format!("{message}（任务结果未能写入数据库：{msg}）")`（**这一步之后又被 Step 6 的 F4 改了**——最终形态见那里） |
 
 > 这句是 `finish_collect_job` 的返回值——它会**原样**进 `task_run.message`
 > 并作为 `done = true` 的进度文案发给前端，所以按规则算**进度文案**，
 > 该用**全角「：」**。
 >
-> 里面的 `{msg}` 是**已经翻好中文的错误详情**（`brief_db_error` 的产物），
-> 本身不含冒号，不用动。
+> 里面的 `{msg}` 是**已经翻好中文的错误详情**（`brief_db_error` 的产物）。
+>
+> **⚠️ 这条备注后来被证明是错的**（见 **Step 6 的 F4**）：
+> `{msg}` 来自 `task_run::finish` 的 `format!("更新任务状态失败: {}", brief_db_error(&e))`，
+> **它自己就带一个半角冒号**——于是这一行里混了两种冒号。
+> Step 6 把 `{msg}` 挪进了**任务行**，进度行不再嵌错误文案。
 
 > 「仅支持 http:// 或 https:// 地址」这句没有冒号，**不用动**。
 >
@@ -10022,6 +10026,196 @@ Expected: 全绿，条数**不变**（Task 9g 之后的 287 条——本轮只�
 ```bash
 git add src-tauri/src/infra/http.rs src-tauri/src/infra/db.rs src-tauri/src/domain/task_run.rs src-tauri/src/commands/material.rs
 git commit -m "fix(app): 网络错误文案统一半角冒号，brief_error 改名避免同名反义"
+```
+
+### Step 6: 代码质量复审的修复轮（本轮追加）
+
+**背景**：9h 的**规格符合性**审过了（✅），但**代码质量复审**提了 6 条——
+其中 2 条是**重要**级别，而且都出在**守卫自己身上**：
+守卫的全部价值就在于「不会静默失效」，所以这两个洞必须堵。
+
+| 编号 | 严重度 | 问题 | 后果 |
+|---|---|---|---|
+| **F1** | 重要 | `find_bare_error_interpolations` 只匹配 `{err}`，**漏掉 `{err:?}` / `{e:?}`** | Debug 形态的错误原文更长，更容易把英文糊到用户脸上；而本轮扩的是**名单**不是**形态**，覆盖面没有实质扩大 |
+| **F2** | 重要 | `strip_test_module` 的判据是 `contains("mod tests {")` | 生产代码里出现字面量 `"mod tests {"` 时，**该行之后的生产代码就再也不会被扫到**——守卫**静默地**少扫半个文件 |
+| **F3** | 中 | 两条守卫的扫描范围不一致；`error.rs` 两边都没进 | 同一个问题（英文外泄）两套范围，等于给 `state.rs` / `error.rs` 开了口子 |
+| **F4** | 中 | 终态进度行里嵌了错误文案 → 全角与半角冒号混用 | 一条消息里两种冒号并存 |
+| **F5** | 低 | 守卫的失败提示与 doc 注释还在说「不许裸插值 `{e}`」 | 提示描述的规则 ≠ 实际规则——按提示把 `{e}` 改成 `{err}` 以为就没事了，而 `{err}` 同样违规 |
+| **F6** | 低（既有） | `collect_rs_files` 静默吞掉读目录错误 | 守卫可能静默少扫，而 `scanned > 0` 只保证「至少扫到一个」，扫到 1 个也算通过 |
+
+> **F4 顺带更正 Step 1 的一个前提**：Step 1 里写着「里面的 `{msg}` 是**已经翻好中文的错误详情**
+> （`brief_db_error` 的产物），**本身不含冒号**，不用动」——**这句话是错的**。
+> `{msg}` 来自 `task_run::finish` 的 `format!("更新任务状态失败: {}", brief_db_error(&e))`，
+> **它自己就带一个半角冒号**。所以进度行里其实混了两种冒号。
+
+**F1：补上 Debug 形态**
+
+```rust
+    fn find_bare_error_interpolations(code: &str) -> bool {
+        BARE_ERROR_VARS.iter().any(|name| {
+            // `{err}` 与 `{err:?}` / `{err:>10}` 都要抓住——
+            // 只判 `{err}` 会漏掉最常见的 Debug 写法 `{err:?}`，
+            // 而那恰恰是把错误原文（Debug 形态）漏给用户的高发写法。
+            code.contains(&format!("{{{name}}}")) || code.contains(&format!("{{{name}:"))
+        })
+    }
+```
+
+**F2：把截断判据从「包含」收紧成「这一行就是一个 `mod tests` 声明」**
+
+```rust
+    /// 判据：这一行**就是一个 `mod tests` 声明**。
+    ///
+    /// **不能用 `contains("mod tests {")`**：字符串字面量里出现 `"mod tests {"`
+    /// 时，`contains` 会把那一行当成测试模块的起点，该行之后的**生产代码
+    /// 就再也不会被扫到**——守卫会**静默地**少扫半个文件。
+    ///
+    /// **残留风险（说明白，不夸大）**：本判据只认**单行**的 `mod tests` 声明；
+    /// 跨行的 raw string 里若正好有一行长得像声明，守卫会少扫那一段——
+    /// 那种写法在生产代码里不该出现。
+    fn is_test_module_start(line: &str) -> bool {
+        let mut t = line.trim();
+        // 跳过行首的属性：`#[cfg(test)]`。
+        while t.starts_with("#[") {
+            let Some(end) = t.find(']') else { break };
+            t = t[end + 1..].trim();
+        }
+        // 跳过可见性：`pub` / `pub(crate)`。
+        for prefix in ["pub(crate)", "pub"] {
+            if let Some(rest) = t.strip_prefix(prefix) {
+                t = rest.trim_start();
+                break;
+            }
+        }
+        let Some(rest) = t.strip_prefix("mod") else {
+            return false;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix("tests") else {
+            return false;
+        };
+        // `mod tests` 后面只允许空白 + `{`。
+        rest.trim_start().starts_with('{')
+    }
+```
+
+`strip_test_module` 的判据改成 `is_test_module_start(l)`，其余不变。
+
+**F3：两条守卫共用一份文件清单**
+
+```rust
+    /// 守卫要扫的源文件清单：`domain/**` + `commands/**`（递归）+ `state.rs` + `error.rs`。
+    ///
+    /// **两条守卫共用同一份清单**：它们守的是**同一类问题**
+    /// （英文原文外泄给用户），扫描范围不一样就是自相矛盾——
+    /// 一条扫了 `state.rs`、另一条没扫，等于给 `state.rs` 开了个口子。
+    fn guarded_source_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for sub in ["domain", "commands"] {
+            let dir = root.join(sub);
+            // 目录不存在就跳过（不 panic）——某个切片还没建目录时，
+            // 这条守卫仍应照常跑完，而不是让整条测试失败。
+            if dir.is_dir() {
+                collect_rs_files(&dir, &mut files);
+            }
+        }
+        for single in ["state.rs", "error.rs"] {
+            let f = root.join(single);
+            if f.is_file() {
+                files.push(f);
+            }
+        }
+        files.sort();
+        files
+    }
+```
+
+两条守卫都改成遍历 `guarded_source_files(&root)`，且**都**先做
+`strip_test_module(&strip_comments(&src))`。
+
+> **`error.rs` 为什么也要进**：它的第 1 行注释就是「用户可见错误的**统一措辞**」，
+> `blocked_task_failed` 直接产出用户可见文案——把它排除在外比排除 `state.rs` 更没道理。
+
+**F4：进度文案里不嵌错误文案，原因挪进任务行**
+
+```rust
+        Err(msg) => {
+            tracing::error!(error = %msg, "写入采集任务结果失败");
+            // **原因写进任务行**：任务行是**错误文案**（半角冒号），
+            // 原因本身也是错误文案（半角冒号）——同一条里口径一致。
+            // 进度文案那边**不嵌**原因：进度文案该用全角冒号，
+            // 两者混在一条消息里会看到一半一半的冒号。
+            let failure = format!("任务结果未能写入数据库: {msg}");
+            // 状态写不进去 → 这条任务会永远停在 running。
+            // **再尽力把它标成失败**：这一次写也可能失败（库真的坏了），
+            // 但至少不会留下一条永远「执行中」的行。
+            let _ = write_with_retry(
+                pool.clone(),
+                "标记任务失败",
+                Arc::new(move |c: &DbConn| {
+                    task_run::finish_if_not_finished(
+                        c,
+                        task_id,
+                        task_run::STATUS_FAILED,
+                        Some(&failure),
+                    )
+                    .map(|_| ())
+                }),
+            )
+            .await;
+            // 至少要让用户从文案里知道「结果没记上」，不能还报喜。
+            // **不把 `{msg}` 拼进来**：它是**错误文案**（半角冒号），
+            // 拼进**进度文案**（全角冒号）会让同一条消息里两种冒号混用。
+            format!("{message}（任务结果未能写入数据库）")
+        }
+```
+
+**F5：失败提示与 doc 注释改成实际规则**
+
+- 裸插值守卫的断言消息 → 「domain 层、命令层、state.rs 与 error.rs 不许裸插值 `{e}` / `{err}` / `{error}` / `{cause}`: …」（**半角冒号**）。
+- 裸插值守卫的 doc 注释 → 补上「`{e:?}` / `{err:?}` 这种**带格式说明符**的写法同样算裸插值」。
+- `brief_error` 守卫的断言消息与 doc 注释 → 范围补上 `state.rs` 与 `error.rs`。
+- 在 `guard_scanner_distinguishes_code_from_comments` 里补一条：
+  `brief_http_error(` **不该**被当成 `brief_error(` 误伤。
+
+**F6：`collect_rs_files` 读目录失败就 panic**
+
+```rust
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("读目录失败 {}: {e}", dir.display()));
+        for entry in entries {
+            let path = entry
+                .unwrap_or_else(|e| panic!("读目录项失败 {}: {e}", dir.display()))
+                .path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+        out.sort();
+    }
+```
+
+> 调用方 `guarded_source_files` 会先判 `dir.is_dir()`，所以「目录不存在」不会走到 panic；
+> panic 只在**真的读不动**的时候发生（权限、路径被占）。
+
+**Step 6 的变异验证**（必须做，做完还原）：
+
+| 变异 | 期望变红的用例 |
+|---|---|
+| 在 `src/domain/score.rs` 的**生产段**插入 `format!("失败: {err:?}")` | 裸插值守卫 |
+| 在 `src/domain/score.rs` 的**生产段**插入字面量 `"mod tests {"` 后再插 `{err}` | 裸插值守卫（字面量陷阱不得让守卫静默漏扫） |
+| 把 `find_bare_error_interpolations` 里的 `contains("{name:")` 那一半删掉 | 裸插值守卫 |
+| 把 `strip_test_module` 的判据改回 `contains("mod tests {")` | 裸插值守卫 |
+| 在 `src/error.rs` 的生产段插入 `format!("失败: {err}")` | 裸插值守卫（证明 `error.rs` 确实在扫描范围里） |
+| 把进度行改回 `format!("{message}（任务结果未能写入数据库：{msg}）")` | `finish_collect_job_reports_a_failed_write_in_chinese` |
+
+**Step 6 的提交**：
+
+```bash
+git add src-tauri/src/infra/db.rs src-tauri/src/commands/material.rs
+git commit -m "fix(app): 静态守卫补上 Debug 形态插值与测试模块误截断，两条守卫同范围"
 ```
 
 ---
@@ -12843,6 +13037,7 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 | **`tokio-cron-scheduler` 是未使用的依赖**（代码质量复审 m-7） | 这是**本切片之前就存在**的（本切片没碰 `Cargo.toml` 的依赖列表），从 manifest 里删它要重新解析依赖树，可能带出别的编译问题 | 单独一条依赖清理 |
 | **`run_guarded` 把任务名写死成 `JOB_COLLECT`**（代码质量复审 Q-4） | 函数签名是通用的（「跑一个后台任务」），但发出去的进度里 `job` 字段是硬编码的。今天**只有采集一个调用者**，加 `job: &str` 参数属于投机性泛化；S3 要复用这套状态机做任务中心时，那一轮自然会把它参数化 | S3 做任务中心时 |
 | **`finish_if_not_finished` 的 `bool` 返回值在生产路径上无人使用**（代码质量复审 Q-5） | 两处调用点都 `.map(|_| ())` 丢掉了它。留着的理由是**将来**要按「到底改没改」区分文案时不用改签名；现在透出来只会让 `WriteOp` 的返回类型跟着变，多一处改动没多一处收益 | S3 做任务中心时 |
+| **静态守卫的实现住在 `infra/db.rs` 的 `#[cfg(test)] mod tests` 里**（代码质量复审，9h 复审提出） | 守卫扫的是 `domain/` + `commands/` + `state.rs` + `error.rs`，**与数据库毫无关系**，住在 infra 层属于语义错位；而且 `infra/db.rs` 已经 1500+ 行了。搬家要动计数（单测数减、集成测试数加），且守卫读文件要用 `env!("CARGO_MANIFEST_DIR")` 而不是 crate 内部符号——**是一次独立的重构，不该混在「修文案」的轮次里** | 单独一条「把静态守卫搬成 `src-tauri/tests/style_guard.rs`」 |
 
 ---
 
@@ -12880,7 +13075,7 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] 任务行不会永远停在 `running`（`mark_running` / `finish` 都有失败处理）
 - [ ] `Progress` 带 `task_id`，前端能区分并发跑的两条采集流；前端**只订阅一次**进度事件，不在每次采集时退订重订
 - [ ] `collect_materials` 先校验人设存在再落任务（否则白跑一轮采集、最后全撞外键）
-- [ ] `SourceConfig` 缺字段时**反序列化成功**（`#[serde(default)]`），不把 serde 的英文原文漏给用户
+- [ ] **前端发来的残缺表单不许漏出 serde 的英文原文**：`SourceConfigInput` 带容器级 `#[serde(default)]`，缺的字段落成 `None`（**不是**补默认值）；`SourceConfig` 本身**摘掉了 `Deserialize`**（Task 9i）
 - [ ] 读某个源的状态失败 → **记进 `errors`**（不能当成「停用」而静默跳过）；`skipped` 只算「确实被停用」
 - [ ] 采集的**终态进度文案按状态区分**（没有源 / 撞时长上限 / 有源出错 / 正常完成），不是一律「采集完成」
 - [ ] 给用户的错误**一律中文**：SQLite 英文原文只进 `tracing::debug!`；`domain/**` 与 `commands/**` 不得调用 `brief_error`（守卫测试守着）
@@ -12892,6 +13087,11 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] **`infra/robots.rs` 的假 HTTP 服务**：accept 出来的连接**改回了阻塞模式**（Windows 上会继承监听 socket 的非阻塞标志，不改回来就会随机 `ConnectionReset`）；收摊判据是**请求收够了**（`expect`），不是「时间到了」；**生产代码 `check()` 的 fail-open 口径没被改动**
 - [ ] `collect_materials` 的人设预检**区分**「人设不存在」与「数据库出错」——数据库正忙不会被报成「人设不存在」
 - [ ] 「任务结果未能写入数据库」这条分支**有测试**覆盖，断言文案是中文、不含 SQLite 英文原文
+- [ ] **错误文案用半角冒号「: 」，进度文案用全角「：」，且一条消息里不许两种冒号并存**——进度文案**不嵌**错误文案，原因挪进任务行（Task 9h 的 F4）
+- [ ] 裸插值守卫**抓得住 Debug 形态**（`{err:?}` / `{e:?}`）与普通形态（`{err}`），名单是 `e` / `err` / `error` / `cause`
+- [ ] 守卫的**测试模块截断判据**是「这一行就是一个 `mod tests` 声明」——字符串字面量里的 `"mod tests {"` **不得**让守卫静默少扫半个文件
+- [ ] **两条守卫的扫描范围一致**：`domain/` + `commands/`（递归）+ `state.rs` + `error.rs`
+- [ ] `brief_http_error(`（中文映射）**不被** `brief_error(` 守卫误伤；`infra/db.rs` 那个产英文的仍叫 `brief_error`
 - [ ] 后台任务体 panic 时，任务行会被标成 `failed`（不会永远停在 `running`）
 - [ ] 后台任务体 panic 时，**还补发了 `done = true` 的终态进度**——前端只等 `done = true`，不发的话采集页的进度条**永远转圈**（用户看到的是「界面卡住」而不是「任务失败」）；这条路径有**确定性回归测试**（`run_guarded` 注入一个 panic 的 job）
 - [ ] 任务行**不会**被 panic 处理器从 `success` **改回** `failed`——`finish_if_not_finished` 带 `AND status IN ('queued','running')` 守卫，已经写完的采集汇总文案也不被覆盖
