@@ -135,6 +135,29 @@ describe('素材 store', () => {
     expect(store.collecting).toBe(true)
   })
 
+  /**
+   * **「已发起但还没拿到任务记录」这段窗口也要有转圈**。
+   *
+   * `pendingCollects` 负责这段：用户点了采集、任务记录还没回来时，
+   * `runningTaskIds` 还是空的——没有它，转圈要等任务记录回来才出现。
+   */
+  it('任务记录还没回来时就已经在转圈', async () => {
+    const store = useMaterialStore()
+    let resolveCollect: (t: unknown) => void = () => {}
+    api.collectMaterials.mockReset()
+    api.collectMaterials.mockImplementationOnce(
+      () => new Promise((r) => { resolveCollect = r }),
+    )
+    const p = store.collect(1)
+    await tick()
+    // 任务记录还没回来，但用户已经点了采集 → 该在转圈
+    expect(store.collecting, '请求在途期间就该在转圈').toBe(true)
+    resolveCollect(taskRow(9))
+    await p
+    expect(store.runningTaskIds).toEqual([9])
+    expect(store.collecting).toBe(true)
+  })
+
   it('收到 done 事件后退出 collecting 并刷新列表', async () => {
     const store = useMaterialStore()
     // 真实流程：页面先加载列表，用户才可能点采集。
@@ -369,6 +392,25 @@ describe('素材 store', () => {
     // 甲的任务结束
     handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '甲完成', done: true })
     expect(api.listMaterials, '不能按甲去刷列表').not.toHaveBeenCalled()
+  })
+
+  /**
+   * **严格守卫必须有人钉住**。
+   *
+   * 「界面还没加载过任何列表」时，终态到达**不**该刷新列表。
+   * 守卫一旦被放宽成 `ip === viewedIpId.value || viewedIpId.value === null`，
+   * 「界面在看谁」就变成由**先结束的那个采集任务**决定——
+   * 正是 F1 的病根换方向再犯一次。
+   *
+   * 这条用例验的是**守卫的形状**，不是用户流程
+   * （生产里页面一定先 `loadMaterials`，走不到这个状态）。
+   */
+  it('从未加载过列表时，终态到达不会触发列表加载', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    api.listMaterials.mockClear()
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
+    expect(api.listMaterials).not.toHaveBeenCalled()
   })
 
   /**
