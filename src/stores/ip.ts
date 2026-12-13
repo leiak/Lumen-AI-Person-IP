@@ -81,6 +81,27 @@ export const useIpStore = defineStore('ip', () => {
     }
   }
 
+  /**
+   * 确保当前有一个人设被选中。
+   *
+   * **已有合法选中就什么都不做。**
+   *
+   * 早先两个页面都在 `onMounted` 里无条件 `select(ips[0].id)`——
+   * `ips` 是按 id 升序排的，`ips[0]` 是**最早建的那个**。于是：
+   * - 用户刚在「人设配置」页建好第 2 个人设并保存（`save()` 把
+   *   `currentId` 设成新 id），再打开「素材库」，人设却切回了第 1 个；
+   * - 更糟的是**采集也跟着落到第 1 个人设名下**——素材串到别人的人设下；
+   * - 而 `select()` 还会写 `draft` 并触发一次预览请求，
+   *   所以「人设配置」页里**没保存的草稿**会被冲掉。
+   *
+   * 所以：**只有「一个都没选」或「选中的那个人设已经不在了」才挑默认项。**
+   */
+  async function ensureSelected(): Promise<void> {
+    const alive = currentId.value != null && ips.value.some((p) => p.id === currentId.value)
+    if (alive) return
+    if (ips.value.length > 0) await select(ips.value[0].id)
+  }
+
   /** 新建空白草稿。 */
   function createNew(): void {
     currentId.value = null
@@ -152,7 +173,7 @@ export const useIpStore = defineStore('ip', () => {
 
   return {
     ips, draft, currentId, preview,
-    loadIps, select, createNew, save,
+    loadIps, select, ensureSelected, createNew, save,
     schedulePreview, refreshPreview, cancelPreview,
     fieldValue, setField,
   }

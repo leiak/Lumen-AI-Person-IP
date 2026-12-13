@@ -42,6 +42,14 @@ export const useMaterialStore = defineStore('material', () => {
   const viewedIpId = ref<number | null>(null)
   /** 最近一条进度（不分任务）。界面上只显示一条。 */
   const progress = ref<Progress | null>(null)
+  /**
+   * 当前这条进度**属于哪个人设**。
+   *
+   * `progress` 只有一个槽位、不分人设：切到别的人设后，
+   * 上一轮采集的进度条还留在屏幕上，与下面的列表对不上。
+   * 记下归属，页面就能标出「这是别人的人设在采」。
+   */
+  const progressIpId = ref<number | null>(null)
   /** 每个任务的最近一条进度。 */
   const progressByTask = ref<Record<number, Progress>>({})
   /** 正在采集的任务 id。用户可以连点两次采集，所以是列表不是布尔。 */
@@ -93,6 +101,14 @@ export const useMaterialStore = defineStore('material', () => {
   function stopListening(): void {
     listenGeneration += 1
     runningTaskIds.value = []
+    // **进度也要复位**：退订之后那些任务的终态**永远收不到**，
+    // 留着 `progress` 就是留着一条「正在采集：XXX」的中间态，
+    // 页面上的进度条会**永远转下去**（`:processing="!progress.done"`），
+    // 而且那轮的汇总（处理几个源、抓到几条）永远看不到——
+    // 两条都发生在用户离开页面之后，且**没有任何报错**。
+    progress.value = null
+    progressIpId.value = null
+    progressByTask.value = {}
     // 退订 = 这些任务的终态我永远收不到 → 「任务→人设」的映射也全是孤儿。
     // 不清掉的话，每退订一次就多一批永远删不掉的条目。
     taskIpById.clear()
@@ -116,6 +132,10 @@ export const useMaterialStore = defineStore('material', () => {
   /** 处理一条进度事件。 */
   function onProgress(p: Progress): void {
     progress.value = p
+    // **记下这条进度属于哪个人设**（任务→人设的映射在终态之前一直留着，
+    // 终态那条事件才把它删掉）。拿不到就是「不知道」——
+    // 终态先于 invoke 返回时就会这样。
+    progressIpId.value = taskIpById.get(p.taskId) ?? null
     progressByTask.value = { ...progressByTask.value, [p.taskId]: p }
     if (!p.done) return
     finishedTaskIds.add(p.taskId)
@@ -181,6 +201,11 @@ export const useMaterialStore = defineStore('material', () => {
     if (viewedIpId.value !== ipId) {
       viewedIpId.value = ipId
       category.value = null
+      // **换人设立刻清空列表**：列表里若还留着上一个人设的素材，
+      // 而下拉已经切到新人设，界面上就是「筛选条件是乙、内容是甲」。
+      // 清空要**趁在请求之前**：请求失败时列表不会更新，
+      // 旧行会一直赖着——那正是本条要防的错位。
+      materials.value = []
     }
     // **in-flight 保护**：快速切分类时两个请求都在飞，先发的可能后到。
     // 不看序号的话，列表会被**旧筛选条件**的结果覆盖——界面上
@@ -204,10 +229,14 @@ export const useMaterialStore = defineStore('material', () => {
 
   /** 切换分类筛选并重新加载。 */
   async function setCategory(ipId: number, value: string | null): Promise<void> {
+    const changed = category.value !== value
     // 先把「正在看的人设」对齐：否则 `loadMaterials` 会以为换了人设，
     // 把刚设好的分类又清掉。
     viewedIpId.value = ipId
     category.value = value
+    // **换分类也清空列表**：筛选条件已经变了，列表里留着上一个
+    // 筛选条件的行，界面上就是「筛选条件与内容对不上」。
+    if (changed) materials.value = []
     await loadMaterials(ipId)
   }
 
@@ -238,6 +267,10 @@ export const useMaterialStore = defineStore('material', () => {
    * `withToast` 会把英文的原始异常换成一句**中文**提示。
    */
   async function collect(ipId: number): Promise<void> {
+    // **新一轮采集开始：把上一轮留下的进度清掉**。
+    // 不清的话，第二次点「采集」之后、第一条新事件到达之前，
+    // 进度条一直显示上一轮的 100% 成功态——看着像已经采完了。
+    progress.value = null
     // **不改 `viewedIpId`**：「这次采集属于谁」和「界面在看谁」是两件事。
     // 记下「发起时的订阅代」：退订发生在下面 await 的期间时，
     // 我们就再也收不到这个任务的终态了，那时不能再把它算成「正在采集」。
@@ -315,7 +348,7 @@ export const useMaterialStore = defineStore('material', () => {
   }
 
   return {
-    materials, sources, tasks, category, progress, progressByTask,
+    materials, sources, tasks, category, progress, progressIpId, progressByTask,
     runningTaskIds, collecting, loading,
     loadMaterials, setCategory, add, collect,
     loadSources, saveSource, removeSource, loadTasks,

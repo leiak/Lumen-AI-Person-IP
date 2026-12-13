@@ -63,7 +63,7 @@ function categoryType(c: string | null): 'default' | 'info' | 'success' | 'warni
 }
 
 const columns: DataTableColumns<Material> = [
-  { title: '标题', key: 'title', minWidth: 260 },
+  { title: '标题', key: 'title', minWidth: 260, ellipsis: { tooltip: true } },
   {
     title: '分类',
     key: 'category',
@@ -106,6 +106,34 @@ const columns: DataTableColumns<Material> = [
 
 /** 当前人设 id。有人设才谈得上素材。 */
 const currentIpId = computed(() => ip.currentId)
+
+/**
+ * 进度文案。
+ *
+ * **进度是全局的一个槽位、不分人设**：切到别的人设后，
+ * 上一轮采集的进度还留在屏幕上。这里标出它是**谁的人设**在采，
+ * 免得与下面的列表对不上。
+ */
+const progressText = computed(() => {
+  const p = mat.progress
+  if (!p) return ''
+  const owner = mat.progressIpId
+  if (owner == null || owner === currentIpId.value) return p.msg
+  const name = ipOptions.value.find((o) => o.value === owner)?.label
+  return name ? `${name}：${p.msg}` : p.msg
+})
+
+/**
+ * 空状态的文案。
+ *
+ * **没人设的时候不能还在教用户「点采集」**——采集与录入都要有人设，
+ * 没有的话点了**什么都不会发生**（函数直接 return）。
+ */
+const emptyDescription = computed(() =>
+  ipOptions.value.length === 0
+    ? '还没有人设。先到「人设配置」建一个，才能采集与录入素材。'
+    : '还没有素材。点「采集」从订阅源抓，或在下方手动录入。',
+)
 
 /** 重新拉素材。 */
 async function reload() {
@@ -184,9 +212,11 @@ async function onDeleteSource(row: SourceConfig) {
 
 onMounted(async () => {
   await ip.loadIps()
-  if (ip.ips.length > 0) {
-    await ip.select(ip.ips[0].id)
-  }
+  // **不要无条件选默认人设**：`ips[0]` 是最早建的那个。
+  // 用户刚建好第 2 个人设、回到本页却被打回第 1 个 →
+  // 采集落进别人的人设名下，那边没保存的草稿也被冲掉。
+  // `ensureSelected()` 只在「一个都没选」或「选中的已不存在」时才挑默认项。
+  await ip.ensureSelected()
   await mat.loadSources()
   await reload()
 })
@@ -227,10 +257,17 @@ onUnmounted(() => mat.stopListening())
           <n-select
             :value="mat.category ?? ''"
             :options="categoryOptions"
+            :disabled="currentIpId == null"
             style="width: 140px"
             @update:value="onCategory"
           />
-          <n-button size="small" type="primary" :loading="mat.collecting" @click="onCollect">
+          <n-button
+            size="small"
+            type="primary"
+            :loading="mat.collecting"
+            :disabled="currentIpId == null"
+            @click="onCollect"
+          >
             采集
           </n-button>
         </n-space>
@@ -244,7 +281,7 @@ onUnmounted(() => mat.stopListening())
           :status="mat.progress.done ? 'success' : 'default'"
           :processing="!mat.progress.done"
         />
-        <n-text v-if="mat.progress" depth="3">{{ mat.progress.msg }}</n-text>
+        <n-text v-if="mat.progress" depth="3">{{ progressText }}</n-text>
 
         <n-spin :show="mat.loading">
           <n-data-table
@@ -255,7 +292,7 @@ onUnmounted(() => mat.stopListening())
             size="small"
             :max-height="420"
           />
-          <n-empty v-else description="还没有素材。点「采集」从订阅源抓，或在下方手动录入。" />
+          <n-empty v-else :description="emptyDescription" />
         </n-spin>
       </n-space>
     </n-card>

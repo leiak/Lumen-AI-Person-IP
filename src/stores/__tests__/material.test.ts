@@ -541,4 +541,129 @@ describe('素材 store', () => {
     expect(store.category, '换人设不该带着上一个的分类').toBe(null)
     expect(api.listMaterials).toHaveBeenLastCalledWith(2, null)
   })
+
+  /**
+   * **F2：换人设时旧素材立刻清空。**
+   *
+   * 请求还没回来的时候，列表里若还留着上一个人设的素材，
+   * 而下拉已经切到新人设——界面上就是「筛选条件是乙、内容是甲」。
+   * 清空必须**趁在请求之前**：请求失败时列表不会更新，
+   * 旧行会一直赖着。
+   */
+  it('换人设时旧素材立刻清空', async () => {
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    expect(store.materials).toHaveLength(1)
+    let resolveSecond: (v: unknown) => void = () => {}
+    const second = new Promise((r) => { resolveSecond = r })
+    api.listMaterials.mockReset()
+    api.listMaterials.mockImplementationOnce(() => second)
+    const p = store.loadMaterials(2)
+    // 响应还没回来，列表里已经没有甲的行了
+    expect(store.materials, '换人设后旧素材必须立刻清掉').toHaveLength(0)
+    resolveSecond([row(2, 2, '乙')])
+    await p
+    expect(store.materials[0].title).toBe('乙')
+  })
+
+  /**
+   * **F2：换人设且加载失败时，旧素材不能残留。**
+   *
+   * 采集正写库时 `SQLITE_BUSY` 是常态，请求失败很平常。
+   * 失败时列表不会被新数据覆盖——若不清空，界面上就一直是
+   * 上一个人设的素材，而下拉已经切到新人设。
+   */
+  it('换人设且加载失败时，列表里不残留上一个人设的素材', async () => {
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    expect(store.materials).toHaveLength(1)
+    api.listMaterials.mockReset()
+    api.listMaterials.mockRejectedValue(new Error('database is locked'))
+    await store.loadMaterials(2)
+    expect(store.materials, '切人设失败时不能留着上一个人设的素材').toHaveLength(0)
+  })
+
+  /**
+   * **F2：同一个人设加载失败时，旧列表保留；换了分类则立刻清空。**
+   *
+   * 没换人设就没换筛选条件，列表里的内容**仍然对得上**当前的筛选条件，
+   * 这时把它清掉只会让用户「明明有素材却看到空列表」。
+   *
+   * 反过来，**分类真的变了**就必须清空：筛选条件已经变了，
+   * 列表里留着上一个筛选条件的行，界面上就是「筛选条件与内容对不上」。
+   * 两条合在一起，钉住 `setCategory` 里「只有筛选条件真的变了才清空」
+   * 那条守卫的两个方向。
+   */
+  it('同一个人设加载失败时保留旧列表；换了分类则立刻清空', async () => {
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    expect(store.materials).toHaveLength(1)
+
+    // （1）同一个人设加载失败 → 旧列表保留
+    api.listMaterials.mockReset()
+    api.listMaterials.mockRejectedValue(new Error('database is locked'))
+    await store.loadMaterials(1)
+    expect(store.materials, '同一个人设加载失败不该清空列表').toHaveLength(1)
+    expect(store.materials[0].title).toBe('甲')
+    // 分类没变（仍是 null）也算「没换筛选条件」→ 仍保留
+    await store.setCategory(1, null)
+    expect(store.materials, '筛选条件没变时不该清空列表').toHaveLength(1)
+    expect(store.materials[0].title).toBe('甲')
+
+    // （2）换了分类 → 旧行必须**趁在请求之前**清掉
+    let resolveCat: (v: unknown) => void = () => {}
+    const pending = new Promise((r) => { resolveCat = r })
+    api.listMaterials.mockReset()
+    api.listMaterials.mockImplementationOnce(() => pending)
+    const p = store.setCategory(1, '干货素材')
+    expect(store.materials, '换分类必须立刻清空旧行').toHaveLength(0)
+    resolveCat([row(2, 1, '乙')])
+    await p
+    expect(store.materials[0].title).toBe('乙')
+  })
+
+  /**
+   * **F3：退订后进度必须复位。**
+   *
+   * 退订 = 这些任务的终态**永远收不到**。留着 `progress` 就是留着一条
+   * 「正在采集：XXX」的中间态——页面上的进度条会**永远转下去**
+   * （`:processing="!progress.done"`），那轮的汇总数字也永远看不到，
+   * 而且**没有任何报错**。
+   */
+  it('退订后进度被复位', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 50, msg: '抓取中', done: false })
+    expect(store.progress, '先要有一条进行中的进度').not.toBeNull()
+    store.stopListening()
+    expect(store.progress, '退订后进度必须复位').toBeNull()
+  })
+
+  /**
+   * **F5：新一轮采集开始时，上一轮的进度要清掉。**
+   *
+   * 不清的话，第二次点「采集」之后、第一条新事件到达之前，
+   * 进度条一直显示上一轮的 100% 成功态——看着像已经采完了。
+   */
+  it('新一轮采集开始时上一轮的进度被清掉', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
+    expect(store.progress?.done).toBe(true)
+    await store.collect(1)
+    expect(store.progress, '新一轮采集开始时上一轮的进度必须清掉').toBeNull()
+  })
+
+  /**
+   * **F5：进度是全局的一个槽位，必须记住它属于哪个人设。**
+   *
+   * 切到别的人设后，上一轮采集的进度条还留在屏幕上，
+   * 与下面的列表对不上。记下归属，页面就能标出「这是别人的人设在采」。
+   */
+  it('进度事件记下它属于哪个人设', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 50, msg: '抓取中', done: false })
+    expect(store.progressIpId).toBe(1)
+  })
 })

@@ -62,9 +62,9 @@ function onCreate() {
 // 切换人设后重新拉预览（select 内部已排期，这里兜底初始加载）
 onMounted(async () => {
   await store.loadIps()
-  if (store.ips.length > 0) {
-    await store.select(store.ips[0].id)
-  }
+  // **不要无条件选默认人设**（理由同 `stores/ip.ts` 的 `ensureSelected` 注释）：
+  // 那样会把用户切回最早建的那个人设，并冲掉**没保存的草稿**。
+  await store.ensureSelected()
 })
 
 // 草稿里的关键字段变了就重排预览（表单 onInput 已经调 schedulePreview，

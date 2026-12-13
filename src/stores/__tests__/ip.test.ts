@@ -125,4 +125,61 @@ describe('ip store', () => {
     expect(store.draft.name).toBe('')
     expect(store.preview).toBeNull()
   })
+
+  /**
+   * **ensureSelected：已有合法选中就什么都不做。**
+   *
+   * 早先两个页面都在 `onMounted` 里无条件 `select(ips[0].id)`——
+   * `ips` 按 id 升序排，`ips[0]` 是**最早建**的那个人设。于是用户刚建好
+   * 第 2 个人设、再打开别的页面，人设却被打回第 1 个，采集也跟着落到
+   * 第 1 个人设名下，而没保存的草稿被冲掉。
+   *
+   * 所以这条钉住「**不重选**」：连请求都不该发。
+   */
+  it('ensureSelected：当前选中的人设还在时，什么都不做', async () => {
+    listMock.mockResolvedValue([{ id: 1, name: '甲' }, { id: 2, name: '乙' }])
+    getMock.mockResolvedValue({ id: 2, name: '乙' })
+    const store = useIpStore()
+    await store.loadIps()
+    await store.select(2)
+    getMock.mockClear()
+    await store.ensureSelected()
+    expect(getMock, '已有合法选中就不该再发请求').not.toHaveBeenCalled()
+    expect(store.currentId).toBe(2)
+  })
+
+  /**
+   * **ensureSelected：一个都没选时挑第一个。**
+   *
+   * 全新安装时 `currentId` 是 null——这时**必须**有个人设被选中，
+   * 否则素材库页的采集与录入全是「点了没反应」。
+   */
+  it('ensureSelected：一个都没选时选中第一个', async () => {
+    listMock.mockResolvedValue([{ id: 1, name: '甲' }, { id: 2, name: '乙' }])
+    getMock.mockResolvedValue({ id: 1, name: '甲' })
+    const store = useIpStore()
+    await store.loadIps()
+    expect(store.currentId).toBeNull()
+    await store.ensureSelected()
+    expect(store.currentId).toBe(1)
+    expect(store.draft.name).toBe('甲')
+  })
+
+  /**
+   * **ensureSelected：选中的那个人设已经不在了（被删）时挑第一个。**
+   *
+   * `currentId` 指向一个 `ips` 里没有的 id → 那是个**失效的选中**：
+   * 界面看着「选中了某人」，实际那个人的数据早就没了。
+   * 这时必须重选，否则素材页会一直拿一个不存在的 id 去请求。
+   */
+  it('ensureSelected：选中的已不存在时选中第一个', async () => {
+    listMock.mockResolvedValue([{ id: 1, name: '甲' }, { id: 2, name: '乙' }])
+    getMock.mockResolvedValue({ id: 1, name: '甲' })
+    const store = useIpStore()
+    await store.loadIps()
+    store.currentId = 99
+    await store.ensureSelected()
+    expect(store.currentId).toBe(1)
+    expect(getMock).toHaveBeenCalledWith(1)
+  })
 })
