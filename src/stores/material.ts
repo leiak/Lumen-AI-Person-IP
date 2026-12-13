@@ -15,7 +15,7 @@ import {
   saveSource as saveSourceApi,
 } from '../api/material'
 import { onEvent } from '../api/events'
-import { withToast } from '../api/client'
+import { toastError, withToast } from '../api/client'
 import type { Material, Progress, SourceConfig, SourceConfigInput, TaskRun } from '../types/models'
 
 export const useMaterialStore = defineStore('material', () => {
@@ -27,8 +27,19 @@ export const useMaterialStore = defineStore('material', () => {
   const tasks = ref<TaskRun[]>([])
   /** 当前分类筛选（null = 不限） */
   const category = ref<string | null>(null)
-  /** 当前人设 id。 */
-  const currentIpId = ref<number | null>(null)
+  /**
+   * **界面上正在看的人设 id。**
+   *
+   * 只有 `loadMaterials()` 与 `setCategory()` 会写它，**`collect()` 不写**。
+   *
+   * **为什么不能和「这次采集属于谁」混成一个量**：
+   * 早先只有一个 `currentIpId`，`collect()` 也会写它。于是
+   * 「在乙的页面上对甲发起采集」会把 `currentIpId` 改成 1；
+   * 甲的任务结束时守卫 `ip === currentIpId` 成立 → 把**甲的素材**
+   * 写进**乙的视图**——筛选条件是乙、内容是甲。
+   * 「界面在看谁」与「这次采集属于谁」是两个量，必须分开。
+   */
+  const viewedIpId = ref<number | null>(null)
   /** 最近一条进度（不分任务）。界面上只显示一条。 */
   const progress = ref<Progress | null>(null)
   /** 每个任务的最近一条进度。 */
@@ -82,6 +93,9 @@ export const useMaterialStore = defineStore('material', () => {
   function stopListening(): void {
     listenGeneration += 1
     runningTaskIds.value = []
+    // 退订 = 这些任务的终态我永远收不到 → 「任务→人设」的映射也全是孤儿。
+    // 不清掉的话，每退订一次就多一批永远删不掉的条目。
+    taskIpById.clear()
     if (unlisten) {
       unlisten()
       unlisten = null
@@ -114,14 +128,18 @@ export const useMaterialStore = defineStore('material', () => {
     }
     runningTaskIds.value = runningTaskIds.value.filter((id) => id !== p.taskId)
     void loadTasks()
-    // **按这个任务自己的 ip 刷**，不是按全局的 `currentIpId`：
+    // **按这个任务自己的 ip 刷**，不是按「界面上正在看的人设」：
     // 后端按 ipId 加锁（`acquire_collect_slot`），所以「并发两条流」
     // 必然是**两个人设**。人设 A 的任务结束时，用户可能正在看人设 B——
     // 这时把 A 的素材写进列表，界面上就会出现「筛选条件是 B、内容是 A」。
-    // 只有「结束的任务就是当前人设」时才刷新列表。
     const ip = taskIpById.get(p.taskId)
     taskIpById.delete(p.taskId)
-    if (ip !== undefined && ip === currentIpId.value) void loadMaterials(ip)
+    // 只有「结束的任务就是界面正在看的人设」时才刷新列表。
+    // **例外**：界面还没加载过任何列表（`viewedIpId` 仍是 null）时，
+    // 没有「别人的视图」会被污染，按任务自己的人设刷一次即可。
+    if (ip !== undefined && (ip === viewedIpId.value || viewedIpId.value === null)) {
+      void loadMaterials(ip)
+    }
   }
 
   /**
@@ -161,12 +179,18 @@ export const useMaterialStore = defineStore('material', () => {
 
   /** 拉素材列表。 */
   async function loadMaterials(ipId: number): Promise<void> {
+    // **换人设就换分类空间**：每个人设的分类是各自定义的，
+    // 把甲的分类带到乙上，乙的列表会带着一个自己那边不存在的筛选条件
+    // 去过滤（后端按 category 过滤 → 列表空掉，界面还显示着甲的分类）。
+    if (viewedIpId.value !== ipId) {
+      viewedIpId.value = ipId
+      category.value = null
+    }
     // **in-flight 保护**：快速切分类时两个请求都在飞，先发的可能后到。
     // 不看序号的话，列表会被**旧筛选条件**的结果覆盖——界面上
     // 筛选条件与列表内容对不上，而且没有任何报错。
     // （仓库里 `stores/ip.ts` 的 `selectSeq` 是同一类问题的先例。）
     const seq = ++materialsSeq
-    currentIpId.value = ipId
     loading.value = true
     try {
       const list = await withToast(
@@ -184,6 +208,9 @@ export const useMaterialStore = defineStore('material', () => {
 
   /** 切换分类筛选并重新加载。 */
   async function setCategory(ipId: number, value: string | null): Promise<void> {
+    // 先把「正在看的人设」对齐：否则 `loadMaterials` 会以为换了人设，
+    // 把刚设好的分类又清掉。
+    viewedIpId.value = ipId
     category.value = value
     await loadMaterials(ipId)
   }
@@ -215,12 +242,19 @@ export const useMaterialStore = defineStore('material', () => {
    * `withToast` 会把英文的原始异常换成一句**中文**提示。
    */
   async function collect(ipId: number): Promise<void> {
-    currentIpId.value = ipId
+    // **不改 `viewedIpId`**：「这次采集属于谁」和「界面在看谁」是两件事。
     // 记下「发起时的订阅代」：退订发生在下面 await 的期间时，
     // 我们就再也收不到这个任务的终态了，那时不能再把它算成「正在采集」。
     const gen = listenGeneration
     const subscribed = await withToast(ensureListening(), '订阅采集进度')
-    if (!subscribed) return
+    if (!subscribed) {
+      // **订阅作废 ≠ 订阅失败**：
+      // - 订阅失败是真正的故障，`withToast` 已经弹过一句中文；
+      // - 订阅作废是「页面在订阅 resolve 之前就离开了」。
+      // 两者都用 false/null 表示，调用方分不清，所以这里补一句中文。
+      if (gen !== listenGeneration) toastError('本次采集已取消: 页面已离开')
+      return
+    }
     pendingCollects.value += 1
     try {
       const task = await withToast(collectMaterials(ipId), '触发采集')
@@ -233,9 +267,13 @@ export const useMaterialStore = defineStore('material', () => {
         // 否则转圈永远不消失；反过来要把列表刷一次（任务可能已经收进素材了）。
         finishedTaskIds.delete(task.id)
         taskIpById.delete(task.id)
-        if (ipId === currentIpId.value) void loadMaterials(ipId)
+        if (ipId === viewedIpId.value) void loadMaterials(ipId)
       } else if (gen === listenGeneration) {
         runningTaskIds.value = [...runningTaskIds.value, task.id]
+      } else {
+        // 退订发生在 await 期间 → 终态永远收不到 → 这条映射是孤儿，
+        // 留着就再也删不掉。
+        taskIpById.delete(task.id)
       }
       await loadTasks()
     } finally {

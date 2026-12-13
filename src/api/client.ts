@@ -55,6 +55,16 @@ export async function withToast<T>(p: Promise<T>, label: string): Promise<T | nu
   }
 }
 
+/**
+ * 直接弹一条中文提示（不经 invoke）。
+ *
+ * `withToast` 只包 invoke 的 promise；「订阅在途时被退订」这种
+ * **不是错误、但也不能静默**的情况，需要自己说一句话。
+ */
+export function toastError(message: string): void {
+  messageApi().error(message)
+}
+
 export function invokeApi<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   return invoke<T>(cmd, args)
 }
