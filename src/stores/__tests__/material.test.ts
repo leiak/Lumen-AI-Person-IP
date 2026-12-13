@@ -722,6 +722,45 @@ describe('素材 store', () => {
   })
 
   /**
+   * **清空之后，上一个人设的采集结束时，素材不能被灌回这个空列表。**
+   *
+   * 上面那条是**白盒**断言（直接查 `viewedIpId` 是 null），
+   * 抓不到一个具体的复活：守卫一旦被放宽成
+   * `ip === viewedIpId.value || viewedIpId.value === null`
+   * （Task 11c 里被明确否决过的那个形式），
+   * `viewedIpId` **照样是 null**、上面那条**照样是绿的**，
+   * 但「没人被选中时，上一个人设的采集任务结束会把素材重新灌回空列表」
+   * 这个 bug 就回来了。
+   *
+   * 所以要有一条**行为**用例：断言**结果**（列表仍然是空的），
+   * 不是断言实现（`listMaterials` 有没有被调用）。
+   *
+   * `api.listMaterials` 默认就返回 `[row(1, 1, '甲')]`——
+   * 守卫一旦放宽，列表会被**重新填上甲的行**，这条用例立刻变红。
+   */
+  it('清空之后，上一个人设的采集结束时不会把素材灌回这个空列表', async () => {
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    expect(store.materials).toHaveLength(1)
+    // 任务 9 属于 ip 1
+    await store.collect(1)
+
+    // 没人被选中：列表清空、「正在看的人设」也清空
+    store.clearMaterials()
+    expect(store.materials).toHaveLength(0)
+    // **这里不断言 `viewedIpId`**：那是白盒，由上一条（⑮）守着。
+    // 这条只钉**行为**：列表不能被灌回来。
+
+    // 上一个人设的采集任务结束
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
+    // **必须等一等**：守卫一旦被放宽，这里会**异步**去刷列表，
+    // 同步断言会「空过」，这条用例就等于没守任何东西。
+    await tick()
+
+    expect(store.materials, '空列表不该被别的任务的素材灌回来').toEqual([])
+  })
+
+  /**
    * **请求被拒时，上一轮的汇总要留着。**
    *
    * `collect()` 开头会把上一轮的进度清掉（否则进度条一直显示上一轮的

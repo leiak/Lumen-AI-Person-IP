@@ -12601,6 +12601,14 @@ import { onEvent } from '../api/events'
 import { toastError, withToast } from '../api/client'
 import type { Material, Progress, SourceConfig, SourceConfigInput, TaskRun } from '../types/models'
 
+/**
+ * `progressByTask` 保留的条目数上限。
+ *
+ * 跑完的条目会一直留着（见 `stopListening()`），长时间开着应用、
+ * 采集了很多次的话，这张表不能无限涨。
+ */
+const PROGRESS_BY_TASK_MAX = 64
+
 export const useMaterialStore = defineStore('material', () => {
   /** 素材列表 */
   const materials = ref<Material[]>([])
@@ -12625,6 +12633,14 @@ export const useMaterialStore = defineStore('material', () => {
   const viewedIpId = ref<number | null>(null)
   /** 最近一条进度（不分任务）。界面上只显示一条。 */
   const progress = ref<Progress | null>(null)
+  /**
+   * 当前这条进度**属于哪个人设**。
+   *
+   * `progress` 只有一个槽位、不分人设：切到别的人设后，
+   * 上一轮采集的进度条还留在屏幕上，与下面的列表对不上。
+   * 记下归属，页面就能标出「这是别人的人设在采」。
+   */
+  const progressIpId = ref<number | null>(null)
   /** 每个任务的最近一条进度。 */
   const progressByTask = ref<Record<number, Progress>>({})
   /** 正在采集的任务 id。用户可以连点两次采集，所以是列表不是布尔。 */
@@ -12676,6 +12692,24 @@ export const useMaterialStore = defineStore('material', () => {
   function stopListening(): void {
     listenGeneration += 1
     runningTaskIds.value = []
+    // **只复位「还没跑完」的进度**：跑完的那条是**汇总**
+    // （处理几个源、抓到几条），留着它，用户切回页面还能看到结果。
+    // 没跑完的那条是中间态（正在采集：XXX）——退订之后它的终态永远收不到，
+    // 留着它，页面上的进度条会**永远转下去**，而且那轮的汇总永远看不到。
+    if (progress.value && !progress.value.done) {
+      progress.value = null
+      progressIpId.value = null
+    }
+    // **`progressByTask` 与 `progress` 同一个口径**：也只清「还没跑完」的。
+    // 跑完的那条是**结果**（处理几个源、抓到几条），留着它——
+    // 不然同一件「跑完了」，两个口径给出两个说法。
+    // 没跑完的那条是中间态（正在采集：XXX）——退订之后它的终态永远收不到，
+    // 留着它，界面上会永远显示「正在采集：XXX」。
+    const keptProgress: Record<number, Progress> = {}
+    for (const [id, p] of Object.entries(progressByTask.value)) {
+      if (p.done) keptProgress[Number(id)] = p
+    }
+    progressByTask.value = keptProgress
     // 退订 = 这些任务的终态我永远收不到 → 「任务→人设」的映射也全是孤儿。
     // 不清掉的话，每退订一次就多一批永远删不掉的条目。
     taskIpById.clear()
@@ -12699,7 +12733,22 @@ export const useMaterialStore = defineStore('material', () => {
   /** 处理一条进度事件。 */
   function onProgress(p: Progress): void {
     progress.value = p
+    // **记下这条进度属于哪个人设**（任务→人设的映射在终态之前一直留着，
+    // 终态那条事件才把它删掉）。拿不到就是「不知道」——
+    // 终态先于 invoke 返回时就会这样。
+    progressIpId.value = taskIpById.get(p.taskId) ?? null
     progressByTask.value = { ...progressByTask.value, [p.taskId]: p }
+    // **只留最近的若干条**：跑完的条目会一直留着（见 `stopListening()`），
+    // 长时间开着应用、采集了很多次的话，这张表不能无限涨。
+    const ids = Object.keys(progressByTask.value)
+    if (ids.length > PROGRESS_BY_TASK_MAX) {
+      const keep = new Set(ids.slice(-PROGRESS_BY_TASK_MAX))
+      const kept: Record<number, Progress> = {}
+      for (const [id, pr] of Object.entries(progressByTask.value)) {
+        if (keep.has(id)) kept[Number(id)] = pr
+      }
+      progressByTask.value = kept
+    }
     if (!p.done) return
     finishedTaskIds.add(p.taskId)
     // 这个集合只用来应对「终态先于 invoke 返回」那一种竞态，用完即可丢。
@@ -12764,6 +12813,11 @@ export const useMaterialStore = defineStore('material', () => {
     if (viewedIpId.value !== ipId) {
       viewedIpId.value = ipId
       category.value = null
+      // **换人设立刻清空列表**：列表里若还留着上一个人设的素材，
+      // 而下拉已经切到新人设，界面上就是「筛选条件是乙、内容是甲」。
+      // 清空要**趁在请求之前**：请求失败时列表不会更新，
+      // 旧行会一直赖着——那正是本条要防的错位。
+      materials.value = []
     }
     // **in-flight 保护**：快速切分类时两个请求都在飞，先发的可能后到。
     // 不看序号的话，列表会被**旧筛选条件**的结果覆盖——界面上
@@ -12785,12 +12839,32 @@ export const useMaterialStore = defineStore('material', () => {
     }
   }
 
+  /**
+   * 清空素材列表，并把「正在看的人设」也置空。
+   *
+   * **什么时候用**：界面上**没有人设被选中**的时候（比如正在「新建」一个人设）。
+   * 此时列表里若还留着上一个人设的行，界面上就是「没有任何筛选条件、
+   * 内容却是别人的素材」——用户会以为那是自己的。
+   *
+   * **为什么连 `viewedIpId` 一起清**：它是「正在看的人设」。
+   * 没人被选中时就没有人在看——留着它，上一个人设的采集任务结束时
+   * 会把它的素材**重新灌回**这个空列表（`onProgress` 里靠它决定要不要刷新）。
+   */
+  function clearMaterials(): void {
+    materials.value = []
+    viewedIpId.value = null
+  }
+
   /** 切换分类筛选并重新加载。 */
   async function setCategory(ipId: number, value: string | null): Promise<void> {
+    const changed = category.value !== value
     // 先把「正在看的人设」对齐：否则 `loadMaterials` 会以为换了人设，
     // 把刚设好的分类又清掉。
     viewedIpId.value = ipId
     category.value = value
+    // **换分类也清空列表**：筛选条件已经变了，列表里留着上一个
+    // 筛选条件的行，界面上就是「筛选条件与内容对不上」。
+    if (changed) materials.value = []
     await loadMaterials(ipId)
   }
 
@@ -12821,6 +12895,13 @@ export const useMaterialStore = defineStore('material', () => {
    * `withToast` 会把英文的原始异常换成一句**中文**提示。
    */
   async function collect(ipId: number): Promise<void> {
+    // **新一轮采集开始：把上一轮留下的进度清掉**。
+    // 不清的话，第二次点「采集」之后、第一条新事件到达之前，
+    // 进度条一直显示上一轮的 100% 成功态——看着像已经采完了。
+    // **先把旧的那条存下来**：后端拒收这次采集时（同一个人设已经有采集在跑），
+    // 上面这次采集压根没开始，用户看到的就该是**上一轮的汇总**，不是一片空白。
+    const prevProgress = progress.value
+    progress.value = null
     // **不改 `viewedIpId`**：「这次采集属于谁」和「界面在看谁」是两件事。
     // 记下「发起时的订阅代」：退订发生在下面 await 的期间时，
     // 我们就再也收不到这个任务的终态了，那时不能再把它算成「正在采集」。
@@ -12837,7 +12918,13 @@ export const useMaterialStore = defineStore('material', () => {
     pendingCollects.value += 1
     try {
       const task = await withToast(collectMaterials(ipId), '触发采集')
-      if (!task) return
+      if (!task) {
+        // **请求失败 → 把上一轮的进度放回去**。
+        // 只在「我们清空的那一格到现在还空着」时才放回去：
+        // 这期间若来了新事件（上一轮任务的终态），那才是更新的信息，不能盖掉。
+        if (progress.value === null && prevProgress) progress.value = prevProgress
+        return
+      }
       // 记下这次采集属于哪个人设——终态到来时按它决定刷哪份列表。
       taskIpById.set(task.id, ipId)
       if (finishedTaskIds.has(task.id)) {
@@ -12898,9 +12985,9 @@ export const useMaterialStore = defineStore('material', () => {
   }
 
   return {
-    materials, sources, tasks, category, progress, progressByTask,
-    runningTaskIds, collecting, loading,
-    loadMaterials, setCategory, add, collect,
+    materials, sources, tasks, category, progress, progressIpId, progressByTask,
+    runningTaskIds, collecting, loading, viewedIpId,
+    loadMaterials, clearMaterials, setCategory, add, collect,
     loadSources, saveSource, removeSource, loadTasks,
     stopListening,
   }
@@ -13454,6 +13541,272 @@ describe('素材 store', () => {
     await store.loadMaterials(2)
     expect(store.category, '换人设不该带着上一个的分类').toBe(null)
     expect(api.listMaterials).toHaveBeenLastCalledWith(2, null)
+  })
+
+  /**
+   * **F2：换人设时旧素材立刻清空。**
+   *
+   * 请求还没回来的时候，列表里若还留着上一个人设的素材，
+   * 而下拉已经切到新人设——界面上就是「筛选条件是乙、内容是甲」。
+   * 清空必须**趁在请求之前**：请求失败时列表不会更新，
+   * 旧行会一直赖着。
+   */
+  it('换人设时旧素材立刻清空', async () => {
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    expect(store.materials).toHaveLength(1)
+    let resolveSecond: (v: unknown) => void = () => {}
+    const second = new Promise((r) => { resolveSecond = r })
+    api.listMaterials.mockReset()
+    api.listMaterials.mockImplementationOnce(() => second)
+    const p = store.loadMaterials(2)
+    // 响应还没回来，列表里已经没有甲的行了
+    expect(store.materials, '换人设后旧素材必须立刻清掉').toHaveLength(0)
+    resolveSecond([row(2, 2, '乙')])
+    await p
+    expect(store.materials[0].title).toBe('乙')
+  })
+
+  /**
+   * **F2：换人设且加载失败时，旧素材不能残留。**
+   *
+   * 采集正写库时 `SQLITE_BUSY` 是常态，请求失败很平常。
+   * 失败时列表不会被新数据覆盖——若不清空，界面上就一直是
+   * 上一个人设的素材，而下拉已经切到新人设。
+   */
+  it('换人设且加载失败时，列表里不残留上一个人设的素材', async () => {
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    expect(store.materials).toHaveLength(1)
+    api.listMaterials.mockReset()
+    api.listMaterials.mockRejectedValue(new Error('database is locked'))
+    await store.loadMaterials(2)
+    expect(store.materials, '切人设失败时不能留着上一个人设的素材').toHaveLength(0)
+  })
+
+  /**
+   * **F2：同一个人设加载失败时，旧列表保留；换了分类则立刻清空。**
+   *
+   * 没换人设就没换筛选条件，列表里的内容**仍然对得上**当前的筛选条件，
+   * 这时把它清掉只会让用户「明明有素材却看到空列表」。
+   *
+   * 反过来，**分类真的变了**就必须清空：筛选条件已经变了，
+   * 列表里留着上一个筛选条件的行，界面上就是「筛选条件与内容对不上」。
+   * 两条合在一起，钉住 `setCategory` 里「只有筛选条件真的变了才清空」
+   * 那条守卫的两个方向。
+   */
+  it('同一个人设加载失败时保留旧列表；换了分类则立刻清空', async () => {
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    expect(store.materials).toHaveLength(1)
+
+    // （1）同一个人设加载失败 → 旧列表保留
+    api.listMaterials.mockReset()
+    api.listMaterials.mockRejectedValue(new Error('database is locked'))
+    await store.loadMaterials(1)
+    expect(store.materials, '同一个人设加载失败不该清空列表').toHaveLength(1)
+    expect(store.materials[0].title).toBe('甲')
+    // 分类没变（仍是 null）也算「没换筛选条件」→ 仍保留
+    await store.setCategory(1, null)
+    expect(store.materials, '筛选条件没变时不该清空列表').toHaveLength(1)
+    expect(store.materials[0].title).toBe('甲')
+
+    // （2）换了分类 → 旧行必须**趁在请求之前**清掉
+    let resolveCat: (v: unknown) => void = () => {}
+    const pending = new Promise((r) => { resolveCat = r })
+    api.listMaterials.mockReset()
+    api.listMaterials.mockImplementationOnce(() => pending)
+    const p = store.setCategory(1, '干货素材')
+    expect(store.materials, '换分类必须立刻清空旧行').toHaveLength(0)
+    resolveCat([row(2, 1, '乙')])
+    await p
+    expect(store.materials[0].title).toBe('乙')
+  })
+
+  /**
+   * **F3：退订后进度必须复位。**
+   *
+   * 退订 = 这些任务的终态**永远收不到**。留着 `progress` 就是留着一条
+   * 「正在采集：XXX」的中间态——页面上的进度条会**永远转下去**
+   * （`:processing="!progress.done"`），那轮的汇总数字也永远看不到，
+   * 而且**没有任何报错**。
+   */
+  it('退订后进度被复位', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 50, msg: '抓取中', done: false })
+    expect(store.progress, '先要有一条进行中的进度').not.toBeNull()
+    store.stopListening()
+    expect(store.progress, '退订后进度必须复位').toBeNull()
+  })
+
+  /**
+   * **F5：新一轮采集开始时，上一轮的进度要清掉。**
+   *
+   * 不清的话，第二次点「采集」之后、第一条新事件到达之前，
+   * 进度条一直显示上一轮的 100% 成功态——看着像已经采完了。
+   */
+  it('新一轮采集开始时上一轮的进度被清掉', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
+    expect(store.progress?.done).toBe(true)
+    await store.collect(1)
+    expect(store.progress, '新一轮采集开始时上一轮的进度必须清掉').toBeNull()
+  })
+
+  /**
+   * **F5：进度是全局的一个槽位，必须记住它属于哪个人设。**
+   *
+   * 切到别的人设后，上一轮采集的进度条还留在屏幕上，
+   * 与下面的列表对不上。记下归属，页面就能标出「这是别人的人设在采」。
+   */
+  it('进度事件记下它属于哪个人设', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 50, msg: '抓取中', done: false })
+    expect(store.progressIpId).toBe(1)
+  })
+
+  /**
+   * **终态事件的归属也要钉住。**
+   *
+   * 早先那条只发了**非终态**事件，钉不住顺序：若把归属的赋值挪到
+   * `taskIpById.delete(p.taskId)` **之后**，终态那条就查不到归属了——
+   * 汇总会**静默丢掉人设前缀**，没有任何测试会发现。
+   */
+  it('终态事件的归属也被钉住', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '甲完成', done: true })
+    expect(store.progressIpId, '终态也要带着归属，不能静默丢掉人设前缀').toBe(1)
+  })
+
+  /**
+   * **跑完的那一轮是「汇总」，退订不能把它一起丢掉。**
+   *
+   * 采集完成后进度条显示 100% 成功态与「处理 N 个源，抓到 M 条」——
+   * 那是用户离开页面之前唯一能拿到的结果。退订时把它清掉，
+   * 用户切回页面就什么都看不到（等于 F3 的「汇总永远看不到」换了个形式）。
+   * 只有**没跑完**的那条是中间态，才需要复位。
+   */
+  it('跑完的进度不被退订清掉', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '处理 3 个源，抓到 5 条', done: true })
+    expect(store.progress?.done).toBe(true)
+    store.stopListening()
+    expect(store.progress, '跑完的汇总要留着，用户切回页面还能看到结果').not.toBeNull()
+    expect(store.progress?.msg).toBe('处理 3 个源，抓到 5 条')
+  })
+
+  /**
+   * **没人被选中时，列表要连同「正在看的人设」一起清空。**
+   *
+   * 界面上**没有任何筛选条件**、内容却还是上一个人设的素材时，
+   * 用户会以为那是自己的——这比空列表危险得多。
+   *
+   * **为什么连 `viewedIpId` 一起清**：它是「正在看的人设」。
+   * 没人被选中时就没有人在看；留着它，上一个人设的采集任务结束时
+   * 会把它的素材**重新灌回**这个空列表（`onProgress` 靠它决定要不要刷新）。
+   */
+  it('没人被选中时清空列表，也清掉「正在看的人设」', async () => {
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    expect(store.materials).toHaveLength(1)
+    expect(store.viewedIpId).toBe(1)
+
+    store.clearMaterials()
+
+    expect(store.materials, '没人被选中时列表必须清空').toHaveLength(0)
+    expect(store.viewedIpId, '没人被选中时就没有人在看').toBeNull()
+  })
+
+  /**
+   * **清空之后，上一个人设的采集结束时，素材不能被灌回这个空列表。**
+   *
+   * 上面那条是**白盒**断言（直接查 `viewedIpId` 是 null），
+   * 抓不到一个具体的复活：守卫一旦被放宽成
+   * `ip === viewedIpId.value || viewedIpId.value === null`
+   * （Task 11c 里被明确否决过的那个形式），
+   * `viewedIpId` **照样是 null**、上面那条**照样是绿的**，
+   * 但「没人被选中时，上一个人设的采集任务结束会把素材重新灌回空列表」
+   * 这个 bug 就回来了。
+   *
+   * 所以要有一条**行为**用例：断言**结果**（列表仍然是空的），
+   * 不是断言实现（`listMaterials` 有没有被调用）。
+   *
+   * `api.listMaterials` 默认就返回 `[row(1, 1, '甲')]`——
+   * 守卫一旦放宽，列表会被**重新填上甲的行**，这条用例立刻变红。
+   */
+  it('清空之后，上一个人设的采集结束时不会把素材灌回这个空列表', async () => {
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    expect(store.materials).toHaveLength(1)
+    // 任务 9 属于 ip 1
+    await store.collect(1)
+
+    // 没人被选中：列表清空、「正在看的人设」也清空
+    store.clearMaterials()
+    expect(store.materials).toHaveLength(0)
+    // **这里不断言 `viewedIpId`**：那是白盒，由上一条（⑮）守着。
+    // 这条只钉**行为**：列表不能被灌回来。
+
+    // 上一个人设的采集任务结束
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
+    // **必须等一等**：守卫一旦被放宽，这里会**异步**去刷列表，
+    // 同步断言会「空过」，这条用例就等于没守任何东西。
+    await tick()
+
+    expect(store.materials, '空列表不该被别的任务的素材灌回来').toEqual([])
+  })
+
+  /**
+   * **请求被拒时，上一轮的汇总要留着。**
+   *
+   * `collect()` 开头会把上一轮的进度清掉（否则进度条一直显示上一轮的
+   * 100% 成功态，看着像已经采完了）。但后端**拒收**这次采集时
+   * （同一个人设已经有采集在跑），这次压根没开始——
+   * 用户看到的应该是**上一轮的汇总**，而不是一片空白。
+   */
+  it('collect() 请求被拒时，上一轮的汇总还在', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '处理 3 个源，抓到 5 条', done: true })
+    expect(store.progress?.done).toBe(true)
+
+    // 后端拒收这次采集
+    api.collectMaterials.mockReset()
+    api.collectMaterials.mockRejectedValue(new Error('collect slot busy'))
+    await store.collect(1)
+
+    expect(store.progress, '请求失败时该看到上一轮的汇总，而不是一片空白').not.toBeNull()
+    expect(store.progress?.msg).toBe('处理 3 个源，抓到 5 条')
+  })
+
+  /**
+   * **`progressByTask` 与 `progress` 必须是同一个口径。**
+   *
+   * `progress`（最近一条）在退订时只清「还没跑完」的——跑完的那条是**汇总**，
+   * 留着它用户切回页面还能看到结果。而 `progressByTask` 早先被**无条件清空**，
+   * 两个口径不一致：同一件事，两份数据两个说法。
+   *
+   * 没跑完的那条是中间态（正在采集：XXX）——退订之后它的终态永远收不到，
+   * 留着它，界面上会永远显示「正在采集：XXX」。
+   */
+  it('stopListening() 与 progress 同一个口径：只清「还没跑完」的进度条目', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 1, pct: 50, msg: '抓取中', done: false })
+    handler?.({ job: 'collect_materials', taskId: 2, pct: 100, msg: '甲完成', done: true })
+    handler?.({ job: 'collect_materials', taskId: 3, pct: 100, msg: '乙完成', done: true })
+    expect(Object.keys(store.progressByTask).sort()).toEqual(['1', '2', '3'])
+
+    store.stopListening()
+
+    expect(store.progressByTask[1], '没跑完的那条要清掉（终态永远收不到）').toBeUndefined()
+    expect(store.progressByTask[2]?.msg, '跑完的汇总要留着').toBe('甲完成')
+    expect(store.progressByTask[3]?.msg, '跑完的汇总要留着').toBe('乙完成')
   })
 })
 ```
@@ -15142,15 +15495,837 @@ onUnmounted(() => mat.stopListening())
 ```bash
 pnpm typecheck
 pnpm build
+pnpm test
 ```
 
-Expected: 零错误；构建成功
+Expected: 零错误；构建成功；**Test Files 5 passed / Tests 39 passed**
+（改页面不该动到已有用例）。
+
+> **本仓库没有组件测试**：vitest 的 `environment: 'node'`，jsdom 坏掉了，
+> 所以 `src/pages/**` 一律**没有**测试。本任务的验收是 `typecheck` + `build`，
+> **不要**为了「没测试」而认为任务没做完。
+
+> **页面必须满足 store 的两条契约**（Task 11c 复审明确点名）：
+> 1. **`collect()` 之前必须已经 `loadMaterials()` 过同一个人设**——store 里
+>    「任务结束时要不要刷新列表」的守卫是严格的 `ip === viewedIpId.value`，
+>    而 `viewedIpId` 只由 `loadMaterials()` / `setCategory()` 写。
+>    页面 `onMounted` 里的 `await reload()` 已保证这一点，**别改这个顺序**。
+> 2. **页面卸载必须 `mat.stopListening()`**——本应用的 pinia 从不被 dispose，
+>    组件卸载走不到 store 的 `onScopeDispose` 注册，页面是唯一能做卸载清理的地方。
 
 - [ ] **Step 4: 提交**
 
 ```bash
 git add src/pages/Materials.vue src-tauri/tauri.conf.json
 git commit -m "feat(ui): 素材库页面；落 CSP 防线"
+```
+
+---
+
+## Task 12b: Task 12 代码质量评审的修复轮 —— 人设不串、列表不残留、进度条不空转
+
+Task 12 的**规格评审通过**（页面与计划逐字一致），但**代码质量评审**提了 3 条必改 + 2 条该改。
+这一轮把它们修掉，并给能在 store 层测的部分补上回归网。
+
+### 评审结论
+
+| # | 位置 | 问题 | 触发条件 | 后果 |
+|---|---|---|---|---|
+| F1 | `Materials.vue` `onMounted` | 无条件 `select(ips[0].id)`，把全局 `ip.currentId` 改回**最早建**的那个人设 | 用户刚在「人设配置」页建好第 2 个人设并保存（`ip.save()` 把 `currentId` 设成新 id），再点「素材库」 | **采集落进别人的人设名下**；`select()` 还会写 `draft` → 「人设配置」页**没保存的草稿被冲掉** |
+| F2 | `stores/material.ts` `loadMaterials` | 切人设后请求失败时，**上一个人设的素材**继续挂在列表里 | 切人设 → `loadMaterials(B)` 失败（采集正写库时 `SQLITE_BUSY` 是常态） | 表格里是 A 的素材，下拉却是 B ——「筛选条件是乙、内容是甲」 |
+| F3 | `stores/material.ts` `stopListening` | 退订只复位 `runningTaskIds`，**没复位 `progress`** | 点「采集」→ 任务在跑 → 切到别的页面 | 回到素材库页，进度条**永远转下去**（`:processing="!progress.done"`），那轮的汇总数字**永远看不到**，且**没有任何报错** |
+| F4 | `Materials.vue` | 没人设时，「采集」「录入」「分类」全是**静默无反应**，空状态却还在教用户「点采集」 | 全新安装直接进 `/materials` | 用户照做，界面毫无反应，像是应用坏了 |
+| F5 | `stores/material.ts` `progress` | 进度是**全局一个槽位**，不按人设分 | 切人设后，上一轮采集的进度条还留在屏幕上 | 进度文案与下面的列表对不上；连点两次采集时，第二次一开始还显示上一轮的 100% 成功态 |
+
+**F1 有一个同类点**：`src/pages/IpProfile.vue` 的 `onMounted` 里是**一模一样**的写法
+（`store.select(store.ips[0].id)`）——那边后果更重（表单会切到第 1 个人设，
+用户对第 2 个人设的**未保存修改**被丢掉）。两处一起修。
+
+> **F1 的根因在「强制选一个默认项」这件事本身，不在页面。**
+> 所以把判断挪进 store：`ensureSelected()`——**已有合法选中就什么都不做**，
+> 只有「一个都没选」或「选中的那个人设已经不在了」才挑默认项。
+> 这样两个页面共用一条规则，也才有地方写测试。
+
+### 修完之后「界面在看谁 / 这次采集属于谁」仍然分得开
+
+`ensureSelected()` **不动** `viewedIpId`（那是 material store 的东西），
+只管 `ip.currentId` 与 `ip.draft`。Task 11c 那条「`collect()` 不写 `viewedIpId`」的约定**不受影响**。
+
+### Files:
+
+- Modify: `src/stores/ip.ts`（加 `ensureSelected()`）
+- Modify: `src/stores/material.ts`（列表清空、进度复位、进度归属）
+- Modify: `src/pages/Materials.vue`（用 `ensureSelected()`、空状态、进度前缀）
+- Modify: `src/pages/IpProfile.vue`（用 `ensureSelected()`）
+- Modify: `src-tauri/tauri.conf.json`（CSP 加固）
+- Modify: `src/stores/__tests__/ip.test.ts`（+3 条）
+- Modify: `src/stores/__tests__/material.test.ts`（+6 条）
+
+- [ ] **Step 1: 先写会失败的用例**
+
+`src/stores/__tests__/ip.test.ts` 加 3 条（钉 `ensureSelected` 的三条分支）：
+
+```
+① 已有合法选中 → ensureSelected 不再发请求（getIpProfile 不被调用），currentId 不变
+② currentId 为 null → 选中 ips[0]（currentId 变成 ips[0].id）
+③ currentId 指向已不存在的人设（ips 里没有它）→ 选中 ips[0]
+```
+
+`src/stores/__tests__/material.test.ts` 加 6 条：
+
+```
+④ 切人设时旧素材立刻清空：loadMaterials(2) 发出后（响应还没回来）列表里已没有甲的行
+⑤ 切人设且加载失败时列表不残留：loadMaterials(2) 被 reject → 列表里没有甲的行
+⑥ 同一人设加载失败时保留旧列表：loadMaterials(1) 被 reject → 甲的行还在
+⑦ 退订后进度被复位：收到一条进度事件 → stopListening() → progress 为 null
+⑧ 新一轮采集开始时上一轮的进度被清掉：先收到一条 done=true → 再 collect() → progress 为 null
+⑨ 进度事件记下它属于哪个人设：甲的采集事件 → progressIpId === 甲的 id
+```
+
+- [ ] **Step 2: 跑测试确认红**
+
+```bash
+pnpm test
+```
+
+Expected: **新增的 9 条红**（`ensureSelected` 还不存在、列表还不清、进度还没复位、归属还没有）。
+
+- [ ] **Step 3: 改实现**
+
+**`src/stores/ip.ts`** —— 在 `select()` 之后加：
+
+```ts
+  /**
+   * 确保当前有一个人设被选中。
+   *
+   * **已有合法选中就什么都不做。**
+   *
+   * 早先两个页面都在 `onMounted` 里无条件 `select(ips[0].id)`——
+   * `ips` 是按 id 升序排的，`ips[0]` 是**最早建的那个**。于是：
+   * - 用户刚在「人设配置」页建好第 2 个人设并保存（`save()` 把
+   *   `currentId` 设成新 id），再打开「素材库」，人设却切回了第 1 个；
+   * - 更糟的是**采集也跟着落到第 1 个人设名下**——素材串到别人的人设下；
+   * - 而 `select()` 还会写 `draft` 并触发一次预览请求，
+   *   所以「人设配置」页里**没保存的草稿**会被冲掉。
+   *
+   * 所以：**只有「一个都没选」或「选中的那个人设已经不在了」才挑默认项。**
+   */
+  async function ensureSelected(): Promise<void> {
+    const alive = currentId.value != null && ips.value.some((p) => p.id === currentId.value)
+    if (alive) return
+    if (ips.value.length > 0) await select(ips.value[0].id)
+  }
+```
+
+并把它加进 `return { ... }`（公开 API 多一个方法）。
+
+**`src/stores/material.ts`** —— 三处：
+
+① `loadMaterials()` 里换人设时**立刻清空列表**：
+
+```ts
+    if (viewedIpId.value !== ipId) {
+      viewedIpId.value = ipId
+      category.value = null
+      // **换人设立刻清空列表**：列表里若还留着上一个人设的素材，
+      // 而下拉已经切到新人设，界面上就是「筛选条件是乙、内容是甲」。
+      // 清空要**趁在请求之前**：请求失败时列表不会更新，
+      // 旧行会一直赖着——那正是本条要防的错位。
+      materials.value = []
+    }
+```
+
+② `setCategory()` 里换分类时清空：
+
+```ts
+  async function setCategory(ipId: number, value: string | null): Promise<void> {
+    const changed = category.value !== value
+    // 先把「正在看的人设」对齐：否则 `loadMaterials` 会以为换了人设，
+    // 把刚设好的分类又清掉。
+    viewedIpId.value = ipId
+    category.value = value
+    // **换分类也清空列表**：筛选条件已经变了，列表里留着上一个
+    // 筛选条件的行，界面上就是「筛选条件与内容对不上」。
+    if (changed) materials.value = []
+    await loadMaterials(ipId)
+  }
+```
+
+③ 进度：加归属、复位、清空。
+
+```ts
+  /**
+   * 当前这条进度**属于哪个人设**。
+   *
+   * `progress` 只有一个槽位、不分人设：切到别的人设后，
+   * 上一轮采集的进度条还留在屏幕上，与下面的列表对不上。
+   * 记下归属，页面就能标出「这是别人的人设在采」。
+   */
+  const progressIpId = ref<number | null>(null)
+```
+
+`onProgress()` 开头：
+
+```ts
+  function onProgress(p: Progress): void {
+    progress.value = p
+    // **记下这条进度属于哪个人设**（任务→人设的映射在终态之前一直留着，
+    // 终态那条事件才把它删掉）。拿不到就是「不知道」——
+    // 终态先于 invoke 返回时就会这样。
+    progressIpId.value = taskIpById.get(p.taskId) ?? null
+    progressByTask.value = { ...progressByTask.value, [p.taskId]: p }
+```
+
+`stopListening()` 里加两行：
+
+```ts
+    // **进度也要复位**：退订之后那些任务的终态**永远收不到**，
+    // 留着 `progress` 就是留着一条「正在采集：XXX」的中间态，
+    // 页面上的进度条会**永远转下去**（`:processing="!progress.done"`），
+    // 而且那轮的汇总（处理几个源、抓到几条）永远看不到——
+    // 两条都发生在用户离开页面之后，且**没有任何报错**。
+    progress.value = null
+    progressIpId.value = null
+    progressByTask.value = {}
+```
+
+`collect()` 开头加一行：
+
+```ts
+    // **新一轮采集开始：把上一轮留下的进度清掉**。
+    // 不清的话，第二次点「采集」之后、第一条新事件到达之前，
+    // 进度条一直显示上一轮的 100% 成功态——看着像已经采完了。
+    progress.value = null
+```
+
+并把 `progressIpId` 加进 `return { ... }`。
+
+**`src/pages/Materials.vue`** —— 三处：
+
+① `onMounted`：
+
+```ts
+onMounted(async () => {
+  await ip.loadIps()
+  // **不要无条件选默认人设**：`ips[0]` 是最早建的那个。
+  // 用户刚建好第 2 个人设、回到本页却被打回第 1 个 →
+  // 采集落进别人的人设名下，那边没保存的草稿也被冲掉。
+  // `ensureSelected()` 只在「一个都没选」或「选中的已不存在」时才挑默认项。
+  await ip.ensureSelected()
+  await mat.loadSources()
+  await reload()
+})
+```
+
+② 进度文案带上归属：
+
+```ts
+/**
+ * 进度文案。
+ *
+ * **进度是全局的一个槽位、不分人设**：切到别的人设后，
+ * 上一轮采集的进度还留在屏幕上。这里标出它是**谁的人设**在采，
+ * 免得与下面的列表对不上。
+ */
+const progressText = computed(() => {
+  const p = mat.progress
+  if (!p) return ''
+  const owner = mat.progressIpId
+  if (owner == null || owner === currentIpId.value) return p.msg
+  const name = ipOptions.value.find((o) => o.value === owner)?.label
+  return name ? `${name}：${p.msg}` : p.msg
+})
+```
+
+模板里把 `<n-text v-if="mat.progress" depth="3">{{ mat.progress.msg }}</n-text>`
+改成 `<n-text v-if="mat.progress" depth="3">{{ progressText }}</n-text>`。
+
+③ 没人设时不静默：
+
+```ts
+/**
+ * 空状态的文案。
+ *
+ * **没人设的时候不能还在教用户「点采集」**——采集与录入都要有人设，
+ * 没有的话点了**什么都不会发生**（函数直接 return）。
+ */
+const emptyDescription = computed(() =>
+  ipOptions.value.length === 0
+    ? '还没有人设。先到「人设配置」建一个，才能采集与录入素材。'
+    : '还没有素材。点「采集」从订阅源抓，或在下方手动录入。',
+)
+```
+
+模板：「采集」按钮加 `:disabled="currentIpId == null"`；分类下拉加
+`:disabled="currentIpId == null"`；`<n-empty v-else :description="emptyDescription" />`。
+
+**`src/pages/IpProfile.vue`** —— `onMounted` 里：
+
+```ts
+onMounted(async () => {
+  await store.loadIps()
+  // **不要无条件选默认人设**（理由同 `stores/ip.ts` 的 `ensureSelected` 注释）：
+  // 那样会把用户切回最早建的那个人设，并冲掉**没保存的草稿**。
+  await store.ensureSelected()
+})
+```
+
+**`src-tauri/tauri.conf.json`** —— CSP 加固（两条都加）：
+
+`base-uri` 与 `form-action` **不从 `default-src` 回落**，所以现在其实是放开的。
+`index.html` 里没有 `<base>` 标签、也没有任何表单提交 → 收紧不会坏。
+
+```json
+    "security": {
+      "csp": "default-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src ipc: http://ipc.localhost; img-src 'self' data: asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'",
+      "devCsp": "default-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src ipc: http://ipc.localhost ws://localhost:1420 ws://127.0.0.1:1420 ws://localhost:1421 ws://127.0.0.1:1421; img-src 'self' data: asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'"
+    }
+```
+
+**`src/pages/Materials.vue`** 的标题列加截断（互联网来的标题可能很长）：
+
+```ts
+  { title: '标题', key: 'title', minWidth: 260, ellipsis: { tooltip: true } },
+```
+
+- [ ] **Step 4: 跑测试确认全绿**
+
+```bash
+pnpm test
+pnpm typecheck
+pnpm build
+```
+
+Expected: **Test Files 5 passed / Tests 48 passed**（39 + 9）；typecheck 零错误；构建成功。
+
+- [ ] **Step 5: 变异测试**
+
+每条守卫都要**亲眼看到它变红**。改实现 → 跑测试 → 看红 → 改回来：
+
+| # | 变异 | 必须变红的用例 |
+|---|---|---|
+| 1 | `ensureSelected` 里删掉 `if (alive) return`（= **总是重选**） | ip ① |
+| 2 | `ensureSelected` 里把 `alive` 改成恒真（= **永远不重选**） | ip ②、③ |
+| 3 | `ensureSelected` 里把 `alive` 改成恒假（= **总是重选**，与 1 同义） | ip ① |
+| 4 | `loadMaterials` 里删掉 `materials.value = []` | material ④、⑤ |
+| 5 | `setCategory` 里删掉 `if (changed) materials.value = []` | material ⑥ |
+| 6 | `stopListening` 里删掉 `progress.value = null` | material ⑦ |
+| 7 | `collect()` 里删掉 `progress.value = null` | material ⑧ |
+| 8 | `onProgress` 里把 `progressIpId.value = ...` 改成恒 null | material ⑨ |
+
+> **变异 1 与 3 是同一个变异**（都等于「总是重选」），红集**必然**相同——
+> 同一份实现 + 同一批用例，不可能一个只红 ①、另一个只红 ③。
+> 变异 2 与它们相反（永远不重选），所以 ② 与 ③ **一起**红。
+>
+> **变异 4 红两条是对的**：④（换人设后立刻清空）与 ⑤（切人设失败时不残留）
+> 钉的是**同一行守卫**的两个场景——两个场景都靠那一行。
+> 这不是「用例写重了」，是那一行本来就守着两件事。
+
+> **不许靠删用例来让变异通过**。变红数与预期不符时，**先分清是「预期表写错了」
+> 还是「用例没钉住要害」**：前者改预期表，后者改用例——**不是改实现**。
+> 也不要为了让数字对上而删断言。
+
+- [ ] **Step 6: 同步计划**
+
+```bash
+python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s2-material-collect.md
+python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s2-material-collect.md --check
+```
+
+> 本节的代码块都挂在 `Modify:` 标记下 → 同步脚本**跳过**它们
+> （`Modify` 的代码块是局部的、逐步演进的，整文件替换会把别的内容抹掉）。
+
+- [ ] **Step 7: 提交**
+
+```bash
+git add src/stores/ip.ts src/stores/material.ts src/pages/Materials.vue src/pages/IpProfile.vue src-tauri/tauri.conf.json src/stores/__tests__/ip.test.ts src/stores/__tests__/material.test.ts
+git commit -m "fix(ui): 人设不串、列表不残留、进度条不空转"
+```
+
+> **不许用 `git add -A`**——显式列路径。
+
+---
+
+## Task 12c: Task 12b 复审的最后一轮 —— 新建中的草稿、终态归属、跑完的汇总
+
+Task 12b 的**复审**结论：上一轮 5 条里 **F2/F4/F5 修干净了**，F1 修好了主体但**残留一个缺口**，
+F3 修掉了「进度条永远转」但把「那轮汇总永远看不到」换了个形式。另有 3 条建议一并处理。
+
+| # | 问题 | 后果 | 修法 |
+|---|---|---|---|
+| G1 | 「**新建中**」的未保存草稿仍被 `ensureSelected()` 冲掉 | 用户点「新建」→ 输入名字 → **不保存** → 切到别的页面 → 回来草稿没了，表单变回最早建的那个人设 | store 加一个 `draftingNew` 标记；`ensureSelected()` 见到它就**什么都不做** |
+| G2 | 「**跑完**」的那轮汇总被 `stopListening()` 一起丢弃 | 采集完成（进度条显示「处理 N 个源，抓到 M 条」）→ 切走再回来 → **汇总没了**（改前它是留在 store 里能跨导航看到的）——F3 只是从「永远转」换成了「什么都没有」 | `stopListening()` **只复位「还没跑完」的**进度；跑完的那条是**结果**，留着 |
+| G3 | 终态事件的「**归属**」没有任何用例钉住 | 把 `progressIpId` 的赋值挪到 `taskIpById.delete` 之前/之后，终态摘要会**静默丢掉人设前缀**，48 条全绿、没人发现 | 加一条用例，钉终态那条事件的归属 |
+| G4 | 有人设但**当前没选中**时，空状态在教用户「点采集」，而采集按钮是**禁用**的 | 用户照做，界面毫无反应 | 空状态加第三种情况 |
+
+> **G1 不是本轮引入的倒退**（改前那句无条件 `select(ips[0].id)` 一样会冲），
+> 但 F1 的诉求原文是「「人设配置」页**没保存的草稿**被冲掉」——
+> 「编辑已有的人设」那一种修好了，「新建态」这一种还中招，所以补上。
+
+### Files:
+
+- Modify: `src/stores/ip.ts`（`draftingNew` 标记）
+- Modify: `src/stores/material.ts`（`stopListening` 只复位未跑完的进度）
+- Modify: `src/pages/Materials.vue`（空状态第三种情况）
+- Modify: `src/stores/__tests__/ip.test.ts`（+1 条）
+- Modify: `src/stores/__tests__/material.test.ts`（+2 条）
+
+- [ ] **Step 1: 先写会失败的用例**
+
+`src/stores/__tests__/ip.test.ts` 加 1 条：
+
+```
+⑩ 新建中的草稿不会被 ensureSelected 冲掉：
+   createNew() → 往 draft.name 里写「新名字」→ ensureSelected()
+   → draft.name 仍是「新名字」，且 currentId 仍是 null（没去选别人）
+```
+
+`src/stores/__tests__/material.test.ts` 加 2 条：
+
+```
+⑪ 跑完的进度不被退订清掉：收到一条 done=true 的事件 → stopListening() → progress 还在
+⑫ 终态事件的归属也被钉住：甲的采集发出终态事件 → progressIpId === 甲的 id
+```
+
+- [ ] **Step 2: 跑测试确认红**
+
+```bash
+pnpm test
+```
+
+Expected: 新增的 3 条红。
+
+- [ ] **Step 3: 改实现**
+
+**`src/stores/ip.ts`** —— 加标记：
+
+```ts
+  /**
+   * 用户正在**新建**一个人设（草稿还没保存）。
+   *
+   * **为什么不能靠 `currentId == null` 判断**：「从未选中过」也是 null，
+   * 但那时**没有草稿可丢**；而「新建中」的草稿是用户刚敲的字。
+   * 两者得分开，否则「切到别的页面再回来」就把新草稿冲掉了。
+   */
+  const draftingNew = ref(false)
+```
+
+- `createNew()` 里置 `draftingNew.value = true`；
+- `select()` 里置 `draftingNew.value = false`（选了别人 = 放弃新建草稿）；
+- `save()` 里置 `draftingNew.value = false`；
+- `ensureSelected()` 开头加：
+
+```ts
+    // **新建中的草稿不能被冲掉**：用户点「新建」后正在填名字，
+    // 这时切到别的页面再回来，草稿必须还在。
+    if (draftingNew.value) return
+```
+
+**`src/stores/material.ts`** —— `stopListening()` 里改成只复位未跑完的：
+
+```ts
+    // **只复位「还没跑完」的进度**：跑完的那条是**汇总**
+    // （处理几个源、抓到几条），留着它，用户切回页面还能看到结果。
+    // 没跑完的那条是中间态（正在采集：XXX）——退订之后它的终态永远收不到，
+    // 留着它，页面上的进度条会**永远转下去**，而且那轮的汇总永远看不到。
+    if (progress.value && !progress.value.done) {
+      progress.value = null
+      progressIpId.value = null
+    }
+    progressByTask.value = {}
+```
+
+**`src/pages/Materials.vue`** —— 空状态加第三种情况：
+
+```ts
+const emptyDescription = computed(() => {
+  if (ipOptions.value.length === 0) {
+    return '还没有人设。先到「人设配置」建一个，才能采集与录入素材。'
+  }
+  // **有人设但当前没选中**（比如正在「新建」一个人设）：
+  // 采集与录入都要有人设，采集按钮是禁用的——别再教用户「点采集」。
+  if (currentIpId.value == null) {
+    return '先在上方选择人设，才能查看与采集素材。'
+  }
+  return '还没有素材。点「采集」从订阅源抓，或在下方手动录入。'
+})
+```
+
+- [ ] **Step 4: 跑测试确认全绿**
+
+```bash
+pnpm test        # 期望 Test Files 5 passed / Tests 51 passed（48 + 3）
+pnpm typecheck   # 期望 0 errors
+pnpm build        # 期望成功
+```
+
+- [ ] **Step 5: 变异测试**
+
+| # | 变异 | 必须变红的用例 |
+|---|---|---|
+| 1 | `ensureSelected()` 里删掉 `if (draftingNew.value) return` | ip ⑩ |
+| 2 | `stopListening()` 里把 `!progress.value.done` 去掉（**所有**进度都复位） | material ⑪ |
+| 3 | `stopListening()` 里把 `if (progress.value && ...)` 改成恒假（**一个都不**复位） | material ⑦ |
+| 4 | `onProgress` 里把 `progressIpId.value = ...` 挪到 `taskIpById.delete` **之后** | material ⑫ |
+
+- [ ] **Step 6: 同步计划**
+
+```bash
+python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s2-material-collect.md
+python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s2-material-collect.md --check
+```
+
+- [ ] **Step 7: 提交**
+
+```bash
+git add src/stores/ip.ts src/stores/material.ts src/pages/Materials.vue src/stores/__tests__/ip.test.ts src/stores/__tests__/material.test.ts
+git commit -m "fix(ui): 新建中的草稿不再被冲掉；跑完的汇总留着"
+```
+
+---
+
+## Task 12d: Task 12c 复审的修复轮 —— 「在看谁」与「在编辑谁」分成两个量
+
+Task 12c 的**复审**结论：G1~G4 四项本身**都修好了**，但 G4 的中间分支文案
+在「新建中」状态下**把用户引向一个会丢草稿的操作**——应用自己的文案在教用户丢数据。
+这条必改。另有 3 条次要一并处理。
+
+| # | 问题 | 后果 | 修法 |
+|---|---|---|---|
+| **H1（必改）** | 空状态中间分支说「先在上方**选择人设**」；而「新建中」时人设配置页正有一份**没保存的草稿**，在素材库页的下拉里选一个 → `select()` → **草稿被冲掉** | 用户照着**界面自己的文案**操作，把刚敲了一半的新人设弄丢了，**没有任何报错** | 素材库页换人设改用 `view()`：**只改「在看谁」，不碰草稿**。「在看谁」（`currentId`）与「在编辑谁」（`draft`）分成两个量 |
+| H2（次要） | 「新建中」（没人被选中）时素材列表还留着上一个人设的行 | 界面上**没有任何筛选条件**，内容却是别人的素材——用户会以为那是自己的 | 没人被选中时把列表**和「正在看的人设」一起**清空 |
+| H3（次要） | `stopListening()` 里 `progress` 留（跑完的汇总）、`progressByTask` 却无条件清空 | 两个口径不一致；今天没人用 `progressByTask`，但它是定时炸弹 | `progressByTask` **与 `progress` 同一个口径**：只清「还没跑完」的；再给它一个上限 |
+| H4（次要） | `collect()` 开头就把上一轮的进度清掉，而后端**拒收**这次采集时什么也没开始 | 用户看到的是一片空白，而不是**上一轮的汇总**——白丢信息 | 请求失败时把上一轮的进度放回去（只在那一格还空着时） |
+
+> **H1 的修法不是改文案，是把那条会丢数据的路拆掉。**
+> 只改文案的话，用户照着「去人设配置页选一个」照样能绕过去——
+> 那一页的「选」本来就是「我要**编辑**它」，草稿被换掉是**明确的意图**，不算 bug。
+> 真正的问题是**素材库页的「换个人设看看」被当成了「我要编辑它」**。
+> 所以要在 store 里分出两个量，而不是在文案里绕。
+
+### Files:
+
+- Modify: `src/stores/ip.ts`（新增 `view()`、导出只读的 `isDraftingNew`）
+- Modify: `src/stores/material.ts`（`clearMaterials()`、`stopListening()` 的口径、`collect()` 失败回填）
+- Modify: `src/pages/Materials.vue`（换人设走 `view()`、空状态分四种、`reload()` 清空列表）
+- Modify: `src/pages/IpProfile.vue`（下拉绑定到「在编辑谁」）
+- Modify: `src/stores/__tests__/ip.test.ts`（+2 条）
+- Modify: `src/stores/__tests__/material.test.ts`（+4 条）
+
+- [ ] **Step 1: 先写会失败的用例**
+
+`src/stores/__tests__/ip.test.ts` 加 2 条：
+
+```
+⑬ view() 只改「在看谁」，不动「在编辑谁」：
+   getMock 返回甲 → select(1)（草稿变成甲的）→ view(2)
+   → currentId === 2，但 draft.id 仍是 1、draft.name 仍是甲的名字；
+   且 **getMock 没有被再调用**（view 是纯本地操作，不发请求、不排预览）
+
+⑭ createNew() 之后 view() 不清掉「新建中」的标记、也不动那份草稿：
+   createNew() → draft.name = '新名字' → view(1)
+   → draft.name 仍是 '新名字'，isDraftingNew 仍是 true
+```
+
+`src/stores/__tests__/material.test.ts` 加 4 条：
+
+```
+⑮ 没人被选中时清空列表：
+   loadMaterials(1) → materials 有 1 条 → clearMaterials()
+   → materials 为空，且 **viewedIpId 是 null**
+   （没人被选中时就没有人在看；留着它，上一个人设的采集任务结束时
+     会把它的素材重新灌回这个空列表）
+
+⑯ collect() 请求被拒时，上一轮的汇总还在：
+   先收到一条 done=true 的进度（progress 有值）→ 让 collectMaterials 失败
+   → collect(1) 之后 progress 仍是那条汇总（不是 null）
+
+⑰ stopListening() 与 progress 同一个口径：只清「还没跑完」的进度条目：
+   收 3 条事件——任务 1 是中间态（done=false）、任务 2、3 是终态（done=true）
+   → stopListening() → progressByTask 里只剩 2、3，任务 1 没了
+
+⑱ 清空之后，上一个人设的采集结束时不会把素材灌回这个空列表：
+   loadMaterials(1) → collect(1)（任务 9 属于 ip 1）→ clearMaterials()
+   → 收到任务 9 的终态事件（done=true）→ 列表**仍然是空的**
+```
+
+> **⑱ 为什么不能省**：⑮ 是**白盒**断言（直接查 `viewedIpId` 是 null），
+> 它**抓不到**一个具体的复活——守卫一旦被放宽成
+> `ip === viewedIpId.value || viewedIpId.value === null`
+> （Task 11c 里被明确否决过的那个形式），`viewedIpId` **照样是 null**、
+> ⑮ **照样是绿的**，但「没人被选中时，上一个人设的采集任务结束会把素材
+> 重新灌回这个空列表」这个 bug 就回来了（Task 11c 的 N1 已记过这件事）。
+>
+> 所以要有一条**行为**用例，断言**结果**（列表仍然是空的），
+> 不是断言实现（`listMaterials` 有没有被调用）。
+> `api.listMaterials` 默认就返回 `[row(1, 1, '甲')]`——
+> 守卫一旦放宽，列表会被**重新填上甲的行**，用例立刻变红。
+
+- [ ] **Step 2: 跑测试确认红**
+
+```bash
+pnpm test
+```
+
+Expected: 新增的 6 条红（⑬⑭ 红在 `view` 不存在；⑮ 红在 `clearMaterials` 不存在；
+⑯ 红在失败后 progress 变 null；⑰ 红在 `progressByTask` 被整个清空；
+⑱ 红在「空列表被重新填上了甲的行」）。
+
+- [ ] **Step 3: 改实现**
+
+**`src/stores/ip.ts`** —— 顶上把 `computed` 加进 vue 的 import：
+
+```ts
+import { computed, ref } from 'vue'
+```
+
+`select()` 之后新增 `view()`：
+
+```ts
+  /**
+   * **只看**某个人设：只改「现在在看谁」，**不动草稿**。
+   *
+   * **为什么要有它**：`select()` 的语义是「我要**编辑**这个人设」——
+   * 它会写 `draft`、清掉「新建中」的标记，还排一次预览请求。
+   * 而素材库页换人设的语义只是「我要**看**这个人设的素材」，
+   * 跟人设配置页正在编辑的那份草稿**没有关系**。
+   *
+   * 早先两边共用 `select()`，于是**在素材库页换个人设**，
+   * 人设配置页里**没保存的草稿**就被冲掉了——包括刚敲了一半的「新建」草稿。
+   * 而素材库页的空状态文案还在教用户「去上面选个人设」，
+   * 等于**界面在教用户丢数据**。
+   *
+   * 「在看谁」与「在编辑谁」是两个量：前者是 `currentId`，后者是 `draft`。
+   */
+  function view(id: number): void {
+    currentId.value = id
+  }
+```
+
+再加一个只读导出（页面要靠它把「正在新建」和「只是没选人设」分开说）：
+
+```ts
+  /**
+   * 用户正在**新建**一个人设（草稿还没保存）。
+   *
+   * 只读——改它只能走 `createNew()` / `select()` / `save()`。
+   * 页面用它把「新建中」和「还没选人设」两种情况分开说清楚。
+   */
+  const isDraftingNew = computed(() => draftingNew.value)
+```
+
+`return` 里补上这两个：
+
+```ts
+  return {
+    ips, draft, currentId, preview, isDraftingNew,
+    loadIps, select, view, ensureSelected, createNew, save,
+    schedulePreview, refreshPreview, cancelPreview,
+    fieldValue, setField,
+  }
+```
+
+**`src/pages/Materials.vue`** —— 换人设改走 `view()`：
+
+```ts
+/** 切换人设。 */
+function onIpChange(value: string | number | null) {
+  if (value == null) return
+  // **只改「在看谁」，不动人设配置页的草稿**：
+  // 这里换人设是「我要看这个人设的素材」，不是「我要编辑它」。
+  ip.view(Number(value))
+}
+```
+
+空状态分成四种：
+
+```ts
+const emptyDescription = computed(() => {
+  if (ipOptions.value.length === 0) {
+    return '还没有人设。先到「人设配置」建一个，才能采集与录入素材。'
+  }
+  // **有人设但当前没选中**。分两种情况说清楚：
+  // - 「正在新建」：草稿还没存下来。这时候在上面选一个人设**不会**冲掉那份草稿
+  //   （素材库页换人设只改「在看谁」），但新建的这个自己还没有素材。
+  // - 只是没选：老老实实让人先选一个。
+  if (currentIpId.value == null) {
+    if (ip.isDraftingNew) {
+      return '正在新建人设：可以先在上方选一个人设看它的素材，或回「人设配置」把新建的这个存下来。'
+    }
+    return '先在上方选择人设，才能查看与采集素材。'
+  }
+  return '还没有素材。点「采集」从订阅源抓，或在下方手动录入。'
+})
+```
+
+`reload()` 在没人选中时把列表清空：
+
+```ts
+/** 重新拉素材。 */
+async function reload() {
+  if (currentIpId.value == null) {
+    // **没人选中就把列表清空**：否则界面上没有任何筛选条件，
+    // 内容却还是上一个人设的素材——用户会以为那是自己的。
+    mat.clearMaterials()
+    return
+  }
+  await mat.loadMaterials(currentIpId.value)
+}
+```
+
+**`src/pages/IpProfile.vue`** —— 下拉框绑定到「**在编辑谁**」（`draft`）而不是「在看谁」（`currentId`）：
+
+```vue
+          <n-select
+            v-if="options.length"
+            :value="store.draft.id || null"
+            :options="options"
+            placeholder="选择人设"
+            style="width: 220px"
+            @update:value="onSelect"
+          />
+```
+
+> **为什么这一页要改**：素材库页用 `view()` 换人设之后，`currentId` 与 `draft`
+> 就会**分家**（看的和编辑的不是同一个）。这一页的表单显示的是 `draft`，
+> 下拉框却还绑着 `currentId` 的话，界面会说「你在编辑甲」而表单里是乙的资料
+> （或反过来，是正在新建的空白草稿）。下拉框要跟表单看的是同一个量。
+
+**`src/stores/material.ts`** —— 新增 `clearMaterials()`：
+
+```ts
+  /**
+   * 清空素材列表，并把「正在看的人设」也置空。
+   *
+   * **什么时候用**：界面上**没有人设被选中**的时候（比如正在「新建」一个人设）。
+   * 此时列表里若还留着上一个人设的行，界面上就是「没有任何筛选条件、
+   * 内容却是别人的素材」——用户会以为那是自己的。
+   *
+   * **为什么连 `viewedIpId` 一起清**：它是「正在看的人设」。
+   * 没人被选中时就没有人在看——留着它，上一个人设的采集任务结束时
+   * 会把它的素材**重新灌回**这个空列表（`onProgress` 里靠它决定要不要刷新）。
+   */
+  function clearMaterials(): void {
+    materials.value = []
+    viewedIpId.value = null
+  }
+```
+
+**store 的 `return` 也要补两个**（`clearMaterials` 是新函数，`viewedIpId` 之前是内部 ref）：
+
+```ts
+  return {
+    materials, sources, tasks, category, progress, progressIpId, progressByTask,
+    runningTaskIds, collecting, loading, viewedIpId,
+    loadMaterials, clearMaterials, setCategory, add, collect,
+    loadSources, saveSource, removeSource, loadTasks,
+    stopListening,
+  }
+```
+
+> **`viewedIpId` 必须留在公开返回里**：它是「正在看的人设」这个**状态**本身，
+> 页面与用例都要读它（与同一个 store 的 `progressIpId` 一致）。
+> 没有它，⑮ 那种「没人被选中时就没有人在看」的状态就钉不住。
+
+`stopListening()` 里把 `progressByTask` 改成跟 `progress` 同一个口径：
+
+```ts
+    // **`progressByTask` 与 `progress` 同一个口径**：只清「还没跑完」的。
+    // 跑完的那条是**结果**（处理几个源、抓到几条），留着它。
+    // 没跑完的那条是中间态（正在采集：XXX）——退订之后它的终态永远收不到，
+    // 留着它，界面上会永远显示「正在采集：XXX」。
+    const keptProgress: Record<number, Progress> = {}
+    for (const [id, p] of Object.entries(progressByTask.value)) {
+      if (p.done) keptProgress[Number(id)] = p
+    }
+    progressByTask.value = keptProgress
+```
+
+`onProgress()` 里写完条目后裁一下（跑完的条目会一直留着，不裁会一直涨）：
+
+```ts
+    progressByTask.value = { ...progressByTask.value, [p.taskId]: p }
+    // **只留最近的若干条**：跑完的条目会一直留着（见 `stopListening()`），
+    // 长时间开着应用、采集了很多次的话，这张表不能无限涨。
+    const ids = Object.keys(progressByTask.value)
+    if (ids.length > PROGRESS_BY_TASK_MAX) {
+      const keep = new Set(ids.slice(-PROGRESS_BY_TASK_MAX))
+      const kept: Record<number, Progress> = {}
+      for (const [id, pr] of Object.entries(progressByTask.value)) {
+        if (keep.has(id)) kept[Number(id)] = pr
+      }
+      progressByTask.value = kept
+    }
+```
+
+（`PROGRESS_BY_TASK_MAX` 是新常量，值 64，放在文件顶部的常量区。）
+
+`collect()` 里失败时把上一轮的进度放回去：
+
+```ts
+  async function collect(ipId: number): Promise<void> {
+    // **新一轮采集开始：把上一轮留下的进度清掉**。
+    // 不清的话，第二次点「采集」之后、第一条新事件到达之前，
+    // 进度条一直显示上一轮的 100% 成功态——看着像已经采完了。
+    // **先把旧的那条存下来**：后端拒收这次采集时（同一个人设已经有采集在跑），
+    // 上面这次采集压根没开始，用户看到的就该是**上一轮的汇总**，不是一片空白。
+    const prevProgress = progress.value
+    progress.value = null
+    // ...（下面不变）
+```
+
+请求失败那一支：
+
+```ts
+      const task = await withToast(collectMaterials(ipId), '触发采集')
+      if (!task) {
+        // **请求失败 → 把上一轮的进度放回去**。
+        // 只在「我们清空的那一格到现在还空着」时才放回去：
+        // 这期间若来了新事件（上一轮任务的终态），那才是更新的信息，不能盖掉。
+        if (progress.value === null && prevProgress) progress.value = prevProgress
+        return
+      }
+```
+
+- [ ] **Step 4: 跑测试确认全绿**
+
+```bash
+pnpm test        # 期望 Test Files 5 passed / Tests 57 passed（51 + 6）
+pnpm typecheck   # 期望 0 errors
+pnpm build        # 期望成功
+```
+
+- [ ] **Step 5: 变异测试**
+
+| # | 变异 | 必须变红的用例 |
+|---|---|---|
+| 1 | `view()` 里改成调 `select(id)`（会写草稿） | ip ⑬ |
+| 2 | `view()` 里加上 `draftingNew.value = false` | ip ⑭ |
+| 3 | `clearMaterials()` 里删掉 `materials.value = []` | material ⑮、⑱ |
+| 4 | `clearMaterials()` 里删掉 `viewedIpId.value = null` | material ⑮、⑱ |
+| 5 | `collect()` 里删掉「请求失败放回旧进度」那一支 | material ⑯ |
+| 6 | `stopListening()` 里把 `progressByTask` 改成无条件清空 | material ⑰ |
+| 7 | `onProgress()` 里把守卫放宽成 `ip === viewedIpId.value \|\| viewedIpId.value === null`（Task 11c 明令否决的那个形式） | material ⑱ |
+
+- [ ] **Step 6: 同步计划**
+
+```bash
+python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s2-material-collect.md
+python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s2-material-collect.md --check
+```
+
+- [ ] **Step 7: 提交**
+
+```bash
+git add src/stores/ip.ts src/stores/material.ts src/pages/Materials.vue src/pages/IpProfile.vue src/stores/__tests__/ip.test.ts src/stores/__tests__/material.test.ts
+git commit -m "fix(ui): 「在看谁」与「在编辑谁」分成两个量，素材库页换人设不再冲掉草稿"
+```
+
+**复审追加的 ⑱**（行为级守卫）单独一个提交，顺带把计划文档一起落库：
+
+```bash
+git add src/stores/__tests__/material.test.ts docs/superpowers/plans/2026-12-10-s2-material-collect.md
+git commit -m "test(ui): 钉住「清空之后别的任务终态不会把素材灌回空列表」"
 ```
 
 ---
