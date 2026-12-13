@@ -1410,6 +1410,9 @@ mod tests {
     ///
     /// 判法：从 `mod tests` 那行起算**嵌套深度**（字符串里的花括号不算），
     /// 这个 item 结束（深度回到 0）的那一行必须是文件的**最后一行非空代码**。
+    ///
+    /// **传进来的必须是 [`code_skeleton`] 的产物**：只有抹掉注释与字符串
+    /// 之后，「字符串里有个 `}`」才不会把测试模块的**结尾**算到错的地方。
     fn test_module_is_last_item(skeleton: &[String]) -> bool {
         let Some(cut) = skeleton.iter().position(|l| is_test_module_start(l)) else {
             // 文件里没有测试模块 → 没有可逃逸的东西。
@@ -1876,7 +1879,17 @@ let x = 1;
     ///
     /// 这条断言把那个逃逸口**当场堵死**：追加生产代码 → 这里立刻红。
     ///
-    /// **今天受扫的每个文件都满足这条**（逐个核过了）。
+    /// **这是一条前瞻性约束**：当前**受扫的每个文件都满足它**（逐个核过，
+    /// 17 个文件、11 个带 `mod tests` 的都过），所以它**今天不会红**——
+    /// 它拦的是**将来**在 `mod tests` 之后追加生产代码的情况。
+    /// **别因为「它一直绿」就以为它没用**：它正是在**第一次**有人
+    /// 写出那种代码时才亮的那盏红灯。
+    ///
+    /// **它是怎么判的**：先把文件清成**代码骨架**（抹掉注释、字符串、
+    /// 字符字面量——见 [`code_skeleton`]），再算括号嵌套深度，
+    /// 于是「字符串里有个 `}`」不会把测试模块的**结尾**算错位置。
+    /// 配套的正反样例见
+    /// [`the_lexer_ignores_braces_inside_comments_and_strings`]。
     #[test]
     fn test_module_must_be_the_last_item_in_every_guarded_file() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1959,6 +1972,136 @@ mod tests {
         assert!(
             test_module_is_last_item(&code_skeleton(ch)),
             "字符字面量里的花括号不该影响嵌套深度"
+        );
+    }
+
+    /// **词法器自检**：注释与字符串里的花括号**不该**被当成代码块。
+    ///
+    /// 这些正是「朴素实现」（直接数原文件里的 `{}`）会被骗过的情况：
+    /// 注释里出现 `}`、字符串里出现 `}`、转义引号后面的 `}`。
+    /// 一旦算错测试模块的**结尾**位置，守卫就会把测试模块**后面**的
+    /// 代码误判成「生产代码」——**误报**。
+    ///
+    /// 顺带钉住**不误报**的几类文件：`mod tests` 之前有**嵌套模块**、
+    /// 有**宏**、有 `#[cfg(test)]` 标注的模块；以及**注释/字符串里
+    /// 提到 `mod tests`**（那不是真的测试模块，不该被当成起点）。
+    #[test]
+    fn the_lexer_ignores_braces_inside_comments_and_strings() {
+        // **块注释**里的花括号。
+        let block_comment = r#"
+fn production() -> i32 { 1 }
+/* 这里有个 }，还有个 { */
+#[cfg(test)]
+mod tests {
+    /* 测试里也有 } */
+    #[test]
+    fn t() { assert!(true); }
+}
+"#;
+        assert!(
+            test_module_is_last_item(&code_skeleton(block_comment)),
+            "块注释里的花括号不该影响嵌套深度"
+        );
+
+        // **行注释**里的花括号。
+        let line_comment = r#"
+fn production() -> i32 { 1 }
+// 行注释里有个 }
+#[cfg(test)]
+mod tests {
+    // 也有 }
+    #[test]
+    fn t() { assert!(true); }
+}
+"#;
+        assert!(
+            test_module_is_last_item(&code_skeleton(line_comment)),
+            "行注释里的花括号不该影响嵌套深度"
+        );
+
+        // **普通字符串**里的花括号，含**转义引号**后面的那个。
+        let plain_string = r#"
+fn production() -> i32 { 1 }
+#[cfg(test)]
+mod tests {
+    const S: &str = "}";
+    const T: &str = "a \" } b";
+    #[test]
+    fn t() { assert!(true); }
+}
+"#;
+        assert!(
+            test_module_is_last_item(&code_skeleton(plain_string)),
+            "字符串里的花括号不该影响嵌套深度"
+        );
+
+        // **不误报**：`mod tests` 之前有**嵌套模块**。
+        let nested_before = r#"
+mod outer {
+    pub mod inner {
+        pub fn f() -> i32 { 1 }
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() { assert!(true); }
+}
+"#;
+        assert!(
+            test_module_is_last_item(&code_skeleton(nested_before)),
+            "`mod tests` 之前有嵌套模块时不该误报"
+        );
+
+        // **不误报**：`mod tests` 之前有**宏**和 `#[cfg(test)]` 标注的模块。
+        let macros_before = r#"
+#[macro_export]
+macro_rules! make_fn {
+    () => { fn made() -> i32 { 1 } };
+}
+#[cfg(test)]
+mod helper {
+    pub fn h() -> i32 { 2 }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() { assert!(true); }
+}
+"#;
+        assert!(
+            test_module_is_last_item(&code_skeleton(macros_before)),
+            "`mod tests` 之前有宏与标注模块时不该误报"
+        );
+
+        // **注释里提到 `mod tests {`**：那不是真的测试模块，
+        // 不该被当成起点（否则会从那一行起整片清空）。
+        //
+        // 注意这里的写法：`mod tests {` **顶格**写在**块注释内部**——
+        // 直接数原始行的朴素实现会把它当成真的模块声明。
+        let mentioned_in_comment = r#"
+/*
+mod tests { }
+*/
+fn production() -> i32 { 1 }
+"#;
+        assert!(
+            test_module_is_last_item(&code_skeleton(mentioned_in_comment)),
+            "注释里提到的 `mod tests` 不该被当成测试模块起点"
+        );
+
+        // **字符串里提到 `mod tests {`**：同上。
+        // 写成**原始字符串**，`mod tests {` 同样**顶格**——
+        // 朴素实现也会在这里踩坑。
+        let mentioned_in_string = r##"
+fn production() -> i32 { 1 }
+const NOTE: &str = r#"
+mod tests {
+"#;
+"##;
+        assert!(
+            test_module_is_last_item(&code_skeleton(mentioned_in_string)),
+            "字符串里提到的 `mod tests` 不该被当成测试模块起点"
         );
     }
 }
