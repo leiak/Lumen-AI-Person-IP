@@ -1247,6 +1247,178 @@ mod tests {
         out
     }
 
+    /// 把跳过的区域（注释、字符串）里的**换行补回**输出。
+    ///
+    /// **为什么必须补**：跳过一整块多行注释或原始字符串时，
+    /// 那些换行若不补回去，输出就比源文件**少了几行**——
+    /// 行号会与源文件错位，守卫报出来的行号就指错了地方。
+    fn keep_newlines(out: &mut String, b: &[char], from: usize, to: usize) {
+        for k in &b[from.min(b.len())..to.min(b.len())] {
+            if *k == '\n' {
+                out.push('\n');
+            }
+        }
+    }
+
+    /// 清空**注释**与**字符串/字符字面量**，只留下代码骨架。
+    ///
+    /// **为什么要连字符串一起清空**：算嵌套深度时，字符串里的花括号
+    /// （`"{"`）不该被当成代码块。`domain/collector.rs` 的测试里就有
+    /// **多行原始字符串**（`r#"…"#`），只处理普通字符串是不够的。
+    ///
+    /// **行数与源文件一致**（逐行产出），行号因此对得上。
+    fn code_skeleton(src: &str) -> Vec<String> {
+        let b: Vec<char> = src.chars().collect();
+        let mut out = String::new();
+        let mut i = 0usize;
+        while i < b.len() {
+            let c = b[i];
+            // **行注释**：到行尾为止（换行本身留给下一轮）。
+            if c == '/' && i + 1 < b.len() && b[i + 1] == '/' {
+                while i < b.len() && b[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            // **块注释**：可跨行，里面的换行要补回去。
+            if c == '/' && i + 1 < b.len() && b[i + 1] == '*' {
+                let start = i;
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') {
+                    i += 1;
+                }
+                let end = (i + 2).min(b.len());
+                keep_newlines(&mut out, &b, start, end);
+                i = end;
+                continue;
+            }
+            // **原始字符串**：`r"…"` / `r#"…"#` / `r##"…"##`。
+            // 结束符是 `"` 后面跟**同样多个** `#`。
+            if c == 'r' && (i == 0 || !is_ident_char(b[i - 1])) {
+                let mut j = i + 1;
+                let mut hashes = 0usize;
+                while j < b.len() && b[j] == '#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < b.len() && b[j] == '"' {
+                    let start = i;
+                    let mut k = j + 1;
+                    let mut end: Option<usize> = None;
+                    while k < b.len() {
+                        if b[k] == '"' {
+                            let mut h = 0usize;
+                            while h < hashes && k + 1 + h < b.len() && b[k + 1 + h] == '#' {
+                                h += 1;
+                            }
+                            if h == hashes {
+                                end = Some(k + 1 + hashes);
+                                break;
+                            }
+                        }
+                        k += 1;
+                    }
+                    // 没找到结束符就吞到文件尾（文件本身是坏的）。
+                    let end = end.unwrap_or(b.len());
+                    keep_newlines(&mut out, &b, start, end);
+                    i = end;
+                    continue;
+                }
+            }
+            // **普通字符串**：Rust 的字符串不跨行（续行 `\` 除外，这里不区分）。
+            if c == '"' {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    if b[i] == '\n' {
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            // **字符字面量** `'x'` / `'\n'`；**生命周期 `'a` 不算字面量**
+            // （`'a` 后面跟的是标识符或 `>`，不是引号）。
+            if c == '\'' {
+                let is_escape = i + 1 < b.len() && b[i + 1] == '\\';
+                let is_quoted = i + 2 < b.len() && b[i + 2] == '\'';
+                if is_escape || is_quoted {
+                    i += 1;
+                    while i < b.len() {
+                        if b[i] == '\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if b[i] == '\'' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            out.push(c);
+            i += 1;
+        }
+        out.split('\n').map(|s| s.to_string()).collect()
+    }
+
+    /// 一行**代码骨架**里 `{` 与 `}` 的净个数。
+    ///
+    /// **前提**：传进来的必须是 [`code_skeleton`] 的产物——
+    /// 字符串里的花括号已经被清空了，直接数原文件会算错。
+    fn brace_delta(code: &str) -> i32 {
+        let mut d = 0i32;
+        for c in code.chars() {
+            if c == '{' {
+                d += 1;
+            } else if c == '}' {
+                d -= 1;
+            }
+        }
+        d
+    }
+
+    /// 判据：`mod tests` 必须是文件里的**最后一个 item**。
+    ///
+    /// **为什么要有这条**：[`strip_test_module`] 从**第一个** `mod tests`
+    /// 声明起把后面**全部**清空——于是写在测试模块**后面**的生产代码
+    /// 会被**静默地**排除在守卫的扫描范围之外，而守卫**照样绿**，
+    /// **没有任何症状**。
+    ///
+    /// 判法：从 `mod tests` 那行起算**嵌套深度**（字符串里的花括号不算），
+    /// 这个 item 结束（深度回到 0）的那一行必须是文件的**最后一行非空代码**。
+    fn test_module_is_last_item(skeleton: &[String]) -> bool {
+        let Some(cut) = skeleton.iter().position(|l| is_test_module_start(l)) else {
+            // 文件里没有测试模块 → 没有可逃逸的东西。
+            return true;
+        };
+        let mut depth = 0i32;
+        let mut closed_at: Option<usize> = None;
+        for (i, line) in skeleton.iter().enumerate().skip(cut) {
+            depth += brace_delta(line);
+            // 深度回到 0 = 这个 item 结束了（`cut` 那行自己不会让深度为 0）。
+            if i > cut && depth == 0 {
+                closed_at = Some(i);
+                break;
+            }
+        }
+        let Some(closed) = closed_at else {
+            // 没闭合：文件本身坏了，判成「不满足」，让守卫去报。
+            return false;
+        };
+        // `mod tests` 之后不许再有代码行。
+        skeleton[closed + 1..].iter().all(|l| l.trim().is_empty())
+    }
+
     /// domain 层与命令层都不得再直接用 `brief_error`——那会把 SQLite 英文原文漏给用户。
     ///
     /// **扫描范围**：`src/domain/**` 与 `src/commands/**`（**递归**）
@@ -1680,5 +1852,99 @@ let x = 1;
         assert_eq!(msg, "数据库连接忙，请稍后重试");
         assert!(!msg.contains("timed out"), "英文原文不许外泄：{msg}");
         drop(held);
+    }
+
+    /// **`mod tests` 必须是受扫文件里的最后一个 item。**
+    ///
+    /// [`strip_test_module`] 从**第一个** `mod tests` 声明起把后面**全部**清空。
+    /// 将来谁在测试模块**后面**追加一个生产函数，那段代码就会**静默地**
+    /// 逃出守卫的扫描范围——而守卫**照样绿**，**没有任何症状**。
+    ///
+    /// 这条断言把那个逃逸口**当场堵死**：追加生产代码 → 这里立刻红。
+    ///
+    /// **今天受扫的每个文件都满足这条**（逐个核过了）。
+    #[test]
+    fn test_module_must_be_the_last_item_in_every_guarded_file() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let files = guarded_source_files(&root);
+        assert!(!files.is_empty(), "守卫本身失效：一个源文件都没扫到");
+        let mut offenders: Vec<String> = Vec::new();
+        for path in &files {
+            let src = std::fs::read_to_string(path).expect("读源文件");
+            if !test_module_is_last_item(&code_skeleton(&src)) {
+                offenders.push(format!("{}", path.display()));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "受扫文件里 `mod tests` 必须是最后一个 item：\
+             写在它后面的生产代码会被静态守卫**静默地**排除在扫描范围之外\
+             （守卫照样绿，没有任何症状）。违规文件:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// **守卫自身的正确性**：上面那条断言要**真的能红**。
+    ///
+    /// 合成样本：把一个生产函数写在 `mod tests` **后面** → 必须判成「不满足」。
+    /// 不然那条断言就是「同义反复」——改坏了也看不出来。
+    #[test]
+    fn the_last_item_guard_detects_production_code_after_the_test_module() {
+        let good = r#"
+fn production() -> i32 { 1 }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() { assert!(true); }
+}
+"#;
+        assert!(
+            test_module_is_last_item(&code_skeleton(good)),
+            "生产代码在测试模块**之前**时应判成满足"
+        );
+
+        let bad = r#"
+fn production() -> i32 { 1 }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() { assert!(true); }
+}
+fn after_tests() -> i32 { 2 }
+"#;
+        assert!(
+            !test_module_is_last_item(&code_skeleton(bad)),
+            "测试模块**后面**有生产代码时应判成不满足"
+        );
+
+        // **原始字符串里的花括号不该被当成代码块**——
+        // `domain/collector.rs` 的测试里就有多行原始字符串。
+        let raw = r##"
+fn production() -> i32 { 1 }
+#[cfg(test)]
+mod tests {
+    const SAMPLE: &str = r#"{"a": 1}"#;
+    #[test]
+    fn t() { assert!(true); }
+}
+"##;
+        assert!(
+            test_module_is_last_item(&code_skeleton(raw)),
+            "原始字符串里的花括号不该影响嵌套深度"
+        );
+
+        // **字符字面量**同理：`'{'` 不该被当成代码块。
+        let ch = r#"
+fn production() -> i32 { 1 }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() { assert_eq!('}', '}'); }
+}
+"#;
+        assert!(
+            test_module_is_last_item(&code_skeleton(ch)),
+            "字符字面量里的花括号不该影响嵌套深度"
+        );
     }
 }

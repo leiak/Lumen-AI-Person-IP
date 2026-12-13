@@ -897,6 +897,55 @@ describe('素材 store', () => {
   })
 
   /**
+   * **「已收到终态」的那个集合有上限，超出后丢最早的那几个。**
+   *
+   * 这个集合（`finishedTaskIds`）只用来应对「终态先于 invoke 返回」那一种竞态，
+   * 用完即可丢；但应用长时间开着时它会一直涨，所以留了个上限。
+   *
+   * **断言落在可观察的行为上**，不直接断言那个常量：
+   * 集合里还留着某个任务 id ⇔ `collect()` 拿到那条任务记录时
+   * **不会**把它算成「正在采集」（转圈会立刻消失）；
+   * 集合里已经把它丢了 ⇔ `collect()` 会把它算成「正在采集」。
+   *
+   * 所以这里发 100 条终态事件（把集合撑爆），然后拿三条任务记录去试：
+   * - **最新那条**：必须还被记得 → 不该算成正在采集；
+   * - **次新那条**：也必须还被记得（上限留的是「最近若干条」，
+   *   不是「只有一条」）→ 不该算成正在采集；
+   * - **最早那条**：已经被裁掉 → 会被算成正在采集。
+   *
+   * **把上限改成 1，第二条立刻变红**——那时集合里只剩最新那一条。
+   */
+  it('终态集合有上限：超出后丢最早的，留着最新的', async () => {
+    const store = useMaterialStore()
+    // **先订阅**：进度事件是**订阅之后**才送得到的，
+    // 连一次采集都不做的话，后面的事件根本没人接。
+    api.collectMaterials.mockResolvedValue(taskRow(9))
+    await store.collect(1)
+
+    // 100 条终态事件，task id 递增。
+    for (let id = 1; id <= 100; id++) {
+      handler?.({ job: 'collect_materials', taskId: id, pct: 100, msg: `完成 ${id}`, done: true })
+    }
+    // 任务 9 的终态也在这批里 → 它已被从「正在采集」里摘掉。
+    expect(store.runningTaskIds).toEqual([])
+
+    // 最新那条：还在集合里 → 不会被算成「正在采集」。
+    api.collectMaterials.mockResolvedValue(taskRow(100))
+    await store.collect(1)
+    expect(store.runningTaskIds, '最新那条的终态应还被记得').toEqual([])
+
+    // 次新那条：也在「最近若干条」里 → 同样不会被算成「正在采集」。
+    api.collectMaterials.mockResolvedValue(taskRow(99))
+    await store.collect(1)
+    expect(store.runningTaskIds, '次新那条的终态应还被记得').toEqual([])
+
+    // 最早那条：已经被裁掉 → 会被算成「正在采集」（转圈会一直转）。
+    api.collectMaterials.mockResolvedValue(taskRow(1))
+    await store.collect(1)
+    expect(store.runningTaskIds, '最早的终态应已被裁掉').toEqual([1])
+  })
+
+  /**
    * **`progressByTask` 与 `progress` 必须是同一个口径。**
    *
    * `progress`（最近一条）在退订时只清「还没跑完」的——跑完的那条是**汇总**，

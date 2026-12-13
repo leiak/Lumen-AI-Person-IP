@@ -357,6 +357,102 @@ mod tests {
         assert!(rows[0].ended_at.is_some(), "失败的任务应有结束时间");
     }
 
+    /// **排队中的任务也必须能被标成终态**。
+    ///
+    /// 守的是 `finish_if_not_finished` 的 `AND status IN ('queued','running')` 里
+    /// **`'queued'` 那一支**——把它从那个列表里删掉，本用例立刻变红。
+    ///
+    /// **为什么这一支重要**：`commands/material.rs` 的 `mark_task_running`
+    /// **写失败只 log 不阻断**（`mark_task_running` 失败时任务体照跑），
+    /// 于是任务可能**停在 `queued`**；随后任务体 panic → 守卫跳过 →
+    /// 那条任务**永远停在 `queued`**（界面上永远转圈，且没有任何报错）。
+    ///
+    /// 所以这里**直接造一条 `queued` 状态的任务**（不调 `mark_running`），
+    /// 断言它**真的被改成了终态**：返回值 `true`，行上的 `status` 变了、
+    /// `ended_at` 非空。
+    #[test]
+    fn finish_if_not_finished_marks_a_queued_task_failed() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "collect").expect("创建任务");
+        // **没有**调 `mark_running` —— 任务停在排队中。
+        let rows = list(&conn, Some(10)).expect("列出");
+        assert_eq!(rows[0].status, STATUS_QUEUED, "前提：任务应停在排队中");
+
+        let changed = finish_if_not_finished(&conn, t.id, STATUS_FAILED, Some("任务异常中断"))
+            .expect("标失败");
+        assert!(changed, "排队中的任务也必须能被标成终态");
+        let rows = list(&conn, Some(10)).expect("列出");
+        assert_eq!(rows[0].status, STATUS_FAILED, "状态应被改成终态");
+        assert_eq!(rows[0].message.as_deref(), Some("任务异常中断"));
+        assert!(rows[0].ended_at.is_some(), "结束的任务应有结束时间");
+    }
+
+    /// **对照**：已经是终态的任务 → 返回 `false` 且**行没被改动**。
+    ///
+    /// 与上面那条成对：只看「`queued` 能被改」不够——守卫要是被放宽成
+    /// 「什么都改」，已结束的任务也会被覆盖（那条由
+    /// [`finish_if_not_finished_does_not_overwrite_a_finished_task`] 守着）。
+    /// 这里守的是**另一个方向**：守卫生效时**不该动**的行就真的没动。
+    #[test]
+    fn finish_if_not_finished_leaves_an_already_finished_task_untouched() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "collect").expect("创建任务");
+        mark_running(&conn, t.id).expect("标记运行");
+        finish(&conn, t.id, STATUS_SUCCESS, Some("采到 3 条")).expect("标记完成");
+        let before = list(&conn, Some(10)).expect("列出");
+        let ended_at_before = before[0].ended_at.clone();
+
+        let changed = finish_if_not_finished(&conn, t.id, STATUS_FAILED, Some("任务异常中断"))
+            .expect("尝试改写");
+        assert!(!changed, "已经是终态的任务不该被改");
+        let after = list(&conn, Some(10)).expect("列出");
+        assert_eq!(after[0].status, STATUS_SUCCESS, "状态不该被改");
+        assert_eq!(after[0].message.as_deref(), Some("采到 3 条"), "文案不该被改");
+        assert_eq!(
+            after[0].ended_at, ended_at_before,
+            "结束时间不该被刷新——那会让「已经跑了多久」算错"
+        );
+    }
+
+    /// **非法状态必须在进 SQL 之前就被挡掉**——
+    /// 否则用户看到的是一段 SQLite 的英文 CHECK 约束报错。
+    ///
+    /// 这条比 [`finish_rejects_unknown_status`] 更严：那条只断
+    /// `err.contains("状态")`，而「更新任务状态失败: 数据不符合约束要求」
+    /// **也含「状态」**——白名单检查被删掉时，那条**照样绿**。
+    /// 这里断的是**确切的那句文案**。
+    ///
+    /// **为什么重要**：DB 侧有 `CHECK (status IN (...))` 兜底，
+    /// 删掉白名单检查的后果不是「数据坏了」，而是**错误文案从中文
+    /// 退化成 SQLite 的英文原文**——用户看到 "CHECK constraint failed"。
+    #[test]
+    fn finish_rejects_unknown_status_with_a_chinese_message() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "collect").expect("创建");
+        for bad in ["已完成", "unknown"] {
+            let err = finish(&conn, t.id, bad, None)
+                .expect_err("非法状态应被拒绝");
+            assert!(
+                err.contains("未知的任务状态"),
+                "应明确说明是未知任务状态，实际: {err}"
+            );
+            // **不许漏出 SQLite 的英文原文**。
+            assert!(
+                !err.contains("CHECK")
+                    && !err.contains("constraint")
+                    && !err.contains("SQLITE")
+                    && !err.contains("constraint failed"),
+                "不该漏出 SQLite 的英文原文，实际: {err}"
+            );
+        }
+        // 状态没被改坏。
+        let rows = list(&conn, Some(10)).expect("列出");
+        assert_eq!(rows[0].status, STATUS_QUEUED);
+    }
+
     /// `attempt` 为 NULL 时，`mark_running` 必须把它当成 **0 次**再自增，
     /// 而不是让 `NULL + 1` 永远等于 NULL。
     ///

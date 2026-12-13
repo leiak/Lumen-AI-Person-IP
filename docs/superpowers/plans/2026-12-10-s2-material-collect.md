@@ -2508,6 +2508,33 @@ mod tests {
         assert_eq!(count(&conn, ip_id).unwrap(), 1, "行数不应增加");
     }
 
+    /// **空标题必须被拒绝**——且错误文案是中文。
+    ///
+    /// 这是**防御性代码**：生产路径上 `parse_feed` 会把没标题的条目兜底成
+    /// `"(无标题)"`，`add_manual` 另有自己的守卫，所以这条平时**走不到**。
+    /// 但它是**最后一道闸**——哪天兜底逻辑被改坏，库里就会多出一堆
+    /// 标题为空白的素材，而列表、导出、选题全都拿它们没办法。
+    ///
+    /// **守的是 `upsert` 里的 `if m.title.trim().is_empty()`**：
+    /// 把它删掉，本用例立刻变红（素材会被写进库里）。
+    #[test]
+    fn upsert_rejects_an_empty_title() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let mut m = rss_material(ip_id, "标题", 1.0);
+        m.title = "   ".into();
+        m.fingerprint = Some("fp-empty-title".into());
+
+        let err = upsert(&conn, &m).expect_err("空标题应被拒绝");
+        assert!(err.contains("标题"), "应说明标题有问题，实际: {err}");
+        assert!(
+            !err.contains("constraint") && !err.contains("NOT NULL"),
+            "不该漏出 SQLite 的英文原文，实际: {err}"
+        );
+        assert_eq!(count(&conn, ip_id).unwrap(), 0, "被拒绝的素材不应留在库里");
+    }
+
     /// 手动录入：标题空要报错，且失败不落库。
     #[test]
     fn add_manual_rejects_empty_title() {
@@ -2765,9 +2792,10 @@ pub fn validate(src: &SourceConfig) -> Result<(), String> {
         ));
     }
     let url = src.url.trim();
-    if url.is_empty() {
-        return Err("采集源地址不能为空".to_string());
-    }
+    // **空地址不再单独判**：空地址同样不满足下面的 scheme 检查，
+    // 交给那一条给出「必须以 http:// 或 https:// 开头」——
+    // 那条**更具体**（用户照着就知道该填什么），而「地址不能为空」
+    // 只说「少了」，不说「该填成什么样」。
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("采集源地址必须以 http:// 或 https:// 开头".to_string());
     }
@@ -3124,6 +3152,57 @@ mod tests {
         let mut s = source();
         s.weight = f64::NAN;
         assert!(validate(&s).unwrap_err().contains("权重"));
+    }
+
+    /// **超长的名称必须被拒绝**——且错误文案是中文。
+    ///
+    /// 名称上限是 `MAX_NAME_LEN`（50 字）。前端不校验长度时，用户能存进去
+    /// 一个几百字的源名，列表与采集汇总文案（源名进文案）都会被撑爆。
+    ///
+    /// **守的是 `validate` 里的「名称超长」那一支**：
+    /// 把它删掉，本用例立刻变红（超长名字会被存进库里）。
+    ///
+    /// **边界必须一起断**：正好 50 字**要能存**——
+    /// 否则「把上限写成 1 字」这种变异也会被这条用例放过。
+    #[test]
+    fn save_rejects_an_overlong_name() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.name = "长".repeat(MAX_NAME_LEN + 1);
+        let err = save(&pool, &s).expect_err("超长名称应被拒绝");
+        assert!(err.contains("太长"), "应说明名称太长，实际: {err}");
+        assert!(
+            !err.contains("too long") && !err.contains("constraint"),
+            "不该漏出英文原文，实际: {err}"
+        );
+        assert!(list(&pool).expect("列出").is_empty(), "被拒的源不该落库");
+
+        // 边界：正好到上限**必须能存**。
+        let mut s = source();
+        s.name = "长".repeat(MAX_NAME_LEN);
+        let saved = save(&pool, &s).expect("正好到上限的名称应能存");
+        assert_eq!(saved.name.chars().count(), MAX_NAME_LEN);
+    }
+
+    /// **空地址交给 scheme 那一条判**——文案是「必须以 http:// 或 https:// 开头」。
+    ///
+    /// 以前这里另有一条「采集源地址不能为空」，它是**可达的**
+    /// （它排在 scheme 检查**前面**），只是那句话说「少了」不说
+    /// 「该填成什么样」，比 scheme 那条更笼统——已删。
+    ///
+    /// 这条用例钉住**删掉之后的行为**：空地址仍然被拒，
+    /// 且用户看到的是**更具体**的那句中文。
+    #[test]
+    fn empty_url_is_rejected_with_the_scheme_message() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.url = "   ".into();
+        let err = save(&pool, &s).expect_err("空地址应被拒绝");
+        assert!(
+            err.contains("http://"),
+            "应说明地址要带 http:// 或 https://，实际: {err}"
+        );
+        assert!(list(&pool).expect("列出").is_empty(), "被拒的源不该落库");
     }
 
     #[test]
@@ -14338,6 +14417,55 @@ describe('素材 store', () => {
 
     expect(store.materials, '在途的响应不该把行写回刚清空的列表').toHaveLength(0)
     expect(store.loading, '序号作废后转圈必须收掉').toBe(false)
+  })
+
+  /**
+   * **「已收到终态」的那个集合有上限，超出后丢最早的那几个。**
+   *
+   * 这个集合（`finishedTaskIds`）只用来应对「终态先于 invoke 返回」那一种竞态，
+   * 用完即可丢；但应用长时间开着时它会一直涨，所以留了个上限。
+   *
+   * **断言落在可观察的行为上**，不直接断言那个常量：
+   * 集合里还留着某个任务 id ⇔ `collect()` 拿到那条任务记录时
+   * **不会**把它算成「正在采集」（转圈会立刻消失）；
+   * 集合里已经把它丢了 ⇔ `collect()` 会把它算成「正在采集」。
+   *
+   * 所以这里发 100 条终态事件（把集合撑爆），然后拿三条任务记录去试：
+   * - **最新那条**：必须还被记得 → 不该算成正在采集；
+   * - **次新那条**：也必须还被记得（上限留的是「最近若干条」，
+   *   不是「只有一条」）→ 不该算成正在采集；
+   * - **最早那条**：已经被裁掉 → 会被算成正在采集。
+   *
+   * **把上限改成 1，第二条立刻变红**——那时集合里只剩最新那一条。
+   */
+  it('终态集合有上限：超出后丢最早的，留着最新的', async () => {
+    const store = useMaterialStore()
+    // **先订阅**：进度事件是**订阅之后**才送得到的，
+    // 连一次采集都不做的话，后面的事件根本没人接。
+    api.collectMaterials.mockResolvedValue(taskRow(9))
+    await store.collect(1)
+
+    // 100 条终态事件，task id 递增。
+    for (let id = 1; id <= 100; id++) {
+      handler?.({ job: 'collect_materials', taskId: id, pct: 100, msg: `完成 ${id}`, done: true })
+    }
+    // 任务 9 的终态也在这批里 → 它已被从「正在采集」里摘掉。
+    expect(store.runningTaskIds).toEqual([])
+
+    // 最新那条：还在集合里 → 不会被算成「正在采集」。
+    api.collectMaterials.mockResolvedValue(taskRow(100))
+    await store.collect(1)
+    expect(store.runningTaskIds, '最新那条的终态应还被记得').toEqual([])
+
+    // 次新那条：也在「最近若干条」里 → 同样不会被算成「正在采集」。
+    api.collectMaterials.mockResolvedValue(taskRow(99))
+    await store.collect(1)
+    expect(store.runningTaskIds, '次新那条的终态应还被记得').toEqual([])
+
+    // 最早那条：已经被裁掉 → 会被算成「正在采集」（转圈会一直转）。
+    api.collectMaterials.mockResolvedValue(taskRow(1))
+    await store.collect(1)
+    expect(store.runningTaskIds, '最早的终态应已被裁掉').toEqual([1])
   })
 
   /**

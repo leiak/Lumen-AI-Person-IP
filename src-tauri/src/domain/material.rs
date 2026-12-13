@@ -663,6 +663,33 @@ mod tests {
         assert_eq!(count(&conn, ip_id).unwrap(), 1, "行数不应增加");
     }
 
+    /// **空标题必须被拒绝**——且错误文案是中文。
+    ///
+    /// 这是**防御性代码**：生产路径上 `parse_feed` 会把没标题的条目兜底成
+    /// `"(无标题)"`，`add_manual` 另有自己的守卫，所以这条平时**走不到**。
+    /// 但它是**最后一道闸**——哪天兜底逻辑被改坏，库里就会多出一堆
+    /// 标题为空白的素材，而列表、导出、选题全都拿它们没办法。
+    ///
+    /// **守的是 `upsert` 里的 `if m.title.trim().is_empty()`**：
+    /// 把它删掉，本用例立刻变红（素材会被写进库里）。
+    #[test]
+    fn upsert_rejects_an_empty_title() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let mut m = rss_material(ip_id, "标题", 1.0);
+        m.title = "   ".into();
+        m.fingerprint = Some("fp-empty-title".into());
+
+        let err = upsert(&conn, &m).expect_err("空标题应被拒绝");
+        assert!(err.contains("标题"), "应说明标题有问题，实际: {err}");
+        assert!(
+            !err.contains("constraint") && !err.contains("NOT NULL"),
+            "不该漏出 SQLite 的英文原文，实际: {err}"
+        );
+        assert_eq!(count(&conn, ip_id).unwrap(), 0, "被拒绝的素材不应留在库里");
+    }
+
     /// 手动录入：标题空要报错，且失败不落库。
     #[test]
     fn add_manual_rejects_empty_title() {

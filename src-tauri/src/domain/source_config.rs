@@ -32,9 +32,10 @@ pub fn validate(src: &SourceConfig) -> Result<(), String> {
         ));
     }
     let url = src.url.trim();
-    if url.is_empty() {
-        return Err("采集源地址不能为空".to_string());
-    }
+    // **空地址不再单独判**：空地址同样不满足下面的 scheme 检查，
+    // 交给那一条给出「必须以 http:// 或 https:// 开头」——
+    // 那条**更具体**（用户照着就知道该填什么），而「地址不能为空」
+    // 只说「少了」，不说「该填成什么样」。
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("采集源地址必须以 http:// 或 https:// 开头".to_string());
     }
@@ -391,6 +392,57 @@ mod tests {
         let mut s = source();
         s.weight = f64::NAN;
         assert!(validate(&s).unwrap_err().contains("权重"));
+    }
+
+    /// **超长的名称必须被拒绝**——且错误文案是中文。
+    ///
+    /// 名称上限是 `MAX_NAME_LEN`（50 字）。前端不校验长度时，用户能存进去
+    /// 一个几百字的源名，列表与采集汇总文案（源名进文案）都会被撑爆。
+    ///
+    /// **守的是 `validate` 里的「名称超长」那一支**：
+    /// 把它删掉，本用例立刻变红（超长名字会被存进库里）。
+    ///
+    /// **边界必须一起断**：正好 50 字**要能存**——
+    /// 否则「把上限写成 1 字」这种变异也会被这条用例放过。
+    #[test]
+    fn save_rejects_an_overlong_name() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.name = "长".repeat(MAX_NAME_LEN + 1);
+        let err = save(&pool, &s).expect_err("超长名称应被拒绝");
+        assert!(err.contains("太长"), "应说明名称太长，实际: {err}");
+        assert!(
+            !err.contains("too long") && !err.contains("constraint"),
+            "不该漏出英文原文，实际: {err}"
+        );
+        assert!(list(&pool).expect("列出").is_empty(), "被拒的源不该落库");
+
+        // 边界：正好到上限**必须能存**。
+        let mut s = source();
+        s.name = "长".repeat(MAX_NAME_LEN);
+        let saved = save(&pool, &s).expect("正好到上限的名称应能存");
+        assert_eq!(saved.name.chars().count(), MAX_NAME_LEN);
+    }
+
+    /// **空地址交给 scheme 那一条判**——文案是「必须以 http:// 或 https:// 开头」。
+    ///
+    /// 以前这里另有一条「采集源地址不能为空」，它是**可达的**
+    /// （它排在 scheme 检查**前面**），只是那句话说「少了」不说
+    /// 「该填成什么样」，比 scheme 那条更笼统——已删。
+    ///
+    /// 这条用例钉住**删掉之后的行为**：空地址仍然被拒，
+    /// 且用户看到的是**更具体**的那句中文。
+    #[test]
+    fn empty_url_is_rejected_with_the_scheme_message() {
+        let (_dir, pool) = temp_pool();
+        let mut s = source();
+        s.url = "   ".into();
+        let err = save(&pool, &s).expect_err("空地址应被拒绝");
+        assert!(
+            err.contains("http://"),
+            "应说明地址要带 http:// 或 https://，实际: {err}"
+        );
+        assert!(list(&pool).expect("列出").is_empty(), "被拒的源不该落库");
     }
 
     #[test]
