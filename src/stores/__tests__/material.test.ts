@@ -137,6 +137,13 @@ describe('素材 store', () => {
 
   it('收到 done 事件后退出 collecting 并刷新列表', async () => {
     const store = useMaterialStore()
+    // 真实流程：页面先加载列表，用户才可能点采集。
+    // 没有这一步，`viewedIpId` 还是 null，终态到达时守卫不成立、
+    // 列表不会刷新——而生产里根本走不到「没加载过列表就点采集」。
+    await store.loadMaterials(1)
+    // **必须 clear**：不清的话下面那句 `toHaveBeenCalled()` 会因为
+    // 前面那次 `loadMaterials(1)` 而**空过**，这条用例等于没守任何东西。
+    api.listMaterials.mockClear()
     await store.collect(1)
     handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
     expect(store.collecting).toBe(false)

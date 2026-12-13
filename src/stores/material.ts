@@ -132,14 +132,10 @@ export const useMaterialStore = defineStore('material', () => {
     // 后端按 ipId 加锁（`acquire_collect_slot`），所以「并发两条流」
     // 必然是**两个人设**。人设 A 的任务结束时，用户可能正在看人设 B——
     // 这时把 A 的素材写进列表，界面上就会出现「筛选条件是 B、内容是 A」。
+    // 只有「结束的任务就是界面正在看的人设」时才刷新列表。
     const ip = taskIpById.get(p.taskId)
     taskIpById.delete(p.taskId)
-    // 只有「结束的任务就是界面正在看的人设」时才刷新列表。
-    // **例外**：界面还没加载过任何列表（`viewedIpId` 仍是 null）时，
-    // 没有「别人的视图」会被污染，按任务自己的人设刷一次即可。
-    if (ip !== undefined && (ip === viewedIpId.value || viewedIpId.value === null)) {
-      void loadMaterials(ip)
-    }
+    if (ip !== undefined && ip === viewedIpId.value) void loadMaterials(ip)
   }
 
   /**
