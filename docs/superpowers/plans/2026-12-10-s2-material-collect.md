@@ -13982,6 +13982,11 @@ fn seed_ip(app: &tauri::App<MockRuntime>) -> i64 {
 }
 
 /// 前端 `saveSource` 发的形状——camelCase。
+///
+/// **形状必须与前端真的发出去的完全一致**：
+/// 输入类型是 `SourceConfigInput`，**没有 `createdAt`**——那是服务端自己填的。
+/// 契约测试钉的就是「前端发什么，后端收什么」，
+/// 夹带一个前端早就不发的字段，钉的就不是真的契约了。
 fn source_json(name: &str, url: &str) -> Value {
     json!({
         "id": 0,
@@ -13991,7 +13996,6 @@ fn source_json(name: &str, url: &str) -> Value {
         "category": null,
         "weight": 1.0,
         "enabled": true,
-        "createdAt": null,
     })
 }
 
@@ -14204,8 +14208,13 @@ fn list_task_runs_over_ipc() {
 ///
 /// 前端表单的第一版形状往往只有 `{ name, url }`——少了 `kind` / `weight` / `enabled`。
 /// serde 缺字段的报错原文是 `missing field \`kind\``，会**原样**从 IPC 层漏给用户。
-/// `SourceConfig` 带 `#[serde(default)]`，缺失的字段用默认值补上，
+/// `SourceConfigInput` 的字段全是 `Option`（外加容器级 `#[serde(default)]`），
+/// 缺的字段是「没传」，由 `source_config::save_input` 在**新建**分支上补默认值，
 /// 再由 `source_config::validate` 出中文错误。
+///
+/// **注意语义**：默认值只在**新建**（`id == 0`）时补；
+/// 更新（`id > 0`）时缺字段是「不改它」，沿用库里的旧值。
+/// 那条语义由 `partial_source_update_over_ipc_keeps_enabled_and_weight` 守着。
 #[test]
 fn save_source_with_missing_fields_fills_defaults() {
     let dir = tempfile::tempdir().expect("创建临时目录");
