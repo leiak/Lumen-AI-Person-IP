@@ -57,6 +57,26 @@ winget install --id Microsoft.VisualStudio.2022.BuildTools --exact \
 > `--nocache` 不留安装包缓存（省几 GB），`--includeRecommended` 会把
 > Windows SDK 一起带上——**少了 SDK 一样链接不过**。
 
+> **⚠️ Windows SDK 落在 C 盘，改不了。**
+> `--installPath` 只管 **Build Tools 自己**（`D:\VSBuildTools`，约 3 GB）。
+> **Windows SDK**（`kernel32.lib` / `ucrt.lib` 这些导入库）是另一个安装包，
+> 它的路径由 VS 安装器写死：
+>
+> ```
+> C:\Program Files (x86)\Windows Kits\10\
+> ```
+>
+> 没有任何参数能把 SDK 挪走——它必须待在「所有用户」的位置，
+> MSVC 的链接器按固定路径去找那些 `.lib`。SDK 本体不大（几百 MB），
+> 真正占地方的 3 GB 是 D 盘上的编译器与工具链。
+
+**本机实测装好的版本**：
+
+| 组件 | 版本 | 位置 |
+|---|---|---|
+| MSVC 编译器 | 14.44.35207 | `D:\VSBuildTools\VC\Tools\MSVC\14.44.35207\` |
+| Windows SDK | 10.0.26100.0 | `C:\Program Files (x86)\Windows Kits\10\` |
+
 ### Git Bash 下的坑：PATH 里的 `link.exe`
 
 Git for Windows 自带 coreutils 的 `link.exe`（在 `/usr/bin/link.exe`）。
@@ -89,6 +109,19 @@ cargo test --offline            # 需要链接器
 
 **`cargo check` 通过不等于测试跑过了**——它只做类型检查，不链接、不执行。
 报告测试结果时必须区分这两者，不能拿 `cargo check` 冒充 `cargo test`。
+
+**在 Git Bash 里跑 `cargo test` 之前，先把 MSVC 的链接器目录放到 PATH 最前面**：
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cd src-tauri && cargo test --offline
+```
+
+不加这一行，cargo 会捡到 Git 自带的 `/usr/bin/link.exe`（GNU coreutils 的
+`link`，不是链接器），报 `link: missing operand after '\xff\xfe'`。
+
+**本机 2026-12-13 实测**：加上这行 PATH 后 `cargo test --offline` 全部通过
+（291 + 4 + 2 + 4 = **301 条**）。
 
 ---
 

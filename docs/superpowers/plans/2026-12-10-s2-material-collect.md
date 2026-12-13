@@ -12598,7 +12598,7 @@ import {
   saveSource as saveSourceApi,
 } from '../api/material'
 import { onEvent } from '../api/events'
-import { withToast } from '../api/client'
+import { toastError, withToast } from '../api/client'
 import type { Material, Progress, SourceConfig, SourceConfigInput, TaskRun } from '../types/models'
 
 export const useMaterialStore = defineStore('material', () => {
@@ -12610,8 +12610,19 @@ export const useMaterialStore = defineStore('material', () => {
   const tasks = ref<TaskRun[]>([])
   /** 当前分类筛选（null = 不限） */
   const category = ref<string | null>(null)
-  /** 当前人设 id。收到终态进度时靠它决定刷新哪个人设的素材。 */
-  const currentIpId = ref<number | null>(null)
+  /**
+   * **界面上正在看的人设 id。**
+   *
+   * 只有 `loadMaterials()` 与 `setCategory()` 会写它，**`collect()` 不写**。
+   *
+   * **为什么不能和「这次采集属于谁」混成一个量**：
+   * 早先只有一个 `currentIpId`，`collect()` 也会写它。于是
+   * 「在乙的页面上对甲发起采集」会把 `currentIpId` 改成 1；
+   * 甲的任务结束时守卫 `ip === currentIpId` 成立 → 把**甲的素材**
+   * 写进**乙的视图**——筛选条件是乙、内容是甲。
+   * 「界面在看谁」与「这次采集属于谁」是两个量，必须分开。
+   */
+  const viewedIpId = ref<number | null>(null)
   /** 最近一条进度（不分任务）。界面上只显示一条。 */
   const progress = ref<Progress | null>(null)
   /** 每个任务的最近一条进度。 */
@@ -12635,11 +12646,39 @@ export const useMaterialStore = defineStore('material', () => {
   let unlisten: (() => void) | null = null
   /** 正在进行的订阅动作。用来防止并发时重复订阅。 */
   let listening: Promise<boolean> | null = null
+  /**
+   * 订阅的「代」。
+   *
+   * `listen()` 是异步的：`ensureListening()` 发出订阅后、它 resolve 之前，
+   * 调 `stopListening()` 是**退不掉的**——那一刻 `unlisten` 还是 `null`，
+   * 退订被静默丢弃，随后订阅照样装上。
+   *
+   * 退订时把代 +1；在途的订阅 resolve 后发现自己过期，就**立刻退掉**
+   * 并报告「没订上」。
+   */
+  let listenGeneration = 0
   /** 已经收到终态的任务 id。用来处理「终态先于 invoke 返回」的竞态。 */
   const finishedTaskIds = new Set<number>()
+  /** `finishedTaskIds` 的上限：超过就把最早的那个丢掉，防止无限增长。 */
+  const FINISHED_TASK_IDS_MAX = 64
+  /** 任务 id → 那次采集属于哪个人设。终态到来时靠它决定刷哪份列表。 */
+  const taskIpById = new Map<number, number>()
+  /** 素材列表的请求序号：只有最后一次请求的响应才允许写入列表。 */
+  let materialsSeq = 0
 
-  /** 退订进度监听。 */
+  /**
+   * 退订进度监听。
+   *
+   * **退订 = 这些任务的终态我永远收不到**，所以必须**复位状态**：
+   * 不清 `runningTaskIds` 的话，`collecting` 会永久为 true——
+   * 用户看到的转圈永远不消失，而且没有任何报错。
+   */
   function stopListening(): void {
+    listenGeneration += 1
+    runningTaskIds.value = []
+    // 退订 = 这些任务的终态我永远收不到 → 「任务→人设」的映射也全是孤儿。
+    // 不清掉的话，每退订一次就多一批永远删不掉的条目。
+    taskIpById.clear()
     if (unlisten) {
       unlisten()
       unlisten = null
@@ -12647,7 +12686,14 @@ export const useMaterialStore = defineStore('material', () => {
     listening = null
   }
 
-  // store 被销毁时退订——否则组件卸载后事件还在往一个没人看的 ref 里写。
+  /**
+   * store 被 `$dispose()` 时退订。
+   *
+   * **注意**：本应用的 pinia 从不被 dispose（`main.ts` 只 `app.use(createPinia())`，
+   * 没有人调 `pinia.dispose()` 或 `$dispose()`），所以**组件卸载走不到这里**。
+   * 页面卸载要靠页面侧 `onUnmounted(() => store.stopListening())`（下一轮做）。
+   * 这里留着是给「store 真的被销毁」兜底。
+   */
   onScopeDispose(stopListening)
 
   /** 处理一条进度事件。 */
@@ -12656,9 +12702,23 @@ export const useMaterialStore = defineStore('material', () => {
     progressByTask.value = { ...progressByTask.value, [p.taskId]: p }
     if (!p.done) return
     finishedTaskIds.add(p.taskId)
+    // 这个集合只用来应对「终态先于 invoke 返回」那一种竞态，用完即可丢。
+    // 应用长时间开着时它会一直涨，所以留个上限：超过就把最早的丢掉。
+    while (finishedTaskIds.size > FINISHED_TASK_IDS_MAX) {
+      const oldest = finishedTaskIds.values().next().value
+      if (oldest === undefined) break
+      finishedTaskIds.delete(oldest)
+    }
     runningTaskIds.value = runningTaskIds.value.filter((id) => id !== p.taskId)
     void loadTasks()
-    if (currentIpId.value !== null) void loadMaterials(currentIpId.value)
+    // **按这个任务自己的 ip 刷**，不是按「界面上正在看的人设」：
+    // 后端按 ipId 加锁（`acquire_collect_slot`），所以「并发两条流」
+    // 必然是**两个人设**。人设 A 的任务结束时，用户可能正在看人设 B——
+    // 这时把 A 的素材写进列表，界面上就会出现「筛选条件是 B、内容是 A」。
+    // 只有「结束的任务就是界面正在看的人设」时才刷新列表。
+    const ip = taskIpById.get(p.taskId)
+    taskIpById.delete(p.taskId)
+    if (ip !== undefined && ip === viewedIpId.value) void loadMaterials(ip)
   }
 
   /**
@@ -12675,8 +12735,15 @@ export const useMaterialStore = defineStore('material', () => {
   async function ensureListening(): Promise<boolean> {
     if (unlisten) return true
     if (!listening) {
+      const gen = listenGeneration
       listening = onEvent<Progress>(PROGRESS_EVENT, onProgress)
         .then((u) => {
+          // 退订发生在订阅 resolve 之前 → 这次订阅作废，立刻退掉。
+          // 返回 false：没有订阅就没有终态，采集必须放弃（否则转圈永远不消失）。
+          if (gen !== listenGeneration) {
+            u()
+            return false
+          }
           unlisten = u
           return true
         })
@@ -12691,21 +12758,38 @@ export const useMaterialStore = defineStore('material', () => {
 
   /** 拉素材列表。 */
   async function loadMaterials(ipId: number): Promise<void> {
-    currentIpId.value = ipId
+    // **换人设就换分类空间**：每个人设的分类是各自定义的，
+    // 把甲的分类带到乙上，乙的列表会带着一个自己那边不存在的筛选条件
+    // 去过滤（后端按 category 过滤 → 列表空掉，界面还显示着甲的分类）。
+    if (viewedIpId.value !== ipId) {
+      viewedIpId.value = ipId
+      category.value = null
+    }
+    // **in-flight 保护**：快速切分类时两个请求都在飞，先发的可能后到。
+    // 不看序号的话，列表会被**旧筛选条件**的结果覆盖——界面上
+    // 筛选条件与列表内容对不上，而且没有任何报错。
+    // （仓库里 `stores/ip.ts` 的 `selectSeq` 是同一类问题的先例。）
+    const seq = ++materialsSeq
     loading.value = true
     try {
       const list = await withToast(
         listMaterials(ipId, category.value),
         '读取素材列表',
       )
+      if (seq !== materialsSeq) return
       if (list) materials.value = list
     } finally {
-      loading.value = false
+      // 同理：只有最后一次请求结束时才把 loading 收掉，
+      // 否则第二个请求还在飞、转圈却已经消失。
+      if (seq === materialsSeq) loading.value = false
     }
   }
 
   /** 切换分类筛选并重新加载。 */
   async function setCategory(ipId: number, value: string | null): Promise<void> {
+    // 先把「正在看的人设」对齐：否则 `loadMaterials` 会以为换了人设，
+    // 把刚设好的分类又清掉。
+    viewedIpId.value = ipId
     category.value = value
     await loadMaterials(ipId)
   }
@@ -12737,18 +12821,38 @@ export const useMaterialStore = defineStore('material', () => {
    * `withToast` 会把英文的原始异常换成一句**中文**提示。
    */
   async function collect(ipId: number): Promise<void> {
-    currentIpId.value = ipId
+    // **不改 `viewedIpId`**：「这次采集属于谁」和「界面在看谁」是两件事。
+    // 记下「发起时的订阅代」：退订发生在下面 await 的期间时，
+    // 我们就再也收不到这个任务的终态了，那时不能再把它算成「正在采集」。
+    const gen = listenGeneration
     const subscribed = await withToast(ensureListening(), '订阅采集进度')
-    if (!subscribed) return
+    if (!subscribed) {
+      // **订阅作废 ≠ 订阅失败**：
+      // - 订阅失败是真正的故障，`withToast` 已经弹过一句中文；
+      // - 订阅作废是「页面在订阅 resolve 之前就离开了」。
+      // 两者都用 false/null 表示，调用方分不清，所以这里补一句中文。
+      if (gen !== listenGeneration) toastError('本次采集已取消: 页面已离开')
+      return
+    }
     pendingCollects.value += 1
     try {
       const task = await withToast(collectMaterials(ipId), '触发采集')
       if (!task) return
-      // **终态可能比 invoke 返回先到**（后端先起后台任务、再返回任务记录，
-      // 一个源都没有时任务瞬间就完成了）。这时不能再把它算成「正在采集」，
-      // 否则转圈永远不消失。
-      if (!finishedTaskIds.has(task.id)) {
+      // 记下这次采集属于哪个人设——终态到来时按它决定刷哪份列表。
+      taskIpById.set(task.id, ipId)
+      if (finishedTaskIds.has(task.id)) {
+        // **终态可能比 invoke 返回先到**（后端先起后台任务、再返回任务记录，
+        // 一个源都没有时任务瞬间就完成了）。这时不能再把它算成「正在采集」，
+        // 否则转圈永远不消失；反过来要把列表刷一次（任务可能已经收进素材了）。
+        finishedTaskIds.delete(task.id)
+        taskIpById.delete(task.id)
+        if (ipId === viewedIpId.value) void loadMaterials(ipId)
+      } else if (gen === listenGeneration) {
         runningTaskIds.value = [...runningTaskIds.value, task.id]
+      } else {
+        // 退订发生在 await 期间 → 终态永远收不到 → 这条映射是孤儿，
+        // 留着就再也删不掉。
+        taskIpById.delete(task.id)
       }
       await loadTasks()
     } finally {
@@ -12820,7 +12924,7 @@ import { createPinia, setActivePinia } from 'pinia'
  *
  * 参考 `src/stores/__tests__/ip.test.ts` 的写法。
  */
-const { api, unlisten } = vi.hoisted(() => ({
+const { api, unlisten, toast } = vi.hoisted(() => ({
   api: {
     listMaterials: vi.fn(),
     addMaterial: vi.fn(),
@@ -12831,6 +12935,7 @@ const { api, unlisten } = vi.hoisted(() => ({
     listTaskRuns: vi.fn(),
   },
   unlisten: vi.fn(),
+  toast: vi.fn(),
 }))
 
 vi.mock('../../api/material', () => ({
@@ -12864,6 +12969,9 @@ vi.mock('../../api/events', () => ({
  * mock 只写 `async (p) => p` 的话，失败路径会**把异常抛出去**——
  * 与生产行为对不上（生产是「返回 null，由调用方自己判」）。
  *
+ * `toastError` 是 store 直接弹提示的出口，也得 mock 掉，
+ * 否则测试环境里会真的去碰 naive-ui。
+ *
  * 参考 `src/stores/__tests__/ip.test.ts` 的写法。
  */
 vi.mock('../../api/client', () => ({
@@ -12874,22 +12982,48 @@ vi.mock('../../api/client', () => ({
       return null
     }
   },
+  toastError: toast,
 }))
 
 import { useMaterialStore } from '../material'
 import { onEvent } from '../../api/events'
+
+/**
+ * 让挂起的 promise 有机会推进。
+ *
+ * 用 `await Promise.resolve()` 只能推进微任务；`collect()` 里
+ * 「订阅 → 发请求」隔着两层 await，**必须**给一个宏任务。
+ */
+function tick(): Promise<void> {
+  return new Promise((r) => setTimeout(r, 0))
+}
+
+/** 一条最小可用的素材。 */
+function row(id: number, ipId: number, title: string, category: string | null = null) {
+  return {
+    id, ipId, source: 'rss', sourceId: 1, url: null, title, summary: null,
+    content: null, category, hotScore: 1, usedCount: 0,
+    fingerprint: `fp${id}`, publishedAt: null, createdAt: null,
+  }
+}
+
+/** 一条最小可用的任务记录。 */
+function taskRow(id: number) {
+  return {
+    id, job: 'collect_materials', status: 'queued', message: null,
+    attempt: 0, startedAt: null, endedAt: null,
+  }
+}
 
 describe('素材 store', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
     handler = null
-    api.listMaterials.mockResolvedValue([
-      { id: 1, ipId: 1, source: 'rss', sourceId: 1, url: null, title: '甲', summary: null, content: null, category: '干货素材', hotScore: 1.5, usedCount: 0, fingerprint: 'fp', publishedAt: null, createdAt: null },
-    ])
+    api.listMaterials.mockResolvedValue([row(1, 1, '甲')])
     api.listSources.mockResolvedValue([])
     api.listTaskRuns.mockResolvedValue([])
-    api.collectMaterials.mockResolvedValue({ id: 9, job: 'collect_materials', status: 'queued', message: null, attempt: 0, startedAt: null, endedAt: null })
+    api.collectMaterials.mockResolvedValue(taskRow(9))
     api.saveSource.mockResolvedValue({ id: 3, kind: 'rss', name: '本地源', url: 'https://example.com/feed.xml', category: null, weight: 1, enabled: true, createdAt: null })
     api.deleteSource.mockResolvedValue(true)
   })
@@ -12917,6 +13051,13 @@ describe('素材 store', () => {
 
   it('收到 done 事件后退出 collecting 并刷新列表', async () => {
     const store = useMaterialStore()
+    // 真实流程：页面先加载列表，用户才可能点采集。
+    // 没有这一步，`viewedIpId` 还是 null，终态到达时守卫不成立、
+    // 列表不会刷新——而生产里根本走不到「没加载过列表就点采集」。
+    await store.loadMaterials(1)
+    // **必须 clear**：不清的话下面那句 `toHaveBeenCalled()` 会因为
+    // 前面那次 `loadMaterials(1)` 而**空过**，这条用例等于没守任何东西。
+    api.listMaterials.mockClear()
     await store.collect(1)
     handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
     expect(store.collecting).toBe(false)
@@ -12928,17 +13069,18 @@ describe('素材 store', () => {
    * **并发采集要按 `taskId` 分流**：用户连点两次「采集」，
    * 两条进度流的 `job` 一样，只能靠 `taskId` 区分。
    * 第一条流结束**不能**把第二条流也判成结束。
+   *
+   * **两次采集必须是两个人设**：后端按 ipId 加锁
+   * （`acquire_collect_slot`），同一个人设的第二次采集会被直接拒绝。
+   * 所以「并发」在生产上必然是**跨人设**的——这条用例按真实场景写。
    */
   it('并发采集时按 taskId 分流，两条流互不干扰', async () => {
     const store = useMaterialStore()
-    // `mockReset` 把之前用例排队的 `once` 值一并清掉，别串味。
     api.collectMaterials.mockReset()
-    api.collectMaterials
-      .mockResolvedValueOnce({ id: 9, job: 'collect_materials', status: 'queued', message: null, attempt: 0, startedAt: null, endedAt: null })
-      .mockResolvedValueOnce({ id: 10, job: 'collect_materials', status: 'queued', message: null, attempt: 0, startedAt: null, endedAt: null })
+    api.collectMaterials.mockResolvedValueOnce(taskRow(9)).mockResolvedValueOnce(taskRow(10))
 
     await store.collect(1)
-    await store.collect(1)
+    await store.collect(2)
     expect(store.runningTaskIds).toEqual([9, 10])
 
     handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '甲完成', done: true })
@@ -12963,11 +13105,64 @@ describe('素材 store', () => {
     expect(onEvent).toHaveBeenCalledTimes(1)
   })
 
-  it('组件卸载后不再监听进度', async () => {
+  /**
+   * **退订必须复位状态**：退订之后这些任务的终态永远收不到，
+   * 不清 `runningTaskIds` 的话 `collecting` 永久为 true——
+   * 转圈永远不消失，而且没有任何报错。
+   */
+  it('退订后状态要复位，否则转圈永远不消失', async () => {
     const store = useMaterialStore()
     await store.collect(1)
+    expect(store.collecting).toBe(true)
     store.stopListening()
     expect(unlisten).toHaveBeenCalled()
+    expect(store.runningTaskIds).toEqual([])
+    expect(store.collecting).toBe(false)
+  })
+
+  /**
+   * `onScopeDispose(stopListening)` 那一行必须有人守着。
+   *
+   * Pinia 的 `$dispose()` 会 `scope.stop()`，从而触发 `onScopeDispose`
+   * 里的回调——这是这条注册**唯一**会真正执行的路径
+   * （本应用的 pinia 从不被 dispose，组件卸载走不到这里，见 S-3）。
+   * 把那行 `onScopeDispose` 删掉，本用例立刻变红。
+   */
+  it('store 被 dispose 时会退订进度监听', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    store.$dispose()
+    expect(unlisten).toHaveBeenCalled()
+  })
+
+  /**
+   * **订阅在途时退订**：退订发生在 `listen()` resolve 之前时，
+   * 那一刻 `unlisten` 还是 null，退订会被**静默丢弃**，
+   * 随后订阅照样装上——事件继续往一个没人看的 ref 里写。
+   * 用「代」计数器把这次订阅作废。
+   *
+   * **作废不能是静默的**（F5）：用户点了「采集」却什么都没发生，
+   * 按钮像坏了。要给一句中文。
+   */
+  it('订阅在途时退订，不会留下监听', async () => {
+    let resolveListen: (u: () => void) => void = () => {}
+    vi.mocked(onEvent).mockImplementationOnce(
+      () => new Promise((r) => { resolveListen = r }),
+    )
+    const store = useMaterialStore()
+    const p = store.collect(1)
+    // 订阅还没 resolve 就退订
+    store.stopListening()
+    resolveListen(unlisten)
+    await p
+    // 这次订阅已经作废，必须被立刻退掉
+    expect(unlisten).toHaveBeenCalled()
+    // 收不到终态 → 不能把任务算成「正在采集」，否则转圈永远不消失
+    expect(store.collecting).toBe(false)
+    // 作废不是静默的：要给用户一句中文
+    expect(toast).toHaveBeenCalledWith('本次采集已取消: 页面已离开')
+    // 订阅没装上 → 不该发起采集
+    expect(api.collectMaterials).not.toHaveBeenCalled()
   })
 
   /**
@@ -13015,6 +13210,208 @@ describe('素材 store', () => {
     await store.collect(1)
     expect(api.collectMaterials).not.toHaveBeenCalled()
     expect(store.collecting).toBe(false)
+  })
+
+  /**
+   * **分类快速切换**：两个请求都在飞，先发的可能后到。
+   * 旧筛选条件的响应后到时会把列表覆盖掉——界面上
+   * 筛选条件与列表内容对不上，而且没有任何报错。
+   */
+  it('分类快速切换时只认最后一次响应', async () => {
+    let resolveFirst: (v: unknown) => void = () => {}
+    const first = new Promise((r) => { resolveFirst = r })
+    api.listMaterials.mockReset()
+    api.listMaterials
+      .mockImplementationOnce(() => first)
+      .mockResolvedValueOnce([row(2, 1, '乙', '避雷内容')])
+    const store = useMaterialStore()
+    const p1 = store.setCategory(1, '干货素材')
+    const p2 = store.setCategory(1, '避雷内容')
+    // 第二次先返回
+    await p2
+    expect(store.materials[0].title).toBe('乙')
+    // 第一次这时才返回（过期）
+    resolveFirst([row(1, 1, '甲', '干货素材')])
+    await p1
+    expect(store.materials[0].title).toBe('乙')
+    expect(store.category).toBe('避雷内容')
+  })
+
+  /**
+   * **结束的任务不属于当前人设时不刷新列表**：
+   * 后端按 ipId 加锁，「并发两条流」必然是两个人设。
+   * 人设甲的任务结束时用户可能正在看人设乙——这时把甲的素材
+   * 写进列表，界面上就是「筛选条件是乙、内容是甲」。
+   *
+   * **前提是「界面正在看谁」**：所以先 `loadMaterials(2)`，
+   * 再说「甲的任务结束了」。
+   */
+  it('结束的任务不属于当前人设时，不刷新列表', async () => {
+    const store = useMaterialStore()
+    api.collectMaterials.mockReset()
+    api.collectMaterials.mockResolvedValueOnce(taskRow(9)).mockResolvedValueOnce(taskRow(10))
+
+    // 界面正在看的是乙
+    await store.loadMaterials(2)
+    api.listMaterials.mockClear()
+    await store.collect(1)
+    await store.collect(2)
+    // 甲的任务结束，但当前看的是乙
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '甲完成', done: true })
+    expect(api.listMaterials).not.toHaveBeenCalled()
+    // 乙的任务结束 → 刷新
+    handler?.({ job: 'collect_materials', taskId: 10, pct: 100, msg: '乙完成', done: true })
+    expect(api.listMaterials).toHaveBeenCalled()
+  })
+
+  /**
+   * **F1：采集不能改变「界面上在看谁」。**
+   *
+   * 早先 `collect()` 会把 `currentIpId` 改成采集目标，于是
+   * 「在乙的页面上对甲发起采集」→ 甲的任务结束时守卫 `ip === currentIpId`
+   * 成立 → **把甲的素材写进乙的视图**。
+   *
+   * 「这次采集属于谁」与「界面在看谁」必须是两个量。
+   */
+  it('在乙的页面上采集甲，结束时不会把甲的素材写进乙的视图', async () => {
+    const store = useMaterialStore()
+    // 界面正在看的是乙
+    await store.loadMaterials(2)
+    api.listMaterials.mockClear()
+    // 但发起的是甲的采集
+    await store.collect(1)
+    // 甲的任务结束
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '甲完成', done: true })
+    expect(api.listMaterials, '不能按甲去刷列表').not.toHaveBeenCalled()
+  })
+
+  /**
+   * **F2：`loading` 的复位守卫必须有人守着。**
+   *
+   * 两个请求都在飞时，旧的那个先返回——转圈**不能**提前消失，
+   * 否则界面上「没有列表在加载了」而实际还有一个请求在飞。
+   */
+  it('旧列表请求先返回时，转圈不会提前消失', async () => {
+    let resolveFirst: (v: unknown) => void = () => {}
+    let resolveSecond: (v: unknown) => void = () => {}
+    // **两个请求都得是挂起的**：只有这样「旧请求先返回」才成立。
+    // 第二个若直接 `mockResolvedValueOnce`（已 resolve），它会**先**完成——
+    // 于是「转圈还在」这个断言验的就不是「旧请求先返回」了。
+    const first = new Promise((r) => { resolveFirst = r })
+    const second = new Promise((r) => { resolveSecond = r })
+    api.listMaterials.mockReset()
+    api.listMaterials
+      .mockImplementationOnce(() => first)
+      .mockImplementationOnce(() => second)
+    const store = useMaterialStore()
+    const p1 = store.loadMaterials(1)
+    const p2 = store.loadMaterials(2)
+    expect(store.loading).toBe(true)
+    // 旧请求先返回
+    resolveFirst([row(1, 1, '甲')])
+    await p1
+    expect(store.loading, '还有一个请求在飞，转圈不该提前消失').toBe(true)
+    // 最新的请求也返回了
+    resolveSecond([row(2, 2, '乙')])
+    await p2
+    expect(store.loading).toBe(false)
+  })
+
+  /**
+   * **F3-a：终态可能比 invoke 的返回还早。**
+   *
+   * 后端先起后台任务、再返回任务记录；一个源都没有时任务瞬间就完成，
+   * 于是 `done` 事件比 `collect_materials` 的 resolve 更早到。
+   * 这时若还把它算成「正在采集」，转圈就永远不消失。
+   */
+  it('终态先于任务记录返回时，不卡在正在采集', async () => {
+    let resolveCollect: (t: unknown) => void = () => {}
+    api.collectMaterials.mockReset()
+    api.collectMaterials.mockImplementationOnce(
+      () => new Promise((r) => { resolveCollect = r }),
+    )
+    const store = useMaterialStore()
+    // 界面正在看的就是甲
+    await store.loadMaterials(1)
+    api.listMaterials.mockClear()
+
+    const p = store.collect(1)
+    // 等订阅装上、请求发出
+    await tick()
+    // 终态先到
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
+    resolveCollect(taskRow(9))
+    await p
+
+    expect(store.runningTaskIds, '终态已经来过，不能再算成正在采集').toEqual([])
+    expect(store.collecting).toBe(false)
+    // 任务可能已经把素材收进来了，列表要刷一次
+    expect(api.listMaterials).toHaveBeenCalled()
+  })
+
+  /**
+   * **F3-b：退订发生在采集请求还在飞的时候。**
+   *
+   * 收不到终态 → 不能算成「正在采集」；
+   * 同时那条「任务→人设」的映射也成了**孤儿**，永远删不掉。
+   */
+  it('退订发生在采集请求期间时，不把任务算成正在采集', async () => {
+    let resolveCollect: (t: unknown) => void = () => {}
+    api.collectMaterials.mockReset()
+    api.collectMaterials.mockImplementationOnce(
+      () => new Promise((r) => { resolveCollect = r }),
+    )
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    api.listMaterials.mockClear()
+
+    const p = store.collect(1)
+    await tick()
+    // 退订发生在请求还在飞的时候 → 终态永远收不到
+    store.stopListening()
+    resolveCollect(taskRow(9))
+    await p
+
+    expect(store.runningTaskIds, '收不到终态就不能算成正在采集').toEqual([])
+    expect(store.collecting).toBe(false)
+    // 孤儿映射不该留着：即便后来收到一条滞留的终态，也不该刷列表
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
+    expect(api.listMaterials, '孤儿映射不该再刷列表').not.toHaveBeenCalled()
+  })
+
+  /**
+   * **F4：退订之后，任务→人设的映射要一起清掉。**
+   *
+   * 退订 = 终态永远收不到 → 那些映射全是孤儿。
+   * 不清的话，退订一次就多一批永远删不掉的条目。
+   */
+  it('退订后不会再因为旧任务刷新列表', async () => {
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    await store.collect(1)
+    api.listMaterials.mockClear()
+    store.stopListening()
+    // 退订之后不该再收到事件；即便收到（后端重复发终态），
+    // 也不该因为那条孤儿映射去刷列表。
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
+    expect(api.listMaterials).not.toHaveBeenCalled()
+  })
+
+  /**
+   * **F6：换人设就换分类空间。**
+   *
+   * 每个人设的分类是各自定义的。把甲的分类带到乙上，
+   * 乙的列表会带着一个自己那边不存在的筛选条件去过滤
+   * （后端按 category 过滤 → 列表空掉，界面还显示着甲的分类）。
+   */
+  it('换人设时清掉上一个的分类筛选', async () => {
+    const store = useMaterialStore()
+    await store.setCategory(1, '干货素材')
+    expect(store.category).toBe('干货素材')
+    // 切到另一个人设
+    await store.loadMaterials(2)
+    expect(store.category, '换人设不该带着上一个的分类').toBe(null)
+    expect(api.listMaterials).toHaveBeenLastCalledWith(2, null)
   })
 })
 ```
@@ -13472,6 +13869,792 @@ Expected: `--check` 退出码 0（Task 11 的 Create 块被换成仓库里的新
 ```bash
 git add src/stores/material.ts src/stores/__tests__/material.test.ts
 git commit -m "fix(ui): 素材 store 的退订复位、在途订阅作废与列表乱序保护"
+```
+
+---
+
+## Task 11c: Task 11b 复审的修复轮 —— 人设视图、守卫回归网、孤儿映射
+
+**背景**：Task 11b 的修复轮（`0c6db4f`）通过了**规格符合性**评审，但**代码质量**复审
+发现 6 个问题。其中 3 个是「上一轮提的 7 条里有 3 条**根本没有回归网**」——
+与 S-2 同一类缺陷（改掉守卫，用例照样全绿）。
+
+### 复审发现
+
+| 编号 | 严重度 | 位置 | 问题 | 后果 |
+|---|---|---|---|---|
+| **F1** | 中 | `material.ts` `collect()` / `onProgress()` | `collect()` 会覆写 `currentIpId`，把「这次采集属于谁」和「界面上在看谁」**混成一个量** | 在乙的页面上对甲发起采集 → `currentIpId` 变成 1 → 甲的任务结束时守卫 `1 === 1` 成立 → **把甲的素材写进乙的视图** |
+| **F2** | 低 | `material.ts` `loadMaterials()` | `if (seq === materialsSeq) loading.value = false` 这条守卫**零测试覆盖**（整个文件没有一处断言 `loading`） | 改回无条件 → 31 条用例照样全绿 → 「旧请求先返回就把转圈收掉」没人发现 |
+| **F3** | 低 | `material.ts` `collect()` | `finishedTaskIds.has(task.id)`（终态先于 invoke 返回）与 `gen === listenGeneration`（退订发生在 await 期间）**两条竞态分支零覆盖** | 这两条分支**存在的理由**恰恰是它们自己，却没有任何用例走过 |
+| **F4** | 低 | `material.ts` `taskIpById` | 任务→人设的映射**没有上限、也没有清理**，孤儿条目永远留着 | 每退订一次就多一批删不掉的条目 |
+| **F5** | 低 | `material.ts` `collect()` | 订阅**作废**这条路是**静默**的（既不采集、也不提示） | 用户点了「采集」，按钮像坏了 |
+| **F6** | 低 | `material.ts` `category` | `category` 是全局量，素材列表却是按人设的 | 切到乙之后，乙的列表带着**甲的分类**去过滤（后端按 category 过滤 → 列表空掉，界面还显示着甲的分类） |
+
+### 根因归类
+
+- **F1/F6 是同一个病根**：`currentIpId` 与 `category` 是「全局量」，
+  而素材列表是「按人设」的。修法是**把全局量拆开**：
+  - 新增 `viewedIpId`：**只有 `loadMaterials()` 与 `setCategory()` 会写它**，
+    `collect()` **不写**。守卫改成比 `viewedIpId`。
+  - `category` 跟着 `viewedIpId` 走：**换人设就清掉分类**（分类是各自定义的）。
+- **F2/F3 是同一个病根**：**守卫没有回归网**。Task 11b 交付的 7 条守卫里，
+  有 3 条是「加上去但没人守」——**加了守卫不等于守卫有效**。
+- **F4/F5 是收尾**：孤儿映射要清理；静默路径要有一句中文。
+
+### 解法
+
+1. `currentIpId` → **`viewedIpId`**，只有 `loadMaterials()` / `setCategory()` 写。
+2. `loadMaterials()` 里：换人设 → `viewedIpId = ipId` **且** `category = null`。
+3. `setCategory()` 里：**先**对齐 `viewedIpId`，再设 `category`
+   （否则 `loadMaterials` 会以为换了人设，把刚设好的分类又清掉）。
+4. `stopListening()` 里 `taskIpById.clear()`；`collect()` 的 else 分支里
+   `taskIpById.delete(task.id)`。
+5. `client.ts` 新增 `toastError(message)`：不经 invoke 直接弹一句中文提示。
+   `collect()` 里区分「订阅失败」（`withToast` 已弹）与「订阅作废」
+   （补一句 `本次采集已取消: 页面已离开`）。
+
+**Files:**
+
+- Modify: `src/stores/material.ts`（`viewedIpId` 拆分 + F2~F6 的守卫）
+- Modify: `src/api/client.ts`（新增 `toastError`）
+- Modify: `src/stores/__tests__/material.test.ts`（F1~F6 的回归网）
+
+> **本节的代码块标的是 `Modify`，不会被同步脚本碰**——它们是局部的、
+> 逐步演进的，整文件替换会把别的内容抹掉。
+
+### Step 1: 先写会失败的用例
+
+把 `src/stores/__tests__/material.test.ts` 整体替换成下面这版
+（新增了 `toast` 的 mock、`tick()` 与两个行构造助手）：
+
+```ts
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+
+/**
+ * **必须用 `vi.hoisted`**：`vi.mock` 的工厂函数会被 vitest 提升到文件顶部，
+ * 而 `import` 语句又比模块体先执行。若把 `vi.fn()` 写在普通 `const` 里，
+ * 工厂在模块体执行**之前**就跑到了 → 变量还在 TDZ →
+ * `ReferenceError: Cannot access 'api' before initialization`，
+ * 整个测试文件直接崩。
+ *
+ * 参考 `src/stores/__tests__/ip.test.ts` 的写法。
+ */
+const { api, unlisten, toast } = vi.hoisted(() => ({
+  api: {
+    listMaterials: vi.fn(),
+    addMaterial: vi.fn(),
+    collectMaterials: vi.fn(),
+    listSources: vi.fn(),
+    saveSource: vi.fn(),
+    deleteSource: vi.fn(),
+    listTaskRuns: vi.fn(),
+  },
+  unlisten: vi.fn(),
+  toast: vi.fn(),
+}))
+
+vi.mock('../../api/material', () => ({
+  PROGRESS_EVENT: 'task://progress',
+  listMaterials: api.listMaterials,
+  addMaterial: api.addMaterial,
+  collectMaterials: api.collectMaterials,
+  listSources: api.listSources,
+  saveSource: api.saveSource,
+  deleteSource: api.deleteSource,
+  listTaskRuns: api.listTaskRuns,
+}))
+
+/** 捕获事件订阅的处理器，测试里手动触发。 */
+let handler: ((p: { job: string; taskId: number; pct: number; msg: string; done: boolean }) => void) | null = null
+
+vi.mock('../../api/events', () => ({
+  onEvent: vi.fn(async (_name: string, h: typeof handler) => {
+    handler = h
+    return unlisten
+  }),
+}))
+
+/**
+ * 必须 mock 掉 `api/client`：`client.ts` 在模块顶层 import 了 naive-ui 的
+ * `createDiscreteApi`，而本机 vitest 是 `environment: 'node'`（没有 DOM），
+ * 不 mock 的话整个 naive-ui 会被拖进来。
+ *
+ * **语义要跟真的 `withToast` 一致**：失败时返回 `null`（不是把异常抛出去）。
+ * 真的那个会把英文的原始异常换成一句中文提示再返回 `null`。
+ * mock 只写 `async (p) => p` 的话，失败路径会**把异常抛出去**——
+ * 与生产行为对不上（生产是「返回 null，由调用方自己判」）。
+ *
+ * `toastError` 是 store 直接弹提示的出口，也得 mock 掉，
+ * 否则测试环境里会真的去碰 naive-ui。
+ *
+ * 参考 `src/stores/__tests__/ip.test.ts` 的写法。
+ */
+vi.mock('../../api/client', () => ({
+  withToast: async (p: Promise<unknown>) => {
+    try {
+      return await p
+    } catch {
+      return null
+    }
+  },
+  toastError: toast,
+}))
+
+import { useMaterialStore } from '../material'
+import { onEvent } from '../../api/events'
+
+/**
+ * 让挂起的 promise 有机会推进。
+ *
+ * 用 `await Promise.resolve()` 只能推进微任务；`collect()` 里
+ * 「订阅 → 发请求」隔着两层 await，**必须**给一个宏任务。
+ */
+function tick(): Promise<void> {
+  return new Promise((r) => setTimeout(r, 0))
+}
+
+/** 一条最小可用的素材。 */
+function row(id: number, ipId: number, title: string, category: string | null = null) {
+  return {
+    id, ipId, source: 'rss', sourceId: 1, url: null, title, summary: null,
+    content: null, category, hotScore: 1, usedCount: 0,
+    fingerprint: `fp${id}`, publishedAt: null, createdAt: null,
+  }
+}
+
+/** 一条最小可用的任务记录。 */
+function taskRow(id: number) {
+  return {
+    id, job: 'collect_materials', status: 'queued', message: null,
+    attempt: 0, startedAt: null, endedAt: null,
+  }
+}
+
+describe('素材 store', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    handler = null
+    api.listMaterials.mockResolvedValue([row(1, 1, '甲')])
+    api.listSources.mockResolvedValue([])
+    api.listTaskRuns.mockResolvedValue([])
+    api.collectMaterials.mockResolvedValue(taskRow(9))
+    api.saveSource.mockResolvedValue({ id: 3, kind: 'rss', name: '本地源', url: 'https://example.com/feed.xml', category: null, weight: 1, enabled: true, createdAt: null })
+    api.deleteSource.mockResolvedValue(true)
+  })
+
+  it('加载素材后列表有数据', async () => {
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    expect(api.listMaterials).toHaveBeenCalledWith(1, null)
+    expect(store.materials).toHaveLength(1)
+  })
+
+  it('切换分类会把分类传给后端', async () => {
+    const store = useMaterialStore()
+    await store.setCategory(1, '避雷内容')
+    expect(api.listMaterials).toHaveBeenCalledWith(1, '避雷内容')
+    expect(store.category).toBe('避雷内容')
+  })
+
+  it('触发采集会进入 collecting 状态', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    expect(api.collectMaterials).toHaveBeenCalledWith(1)
+    expect(store.collecting).toBe(true)
+  })
+
+  it('收到 done 事件后退出 collecting 并刷新列表', async () => {
+    const store = useMaterialStore()
+    // 真实流程：页面先加载列表，用户才可能点采集。
+    // **不这么写的话** `viewedIpId` 是 null，守卫就够不着——
+    // 那时应该改的是**测试**，不是把守卫放宽。
+    await store.loadMaterials(1)
+    // **`mockClear()` 不能省**：不 clear 的话 `toHaveBeenCalled()` 会因为
+    // 前面那次 `loadMaterials(1)` 而**空过**，这条用例等于没守任何东西。
+    api.listMaterials.mockClear()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
+    expect(store.collecting).toBe(false)
+    expect(store.progress?.done).toBe(true)
+    expect(api.listMaterials).toHaveBeenCalled()
+  })
+
+  /**
+   * **并发采集要按 `taskId` 分流**：用户连点两次「采集」，
+   * 两条进度流的 `job` 一样，只能靠 `taskId` 区分。
+   * 第一条流结束**不能**把第二条流也判成结束。
+   *
+   * **两次采集必须是两个人设**：后端按 ipId 加锁
+   * （`acquire_collect_slot`），同一个人设的第二次采集会被直接拒绝。
+   * 所以「并发」在生产上必然是**跨人设**的——这条用例按真实场景写。
+   */
+  it('并发采集时按 taskId 分流，两条流互不干扰', async () => {
+    const store = useMaterialStore()
+    api.collectMaterials.mockReset()
+    api.collectMaterials.mockResolvedValueOnce(taskRow(9)).mockResolvedValueOnce(taskRow(10))
+
+    await store.collect(1)
+    await store.collect(2)
+    expect(store.runningTaskIds).toEqual([9, 10])
+
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '甲完成', done: true })
+    // 说明文字挂在 `expect()` 上：`toBe(expected)` 不收第二个参数。
+    expect(store.collecting, '第二条流还在跑，不该退出 collecting').toBe(true)
+    expect(store.progressByTask[9].msg).toBe('甲完成')
+
+    handler?.({ job: 'collect_materials', taskId: 10, pct: 100, msg: '乙完成', done: true })
+    expect(store.collecting, '两条流都结束了才退出 collecting').toBe(false)
+  })
+
+  /**
+   * 进度监听**只订阅一次**，所有任务共用。
+   *
+   * 早先的写法是每次 collect 都退订重订——第二次采集会把第一次的监听退掉，
+   * 第一条流�� `done` 永远收不到，转圈永远不消失。
+   */
+  it('多次采集只订阅一次进度事件', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    await store.collect(1)
+    expect(onEvent).toHaveBeenCalledTimes(1)
+  })
+
+  /**
+   * **退订必须复位状态**：退订之后这些任务的终态永远收不到，
+   * 不清 `runningTaskIds` 的话 `collecting` 永久为 true——
+   * 转圈永远不消失，而且没有任何报错。
+   */
+  it('退订后状态要复位，否则转圈永远不消失', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    expect(store.collecting).toBe(true)
+    store.stopListening()
+    expect(unlisten).toHaveBeenCalled()
+    expect(store.runningTaskIds).toEqual([])
+    expect(store.collecting).toBe(false)
+  })
+
+  /**
+   * `onScopeDispose(stopListening)` 那一行必须有人守着。
+   *
+   * Pinia 的 `$dispose()` 会 `scope.stop()`，从而触发 `onScopeDispose`
+   * 里的回调——这是这条注册**唯一**会真正执行的路径
+   * （本应用的 pinia 从不被 dispose，组件卸载走不到这里，见 S-3）。
+   * 把那行 `onScopeDispose` 删掉，本用例立刻变红。
+   */
+  it('store 被 dispose 时会退订进度监听', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    store.$dispose()
+    expect(unlisten).toHaveBeenCalled()
+  })
+
+  /**
+   * **订阅在途时退订**：退订发生在 `listen()` resolve 之前时，
+   * 那一刻 `unlisten` 还是 null，退订会被**静默丢弃**，
+   * 随后订阅照样装上——事件继续往一个没人看的 ref 里写。
+   * 用「代」计数器把这次订阅作废。
+   *
+   * **作废不能是静默的**（F5）：用户点了「采集」却什么都没发生，
+   * 按钮像坏了。要给一句中文。
+   */
+  it('订阅在途时退订，不会留下监听', async () => {
+    let resolveListen: (u: () => void) => void = () => {}
+    vi.mocked(onEvent).mockImplementationOnce(
+      () => new Promise((r) => { resolveListen = r }),
+    )
+    const store = useMaterialStore()
+    const p = store.collect(1)
+    // 订阅还没 resolve 就退订
+    store.stopListening()
+    resolveListen(unlisten)
+    await p
+    // 这次订阅已经作废，必须被立刻退掉
+    expect(unlisten).toHaveBeenCalled()
+    // 收不到终态 → 不能把任务算成「正在采集」，否则转圈永远不消失
+    expect(store.collecting).toBe(false)
+    // 作废不是静默的：要给用户一句中文
+    expect(toast).toHaveBeenCalledWith('本次采集已取消: 页面已离开')
+    // 订阅没装上 → 不该发起采集
+    expect(api.collectMaterials).not.toHaveBeenCalled()
+  })
+
+  /**
+   * 保存采集源必须真的调到底层 API。
+   *
+   * 这条守的是一个**静默**的坑：store 里的函数名 `saveSource` 与 import
+   * 的 `saveSource` 同名时，函数声明提升会遮蔽 import，
+   * `saveSource(source)` 调的是自己 → 无限递归 → 栈溢出。
+   * 而栈溢出被 `withToast` 的 catch 吞掉，界面上只显示「保存失败」，
+   * **一个请求都没发出去**。
+   */
+  it('保存采集源会调到底层 API 并刷新列表', async () => {
+    const store = useMaterialStore()
+    // **输入形状**（`SourceConfigInput`）：没有 `createdAt`——
+    // 那是服务端自己填的，不该由前端发过去。
+    const src = { id: 0, kind: 'rss', name: '本地源', url: 'https://example.com/feed.xml', category: null, weight: 1, enabled: true }
+    const ok = await store.saveSource(src)
+    expect(api.saveSource).toHaveBeenCalledWith(src)
+    expect(ok).toBe(true)
+  })
+
+  /**
+   * 删除采集源：Rust 侧返回 `()`（JSON `null`），若 API 层不包一层，
+   * `withToast` 返回的就是 `null`，`if (!ok)` 会把**成功**判成失败。
+   * 这条钉住「删除成功后 store 必须返回 true」。
+   */
+  it('删除采集源成功时返回 true 并刷新列表', async () => {
+    const store = useMaterialStore()
+    const ok = await store.removeSource(3)
+    expect(api.deleteSource).toHaveBeenCalledWith(3)
+    expect(ok).toBe(true)
+    expect(api.listSources).toHaveBeenCalled()
+  })
+
+  /**
+   * **订阅进度失败不许静默**：点「采集」而进度订阅不上，
+   * 用户既看不到提示、也看不到转圈停止——按钮像坏了。
+   *
+   * 订阅失败时**不发起采集**：没有进度事件就不知道任务何时结束，
+   * 转圈会永远转下去——比「这次没采成」更糟。
+   */
+  it('订阅进度失败时不发起采集，也不进 collecting', async () => {
+    vi.mocked(onEvent).mockRejectedValueOnce(new Error('无法订阅事件'))
+    const store = useMaterialStore()
+    await store.collect(1)
+    expect(api.collectMaterials).not.toHaveBeenCalled()
+    expect(store.collecting).toBe(false)
+  })
+
+  /**
+   * **分类快速切换**：两个请求都在飞，先发的可能后到。
+   * 旧筛选条件的响应后到时会把列表覆盖掉——界面上
+   * 筛选条件与列表内容对不上，而且没有任何报错。
+   */
+  it('分类快速切换时只认最后一次响应', async () => {
+    let resolveFirst: (v: unknown) => void = () => {}
+    const first = new Promise((r) => { resolveFirst = r })
+    api.listMaterials.mockReset()
+    api.listMaterials
+      .mockImplementationOnce(() => first)
+      .mockResolvedValueOnce([row(2, 1, '乙', '避雷内容')])
+    const store = useMaterialStore()
+    const p1 = store.setCategory(1, '干货素材')
+    const p2 = store.setCategory(1, '避雷内容')
+    // 第二次先返回
+    await p2
+    expect(store.materials[0].title).toBe('乙')
+    // 第一次这时才返回（过期）
+    resolveFirst([row(1, 1, '甲', '干货素材')])
+    await p1
+    expect(store.materials[0].title).toBe('乙')
+    expect(store.category).toBe('避雷内容')
+  })
+
+  /**
+   * **结束的任务不属于当前人设时不刷新列表**：
+   * 后端按 ipId 加锁，「并发两条流」必然是两个人设。
+   * 人设甲的任务结束时用户可能正在看人设乙——这时把甲的素材
+   * 写进列表，界面上就是「筛选条件是乙、内容是甲」。
+   *
+   * **前提是「界面正在看谁」**：所以先 `loadMaterials(2)`，
+   * 再说「甲的任务结束了」。
+   */
+  it('结束的任务不属于当前人设时，不刷新列表', async () => {
+    const store = useMaterialStore()
+    api.collectMaterials.mockReset()
+    api.collectMaterials.mockResolvedValueOnce(taskRow(9)).mockResolvedValueOnce(taskRow(10))
+
+    // 界面正在看的是乙
+    await store.loadMaterials(2)
+    api.listMaterials.mockClear()
+    await store.collect(1)
+    await store.collect(2)
+    // 甲的任务结束，但当前看的是乙
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '甲完成', done: true })
+    expect(api.listMaterials).not.toHaveBeenCalled()
+    // 乙的任务结束 → 刷新
+    handler?.({ job: 'collect_materials', taskId: 10, pct: 100, msg: '乙完成', done: true })
+    expect(api.listMaterials).toHaveBeenCalled()
+  })
+
+  /**
+   * **F1：采集不能改变「界面上在看谁」。**
+   *
+   * 早先 `collect()` 会把 `currentIpId` 改成采集目标，于是
+   * 「在乙的页面上对甲发起采集」→ 甲的任务结束时守卫 `ip === currentIpId`
+   * 成立 → **把甲的素材写进乙的视图**。
+   *
+   * 「这次采集属于谁」与「界面在看谁」必须是两个量。
+   */
+  it('在乙的页面上采集甲，结束时不会把甲的素材写进乙的视图', async () => {
+    const store = useMaterialStore()
+    // 界面正在看的是乙
+    await store.loadMaterials(2)
+    api.listMaterials.mockClear()
+    // 但发起的是甲的采集
+    await store.collect(1)
+    // 甲的任务结束
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '甲完成', done: true })
+    expect(api.listMaterials, '不能按甲去刷列表').not.toHaveBeenCalled()
+  })
+
+  /**
+   * **F2：`loading` 的复位守卫必须有人守着。**
+   *
+   * 两个请求都在飞时，旧的那个先返回——转圈**不能**提前消失，
+   * 否则界面上「没有列表在加载了」而实际还有一个请求在飞。
+   */
+  it('旧列表请求先返回时，转圈不会提前消失', async () => {
+    let resolveFirst: (v: unknown) => void = () => {}
+    let resolveSecond: (v: unknown) => void = () => {}
+    // **两个请求都得是挂起的**：只有这样「旧请求先返回」才成立。
+    // 第二个若直接 `mockResolvedValueOnce`（已 resolve），它会**先**完成——
+    // 于是「转圈还在」这个断言验的就不是「旧请求先返回」了。
+    const first = new Promise((r) => { resolveFirst = r })
+    const second = new Promise((r) => { resolveSecond = r })
+    api.listMaterials.mockReset()
+    api.listMaterials
+      .mockImplementationOnce(() => first)
+      .mockImplementationOnce(() => second)
+    const store = useMaterialStore()
+    const p1 = store.loadMaterials(1)
+    const p2 = store.loadMaterials(2)
+    expect(store.loading).toBe(true)
+    // 旧请求先返回
+    resolveFirst([row(1, 1, '甲')])
+    await p1
+    expect(store.loading, '还有一个请求在飞，转圈不该提前消失').toBe(true)
+    // 最新的请求也返回了
+    resolveSecond([row(2, 2, '乙')])
+    await p2
+    expect(store.loading).toBe(false)
+  })
+
+  /**
+   * **F3-a：终态可能比 invoke 的返回还早。**
+   *
+   * 后端先起后台任务、再返回任务记录；一个源都没有时任务瞬间就完成，
+   * 于是 `done` 事件比 `collect_materials` 的 resolve 更早到。
+   * 这时若还把它算成「正在采集」，转圈就永远不消失。
+   */
+  it('终态先于任务记录返回时，不卡在正在采集', async () => {
+    let resolveCollect: (t: unknown) => void = () => {}
+    api.collectMaterials.mockReset()
+    api.collectMaterials.mockImplementationOnce(
+      () => new Promise((r) => { resolveCollect = r }),
+    )
+    const store = useMaterialStore()
+    // 界面正在看的就是甲
+    await store.loadMaterials(1)
+    api.listMaterials.mockClear()
+
+    const p = store.collect(1)
+    // 等订阅装上、请求发出
+    await tick()
+    // 终态先到
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
+    resolveCollect(taskRow(9))
+    await p
+
+    expect(store.runningTaskIds, '终态已经来过，不能再算成正在采集').toEqual([])
+    expect(store.collecting).toBe(false)
+    // 任务可能已经把素材收进来了，列表要刷一次
+    expect(api.listMaterials).toHaveBeenCalled()
+  })
+
+  /**
+   * **F3-b：退订发生在采集请求还在飞的时候。**
+   *
+   * 收不到终态 → 不能算成「正在采集」；
+   * 同时那条「任务→人设」的映射也成了**孤儿**，永远删不掉。
+   */
+  it('退订发生在采集请求期间时，不把任务算成正在采集', async () => {
+    let resolveCollect: (t: unknown) => void = () => {}
+    api.collectMaterials.mockReset()
+    api.collectMaterials.mockImplementationOnce(
+      () => new Promise((r) => { resolveCollect = r }),
+    )
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    api.listMaterials.mockClear()
+
+    const p = store.collect(1)
+    await tick()
+    // 退订发生在请求还在飞的时候 → 终态永远收不到
+    store.stopListening()
+    resolveCollect(taskRow(9))
+    await p
+
+    expect(store.runningTaskIds, '收不到终态就不能算成正在采集').toEqual([])
+    expect(store.collecting).toBe(false)
+    // 孤儿映射不该留着：即便后来收到一条滞留的终态，也不该刷列表
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
+    expect(api.listMaterials, '孤儿映射不该再刷列表').not.toHaveBeenCalled()
+  })
+
+  /**
+   * **F4：退订之后，任务→人设的映射要一起清掉。**
+   *
+   * 退订 = 终态永远收不到 → 那些映射全是孤儿。
+   * 不清的话，退订一次就多一批永远删不掉的条目。
+   */
+  it('退订后不会再因为旧任务刷新列表', async () => {
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    await store.collect(1)
+    api.listMaterials.mockClear()
+    store.stopListening()
+    // 退订之后不该再收到事件；即便收到（后端重复发终态），
+    // 也不该因为那条孤儿映射去刷列表。
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
+    expect(api.listMaterials).not.toHaveBeenCalled()
+  })
+
+  /**
+   * **F6：换人设就换分类空间。**
+   *
+   * 每个���设的分类是各自定义的。把甲的分类带到乙上，
+   * 乙的列表会带着一个自己那边不存在的筛选条件去过滤
+   * （后端按 category 过滤 → 列表空掉，界面还显示着甲的分类）。
+   */
+  it('换人设时清掉上一个的分类筛选', async () => {
+    const store = useMaterialStore()
+    await store.setCategory(1, '干货素材')
+    expect(store.category).toBe('干货素材')
+    // 切到另一个人设
+    await store.loadMaterials(2)
+    expect(store.category, '换人设不该带着上一个的分类').toBe(null)
+    expect(api.listMaterials).toHaveBeenLastCalledWith(2, null)
+  })
+})
+```
+
+### Step 2: 跑测试，确认新用例是红的
+
+```bash
+pnpm test -- src/stores/__tests__/material.test.ts
+```
+
+Expected: **新加的 6 条用例红**，其余绿。红的条目：
+
+- 「在乙的页面上采集甲，结束时不会把甲的素材写进乙的视图」
+- 「旧列表请求先返回时，转圈不会提前消失」
+- 「终态先于任务记录返回时，不卡在正在采集」
+- 「退订发生在采集请求期间时，不把任务算成正在采集」
+- 「退订后不会再因为旧任务刷新列表」
+- 「换人设时清掉上一个的分类筛选」
+- 「订阅在途时退订，不会留下监听」（新增的 `toast` 断言 → 变红）
+
+### Step 3: 改实现
+
+#### 3a. `src/api/client.ts`：新增 `toastError`
+
+在 `withToast` 函数**下面**追加：
+
+```ts
+/**
+ * 直接弹一条中文提示（不经 invoke）。
+ *
+ * `withToast` 只包 invoke 的 promise；「订阅在途时被退订」这种
+ * **不是错误、但也不能静默**的情况，需要自己说一句话。
+ */
+export function toastError(message: string): void {
+  messageApi().error(message)
+}
+```
+
+#### 3b. `src/stores/material.ts`：`currentIpId` → `viewedIpId`
+
+**改 1** —— 声明处（把 `currentIpId` 整段换掉）：
+
+```ts
+  /** 当前分类筛选（null = 不限） */
+  const category = ref<string | null>(null)
+  /**
+   * **界面上正在看的人设 id。**
+   *
+   * 只有 `loadMaterials()` 与 `setCategory()` 会写它，**`collect()` 不写**。
+   *
+   * **为什么不能和「这次采集属于谁」混成一个量**：
+   * 早先只有一个 `currentIpId`，`collect()` 也会写它。于是
+   * 「在乙的页面上对甲发起采集」会把 `currentIpId` 改成 1；
+   * 甲的任务结束时守卫 `ip === currentIpId` 成立 → 把**甲的素材**
+   * 写进**乙的视图**——筛选条件是乙、内容是甲。
+   * 「界面在看谁」与「这次采集属于谁」是两个量，必须分开。
+   */
+  const viewedIpId = ref<number | null>(null)
+```
+
+**改 2** —— `stopListening()`：加一行清孤儿映射
+
+```ts
+  function stopListening(): void {
+    listenGeneration += 1
+    runningTaskIds.value = []
+    // 退订 = 这些任务的终态我永远收不到 → 「任务→人设」的映射也全是孤儿。
+    // 不清掉的话，每退订一次就多一批永远删不掉的条目。
+    taskIpById.clear()
+    if (unlisten) {
+      unlisten()
+      unlisten = null
+    }
+    listening = null
+  }
+```
+
+**改 3** —— `onProgress()`：守卫比 `viewedIpId`
+
+```ts
+    const ip = taskIpById.get(p.taskId)
+    taskIpById.delete(p.taskId)
+    if (ip !== undefined && ip === viewedIpId.value) void loadMaterials(ip)
+```
+
+**改 4** —— `loadMaterials()`：换人设就换分类空间
+
+```ts
+  async function loadMaterials(ipId: number): Promise<void> {
+    // **换人设就换分类空间**：每个人设的分类是各自定义的，
+    // 把甲的分类带到乙上，乙的列表会带着一个自己那边不存在的筛选条件
+    // 去过滤（后端按 category 过滤 → 列表空掉，界面还显示着甲的分类）。
+    if (viewedIpId.value !== ipId) {
+      viewedIpId.value = ipId
+      category.value = null
+    }
+    // **in-flight 保护**：快速切分类时两个请求都在飞，先发的可能后到。
+    // 不看序号的话，列表会被**旧筛选条件**的结果覆盖——界面上
+    // 筛选条件与列表内容对不上，而且没有任何报错。
+    // （仓库里 `stores/ip.ts` 的 `selectSeq` 是同一类问题的先例。）
+    const seq = ++materialsSeq
+    loading.value = true
+    try {
+      const list = await withToast(
+        listMaterials(ipId, category.value),
+        '读取素材列表',
+      )
+      if (seq !== materialsSeq) return
+      if (list) materials.value = list
+    } finally {
+      // 同理：只有最后一次请求结束时才把 loading 收掉，
+      // 否则第二个请求还在飞、转圈却已经消失。
+      if (seq === materialsSeq) loading.value = false
+    }
+  }
+```
+
+**改 5** —— `setCategory()`：先对齐人设，再设分类
+
+```ts
+  async function setCategory(ipId: number, value: string | null): Promise<void> {
+    // 先把「正在看的人设」对齐：否则 `loadMaterials` 会以为换了人设，
+    // 把刚设好的分类又清掉。
+    viewedIpId.value = ipId
+    category.value = value
+    await loadMaterials(ipId)
+  }
+```
+
+**改 6** —— `collect()`：不改人设、区分订阅作废、清理孤儿映射
+
+```ts
+  async function collect(ipId: number): Promise<void> {
+    // **不改 `viewedIpId`**：「这次采集属于谁」和「界面在看谁」是两件事。
+    // 记下「发起时的订阅代」：退订发生在下面 await 的期间时，
+    // 我们就再也收不到这个任务的终态了，那时不能再把它算成「正在采集」。
+    const gen = listenGeneration
+    const subscribed = await withToast(ensureListening(), '订阅采集进度')
+    if (!subscribed) {
+      // **订阅作废 ≠ 订阅失败**：
+      // - 订阅失败是真正的故障，`withToast` 已经弹过一句中文；
+      // - 订阅作废是「页面在订阅 resolve 之前就离开了」。
+      // 两者都用 false/null 表示，调用方分不清，所以这里补一句中文。
+      if (gen !== listenGeneration) toastError('本次采集已取消: 页面已离开')
+      return
+    }
+    pendingCollects.value += 1
+    try {
+      const task = await withToast(collectMaterials(ipId), '触发采集')
+      if (!task) return
+      // 记下这次采集属于哪个人设——终态到来时按它决定刷哪份列表。
+      taskIpById.set(task.id, ipId)
+      if (finishedTaskIds.has(task.id)) {
+        // **终态可能比 invoke 返回先到**（后端先起后台任务、再返回任务记录，
+        // 一个源都没有时任务瞬间就完成了）。这时不能再把它算成「正在采集」，
+        // 否则转圈永远不消失；反过来要把列表刷一次（任务可能已经收进素材了）。
+        finishedTaskIds.delete(task.id)
+        taskIpById.delete(task.id)
+        if (ipId === viewedIpId.value) void loadMaterials(ipId)
+      } else if (gen === listenGeneration) {
+        runningTaskIds.value = [...runningTaskIds.value, task.id]
+      } else {
+        // 退订发生在 await 期间 → 终态永远收不到 → 这条映射是孤儿，
+        // 留着就再也删不掉。
+        taskIpById.delete(task.id)
+      }
+      await loadTasks()
+    } finally {
+      pendingCollects.value -= 1
+    }
+  }
+```
+
+**改 7** —— import 行：
+
+```ts
+import { toastError, withToast } from '../api/client'
+```
+
+### Step 4: 跑测试，确认全绿
+
+```bash
+pnpm typecheck
+pnpm test
+```
+
+Expected: `pnpm typecheck` 零错误；`pnpm test` **Test Files 5 passed / Tests 37 passed**
+（原来 31 条 + 本轮新增 6 条）。
+
+### Step 5: 变异测试（这一步不能省）
+
+**Task 11b 的教训**：「加了守卫」不等于「守卫有人守」。逐条把修复改回去，
+确认对应的用例变红（**改完立刻改回来**）：
+
+| 变异 | 预期变红的用例 |
+|---|---|
+| `loadMaterials()` 里 `if (seq === materialsSeq) loading.value = false` → 无条件赋值 | 「旧列表请求先返回时，转圈不会提前消失」 |
+| `collect()` 里 `if (finishedTaskIds.has(task.id))` → 恒假 | 「终态先于任务记录返回时，不卡在正在采集」 |
+| `collect()` 里 `else if (gen === listenGeneration)` → 恒真 | 「退订发生在采集请求期间时，不把任务算成正在采集」 |
+| `collect()` 里 else 分支的 `taskIpById.delete(task.id)` 删掉 | 「退订发生在采集请求期间时……」（同一条里的孤儿映射断言） |
+| `stopListening()` 里 `taskIpById.clear()` 删掉 | 「退订后不会再因为旧任务刷新列表」 |
+| `collect()` 里补一句 `viewedIpId.value = ipId` | 「在乙的页面上采集甲，结束时不会把甲的素材写进乙的视图」 |
+| `loadMaterials()` 里 `category.value = null` 删掉 | 「换人设时清掉上一个的分类筛选」 |
+| `collect()` 里 `toastError(...)` 删掉 | 「订阅在途时退订，不会留下监听」 |
+
+> **恒假/恒真改写优于整块删除**：删掉整块会让变量变成「未使用」，
+> TS 报错会把「变异」和「编译失败」混在一起，看不出是哪一条用例红的。
+> 用 `&& listenGeneration < 0` 这类恒假条件，**每条变异都该只红 1 条**。
+
+**变异后工作区必须恢复干净**：`git diff` 为空、`git status` 干净。
+
+### Step 6: 同步计划里的代码块
+
+```bash
+python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s2-material-collect.md
+python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s2-material-collect.md --check
+```
+
+Expected: `--check` 退出码 0（Task 11 的 Create 块被换成仓库里的新内容）。
+
+> **只同步 Create 块**：本节的代码块标的是 `Modify`，**不会被同步**。
+
+### Step 7: 提交
+
+```bash
+git add src/stores/material.ts src/stores/__tests__/material.test.ts src/api/client.ts
+git commit -m "fix(ui): 拆开界面人设与采集人设，补齐守卫回归网并清理孤儿映射"
 ```
 
 ---
