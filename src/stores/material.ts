@@ -27,7 +27,7 @@ export const useMaterialStore = defineStore('material', () => {
   const tasks = ref<TaskRun[]>([])
   /** 当前分类筛选（null = 不限） */
   const category = ref<string | null>(null)
-  /** 当前人设 id。收到终态进度时靠它决定刷新哪个人设的素材。 */
+  /** 当前人设 id。 */
   const currentIpId = ref<number | null>(null)
   /** 最近一条进度（不分任务）。界面上只显示一条。 */
   const progress = ref<Progress | null>(null)
@@ -52,11 +52,36 @@ export const useMaterialStore = defineStore('material', () => {
   let unlisten: (() => void) | null = null
   /** 正在进行的订阅动作。用来防止并发时重复订阅。 */
   let listening: Promise<boolean> | null = null
+  /**
+   * 订阅的「代」。
+   *
+   * `listen()` 是异步的：`ensureListening()` 发出订阅后、它 resolve 之前，
+   * 调 `stopListening()` 是**退不掉的**——那一刻 `unlisten` 还是 `null`，
+   * 退订被静默丢弃，随后订阅照样装上。
+   *
+   * 退订时把代 +1；在途的订阅 resolve 后发现自己过期，就**立刻退掉**
+   * 并报告「没订上」。
+   */
+  let listenGeneration = 0
   /** 已经收到终态的任务 id。用来处理「终态先于 invoke 返回」的竞态。 */
   const finishedTaskIds = new Set<number>()
+  /** `finishedTaskIds` 的上限：超过就把最早的那个丢掉，防止无限增长。 */
+  const FINISHED_TASK_IDS_MAX = 64
+  /** 任务 id → 那次采集属于哪个人设。终态到来时靠它决定刷哪份列表。 */
+  const taskIpById = new Map<number, number>()
+  /** 素材列表的请求序号：只有最后一次请求的响应才允许写入列表。 */
+  let materialsSeq = 0
 
-  /** 退订进度监听。 */
+  /**
+   * 退订进度监听。
+   *
+   * **退订 = 这些任务的终态我永远收不到**，所以必须**复位状态**：
+   * 不清 `runningTaskIds` 的话，`collecting` 会永久为 true——
+   * 用户看到的转圈永远不消失，而且没有任何报错。
+   */
   function stopListening(): void {
+    listenGeneration += 1
+    runningTaskIds.value = []
     if (unlisten) {
       unlisten()
       unlisten = null
@@ -64,7 +89,14 @@ export const useMaterialStore = defineStore('material', () => {
     listening = null
   }
 
-  // store 被销毁时退订——否则组件卸载后事件还在往一个没人看的 ref 里写。
+  /**
+   * store 被 `$dispose()` 时退订。
+   *
+   * **注意**：本应用的 pinia 从不被 dispose（`main.ts` 只 `app.use(createPinia())`，
+   * 没有人调 `pinia.dispose()` 或 `$dispose()`），所以**组件卸载走不到这里**。
+   * 页面卸载要靠页面侧 `onUnmounted(() => store.stopListening())`（下一轮做）。
+   * 这里留着是给「store 真的被销毁」兜底。
+   */
   onScopeDispose(stopListening)
 
   /** 处理一条进度事件。 */
@@ -73,9 +105,23 @@ export const useMaterialStore = defineStore('material', () => {
     progressByTask.value = { ...progressByTask.value, [p.taskId]: p }
     if (!p.done) return
     finishedTaskIds.add(p.taskId)
+    // 这个集合只用来应对「终态先于 invoke 返回」那一种竞态，用完即可丢。
+    // 应用长时间开着时它会一直涨，所以留个上限：超过就把最早的丢掉。
+    while (finishedTaskIds.size > FINISHED_TASK_IDS_MAX) {
+      const oldest = finishedTaskIds.values().next().value
+      if (oldest === undefined) break
+      finishedTaskIds.delete(oldest)
+    }
     runningTaskIds.value = runningTaskIds.value.filter((id) => id !== p.taskId)
     void loadTasks()
-    if (currentIpId.value !== null) void loadMaterials(currentIpId.value)
+    // **按这个任务自己的 ip 刷**，不是按全局的 `currentIpId`：
+    // 后端按 ipId 加锁（`acquire_collect_slot`），所以「并发两条流」
+    // 必然是**两个人设**。人设 A 的任务结束时，用户可能正在看人设 B——
+    // 这时把 A 的素材写进列表，界面上就会出现「筛选条件是 B、内容是 A」。
+    // 只有「结束的任务就是当前人设」时才刷新列表。
+    const ip = taskIpById.get(p.taskId)
+    taskIpById.delete(p.taskId)
+    if (ip !== undefined && ip === currentIpId.value) void loadMaterials(ip)
   }
 
   /**
@@ -92,8 +138,15 @@ export const useMaterialStore = defineStore('material', () => {
   async function ensureListening(): Promise<boolean> {
     if (unlisten) return true
     if (!listening) {
+      const gen = listenGeneration
       listening = onEvent<Progress>(PROGRESS_EVENT, onProgress)
         .then((u) => {
+          // 退订发生在订阅 resolve 之前 → 这次订阅作废，立刻退掉。
+          // 返回 false：没有订阅就没有终态，采集必须放弃（否则转圈永远不消失）。
+          if (gen !== listenGeneration) {
+            u()
+            return false
+          }
           unlisten = u
           return true
         })
@@ -108,6 +161,11 @@ export const useMaterialStore = defineStore('material', () => {
 
   /** 拉素材列表。 */
   async function loadMaterials(ipId: number): Promise<void> {
+    // **in-flight 保护**：快速切分类时两个请求都在飞，先发的可能后到。
+    // 不看序号的话，列表会被**旧筛选条件**的结果覆盖——界面上
+    // 筛选条件与列表内容对不上，而且没有任何报错。
+    // （仓库里 `stores/ip.ts` 的 `selectSeq` 是同一类问题的先例。）
+    const seq = ++materialsSeq
     currentIpId.value = ipId
     loading.value = true
     try {
@@ -115,9 +173,12 @@ export const useMaterialStore = defineStore('material', () => {
         listMaterials(ipId, category.value),
         '读取素材列表',
       )
+      if (seq !== materialsSeq) return
       if (list) materials.value = list
     } finally {
-      loading.value = false
+      // 同理：只有最后一次请求结束时才把 loading 收掉，
+      // 否则第二个请求还在飞、转圈却已经消失。
+      if (seq === materialsSeq) loading.value = false
     }
   }
 
@@ -155,16 +216,25 @@ export const useMaterialStore = defineStore('material', () => {
    */
   async function collect(ipId: number): Promise<void> {
     currentIpId.value = ipId
+    // 记下「发起时的订阅代」：退订发生在下面 await 的期间时，
+    // 我们就再也收不到这个任务的终态了，那时不能再把它算成「正在采集」。
+    const gen = listenGeneration
     const subscribed = await withToast(ensureListening(), '订阅采集进度')
     if (!subscribed) return
     pendingCollects.value += 1
     try {
       const task = await withToast(collectMaterials(ipId), '触发采集')
       if (!task) return
-      // **终态可能比 invoke 返回先到**（后端先起后台任务、再返回任务记录，
-      // 一个源都没有时任务瞬间就完成了）。这时不能再把它算成「正在采集」，
-      // 否则转圈永远不消失。
-      if (!finishedTaskIds.has(task.id)) {
+      // 记下这次采集属于哪个人设——终态到来时按它决定刷哪份列表。
+      taskIpById.set(task.id, ipId)
+      if (finishedTaskIds.has(task.id)) {
+        // **终态可能比 invoke 返回先到**（后端先起后台任务、再返回任务记录，
+        // 一个源都没有时任务瞬间就完成了）。这时不能再把它算成「正在采集」，
+        // 否则转圈永远不消失；反过来要把列表刷一次（任务可能已经收进素材了）。
+        finishedTaskIds.delete(task.id)
+        taskIpById.delete(task.id)
+        if (ipId === currentIpId.value) void loadMaterials(ipId)
+      } else if (gen === listenGeneration) {
         runningTaskIds.value = [...runningTaskIds.value, task.id]
       }
       await loadTasks()
