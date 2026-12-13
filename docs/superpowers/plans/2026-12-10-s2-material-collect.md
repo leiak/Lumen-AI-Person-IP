@@ -18053,7 +18053,7 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] 时效按**小数天**连续衰减（跨 24 小时边界不跳变），`format_local` 用 `earliest()` 不用 `single()`
 - [ ] `hot_score` 遇到 NaN 权重返回 0.0 而不是 NaN（NaN 存进 SQLite 会变成 NULL）
 - [ ] `hot_score` 遇到 ±inf 权重由 `clamp` 夹到 0.1 / 3.0（有测试钉住）
-- [ ] upsert 走 `ON CONFLICT`，**没有**「先 SELECT 查重再 INSERT」
+- [ ] upsert 的**写库**走单条原子的 `ON CONFLICT(ip_id, fingerprint) DO UPDATE`，**不靠「先 SELECT 查重再 INSERT」决定写不写**。（`domain/material.rs` 里确实有**一次 SELECT 预读**，但它**只用来算采集报表的「新增 / 更新」标志位**，不参与写入决策；即便两个采集并发，也插不出重复行——`concurrent_upserts_of_the_same_material_keep_exactly_one_row` 钉住了这一点）
 - [ ] upsert 的 `DO UPDATE` **不碰** `used_count`
 - [ ] `domain/**` 里**没有** `use tauri::`
 - [ ] SQL 只出现在 `domain/<entity>.rs`
@@ -18072,8 +18072,10 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] 采集的**终态进度文案按状态区分**（没有源 / 撞时长上限 / 有源出错 / 正常完成），不是一律「采集完成」
 - [ ] 给用户的错误**一律中文**：SQLite 英文原文只进 `tracing::debug!`；`domain/**` 与 `commands/**` 不得调用 `brief_error`（守卫测试守着）
 - [ ] **裸插值也没有英文外泄**：`format!("...{e}")` 里的 `e` 若来自 `rusqlite::Error`，一律经 `brief_db_error(&e)`；静态守卫看不见这类位置，靠运行时测试钉住
-- [ ] `domain/ip_profile.rs` 的 7 处数据库错误全部走 `brief_db_error`
-- [ ] **所有 `JoinError` 都不进用户可见文案**：16 处（`commands/material.rs` 7 + `commands/task.rs` 1 + `commands/ip.rs` 3 + `commands/settings.rs` 2 + `domain/collector.rs` 3）统一走 `crate::error::blocked_task_failed`，英文原文只进 `tracing::debug!`
+- [ ] `domain/ip_profile.rs` 的 10 处数据库错误全部走 `brief_db_error`
+  - 不变量：`domain/ip_profile.rs` 里的**每一条**数据库错误路径都经 `brief_db_error`，SQLite 英文原文不进用户可见文案
+- [ ] **所有 `JoinError` 都不进用户可见文案**：17 处（`commands/material.rs` 8 + `commands/task.rs` 1 + `commands/ip.rs` 3 + `commands/settings.rs` 2 + `domain/collector.rs` 3）统一走 `crate::error::blocked_task_failed`，英文原文只进 `tracing::debug!`
+  - 不变量：`blocked_task_failed`（`src-tauri/src/error.rs`）把英文原文只进 `tracing::debug!`，返回给用户的是中文「{上下文}的任务失败」——**凡是 `JoinError` 都走它**
 - [ ] **`domain/**` 与 `commands/**` 里没有裸 `{e}` 插值**（守卫测试 `domain_and_command_layers_do_not_interpolate_bare_error_variables` 守着）；已翻好的错误用 `msg` / `reason` 这样的名字插值
 - [ ] **`infra/**` 里的用户可见错误也是中文**：设置文件写盘失败（`infra/config.rs::save()`，经 `save_settings` 原样弹给用户）与钥匙串错误（`infra/keyring.rs`，按变体分档）都不带英文原文；**启动期**的英文错误是有意保留的（给开发者看）
 - [ ] **`infra/robots.rs` 的假 HTTP 服务**：accept 出来的连接**改回了阻塞模式**（Windows 上会继承监听 socket 的非阻塞标志，不改回来就会随机 `ConnectionReset`）；收摊判据是**请求收够了**（`expect`），不是「时间到了」；**生产代码 `check()` 的 fail-open 口径没被改动**
@@ -18090,7 +18092,7 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 - [ ] **上面那条守卫在调用点上有回归保护**：把 `run_guarded` 里的 `finish_if_not_finished` 换回 `finish`，`panic_after_a_successful_write_keeps_the_task_successful` **必须变红**——（只测 domain 层那条不够：它绕过 `run_guarded`；只测「panic 标失败」那条也不够：任务还在 `running` 态，两个函数结果完全一样）
 - [ ] 写任务结果失败时，**再尽力把任务行标成 failed**——不会留下一条永远停在 `running` 的行
 - [ ] `infra/http.rs` 的错误文案冒号是**半角**「: 」，与全仓库「错误文案用半角、进度文案用全角」的口径一致
-- [ ] `commands/material.rs` 的**进度**文案「（任务结果未能写入数据库：…）」用的是**全角**「：」——它是进度文案，方向与错误文案相反（代码质量复审 E-2）
+- [ ] 「任务结果未能写入数据库」这条**进度**文案是 `（任务结果未能写入数据库）`——**不带冒号、不带原因**（原因挪进任务行，那条用**半角**冒号：`任务结果未能写入数据库: {原因}`）。这是「进度文案不嵌错误文案」约定的**更严格**做法：进度文案里**不出现任何冒号**（代码质量复审 E-2）
 - [ ] `infra/http.rs::brief_error` 已改名为 `brief_http_error`——`brief_error` 这个名字**只**指向 `infra/db.rs` 那个（产出英文的），静态守卫按名字扫时不会再误判中文那个
 - [ ] 静态守卫认得的错误变量名不止 `{e}`（还有 `err` / `error` / `cause`），且**只扫生产代码**——`mod tests {` 之后的内容不算（那里大量 `{err}` 是断言消息，不是用户可见文案）
 - [ ] `SourceConfig` **不能**被反序列化（摘掉了 `Deserialize`），输入走 `SourceConfigInput`——「**没传 = 不改它**」
