@@ -2826,7 +2826,14 @@ pub fn list(pool: &DbPool) -> Result<Vec<SourceConfig>, String> {
     Ok(out)
 }
 
-/// 列出**启用状态**的 RSS 源（采集器只跑这些）。
+/// 列出**启用状态**的 RSS 源。
+///
+/// **生产代码里没有调用方——这是留给 S3 的公开 API，别当成死代码删掉。**
+///
+/// S2 的采集器走的是**另一条路**：`list`（取**全部**源）+ **逐源复查
+/// `enabled`**——用户在采集过程中把某个源停用，能**立刻生效**，
+/// 不必等下一轮（见 `domain/collector.rs` 里逐源 `get` 的那一步）。
+/// 这条函数是「一次性取出全部启用源」的简化版，S3 做调度时正好用得上。
 pub fn list_enabled_rss(conn: &DbConn) -> Result<Vec<SourceConfig>, String> {
     let sql = format!(
         "SELECT {COLUMNS} FROM source_config WHERE enabled = 1 AND kind = ?1 ORDER BY id"
@@ -2851,6 +2858,10 @@ pub fn list_enabled_rss(conn: &DbConn) -> Result<Vec<SourceConfig>, String> {
 ///
 /// **注意**：`source_config` 表**没有** `updated_at` 列，
 /// 所以 UPDATE 里不能写 `updated_at`（会报 "no such column"）。
+///
+/// **生产代码里没有调用方——这是留给 S3 的公开 API，别当成死代码删掉。**
+/// S2 的 IPC 走的是 `save_input`（**部分更新**——没传的字段沿用旧值）；
+/// 这条是**全量覆盖**版本，S3 做调度/批量导入时用得上。
 pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
     validate(src)?;
     // 负 id 既不是「新建」（0）也不是「更新」（>0），落到 else 分支会静默新建一条。
@@ -17343,8 +17354,12 @@ fn partial_source_json(id: i64, name: &str) -> Value {
 ///
 /// **失败场景**：用户建了一个**启用中**的源（绝大多数源都是这个状态），
 /// 在界面上改一下它的名字 → 前端发 `{ id, name }` → 后端把 `enabled` 写成 `false`
-/// → `list_enabled_rss` 把它跳过 → **采集器再也不抓这个源了**：
+/// → 采集器**逐源复查 `enabled`** 时把它跳过（计入 `report.skipped`）
+/// → **采集器再也不抓这个源了**：
 /// 没有报错、没有提示，界面上的源还亮着。
+///
+/// （采集器走的是 `list`（全部源）+ 逐源 `get` 复查 `enabled`，
+/// **不是** `list_enabled_rss`——那条只被测试用，理由见 `domain/source_config.rs`。）
 ///
 /// 以前 `save_source` 收的是 `SourceConfig`，容器级 `#[serde(default)]`
 /// 会把缺的字段补成默认值——于是字段**被静默改掉**，用户毫无察觉。
@@ -18643,13 +18658,18 @@ pnpm tauri dev
 并把「进度推送」那一段改成：
 
 ```rust
-app.emit("task://progress", Progress { job: "collect_materials".into(), pct: 50, msg: "正在采集：阮一峰周刊", done: false })
+app.emit("task://progress", Progress { job: "collect_materials".into(), task_id: 42, pct: 50, msg: "正在采集：阮一峰周刊", done: false })
 ```
 
 ```ts
-await listen<Progress>("task://progress", (e) => {
-  taskStore.setProgress(e.payload.job, e.payload.pct, e.payload.msg)
-  if (e.payload.done) taskStore.finishProgress(e.payload.job)
+// **全局只订阅一次**（`ensureListening`），所有任务共用这一个监听器。
+const unlisten = await onEvent<Progress>(PROGRESS_EVENT, (p) => {
+  progress.value = p
+  // **按 `taskId` 路由**：同一个 `job` 可能对应多条并发任务。
+  progressByTask.value = { ...progressByTask.value, [p.taskId]: p }
+  if (!p.done) return
+  // **终态**：把这条任务从「正在采集」里摘掉——转圈才会消失。
+  runningTaskIds.value = runningTaskIds.value.filter((id) => id !== p.taskId)
 })
 ```
 
@@ -18658,6 +18678,9 @@ await listen<Progress>("task://progress", (e) => {
 > **`Progress` 有 `done` 字段**：进度事件是「至少发一条」而不是「恰好一条」，
 > `pct = 100` 可能出现在中间（例如先报某个源采完）。前端要靠 `done = true` 判定结束，
 > 不能靠「收到 100% 就是结束」。
+>
+> `Progress` 还带 `task_id`（任务记录 id）：同一个 `job` 可能对应多条并发任务，
+> 前端靠它把进度事件路由到对应的那一条。
 
 - [ ] **Step 4: 更新整体计划的切片地图与推迟项登记**
 
@@ -18728,6 +18751,7 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 | **规则分不清「日志宏」与「用户可见文案」**（9h 复审 N4） | `tracing::debug!("…{e}")` 会被裸插值守卫判违规。`src/lib.rs:44` 现在正好是这样一行（**不在扫描范围**，所以没报）。要扩大扫描范围（比如扫 `src/` 根下全部 `.rs`）就得先给 `tracing::` 宏开豁免 | 与「守卫搬家」一起做 |
 | **进度文案断言只钉**后缀**，错误详情塞进**前缀**仍会漏**（9h 复审第二轮，N1 的残余） | 复审建议再加一条 `assert_eq!(last.msg.matches('（').count(), 1, …)`。**没加**：`summarize()` 的错误文案里带着**用户自己起的源名**，源名里可以有全角括号（`我的源（测试）`）→ 全角括号个数会变成 2 → 这条断言**误伤**合法输入。而且真正的泄漏风险（英文原文）已经被 `material.rs:800` 那条断言盖住了；「中文原因跑进前缀」只是假设性的变异形态，不是真实缺陷 | 与「守卫搬家」一起做（那时把断言改成数**精确后缀**的出现次数，而不是数全角括号） |
 | **更新路径的「丢更新」杀不掉**（9i 复审第二轮记录） | 把更新分支的 `get_with(&tx, id)` 改成读**事务外**的连接，这条变异**杀不掉**：丢更新需要「读与写之间夹进一个并发写者」，而 `IMMEDIATE` 事务一上来就拿了写锁，单线程测试里**无法确定性复现**。代码里读与写**确实在同一个 `tx` 上**（人工核对即可）。要它可测，得往 `save_input` 里插一个测试钩子——那是为了一条断言改生产代码的形状，不划算 | 若将来采集源支持**多窗口并发编辑**，再回来设计这条用例 |
+| 同一条源里「既无标题又无链接」的条目会**塌缩成一行**（静默丢数据） | `parse_feed` 把这种条目兜底成 `"(无标题)"`，而指纹公式 `sha256(source_id \|\| '' \|\| (url ?? '') \|\| '' \|\| title)` 里 title 就是那个**常量** → 同源内的 N 条退化条目算出**完全相同**的指纹 → `ON CONFLICT` 把它们**静默合并成 1 行**（后写的覆盖先写的），而汇总里的 `inserted=1 / updated=N-1` **看不出来**。**不改**是因为指纹公式已被 `migrations/001_init.sql` **冻结**（要改必须新开迁移），改了会让**所有现存素材**的指纹全变 → 下次采集把每一行都当成新行**重插一遍**（数据重复） | **S3**：在**不动公式**的前提下，让 `parse_feed` 的兜底标题带上**内容相关的区分信息**（例如摘要的哈希），使同源内的退化条目指纹不同；或由采集器**显式统计**被折叠的条目数并在汇总里报出来（像 `truncated` 那样），至少**不静默** |
 
 ---
 

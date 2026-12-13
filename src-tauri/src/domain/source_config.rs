@@ -66,7 +66,14 @@ pub fn list(pool: &DbPool) -> Result<Vec<SourceConfig>, String> {
     Ok(out)
 }
 
-/// 列出**启用状态**的 RSS 源（采集器只跑这些）。
+/// 列出**启用状态**的 RSS 源。
+///
+/// **生产代码里没有调用方——这是留给 S3 的公开 API，别当成死代码删掉。**
+///
+/// S2 的采集器走的是**另一条路**：`list`（取**全部**源）+ **逐源复查
+/// `enabled`**——用户在采集过程中把某个源停用，能**立刻生效**，
+/// 不必等下一轮（见 `domain/collector.rs` 里逐源 `get` 的那一步）。
+/// 这条函数是「一次性取出全部启用源」的简化版，S3 做调度时正好用得上。
 pub fn list_enabled_rss(conn: &DbConn) -> Result<Vec<SourceConfig>, String> {
     let sql = format!(
         "SELECT {COLUMNS} FROM source_config WHERE enabled = 1 AND kind = ?1 ORDER BY id"
@@ -91,6 +98,10 @@ pub fn list_enabled_rss(conn: &DbConn) -> Result<Vec<SourceConfig>, String> {
 ///
 /// **注意**：`source_config` 表**没有** `updated_at` 列，
 /// 所以 UPDATE 里不能写 `updated_at`（会报 "no such column"）。
+///
+/// **生产代码里没有调用方——这是留给 S3 的公开 API，别当成死代码删掉。**
+/// S2 的 IPC 走的是 `save_input`（**部分更新**——没传的字段沿用旧值）；
+/// 这条是**全量覆盖**版本，S3 做调度/批量导入时用得上。
 pub fn save(pool: &DbPool, src: &SourceConfig) -> Result<SourceConfig, String> {
     validate(src)?;
     // 负 id 既不是「新建」（0）也不是「更新」（>0），落到 else 分支会静默新建一条。

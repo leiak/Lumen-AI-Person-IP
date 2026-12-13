@@ -515,9 +515,14 @@ app.emit("task://progress", Progress { job: "collect_materials".into(), task_id:
 ```
 
 ```ts
-await listen<Progress>("task://progress", (e) => {
-  taskStore.setProgress(e.payload.job, e.payload.pct, e.payload.msg)
-  if (e.payload.done) taskStore.finishProgress(e.payload.job)
+// **全局只订阅一次**（`ensureListening`），所有任务共用这一个监听器。
+const unlisten = await onEvent<Progress>(PROGRESS_EVENT, (p) => {
+  progress.value = p
+  // **按 `taskId` 路由**：同一个 `job` 可能对应多条并发任务。
+  progressByTask.value = { ...progressByTask.value, [p.taskId]: p }
+  if (!p.done) return
+  // **终态**：把这条任务从「正在采集」里摘掉——转圈才会消失。
+  runningTaskIds.value = runningTaskIds.value.filter((id) => id !== p.taskId)
 })
 ```
 

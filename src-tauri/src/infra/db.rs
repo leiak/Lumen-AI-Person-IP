@@ -89,6 +89,20 @@ fn configure(conn: &Connection) -> Result<(), String> {
 ///   2. `commit()` 失败时 `tx` 被 drop → `Drop` → `finish_()` → 自动 `ROLLBACK`。
 ///      手写版本在 `COMMIT` 失败时只 `?` 返回，会留下**悬空事务与未释放的写锁**，
 ///      连接回池后带着别人的事务写数据，二次 `migrate()` 还会谎报成功。
+///
+/// **这里的错误文案保留英文原文**（`{e}` 裸插值、`brief_error`），这是**有意的**：
+/// - `migrate()` 失败是**应用启动期**的**开发者错误**——release 版用户根本看不到
+///   （应用起不来，界面压根没打开），而 SQLite 的英文原文对排查问题有直接价值
+///   （"table X already exists"、"database is locked"…）。
+/// - 这一层**不做**中文翻译，是与 `brief_db_error` 的分工：
+///   `brief_db_error`（用户可见）走中文，`brief_error`（开发者可见）保留原文。
+///
+/// **为什么它不在静态守卫的扫描范围内**（**不是漏网**）：
+/// 守卫扫的是 `domain/**` + `commands/**` + `state.rs` + `error.rs`
+/// （清单见测试模块里的 `guarded_source_files`），守的是
+/// 「**用户可见文案**不许漏出英文原文」这一条。
+/// `infra/db.rs` 是**守卫自己住的地方**，而这里的错误**从不进用户可见文案**——
+/// 扫了它只会逼着人把有排查价值的原文翻成中文。
 pub fn migrate(conn: &Connection) -> Result<(), String> {
     // 快查：所有迁移都已应用时直接返回，不取写锁。
     // 否则每次启动都要等一次写锁——别的连接正持锁时会白等满 busy_timeout(5s) 才报错。

@@ -121,8 +121,12 @@ fn partial_source_json(id: i64, name: &str) -> Value {
 ///
 /// **失败场景**：用户建了一个**启用中**的源（绝大多数源都是这个状态），
 /// 在界面上改一下它的名字 → 前端发 `{ id, name }` → 后端把 `enabled` 写成 `false`
-/// → `list_enabled_rss` 把它跳过 → **采集器再也不抓这个源了**：
+/// → 采集器**逐源复查 `enabled`** 时把它跳过（计入 `report.skipped`）
+/// → **采集器再也不抓这个源了**：
 /// 没有报错、没有提示，界面上的源还亮着。
+///
+/// （采集器走的是 `list`（全部源）+ 逐源 `get` 复查 `enabled`，
+/// **不是** `list_enabled_rss`——那条只被测试用，理由见 `domain/source_config.rs`。）
 ///
 /// 以前 `save_source` 收的是 `SourceConfig`，容器级 `#[serde(default)]`
 /// 会把缺的字段补成默认值——于是字段**被静默改掉**，用户毫无察觉。
