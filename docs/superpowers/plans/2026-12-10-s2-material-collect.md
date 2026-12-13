@@ -16783,16 +16783,19 @@ fn partial_source_json(id: i64, name: &str) -> Value {
 
 /// **部分更新不许静默重置 `enabled`**——源甲：**启用中**。
 ///
-/// 断言值取 `true`。这一点很关键：`true` **不等于**任何「可能的默认值」
-/// ——`SourceConfig::default().enabled` 是 `true`，但 serde 的 `bool` 默认值
-/// 恰好是 `false`。所以断言 `true` 能杀死两类变异：
-/// - `enabled: input.enabled.unwrap_or(false)`（把启用中的源静默停用）；
-/// - `SourceConfigInput.enabled` 从 `Option<bool>` 退化成 `bool` + `#[serde(default)]`
-///   （serde 的 `bool` 默认值就是 `false`）——`models.rs` 整段设计正是为了防它。
+/// 断言值取 `true`。这里要说清**它能杀什么、杀不掉什么**：
+/// - **能杀**「被重置成 `false`」的变异：
+///   `enabled: input.enabled.unwrap_or(false)`（把启用中的源静默停用），
+///   以及 `SourceConfigInput.enabled` 从 `Option<bool>` 退化成 `bool`
+///   + `#[serde(default)]`（serde 的 `bool` 默认值恰好是 `false`）——
+///   `models.rs` 整段设计正是为了防它。
+/// - **杀不掉**「被重置成 `true`」的变异——`true` 恰恰**是**一个可能的默认值
+///   （`SourceConfig::default().enabled` 就是 `true`）。
+///   那一条由源乙（`partial_source_update_over_ipc_keeps_enabled_false`）守着。
 ///
 /// **只断 `false` 侧是恒真的**：`false` 既是「保留旧值」的结果，
 /// 也是「被默认值重置成 false」的结果——那样断言照样绿。
-/// 反向由源乙那条（`partial_source_update_over_ipc_keeps_enabled_false`）守着。
+/// 所以**两条必须成对**：甲断「不许变 false」、乙断「不许变 true」。
 ///
 /// **失败场景**：用户建了一个**启用中**的源（绝大多数源都是这个状态），
 /// 在界面上改一下它的名字 → 前端发 `{ id, name }` → 后端把 `enabled` 写成 `false`
@@ -17102,7 +17105,10 @@ fn list_task_runs_over_ipc() {
 ///
 /// **注意语义**：默认值只在**新建**（`id == 0`）时补；
 /// 更新（`id > 0`）时缺字段是「不改它」，沿用库里的旧值。
-/// 那条语义由 `partial_source_update_over_ipc_keeps_enabled_and_weight` 守着。
+/// 那条语义由三条用例守着：
+/// `partial_source_update_over_ipc_keeps_enabled_true`、
+/// `partial_source_update_over_ipc_keeps_enabled_false`、
+/// `partial_source_update_over_ipc_keeps_category`。
 #[test]
 fn save_source_with_missing_fields_fills_defaults() {
     let dir = tempfile::tempdir().expect("创建临时目录");
@@ -17255,7 +17261,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --test material_commands
 pnpm test
 ```
 
-Expected: 后端 10 条绿；前端多 1 个文件绿
+Expected: 后端 12 条绿；前端多 1 个文件绿（该文件 3 条）
 
 > `list_materials_rejects_snake_case_ip_id` 这条断言错误信息里含 `ipId`。
 > 若实际文案不同（例如只说 "missing required key"），**按实际文案调整断言**，
