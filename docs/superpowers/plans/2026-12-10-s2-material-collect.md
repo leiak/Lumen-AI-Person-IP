@@ -2792,10 +2792,18 @@ pub fn validate(src: &SourceConfig) -> Result<(), String> {
         ));
     }
     let url = src.url.trim();
-    // **空地址不再单独判**：空地址同样不满足下面的 scheme 检查，
-    // 交给那一条给出「必须以 http:// 或 https:// 开头」——
-    // 那条**更具体**（用户照着就知道该填什么），而「地址不能为空」
-    // 只说「少了」，不说「该填成什么样」。
+    // **空地址与「非空但格式错」是两种错，提示要分开说**：
+    // - 空 → 「采集源地址不能为空」：用户知道要填，但没填。
+    // - 非空但格式错 → 「必须以 http:// 或 https:// 开头」：用户填了，
+    //   但填的格式不对，照着这句就知道该改成什么样。
+    //
+    // 两条都在，顺序也**不能对调**：空地址若落进下面那条，
+    // 用户看到的是「必须以 http:// 或 https:// 开头」——
+    // 对一个**根本没填**的字段说「格式不对」，是在说一件不成立的事。
+    // 顺序由 `empty_url_is_rejected_with_the_cannot_be_empty_message` 钉住。
+    if url.is_empty() {
+        return Err("采集源地址不能为空".to_string());
+    }
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("采集源地址必须以 http:// 或 https:// 开头".to_string());
     }
@@ -3195,24 +3203,65 @@ mod tests {
         assert_eq!(saved.name.chars().count(), MAX_NAME_LEN);
     }
 
-    /// **空地址交给 scheme 那一条判**——文案是「必须以 http:// 或 https:// 开头」。
+    /// **空地址与「非空但格式错」是两种错，提示要分开说。**
     ///
-    /// 以前这里另有一条「采集源地址不能为空」，它是**可达的**
-    /// （它排在 scheme 检查**前面**），只是那句话说「少了」不说
-    /// 「该填成什么样」，比 scheme 那条更笼统——已删。
+    /// 空地址 → 「采集源地址**不能为空**」；
+    /// 非空但格式错 → 「采集源地址**必须以 http:// 或 https:// 开头**」。
     ///
-    /// 这条用例钉住**删掉之后的行为**：空地址仍然被拒，
-    /// 且用户看到的是**更具体**的那句中文。
+    /// 这条用例钉住**空地址那一条**：它排在 scheme 检查**前面**，
+    /// 空地址必须落在这里——**不能**滑到 scheme 那条去
+    /// （对一个根本没填的字段说「格式不对」，是说一件不成立的事）。
+    ///
+    /// 守的变异：①删掉「不能为空」这条分支 → 变红；
+    /// ②把两条**顺序对调** → 也变红（错误消息会变成 scheme 那句）。
     #[test]
-    fn empty_url_is_rejected_with_the_scheme_message() {
+    fn empty_url_is_rejected_with_the_cannot_be_empty_message() {
         let (_dir, pool) = temp_pool();
-        let mut s = source();
-        s.url = "   ".into();
-        let err = save(&pool, &s).expect_err("空地址应被拒绝");
-        assert!(
-            err.contains("http://"),
-            "应说明地址要带 http:// 或 https://，实际: {err}"
-        );
+        for bad in ["", "   "] {
+            let mut s = source();
+            s.url = bad.into();
+            let err = save(&pool, &s).expect_err("空地址应被拒绝");
+            assert!(
+                err.contains("不能为空"),
+                "空地址应提示「不能为空」，实际: {err}"
+            );
+            assert!(
+                !err.contains("http://"),
+                "空地址不该落进 scheme 那条（那说的是「格式不对」），实际: {err}"
+            );
+            assert!(
+                !err.contains("must be") && !err.contains("constraint"),
+                "不该漏出英文原文，实际: {err}"
+            );
+        }
+        assert!(list(&pool).expect("列出").is_empty(), "被拒的源不该落库");
+    }
+
+    /// **非空但格式错的地址** → 「必须以 http:// 或 https:// 开头」。
+    ///
+    /// 守的变异：删掉 scheme 那条分支 → 变红。
+    /// （注意这条与上面那条**必须分开写**：一条用例同时断言两种消息，
+    /// 就分不清是哪一个分支在起作用。）
+    #[test]
+    fn a_nonempty_but_malformed_url_is_rejected_with_the_scheme_message() {
+        let (_dir, pool) = temp_pool();
+        for bad in ["example.com", "ftp://example.com", "www.example.com/rss"] {
+            let mut s = source();
+            s.url = bad.into();
+            let err = save(&pool, &s).expect_err("格式错的地址应被拒绝");
+            assert!(
+                err.contains("必须以 http:// 或 https:// 开头"),
+                "格式错的地址应提示要带 http:// 或 https://，实际: {err}"
+            );
+            assert!(
+                !err.contains("不能为空"),
+                "非空地址不该被当成空地址，实际: {err}"
+            );
+            assert!(
+                !err.contains("must be") && !err.contains("constraint"),
+                "不该漏出英文原文，实际: {err}"
+            );
+        }
         assert!(list(&pool).expect("列出").is_empty(), "被拒的源不该落库");
     }
 
