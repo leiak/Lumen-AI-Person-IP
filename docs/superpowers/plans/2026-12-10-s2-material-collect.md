@@ -17305,6 +17305,14 @@ git commit -m "test: 素材命令的 IPC 契约（后端 mock runtime + 前端 i
 > **5 条用例**：重复采集不产生重复行 / robots 拦截 / **404 要说清是状态码问题**
 > （`collector.rs` 的 `resp.status >= 400` 守卫，否则全仓库零覆盖）/
 > **两条**素材的分类与打分 / 超限截断并报出来。
+>
+> **另外钉住两个报告字段的语义**（它们的端到端样本以前区分不了）：
+> - **`truncated` 不是 `fetched - inserted`**——二次采集 `fetched = 2 / inserted = 0`，
+>   正确值是 `truncated = 0`，而 `fetched - inserted = 2`；
+>   60 条那个用例（`fetched = 60 / inserted = 50`）两种算法都算 10，**撞车**。
+> - **`failed_sources` 是源级错误数**——命令层靠它区分「N 个源出错」与
+>   「N 处系统级问题」（`system_errors = errors.len() - failed_sources`），
+>   两个数必须同源同口径。
 
 ```rust
 //! 端到端采集测试：本地起一个假 HTTP 服务，跑真实的采集链路。
@@ -17324,12 +17332,21 @@ git commit -m "test: 素材命令的 IPC 契约（后端 mock runtime + 前端 i
 //! 轻则请求被拖慢，重则出现「某个用例把间隔改回去」的时序依赖。
 //! 现状：全部 10ms。
 //!
-//! 这里**刻意不引入锁**：`infra/http.rs` 与 `infra/robots.rs` 里的
-//! `GLOBAL_LOCK` 会把本文件的用例串行化；同值替换没有副作用，
-//! 用上面这条注释约定就够了。
+//! 这里**刻意不引入锁**：集成测试是**另一个 crate**，
+//! 拿不到 `infra/http.rs` 里那把 `#[cfg(test)] pub(crate)` 的 `GLOBAL_LOCK`
+//! ——编译 lib 依赖时 `cfg(test)` 不开，那个模块根本不存在。
+//! 靠上面那条「所有用例设同一个间隔」的约定就够了。
+//!
+//! **注意 `set_min_interval` 是「整体替换」限速器**（换成一个全新的
+//! `RateLimiter`），不是「改一个间隔值」：在途请求握着旧限速器里的闸门，
+//! 替换之后的新请求从新限速器拿到**另一条**闸门——同域名的两个请求
+//! 在替换点前后可能重叠，「单域名并发恒为 1」在替换点是断的。
+//! 所以本文件**不断请求间隔**，只断业务结果（抓到几条、入库几条）。
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -17354,6 +17371,34 @@ const FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
       <title>新版本发布：值得一看</title>
       <link>http://127.0.0.1/post/2</link>
       <description>另一条</description>
+    </item>
+  </channel>
+</rss>"#;
+
+/// 假源站**第二次**返回的 RSS：标题与链接**完全相同**，只有摘要换了。
+///
+/// 用来验「二次采集真的把行刷新了」，而不只是「报了个 `updated = 2`」——
+/// `updated` 计数来自 upsert 的写前预读，把 `DO UPDATE` 改成 `DO NOTHING`
+/// 它照样报 2。只有摘要真的变了，才能证明行被刷新过。
+///
+/// **指纹必须不变**：同 `source_id` + 同 url + 同 title → 同指纹 →
+/// 仍是「更新」而不是「新增」，用例的语义不变。
+const FEED_UPDATED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>本地测试源</title>
+    <link>http://127.0.0.1/</link>
+    <description>测试</description>
+    <item>
+      <title>踩坑实录：一次线上故障复盘</title>
+      <link>http://127.0.0.1/post/1</link>
+      <description>&lt;p&gt;这是&lt;b&gt;更新后的摘要&lt;/b&gt;&lt;/p&gt;</description>
+      <pubDate>Tue, 01 Dec 2026 10:00:00 +0800</pubDate>
+    </item>
+    <item>
+      <title>新版本发布：值得一看</title>
+      <link>http://127.0.0.1/post/2</link>
+      <description>另一条（已更新）</description>
     </item>
   </channel>
 </rss>"#;
@@ -17400,7 +17445,10 @@ fn start_server() -> u16 {
     let port = listener.local_addr().expect("读本地地址").port();
     // 60 条条目的源：用来验「单源上限 50」会砍掉 10 条。
     // 用 `Arc` 是因为每个连接一个线程，闭包只能捕获**可共享**的引用。
-    let big_feed = std::sync::Arc::new(feed_with_items(60));
+    let big_feed = Arc::new(feed_with_items(60));
+    // `/feed.xml` 被请求了几次：第 1 次回原版，第 2 次起回「摘要换了」的版本。
+    // 每次 `start_server()` 都是新实例，各用例互不干扰。
+    let feed_hits = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -17415,6 +17463,7 @@ fn start_server() -> u16 {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
             let big_feed = big_feed.clone();
+            let feed_hits = feed_hits.clone();
             thread::spawn(move || {
                 let Ok(clone) = stream.try_clone() else { return };
                 let mut reader = BufReader::new(clone);
@@ -17443,7 +17492,16 @@ fn start_server() -> u16 {
 
                 let (status, content_type, body): (&str, &str, &str) = match path.as_str() {
                     "/robots.txt" => ("200 OK", "text/plain; charset=utf-8", ROBOTS),
-                    "/feed.xml" | "/private/feed.xml" => {
+                    "/feed.xml" => {
+                        // 第 1 次回原版；第 2 次起回「同标题同链接、摘要换了」的版本。
+                        let n = feed_hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            "application/rss+xml; charset=utf-8",
+                            if n == 0 { FEED } else { FEED_UPDATED },
+                        )
+                    }
+                    "/private/feed.xml" => {
                         ("200 OK", "application/rss+xml; charset=utf-8", FEED)
                     }
                     "/big/feed.xml" => (
@@ -17468,11 +17526,15 @@ fn start_server() -> u16 {
 
 /// 建库 + 建人设 + 建源，返回 `(临时目录, 连接池, ip_id)`。
 ///
-/// **临时目录一起返回**，靠 Rust 的**逆序析构**保证顺序：
-/// `pool` 先于 `_dir` 析构 —— 连接先关、目录后删。
-/// （早先这里用 `std::mem::forget` 泄漏目录，理由是「连接池还在用那个文件」，
+/// **临时目录一起返回**，顺序由**调用点**保证：
+/// 调用点写 `let (_dir, pool, ip_id) = setup(..)`——局部变量是
+/// **逆声明顺序**析构的，于是 `pool` 先于 `_dir` 析构，连接先关、目录后删。
+/// （元组本身是**按字段声明顺序**析构的，`TempDir` 排在第一位——
+/// 直接把元组丢掉反而是目录先删。调用点必须按 `_dir, pool, ip_id` 的顺序接。）
+///
+/// 早先这里用 `std::mem::forget` 泄漏目录，理由是「连接池还在用那个文件」，
 /// 但那会让每次跑测都往 `%TEMP%` 漏一批 db 文件。
-/// `tests/ip_commands.rs` 与 `tests/material_commands.rs` 已经是这个写法。）
+/// `tests/ip_commands.rs` 与 `tests/material_commands.rs` 已经是这个写法。
 fn setup(port: u16, path: &str) -> (tempfile::TempDir, db::DbPool, i64) {
     let dir = tempfile::tempdir().expect("创建临时目录");
     let pool = db::open(&dir.path().join("ip.db")).expect("打开数据库");
@@ -17521,6 +17583,10 @@ async fn repeated_collection_does_not_duplicate_rows() {
     assert_eq!(first.fetched, 2, "应抓到 2 条，实际报告: {first:?}");
     assert_eq!(first.inserted, 2, "首次应新增 2 条，实际报告: {first:?}");
     assert_eq!(first.updated, 0, "首次不该有更新，实际报告: {first:?}");
+    assert_eq!(
+        first.truncated, 0,
+        "首次采集没有条目被上限砍掉，truncated 应为 0，实际报告: {first:?}"
+    );
 
     {
         let conn = db::conn(&pool).expect("取连接");
@@ -17528,6 +17594,17 @@ async fn repeated_collection_does_not_duplicate_rows() {
             material::count(&conn, ip_id).expect("计数"),
             2,
             "首次采集后库里应有 2 行"
+        );
+        // 首次采到的是**原版**摘要（假服务第 1 次请求回 `FEED`）。
+        let list = material::list(&pool, ip_id, None, None).expect("列素材");
+        let row = list
+            .iter()
+            .find(|m| m.title.contains("踩坑"))
+            .expect("应有一条踩坑素材");
+        let summary = row.summary.as_deref().unwrap_or("");
+        assert!(
+            summary.contains("这是摘要"),
+            "首次采集应拿到原始摘要，实际: {summary}"
         );
     }
 
@@ -17542,12 +17619,41 @@ async fn repeated_collection_does_not_duplicate_rows() {
     assert_eq!(second.inserted, 0, "二次采集不应新增任何行，实际报告: {second:?}");
     assert_eq!(second.updated, 2, "二次采集应全部是更新，实际报告: {second:?}");
 
+    // **`truncated` 不是 `fetched - inserted`**。
+    //
+    // 二次采集抓到 2 条、新增 0 条（全是更新），于是
+    // `fetched - inserted = 2`，而正确的 `truncated = 0`
+    // （2 条都没被单源上限砍掉）。这个样本**天然区分**两种语义：
+    // 若把 `truncated` 算成 `fetched - inserted`，这里会报 2。
+    //
+    // 60 条那个用例区分不了——它 `fetched = 60 / inserted = 50`，
+    // 两种算法都算 10，撞车了。**这一句是 `truncated` 语义唯一的判别力来源。**
+    assert_eq!(
+        second.truncated, 0,
+        "没有条目被上限砍掉，truncated 应为 0（fetched - inserted = 2，不是 truncated），实际报告: {second:?}"
+    );
+
     {
         let conn = db::conn(&pool).expect("取连接");
         assert_eq!(
             material::count(&conn, ip_id).expect("计数"),
             2,
             "重复采集后行数不应增加"
+        );
+        // **二次采集应真的刷新那一行**（假服务第 2 次请求回 `FEED_UPDATED`，
+        // 标题与链接不变 → 指纹不变 → 仍是更新；摘要变了 → 行被刷新过）。
+        //
+        // 只断 `updated = 2` 验不了这件事：`updated` 计数来自 upsert 的写前预读，
+        // 把 `DO UPDATE` 改成 `DO NOTHING` 它照样报 2。
+        let list = material::list(&pool, ip_id, None, None).expect("列素材");
+        let row = list
+            .iter()
+            .find(|m| m.title.contains("踩坑"))
+            .expect("应有一条踩坑素材");
+        let summary = row.summary.as_deref().unwrap_or("");
+        assert!(
+            summary.contains("更新后的摘要"),
+            "二次采集应真的刷新摘要（DO UPDATE 生效），实际: {summary}"
         );
     }
 }
@@ -17573,6 +17679,13 @@ async fn robots_disallow_blocks_collection() {
         report.errors[0].contains("robots"),
         "错误信息应说清是 robots 拦的，实际: {}",
         report.errors[0]
+    );
+    // **源级错误要计入 `failed_sources`**——命令层靠它区分
+    // 「N 个源出错」与「N 处系统级问题」（`system_errors = errors.len() - failed_sources`）。
+    // 这两个数必须同源同口径，否则用户会看到两个对不上的数字。
+    assert_eq!(
+        report.failed_sources, 1,
+        "源级错误要计入 failed_sources（命令层靠它区分「源出错」与「系统级问题」），实际报告: {report:?}"
     );
 
     let conn = db::conn(&pool).expect("取连接");
@@ -17611,6 +17724,13 @@ async fn http_error_status_is_reported_as_such() {
         report.errors[0].contains("404"),
         "错误信息应说清是 404，实际: {}",
         report.errors[0]
+    );
+    // **源级错误要计入 `failed_sources`**——命令层靠它区分
+    // 「N 个源出错」与「N 处系统级问题」（`system_errors = errors.len() - failed_sources`）。
+    // 这两个数必须同源同口径，否则用户会看到两个对不上的数字。
+    assert_eq!(
+        report.failed_sources, 1,
+        "源级错误要计入 failed_sources（命令层靠它区分「源出错」与「系统级问题」），实际报告: {report:?}"
     );
 
     let conn = db::conn(&pool).expect("取连接");
@@ -17685,6 +17805,8 @@ async fn collected_materials_are_classified_and_scored() {
 ///
 /// `truncated` 的**非零值**只能在端到端里观测到（单元测试里那条纯函数
 /// 只能验算术本身）——所以这条是 `truncated` 唯一的真实判别力来源。
+/// （它验的是**非零值**；`truncated` 的**语义**由
+/// `repeated_collection_does_not_duplicate_rows` 里那句 `truncated == 0` 钉住。）
 #[tokio::test(flavor = "multi_thread")]
 async fn entries_beyond_the_per_source_limit_are_truncated_and_reported() {
     http::set_min_interval(Duration::from_millis(10));
