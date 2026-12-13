@@ -13049,6 +13049,29 @@ describe('素材 store', () => {
     expect(store.collecting).toBe(true)
   })
 
+  /**
+   * **「已发起但还没拿到任务记录」这段窗口也要有转圈**。
+   *
+   * `pendingCollects` 负责这段：用户点了采集、任务记录还没回来时，
+   * `runningTaskIds` 还是空的——没有它，转圈要等任务记录回来才出现。
+   */
+  it('任务记录还没回来时就已经在转圈', async () => {
+    const store = useMaterialStore()
+    let resolveCollect: (t: unknown) => void = () => {}
+    api.collectMaterials.mockReset()
+    api.collectMaterials.mockImplementationOnce(
+      () => new Promise((r) => { resolveCollect = r }),
+    )
+    const p = store.collect(1)
+    await tick()
+    // 任务记录还没回来，但用户已经点了采集 → 该在转圈
+    expect(store.collecting, '请求在途期间就该在转圈').toBe(true)
+    resolveCollect(taskRow(9))
+    await p
+    expect(store.runningTaskIds).toEqual([9])
+    expect(store.collecting).toBe(true)
+  })
+
   it('收到 done 事件后退出 collecting 并刷新列表', async () => {
     const store = useMaterialStore()
     // 真实流程：页面先加载列表，用户才可能点采集。
@@ -13283,6 +13306,25 @@ describe('素材 store', () => {
     // 甲的任务结束
     handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '甲完成', done: true })
     expect(api.listMaterials, '不能按甲去刷列表').not.toHaveBeenCalled()
+  })
+
+  /**
+   * **严格守卫必须有人钉住**。
+   *
+   * 「界面还没加载过任何列表」时，终态到达**不**该刷新列表。
+   * 守卫一旦被放宽成 `ip === viewedIpId.value || viewedIpId.value === null`，
+   * 「界面在看谁」就变成由**先结束的那个采集任务**决定——
+   * 正是 F1 的病根换方向再犯一次。
+   *
+   * 这条用例验的是**守卫的形状**，不是用户流程
+   * （生产里页面一定先 `loadMaterials`，走不到这个状态）。
+   */
+  it('从未加载过列表时，终态到达不会触发列表加载', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    api.listMaterials.mockClear()
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
+    expect(api.listMaterials).not.toHaveBeenCalled()
   })
 
   /**
@@ -13890,6 +13932,13 @@ git commit -m "fix(ui): 素材 store 的退订复位、在途订阅作废与列�
 | **F5** | 低 | `material.ts` `collect()` | 订阅**作废**这条路是**静默**的（既不采集、也不提示） | 用户点了「采集」，按钮像坏了 |
 | **F6** | 低 | `material.ts` `category` | `category` 是全局量，素材列表却是按人设的 | 切到乙之后，乙的列表带着**甲的分类**去过滤（后端按 category 过滤 → 列表空掉，界面还显示着甲的分类） |
 
+### 复审后又补的两条回归网（非阻塞，但同属「加了守卫没人守」这一族）
+
+| 编号 | 严重度 | 问题 | 后果 |
+|---|---|---|---|
+| **N1** | 低 | 严格守卫 `ip === viewedIpId.value` **没有用例钉住**——把它放宽回 `\|\| viewedIpId.value === null`，37 条用例照样全绿 | 被否决过的那个形式可以悄悄复活：「界面在看谁」重新变成由**先结束的那个采集任务**决定 |
+| **N2** | 低 | `pendingCollects`（已发起但还没拿到任务记录的那段窗口）**零覆盖** | 这行被误删 → 请求在途期间转圈不出现，**没有任何测试会报警** |
+
 ### 根因归类
 
 - **F1/F6 是同一个病根**：`currentIpId` 与 `category` 是「全局量」，
@@ -14429,6 +14478,48 @@ describe('素材 store', () => {
     expect(store.category, '换人设不该带着上一个的分类').toBe(null)
     expect(api.listMaterials).toHaveBeenLastCalledWith(2, null)
   })
+
+  /**
+   * **严格守卫必须有人钉住**。
+   *
+   * 「界面还没加载过任何列表」时，终态到达**不**该刷新列表。
+   * 守卫一旦被放宽成 `ip === viewedIpId.value || viewedIpId.value === null`，
+   * 「界面在看谁」就变成由**先结束的那个采集任务**决定——
+   * 正是 F1 的病根换方向再犯一次。
+   *
+   * 这条用例验的是**守卫的形状**，不是用户流程
+   * （生产里页面一定先 `loadMaterials`，走不到这个状态）。
+   */
+  it('从未加载过列表时，终态到达不会触发列表加载', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    api.listMaterials.mockClear()
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '完成', done: true })
+    expect(api.listMaterials).not.toHaveBeenCalled()
+  })
+
+  /**
+   * **「已发起但还没拿到任务记录」这段窗口也要有转圈**。
+   *
+   * `pendingCollects` 负责这段：用户点了采集、任务记录还没回来时，
+   * `runningTaskIds` 还是空的——没有它，转圈要等任务记录回来才出现。
+   */
+  it('任务记录还没回来时就已经在转圈', async () => {
+    const store = useMaterialStore()
+    let resolveCollect: (t: unknown) => void = () => {}
+    api.collectMaterials.mockReset()
+    api.collectMaterials.mockImplementationOnce(
+      () => new Promise((r) => { resolveCollect = r }),
+    )
+    const p = store.collect(1)
+    await tick()
+    // 任务记录还没回来，但用户已经点了采集 → 该在转圈
+    expect(store.collecting, '请求在途期间就该在转圈').toBe(true)
+    resolveCollect(taskRow(9))
+    await p
+    expect(store.runningTaskIds).toEqual([9])
+    expect(store.collecting).toBe(true)
+  })
 })
 ```
 
@@ -14614,8 +14705,8 @@ pnpm typecheck
 pnpm test
 ```
 
-Expected: `pnpm typecheck` 零错误；`pnpm test` **Test Files 5 passed / Tests 37 passed**
-（原来 31 条 + 本轮新增 6 条）。
+Expected: `pnpm typecheck` 零错误；`pnpm test` **Test Files 5 passed / Tests 39 passed**
+（原来 31 条 + 本轮新增 6 条 + 复审后补的 2 条回归网）。
 
 ### Step 5: 变异测试（这一步不能省）
 
@@ -14632,6 +14723,8 @@ Expected: `pnpm typecheck` 零错误；`pnpm test` **Test Files 5 passed / Tests
 | `collect()` 里补一句 `viewedIpId.value = ipId` | 「在乙的页面上采集甲，结束时不会把甲的素材写进乙的视图」 |
 | `loadMaterials()` 里 `category.value = null` 删掉 | 「换人设时清掉上一个的分类筛选」 |
 | `collect()` 里 `toastError(...)` 删掉 | 「订阅在途时退订，不会留下监听」 |
+| `onProgress()` 里守卫放宽回 `\|\| viewedIpId.value === null`（**被否决的形式**） | 「从未加载过列表时，终态到达不会触发列表加载」 |
+| `collect()` 里 `pendingCollects.value += 1` 改成恒假 | 「任务记录还没回来时就已经在转圈」 |
 
 > **恒假/恒真改写优于整块删除**：删掉整块会让变量变成「未使用」，
 > TS 报错会把「变异」和「编译失败」混在一起，看不出是哪一条用例红的。
