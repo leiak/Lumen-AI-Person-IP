@@ -101,13 +101,14 @@ export const useMaterialStore = defineStore('material', () => {
   function stopListening(): void {
     listenGeneration += 1
     runningTaskIds.value = []
-    // **进度也要复位**：退订之后那些任务的终态**永远收不到**，
-    // 留着 `progress` 就是留着一条「正在采集：XXX」的中间态，
-    // 页面上的进度条会**永远转下去**（`:processing="!progress.done"`），
-    // 而且那轮的汇总（处理几个源、抓到几条）永远看不到——
-    // 两条都发生在用户离开页面之后，且**没有任何报错**。
-    progress.value = null
-    progressIpId.value = null
+    // **只复位「还没跑完」的进度**：跑完的那条是**汇总**
+    // （处理几个源、抓到几条），留着它，用户切回页面还能看到结果。
+    // 没跑完的那条是中间态（正在采集：XXX）——退订之后它的终态永远收不到，
+    // 留着它，页面上的进度条会**永远转下去**，而且那轮的汇总永远看不到。
+    if (progress.value && !progress.value.done) {
+      progress.value = null
+      progressIpId.value = null
+    }
     progressByTask.value = {}
     // 退订 = 这些任务的终态我永远收不到 → 「任务→人设」的映射也全是孤儿。
     // 不清掉的话，每退订一次就多一批永远删不掉的条目。

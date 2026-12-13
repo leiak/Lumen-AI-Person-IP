@@ -49,6 +49,14 @@ export const useIpStore = defineStore('ip', () => {
   const draft = ref<IpProfile>(emptyProfile())
   /** 当前选中的人设 id */
   const currentId = ref<number | null>(null)
+  /**
+   * 用户正在**新建**一个人设（草稿还没保存）。
+   *
+   * **为什么不能靠 `currentId == null` 判断**：「从未选中过」也是 null，
+   * 但那时**没有草稿可丢**；而「新建中」的草稿是用户刚敲的字。
+   * 两者得分开，否则「切到别的页面再回来」就把新草稿冲掉了。
+   */
+  const draftingNew = ref(false)
   /** 四段提示词预览 */
   const preview = ref<PromptPreview | null>(null)
 
@@ -77,6 +85,11 @@ export const useIpStore = defineStore('ip', () => {
     if (p) {
       currentId.value = p.id
       draft.value = { ...p }
+      // **草稿真的被换掉了**，「新建中」才算结束。
+      // 放在这个 `if` 里面：请求失败时草稿原样留着，
+      // 那时若把标记清掉，后来的 `ensureSelected()` 就会去选别人、
+      // 把用户刚敲的新草稿冲掉。
+      draftingNew.value = false
       schedulePreview()
     }
   }
@@ -97,6 +110,9 @@ export const useIpStore = defineStore('ip', () => {
    * 所以：**只有「一个都没选」或「选中的那个人设已经不在了」才挑默认项。**
    */
   async function ensureSelected(): Promise<void> {
+    // **新建中的草稿不能被冲掉**：用户点「新建」后正在填名字，
+    // 这时切到别的页面再回来，草稿必须还在。
+    if (draftingNew.value) return
     const alive = currentId.value != null && ips.value.some((p) => p.id === currentId.value)
     if (alive) return
     if (ips.value.length > 0) await select(ips.value[0].id)
@@ -107,6 +123,8 @@ export const useIpStore = defineStore('ip', () => {
     currentId.value = null
     draft.value = emptyProfile()
     preview.value = null
+    // 标记「正在新建」：这时切走再回来，草稿不能被默认选中冲掉。
+    draftingNew.value = true
   }
 
   /** 保存草稿。成功后用**落库后**的那份覆盖草稿。 */
@@ -115,6 +133,8 @@ export const useIpStore = defineStore('ip', () => {
     if (!saved) return false
     draft.value = { ...saved }
     currentId.value = saved.id
+    // 存下去了 → 不再是「新建中」。
+    draftingNew.value = false
     await loadIps()
     schedulePreview()
     return true

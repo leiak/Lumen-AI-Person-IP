@@ -182,4 +182,25 @@ describe('ip store', () => {
     expect(store.currentId).toBe(1)
     expect(getMock).toHaveBeenCalledWith(1)
   })
+
+  /**
+   * **新建中的草稿不能被 `ensureSelected()` 冲掉。**
+   *
+   * 「新建」时 `currentId` 是 null，而「从未选中过」也是 null——
+   * 光看 `currentId` 分不出两者。若把 null 一律当成「一个都没选过」，
+   * 用户点「新建」→ 敲名字 → 切去别的页面 → 再回来时草稿就没了。
+   */
+  it('ensureSelected：新建中的草稿不会被冲掉', async () => {
+    listMock.mockResolvedValue([{ id: 1, name: '甲' }, { id: 2, name: '乙' }])
+    getMock.mockResolvedValue({ id: 1, name: '甲' })
+    const store = useIpStore()
+    await store.loadIps()
+    store.createNew()
+    store.draft.name = '新名字'
+    getMock.mockClear()
+    await store.ensureSelected()
+    expect(store.draft.name, '新建中的草稿不能被冲掉').toBe('新名字')
+    expect(store.currentId, '新建中不该去选别人').toBeNull()
+    expect(getMock, '新建中不该发「读人设」请求').not.toHaveBeenCalled()
+  })
 })

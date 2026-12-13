@@ -666,4 +666,36 @@ describe('素材 store', () => {
     handler?.({ job: 'collect_materials', taskId: 9, pct: 50, msg: '抓取中', done: false })
     expect(store.progressIpId).toBe(1)
   })
+
+  /**
+   * **终态事件的归属也要钉住。**
+   *
+   * 早先那条只发了**非终态**事件，钉不住顺序：若把归属的赋值挪到
+   * `taskIpById.delete(p.taskId)` **之后**，终态那条就查不到归属了——
+   * 汇总会**静默丢掉人设前缀**，没有任何测试会发现。
+   */
+  it('终态事件的归属也被钉住', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '甲完成', done: true })
+    expect(store.progressIpId, '终态也要带着归属，不能静默丢掉人设前缀').toBe(1)
+  })
+
+  /**
+   * **跑完的那一轮是「汇总」，退订不能把它一起丢掉。**
+   *
+   * 采集完成后进度条显示 100% 成功态与「处理 N 个源，抓到 M 条」——
+   * 那是用户离开页面之前唯一能拿到的结果。退订时把它清掉，
+   * 用户切回页面就什么都看不到（等于 F3 的「汇总永远看不到」换了个形式）。
+   * 只有**没跑完**的那条是中间态，才需要复位。
+   */
+  it('跑完的进度不被退订清掉', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '处理 3 个源，抓到 5 条', done: true })
+    expect(store.progress?.done).toBe(true)
+    store.stopListening()
+    expect(store.progress, '跑完的汇总要留着，用户切回页面还能看到结果').not.toBeNull()
+    expect(store.progress?.msg).toBe('处理 3 个源，抓到 5 条')
+  })
 })

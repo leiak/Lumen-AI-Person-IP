@@ -129,11 +129,17 @@ const progressText = computed(() => {
  * **没人设的时候不能还在教用户「点采集」**——采集与录入都要有人设，
  * 没有的话点了**什么都不会发生**（函数直接 return）。
  */
-const emptyDescription = computed(() =>
-  ipOptions.value.length === 0
-    ? '还没有人设。先到「人设配置」建一个，才能采集与录入素材。'
-    : '还没有素材。点「采集」从订阅源抓，或在下方手动录入。',
-)
+const emptyDescription = computed(() => {
+  if (ipOptions.value.length === 0) {
+    return '还没有人设。先到「人设配置」建一个，才能采集与录入素材。'
+  }
+  // **有人设但当前没选中**（比如正在「新建」一个人设）：
+  // 采集与录入都要有人设，采集按钮是禁用的——别再教用户「点采集」。
+  if (currentIpId.value == null) {
+    return '先在上方选择人设，才能查看与采集素材。'
+  }
+  return '还没有素材。点「采集」从订阅源抓，或在下方手动录入。'
+})
 
 /** 重新拉素材。 */
 async function reload() {
