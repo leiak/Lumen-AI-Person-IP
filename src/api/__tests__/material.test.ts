@@ -103,4 +103,26 @@ describe('api/material 命令契约', () => {
       source: { id: 0, name: '源', url: 'https://example.com/feed.xml' },
     })
   })
+
+  /**
+   * `deleteSource` 成功时必须返回 **`true`**，不能把后端的 `null` 透传出去。
+   *
+   * **后端返回的是 `()`**：Tauri 把它序列化成 JSON `null`。
+   * 直接透传的话，调用方拿到的是 `null`——
+   * 而 `withToast` 在**失败**时也返回 `null`，
+   * 于是「删成功了」与「删失败了」**分不清**，
+   * 页面会把「删失败」当成「删成功」来更新列表。
+   *
+   * **为什么这条断言以前钉不住**：`stores/__tests__/material.test.ts` 里那条
+   * 「删除采集源成功时返回 true 并刷新列表」把**整个 api 层 mock 掉了**
+   * （`vi.mock('../../api/material')` → `mockResolvedValue(true)`），
+   * 真正的包装层根本没被执行；而这个文件里的用例只断言**命令名与参数键**，
+   * 从没断言过**返回值**——把 `return true` 去掉，63 条前端测试照样全绿。
+   */
+  it('deleteSource 成功时必须返回 true（后端的 () 序列化成 null）', async () => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue(null as never)
+
+    await expect(deleteSource(3)).resolves.toBe(true)
+  })
 })

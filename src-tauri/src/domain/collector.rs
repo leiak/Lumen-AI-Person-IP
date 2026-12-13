@@ -211,7 +211,39 @@ async fn fetch_source(source: &SourceConfig) -> Result<Vec<FeedEntry>, String> {
 ///
 /// **必须在 tokio 运行时里调用**：内部用 `tokio::task::spawn_blocking` 做数据库调用。
 /// 应用的异步运行时就是 tokio（命令层的任务就跑在上面）；单元测试里用 `#[tokio::test]`。
-pub async fn collect_all<F>(pool: DbPool, ip_id: i64, mut on_progress: F) -> CollectReport
+///
+/// **总时长上限**是生产值（`COLLECT_TIME_LIMIT_SECS`）；
+/// 想跑别的上限用 `collect_all_with_limit`。
+pub async fn collect_all<F>(pool: DbPool, ip_id: i64, on_progress: F) -> CollectReport
+where
+    F: FnMut(u8, &str) + Send + 'static,
+{
+    collect_all_with_limit(
+        pool,
+        ip_id,
+        Duration::from_secs(COLLECT_TIME_LIMIT_SECS),
+        on_progress,
+    )
+    .await
+}
+
+/// 跑一轮采集，**总时长上限可注入**。
+///
+/// **为什么要能注入**：上限写死成 180 秒时，「撞上限」这条分支在测试里
+/// **根本跑不到**——把「已达上限」那两句文案改成别的字，**没有一条测试会红**。
+/// 上限做成参数之后，测试能传一个**明确小于**某个源耗时的值，
+/// 把「被掐断」这条分支真的走一遍（并顺带验「已入库的素材保不保留」）。
+///
+/// **上限的秒数要用实际注入的那个值**：写死 180 的话，
+/// 注入「0 秒」的测试会看到「已达总时长上限（180 秒）」——与实际不符。
+///
+/// 进度事件契约与 `collect_all` **完全一致**（见那个函数的注释）。
+pub async fn collect_all_with_limit<F>(
+    pool: DbPool,
+    ip_id: i64,
+    limit: Duration,
+    mut on_progress: F,
+) -> CollectReport
 where
     F: FnMut(u8, &str) + Send + 'static,
 {
@@ -266,9 +298,10 @@ where
         if source.kind != source_config::KIND_RSS {
             continue;
         }
-        if start.elapsed() >= Duration::from_secs(COLLECT_TIME_LIMIT_SECS) {
+        if start.elapsed() >= limit {
             report.errors.push(format!(
-                "采集已达总时长上限（{COLLECT_TIME_LIMIT_SECS} 秒），已停止"
+                "采集已达总时长上限（{} 秒），已停止",
+                limit_secs(limit)
             ));
             hit_time_limit = true;
             break;
@@ -394,6 +427,21 @@ where
 /// 会以为另外 250 条丢了。
 fn truncated_count(entries_len: usize, materials_len: usize) -> i64 {
     entries_len.saturating_sub(materials_len) as i64
+}
+
+/// 把总时长上限渲染成「秒数」这几个字里的那个数。
+///
+/// **整数秒就渲染成整数**（180 秒 → `180`，不是 `180.0`），
+/// 免得生产文案变成「已达总时长上限（180.0 秒）」。
+/// 不到一秒的时限（小数）照实渲染（0.3 秒）——**不取整**，
+/// 取整会把「0.3 秒」说成「0 秒」，与实际不符。
+fn limit_secs(limit: Duration) -> String {
+    let secs = limit.as_secs_f64();
+    if secs.fract() == 0.0 {
+        format!("{}", secs as u64)
+    } else {
+        format!("{secs}")
+    }
 }
 
 #[cfg(test)]
@@ -967,6 +1015,76 @@ mod tests {
             (100, "没有可采集的源".to_string()),
             "最后一条进度必须是终态 (100, 没有可采集的源)"
         );
+    }
+
+    /// **撞上总时长上限**这条分支必须真的被走到。
+    ///
+    /// 以前上限写死成 180 秒，这条分支在测试里**根本跑不到**——
+    /// 把「已达上限」那两句文案改成别的字，全部测试照样全绿。
+    ///
+    /// 上限做成可注入之后，传 **0 秒**：第一个源还没轮到处理就被掐断。
+    /// 于是这里能验三件事：
+    /// 1. 收尾进度是「采集已停止：达到总时长上限」（**不是**「采集完成」）；
+    /// 2. 报告里记着一条时限错误（**不静默截断**）；
+    /// 3. **秒数用的是实际注入的上限**（0），不是写死的 180。
+    ///
+    /// **这条路径不联网**：上限检查在取内容之前。
+    #[tokio::test]
+    async fn collect_all_stops_when_the_time_limit_is_reached() {
+        let (_dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        // 库里**有一个源**——上限检查在循环**里面**，一个源都没有的话
+        // 那个分支根本不会走到。
+        seed_source(&pool, "源A");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u8, String)>::new()));
+        let sink = seen.clone();
+        let report = collect_all_with_limit(
+            pool.clone(),
+            ip_id,
+            Duration::from_secs(0),
+            move |pct, msg| {
+                sink.lock().expect("锁进度").push((pct, msg.to_string()));
+            },
+        )
+        .await;
+
+        assert_eq!(report.sources, 0, "撞上限时一个源都没处理");
+        assert_eq!(report.fetched, 0, "撞上限时不该抓到任何条目");
+        assert_eq!(report.inserted, 0, "撞上限时不该入库任何条目");
+        assert_eq!(
+            report.errors.len(),
+            1,
+            "撞上限必须记一条错误（不许静默截断），实际: {:?}",
+            report.errors
+        );
+        assert!(
+            report.errors[0].contains("总时长上限"),
+            "错误文案要说清是撞了总时长上限，实际: {}",
+            report.errors[0]
+        );
+        assert!(
+            report.errors[0].contains("0 秒"),
+            "秒数要用**实际注入**的上限（这里是 0），不能写死 180，实际: {}",
+            report.errors[0]
+        );
+
+        let seen = seen.lock().expect("锁进度");
+        assert_eq!(
+            *seen.last().expect("应有最后一条进度"),
+            (100, "采集已停止：达到总时长上限".to_string()),
+            "撞上限的收尾文案必须是「采集已停止：达到总时长上限」"
+        );
+    }
+
+    /// `limit_secs` 的渲染：**整数秒不拖小数点**，小数照实渲染。
+    ///
+    /// 生产上限是 180 秒——写成「180.0 秒」的话，生产文案就变了样。
+    #[test]
+    fn the_time_limit_is_rendered_in_whole_seconds() {
+        assert_eq!(limit_secs(Duration::from_secs(180)), "180");
+        assert_eq!(limit_secs(Duration::from_secs(0)), "0");
+        assert_eq!(limit_secs(Duration::from_millis(300)), "0.3");
     }
 
     /// `collect_all` 遇到**被停用的源**时：计入 `skipped`、**不记错误**、不发网络请求。

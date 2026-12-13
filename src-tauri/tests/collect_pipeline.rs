@@ -91,6 +91,34 @@ const FEED_UPDATED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 /// 假源站的 robots.txt：禁止抓 `/private`。
 const ROBOTS: &str = "User-agent: *\nDisallow: /private\n";
 
+/// **慢端点**返回的 RSS：只有 1 条条目。
+///
+/// 用来测「撞上总时长上限」那条分支：这个端点会**真的睡够**
+/// （见 `start_server` 里的 `SLOW_DELAY`），于是测试可以传一个
+/// **明确小于**它耗时的上限，把那条分支真的走一遍。
+const SLOW_FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>慢源</title>
+    <link>http://127.0.0.1/</link>
+    <description>测试</description>
+    <item>
+      <title>慢源的一条：耗时足够长</title>
+      <link>http://127.0.0.1/slow/1</link>
+      <description>慢源的摘要</description>
+    </item>
+  </channel>
+</rss>"#;
+
+/// 慢端点**真的睡多久**。
+///
+/// **必须真的睡**（而不是「假装慢」）：撞上限这条分支是靠
+/// `Instant::elapsed()` 判的，端点不真的慢，测试就永远撞不上上限。
+///
+/// 取 **1.5 秒**：比测试用的上限（0.8 秒）**明确大**——
+/// 不取「刚好卡在边界上」的值，那种值在机器负载高时会 flaky。
+const SLOW_DELAY: Duration = Duration::from_millis(1500);
+
 /// 生成一个含 `n` 条条目的 RSS。
 ///
 /// 条目的**标题与链接各不相同**——指纹是 `sha256(source_id \x1f url \x1f title)`
@@ -189,6 +217,17 @@ fn start_server() -> u16 {
                     "/private/feed.xml" => {
                         ("200 OK", "application/rss+xml; charset=utf-8", FEED)
                     }
+                    // **慢端点**：先真的睡够，再回响应。
+                    // 睡在**这条连接的线程**里——每个连接一个线程，
+                    // 所以不会挡住别的请求（`/robots.txt` 照常秒回）。
+                    "/slow/feed.xml" => {
+                        thread::sleep(SLOW_DELAY);
+                        (
+                            "200 OK",
+                            "application/rss+xml; charset=utf-8",
+                            SLOW_FEED,
+                        )
+                    }
                     "/big/feed.xml" => (
                         "200 OK",
                         "application/rss+xml; charset=utf-8",
@@ -247,6 +286,29 @@ fn setup(port: u16, path: &str) -> (tempfile::TempDir, db::DbPool, i64) {
         .expect("保存采集源");
         (dir, pool, ip_id)
     }
+}
+
+/// 再加一个采集源，返回它的 id。
+///
+/// 源按 **id 升序**被采集（`source_config::list` 是 `ORDER BY id`），
+/// 所以「先加的源先被采」——这决定了「第一个源很慢、第二个源快」
+/// 那种场景的顺序。
+fn add_source(pool: &db::DbPool, name: &str, url: &str) -> i64 {
+    let saved = source_config::save(
+        pool,
+        &SourceConfig {
+            id: 0,
+            kind: "rss".to_string(),
+            name: name.to_string(),
+            url: url.to_string(),
+            category: None,
+            weight: 1.0,
+            enabled: true,
+            created_at: None,
+        },
+    )
+    .expect("保存采集源");
+    saved.id
 }
 
 /// **同一 RSS 重复采集不产生重复行** —— S2 的核心验收点。
@@ -490,6 +552,76 @@ async fn collected_materials_are_classified_and_scored() {
     assert!(
         other.hot_score.is_some(),
         "没有 pubDate 的条目也要打分（时效未知不等于不打分）"
+    );
+}
+
+/// **撞上总时长上限**：已经入库的素材**必须保留**，计数不许丢。
+///
+/// 这条守的是「上限把采集掐断」这条分支的**后果**：
+/// 以前上限写死成 180 秒，这条分支在测试里**根本跑不到**——
+/// 把「已达上限」的文案改掉，没有一条测试会红。
+///
+/// **场景**：第一个源很慢（假服务真的睡 1.5 秒），第二个源很快。
+/// 上限取 **0.8 秒**——**明确小于**慢源耗时，不取「刚好卡在边界上」的值
+/// （那种值在机器负载高时会 flaky）。
+///
+/// 于是：第一个源处理完（素材入库、`inserted = 1`），
+/// 进第二个源之前撞上限 → 第二个源**没被处理**。
+///
+/// **断言**：
+/// - 第一个源的素材**确实在库里**（掐断**不许**回滚已入库的数据）；
+/// - `inserted == 1`（计数不许丢）；
+/// - `sources == 1`（第二个源没被处理）；
+/// - 时限错误已记进报告（**不静默截断**）。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_time_limit_stops_the_run_but_keeps_what_was_already_collected() {
+    http::set_min_interval(Duration::from_millis(10));
+
+    let port = start_server();
+    let (_dir, pool, ip_id) = setup(port, "/slow/feed.xml");
+    // 第二个源排在后面（源按 id 升序被采）。
+    add_source(
+        &pool,
+        "第二个源",
+        &format!("http://127.0.0.1:{port}/feed.xml"),
+    );
+
+    let report = collector::collect_all_with_limit(
+        pool.clone(),
+        ip_id,
+        Duration::from_millis(800),
+        |_pct, _msg| {},
+    )
+    .await;
+
+    assert_eq!(
+        report.inserted, 1,
+        "第一个源的素材必须已入库（掐断不许回滚），实际报告: {report:?}"
+    );
+    assert_eq!(
+        report.fetched, 1,
+        "第一个源抓到 1 条，实际报告: {report:?}"
+    );
+    assert_eq!(
+        report.sources, 1,
+        "撞上限后第二个源不该被处理，实际报告: {report:?}"
+    );
+    assert!(
+        report.errors.iter().any(|e| e.contains("总时长上限")),
+        "撞上限必须记进报告的错误里（不许静默截断），实际: {:?}",
+        report.errors
+    );
+
+    let conn = db::conn(&pool).expect("取连接");
+    assert_eq!(
+        material::count(&conn, ip_id).expect("计数"),
+        1,
+        "已入库的素材必须保留在库里"
+    );
+    let list = material::list(&pool, ip_id, None, None).expect("列素材");
+    assert!(
+        list.iter().any(|m| m.title.contains("慢源的一条")),
+        "留下的是第一个源的素材，实际: {list:?}"
     );
 }
 
