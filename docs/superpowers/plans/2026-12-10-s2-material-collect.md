@@ -17546,7 +17546,6 @@ async fn collected_materials_are_classified_and_scored() {
     let (pool, ip_id) = setup(port, "/feed.xml");
     collector::collect_all(pool.clone(), ip_id, |_pct, _msg| {}).await;
 
-    let conn = db::conn(&pool).expect("取连接");
     let list = material::list(&pool, ip_id, None, None).expect("列素材");
     assert_eq!(list.len(), 2);
 
