@@ -17341,7 +17341,9 @@ git commit -m "test: 素材命令的 IPC 契约（后端 mock runtime + 前端 i
 //! `RateLimiter`），不是「改一个间隔值」：在途请求握着旧限速器里的闸门，
 //! 替换之后的新请求从新限速器拿到**另一条**闸门——同域名的两个请求
 //! 在替换点前后可能重叠，「单域名并发恒为 1」在替换点是断的。
-//! 所以本文件**不断请求间隔**，只断业务结果（抓到几条、入库几条）。
+//! 所以本文件只固定间隔的**取值**（5 处都是 10ms），
+//! **不靠它断任何时序**——请求间隔不是本文件要守的东西，
+//! 这里只断业务结果（抓到几条、入库几条）。
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -17375,7 +17377,7 @@ const FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </channel>
 </rss>"#;
 
-/// 假源站**第二次**返回的 RSS：标题与链接**完全相同**，只有摘要换了。
+/// 假源站**第 2 次起**都返回的 RSS：标题与链接**完全相同**，只有摘要换了。
 ///
 /// 用来验「二次采集真的把行刷新了」，而不只是「报了个 `updated = 2`」——
 /// `updated` 计数来自 upsert 的写前预读，把 `DO UPDATE` 改成 `DO NOTHING`
@@ -17583,6 +17585,9 @@ async fn repeated_collection_does_not_duplicate_rows() {
     assert_eq!(first.fetched, 2, "应抓到 2 条，实际报告: {first:?}");
     assert_eq!(first.inserted, 2, "首次应新增 2 条，实际报告: {first:?}");
     assert_eq!(first.updated, 0, "首次不该有更新，实际报告: {first:?}");
+    // **没砍条目时 `truncated` 就是 0**——守的是「`truncated` 恒非零」那类变异
+    // （例如把 `truncated` 直接写成 `entries.len()`：首次采集就是 2 ≠ 0）。
+    // 它与下面那句「`truncated` 不是 `fetched - inserted`」**分工不同**，两句都留。
     assert_eq!(
         first.truncated, 0,
         "首次采集没有条目被上限砍掉，truncated 应为 0，实际报告: {first:?}"
@@ -17627,7 +17632,13 @@ async fn repeated_collection_does_not_duplicate_rows() {
     // 若把 `truncated` 算成 `fetched - inserted`，这里会报 2。
     //
     // 60 条那个用例区分不了——它 `fetched = 60 / inserted = 50`，
-    // 两种算法都算 10，撞车了。**这一句是 `truncated` 语义唯一的判别力来源。**
+    // 两种算法都算 10，撞车了。
+    //
+    // **两条断言分工不同**：
+    // - 这一句（`second.truncated == 0`）守的是「`truncated` **不是**
+    //   `fetched - inserted`」——**只有它**能杀掉那个变异；
+    // - 首次采集那句（`first.truncated == 0`）守的是「**没砍条目时
+    //   `truncated` 就是 0**」——它杀掉「`truncated` 恒非零」那类变异。
     assert_eq!(
         second.truncated, 0,
         "没有条目被上限砍掉，truncated 应为 0（fetched - inserted = 2，不是 truncated），实际报告: {second:?}"
