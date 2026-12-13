@@ -9,6 +9,15 @@
 //!
 //! 为什么不连真实互联网：CI 不该依赖第三方站点，且真实站点会变。
 //! 本地假服务的行为完全可控。
+//!
+//! **限速器是进程级全局的**：`http::set_min_interval` 改的是全局状态，
+//! 所以**本文件所有用例必须设成同一个间隔**——不同值会在并行下互相覆盖，
+//! 轻则请求被拖慢，重则出现「某个用例把间隔改回去」的时序依赖。
+//! 现状：全部 10ms。
+//!
+//! 这里**刻意不引入锁**：`infra/http.rs` 与 `infra/robots.rs` 里的
+//! `GLOBAL_LOCK` 会把本文件的用例串行化；同值替换没有副作用，
+//! 用上面这条注释约定就够了。
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -45,7 +54,8 @@ const ROBOTS: &str = "User-agent: *\nDisallow: /private\n";
 
 /// 生成一个含 `n` 条条目的 RSS。
 ///
-/// 条目的**标题与链接各不相同**——指纹是 `sha256(source_id | url | title)`，
+/// 条目的**标题与链接各不相同**——指纹是 `sha256(source_id \x1f url \x1f title)`
+/// （分隔符是单元分隔符 `\x1f`，不是 `|`；见 `domain/fingerprint.rs`），
 /// 60 条如果都一样，会被去重成 1 行，就测不出「上限砍掉 10 条」了。
 fn feed_with_items(n: usize) -> String {
     let mut s = String::new();
@@ -66,6 +76,16 @@ fn feed_with_items(n: usize) -> String {
 /// 起一个本地 HTTP 服务，返回端口号。
 ///
 /// 服务是「一次请求一个线程」的极简实现——测试用不着更完整的 HTTP 语义。
+///
+/// **别把监听 socket 改成非阻塞**：Windows 上非阻塞监听 accept 出来的连接
+/// **会继承非阻塞标志**，于是 `read()` 在数据还没到时立刻返回 `WouldBlock`，
+/// 服务端读不到请求头就提前回响应再断开，客户端拿到 `ConnectionReset`——
+/// 用例**随机变红**，而生产代码一点问题都没有。
+/// 这个坑在 Task 9f 踩过一次（回归测试见 `infra/robots.rs` 里的
+/// `accepted_connection_is_switched_back_to_blocking`）。
+/// 这里的 `TcpListener::bind` 是**默认阻塞**的，结构上躲开了它——
+/// 但别为了「性能」改成 `set_nonblocking(true)`。
+/// 真要改成轮询式 accept，**必须紧跟一句 `stream.set_nonblocking(false)`**。
 fn start_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地端口");
     let port = listener.local_addr().expect("读本地地址").port();
@@ -75,6 +95,16 @@ fn start_server() -> u16 {
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
+            // 读写超时：客户端连上却把请求头发一半就断时，
+            // `read_line` 会**永久阻塞**，那个线程就泄漏到进程结束。
+            // 设 10 秒（与 `infra/http.rs`、`infra/robots.rs` 的假服务同量级）。
+            //
+            // **必须在 `try_clone` 之前设**：克隆出来的句柄要继承这个超时。
+            //
+            // 设置失败**不 panic**：这只意味着「这个平台不支持读写超时」，
+            // 服务照常工作，只是失去了「客户端半途断开时的线程保护」。
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
             let big_feed = big_feed.clone();
             thread::spawn(move || {
                 let Ok(clone) = stream.try_clone() else { return };
@@ -112,6 +142,7 @@ fn start_server() -> u16 {
                         "application/rss+xml; charset=utf-8",
                         big_feed.as_str(),
                     ),
+                    // 其余路径（含 404 用例的 `/missing/feed.xml`）一律回 404。
                     _ => ("404 Not Found", "text/plain; charset=utf-8", "not found"),
                 };
                 let response = format!(
@@ -126,8 +157,14 @@ fn start_server() -> u16 {
     port
 }
 
-/// 建库 + 建人设 + 建源，返回 `(连接池, ip_id)`。
-fn setup(port: u16, path: &str) -> (db::DbPool, i64) {
+/// 建库 + 建人设 + 建源，返回 `(临时目录, 连接池, ip_id)`。
+///
+/// **临时目录一起返回**，靠 Rust 的**逆序析构**保证顺序：
+/// `pool` 先于 `_dir` 析构 —— 连接先关、目录后删。
+/// （早先这里用 `std::mem::forget` 泄漏目录，理由是「连接池还在用那个文件」，
+/// 但那会让每次跑测都往 `%TEMP%` 漏一批 db 文件。
+/// `tests/ip_commands.rs` 与 `tests/material_commands.rs` 已经是这个写法。）
+fn setup(port: u16, path: &str) -> (tempfile::TempDir, db::DbPool, i64) {
     let dir = tempfile::tempdir().expect("创建临时目录");
     let pool = db::open(&dir.path().join("ip.db")).expect("打开数据库");
     {
@@ -152,11 +189,7 @@ fn setup(port: u16, path: &str) -> (db::DbPool, i64) {
             },
         )
         .expect("保存采集源");
-        // TempDir 在这里被 drop 会把库文件一起删掉——
-        // 而连接池还在用那个文件。所以**泄漏这个目录**，
-        // 让它活到测试进程结束（操作系统会回收临时目录）。
-        std::mem::forget(dir);
-        (pool, ip_id)
+        (dir, pool, ip_id)
     }
 }
 
@@ -167,7 +200,7 @@ async fn repeated_collection_does_not_duplicate_rows() {
     http::set_min_interval(Duration::from_millis(10));
 
     let port = start_server();
-    let (pool, ip_id) = setup(port, "/feed.xml");
+    let (_dir, pool, ip_id) = setup(port, "/feed.xml");
 
     // 第一次采集：全部是新增
     let first = collector::collect_all(pool.clone(), ip_id, |_pct, _msg| {}).await;
@@ -178,11 +211,15 @@ async fn repeated_collection_does_not_duplicate_rows() {
     );
     assert_eq!(first.fetched, 2, "应抓到 2 条，实际报告: {first:?}");
     assert_eq!(first.inserted, 2, "首次应新增 2 条，实际报告: {first:?}");
-    assert_eq!(first.updated, 0);
+    assert_eq!(first.updated, 0, "首次不该有更新，实际报告: {first:?}");
 
     {
         let conn = db::conn(&pool).expect("取连接");
-        assert_eq!(material::count(&conn, ip_id).expect("计数"), 2);
+        assert_eq!(
+            material::count(&conn, ip_id).expect("计数"),
+            2,
+            "首次采集后库里应有 2 行"
+        );
     }
 
     // 第二次采集：**全部是更新，行数不变**
@@ -212,7 +249,7 @@ async fn robots_disallow_blocks_collection() {
     http::set_min_interval(Duration::from_millis(10));
 
     let port = start_server();
-    let (pool, ip_id) = setup(port, "/private/feed.xml");
+    let (_dir, pool, ip_id) = setup(port, "/private/feed.xml");
 
     let report = collector::collect_all(pool.clone(), ip_id, |_pct, _msg| {}).await;
     assert_eq!(report.inserted, 0, "被 robots 禁止的路径不应入库");
@@ -230,31 +267,107 @@ async fn robots_disallow_blocks_collection() {
     );
 
     let conn = db::conn(&pool).expect("取连接");
-    assert_eq!(material::count(&conn, ip_id).expect("计数"), 0);
+    assert_eq!(
+        material::count(&conn, ip_id).expect("计数"),
+        0,
+        "被 robots 禁止时库里不该有行"
+    );
+}
+
+/// **源返回 404 时要说清是状态码问题**。
+///
+/// 守卫在 `collector.rs` 的 `resp.status >= 400`。
+/// 以前它在整个仓库里**零覆盖**——删掉它，全部测试照样绿。
+/// 真实场景：源搬家 / 下线 → 返回 404。
+/// 不守的话，用户看到的是「内容不是合法的 RSS」——把「源没了」误报成「内容坏了」；
+/// 要是 404 的正文碰巧能当 RSS 解析，垃圾素材还会被入库。
+#[tokio::test(flavor = "multi_thread")]
+async fn http_error_status_is_reported_as_such() {
+    http::set_min_interval(Duration::from_millis(10));
+
+    let port = start_server();
+    // 假服务对这条路径回 404（`start_server` 的兜底分支）。
+    let (_dir, pool, ip_id) = setup(port, "/missing/feed.xml");
+
+    let report = collector::collect_all(pool.clone(), ip_id, |_pct, _msg| {}).await;
+    assert_eq!(report.inserted, 0, "404 的源不该入库");
+    assert_eq!(report.fetched, 0, "404 的源不该算抓到内容");
+    assert_eq!(
+        report.errors.len(),
+        1,
+        "应记录一条错误，实际: {:?}",
+        report.errors
+    );
+    assert!(
+        report.errors[0].contains("404"),
+        "错误信息应说清是 404，实际: {}",
+        report.errors[0]
+    );
+
+    let conn = db::conn(&pool).expect("取连接");
+    assert_eq!(
+        material::count(&conn, ip_id).expect("计数"),
+        0,
+        "404 的源不该往库里写任何行"
+    );
 }
 
 /// 采来的素材要有分类、有热度分、有发布时间。
+///
+/// **两条素材都要断言**：只断第一条的话，分类器恒返回同一个桶（变异）
+/// 照样全绿——第二条的分类与「没有 `pubDate` 也要打分」必须一起守。
 #[tokio::test(flavor = "multi_thread")]
 async fn collected_materials_are_classified_and_scored() {
     http::set_min_interval(Duration::from_millis(10));
 
     let port = start_server();
-    let (pool, ip_id) = setup(port, "/feed.xml");
-    collector::collect_all(pool.clone(), ip_id, |_pct, _msg| {}).await;
+    let (_dir, pool, ip_id) = setup(port, "/feed.xml");
+    let report = collector::collect_all(pool.clone(), ip_id, |_pct, _msg| {}).await;
+    // 先断采集本身没出错：否则采集失败时下面只会报「0 != 2」，看不出根因。
+    assert!(
+        report.errors.is_empty(),
+        "采集不该有错误，实际: {:?}",
+        report.errors
+    );
 
     let list = material::list(&pool, ip_id, None, None).expect("列素材");
-    assert_eq!(list.len(), 2);
+    assert_eq!(list.len(), 2, "应采到 2 条素材，实际: {list:?}");
 
     // 标题含「踩坑」→ 避雷内容
     let avoid = list.iter().find(|m| m.title.contains("踩坑")).expect("应有一条踩坑素材");
-    assert_eq!(avoid.category.as_deref(), Some("避雷内容"));
+    assert_eq!(
+        avoid.category.as_deref(),
+        Some("避雷内容"),
+        "标题含「踩坑」应归到避雷内容，实际: {:?}",
+        avoid.category
+    );
     assert!(avoid.hot_score.is_some(), "采集来的素材应打分");
     assert!(
         avoid.published_at.is_some(),
         "有 pubDate 的条目应存下发布时间"
     );
-    assert_eq!(avoid.source, "rss");
+    assert_eq!(avoid.source, "rss", "采集来的素材来源应是 rss");
     assert!(avoid.fingerprint.is_some(), "采集来的素材必须有指纹");
+    // 摘要里的 HTML 要被剥成纯文本。
+    let summary = avoid.summary.as_deref().unwrap_or("");
+    assert!(summary.contains("这是摘要"), "摘要应被剥成纯文本，实际: {summary}");
+    assert!(!summary.contains('<'), "摘要里的 HTML 标签应被剥掉，实际: {summary}");
+
+    // 第二条：标题含「新版本」「发布」→ 热点选题；**没有 `pubDate`**。
+    let other = list
+        .iter()
+        .find(|m| m.title.contains("新版本"))
+        .expect("应有一条新版本素材");
+    assert_eq!(
+        other.category.as_deref(),
+        Some("热点选题"),
+        "标题含「新版本」「发布」应归到热点选题，实际: {:?}",
+        other.category
+    );
+    assert!(
+        other.hot_score.is_some(),
+        "没有 pubDate 的条目也要打分（时效未知不等于不打分）"
+    );
 }
 
 /// **单源条数上限真的会砍条目，而且报告里说得出来**。
@@ -268,7 +381,7 @@ async fn entries_beyond_the_per_source_limit_are_truncated_and_reported() {
     http::set_min_interval(Duration::from_millis(10));
 
     let port = start_server();
-    let (pool, ip_id) = setup(port, "/big/feed.xml");
+    let (_dir, pool, ip_id) = setup(port, "/big/feed.xml");
 
     let report = collector::collect_all(pool.clone(), ip_id, |_pct, _msg| {}).await;
     assert!(

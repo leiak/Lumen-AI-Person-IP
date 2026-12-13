@@ -7,7 +7,7 @@
 //! 它带 `tauri::AppHandle` 参数，而 `AppHandle<Wry>` 没有实现
 //! `CommandArg<'_, MockRuntime>`——注册进 mock 的 `generate_handler!` 会**编译报错**。
 //! 它的契约由前端测试（`src/api/__tests__/material.test.ts`）与
-//! **将来**的 Task 14 `tests/collect_pipeline.rs`（端到端驱动
+//! Task 14 的 `tests/collect_pipeline.rs`（端到端驱动
 //! `collector::collect_all`）补上。
 
 use ip_desk_lib::commands::material;
@@ -110,7 +110,7 @@ fn partial_source_json(id: i64, name: &str) -> Value {
 ///   `enabled: input.enabled.unwrap_or(false)`（把启用中的源静默停用），
 ///   以及 `SourceConfigInput.enabled` 从 `Option<bool>` 退化成 `bool`
 ///   + `#[serde(default)]`（serde 的 `bool` 默认值恰好是 `false`）——
-///   `models.rs` 整段设计正是为了防它。
+///     `models.rs` 整段设计正是为了防它。
 /// - **杀不掉**「被重置成 `true`」的变异——`true` 恰恰**是**一个可能的默认值
 ///   （`SourceConfig::default().enabled` 就是 `true`）。
 ///   那一条由源乙（`partial_source_update_over_ipc_keeps_enabled_false`）守着。
