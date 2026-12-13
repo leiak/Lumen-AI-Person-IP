@@ -12621,7 +12621,8 @@ export const useMaterialStore = defineStore('material', () => {
   /**
    * **界面上正在看的人设 id。**
    *
-   * 只有 `loadMaterials()` 与 `setCategory()` 会写它，**`collect()` 不写**。
+   * 三个写者：`loadMaterials()`、`setCategory()`、以及 `clearMaterials()`
+   * （没人被选中时清空「正在看的人设」）。**`collect()` 不写**。
    *
    * **为什么不能和「这次采集属于谁」混成一个量**：
    * 早先只有一个 `currentIpId`，`collect()` 也会写它。于是
@@ -12740,6 +12741,10 @@ export const useMaterialStore = defineStore('material', () => {
     progressByTask.value = { ...progressByTask.value, [p.taskId]: p }
     // **只留最近的若干条**：跑完的条目会一直留着（见 `stopListening()`），
     // 长时间开着应用、采集了很多次的话，这张表不能无限涨。
+    // **这里依赖「task id 单调递增」**：task id 来自 SQLite 自增，
+    // 所以「id 最大的 64 条」≈「最近收到的 64 条」。
+    // **代价**：一个**老任务迟到的**终态事件会被立刻裁掉——
+    // 它的 id 太小，进来就掉出去了（那条汇总本来也是旧的，丢掉可接受）。
     const ids = Object.keys(progressByTask.value)
     if (ids.length > PROGRESS_BY_TASK_MAX) {
       const keep = new Set(ids.slice(-PROGRESS_BY_TASK_MAX))
@@ -12853,6 +12858,16 @@ export const useMaterialStore = defineStore('material', () => {
   function clearMaterials(): void {
     materials.value = []
     viewedIpId.value = null
+    // **分类是每个人设各自的空间**：没人被选中时却留着上一个的分类，
+    // 界面上筛选栏挂着「避雷内容」、列表却是空的——和 `loadMaterials()`
+    // 「换人设就清分类」是同一个口径。
+    category.value = null
+    // **让在途的列表请求作废**：它回来时会通过 `seq` 检查，
+    // 把行**写回这个刚清空的列表**——正是本轮要消灭的那个错位。
+    materialsSeq += 1
+    // 序号作废后，在途请求的 `finally` 不会再把 `loading` 收掉
+    // → 转圈永远不停。所以这里要自己收掉。
+    loading.value = false
   }
 
   /** 切换分类筛选并重新加载。 */
@@ -12900,6 +12915,11 @@ export const useMaterialStore = defineStore('material', () => {
     // 进度条一直显示上一轮的 100% 成功态——看着像已经采完了。
     // **先把旧的那条存下来**：后端拒收这次采集时（同一个人设已经有采集在跑），
     // 上面这次采集压根没开始，用户看到的就该是**上一轮的汇总**，不是一片空白。
+    //
+    // **这里只清 `progress`、不清 `progressByTask`**：两者**粒度不同**——
+    // `progress` 是界面上那**一个**槽位（不分任务），`progressByTask` 是
+    // **每个任务各自**的表。每个任务的进度是**事实**（跑完了就该留着），
+    // 而那一个槽位是「界面此刻显示哪一条」。
     const prevProgress = progress.value
     progress.value = null
     // **不改 `viewedIpId`**：「这次采集属于谁」和「界面在看谁」是两件事。
@@ -12912,7 +12932,14 @@ export const useMaterialStore = defineStore('material', () => {
       // - 订阅失败是真正的故障，`withToast` 已经弹过一句中文；
       // - 订阅作废是「页面在订阅 resolve 之前就离开了」。
       // 两者都用 false/null 表示，调用方分不清，所以这里补一句中文。
-      if (gen !== listenGeneration) toastError('本次采集已取消: 页面已离开')
+      if (gen !== listenGeneration) {
+        // **页面已经走了**：状态由 `stopListening()` 复位，这里不用管。
+        toastError('本次采集已取消: 页面已离开')
+      } else if (progress.value === null && prevProgress) {
+        // **订阅失败 = 这次采集压根没开始**：用户看到的应该是**上一轮的汇总**，
+        // 不是一片空白。跟下面「请求被拒」是同一个缺陷的另一个出口。
+        progress.value = prevProgress
+      }
       return
     }
     pendingCollects.value += 1
@@ -13782,6 +13809,119 @@ describe('素材 store', () => {
 
     expect(store.progress, '请求失败时该看到上一轮的汇总，而不是一片空白').not.toBeNull()
     expect(store.progress?.msg).toBe('处理 3 个源，抓到 5 条')
+  })
+
+  /**
+   * **「不把更新的进度盖掉」这个守卫必须有人守。**
+   *
+   * `collect()` 失败回填的守卫是 `progress.value === null`：
+   * 只有「我们清空的那一格到现在还空着」才把上一轮的汇总放回去。
+   * 把守卫放宽成 `if (prevProgress)` 也「说得通」——
+   * 于是这个守卫**一条用例都没守**，改掉它全部用例照样全绿。
+   *
+   * 守卫失效时的后果：用户对甲发起采集（还在跑）→ 切到乙点「采集」→
+   * 在途期间甲的进度事件到达 → 乙的请求被拒 → 旧代码把甲的**中间态**
+   * 盖成上一轮的**旧汇总** → 进度条从「正在采集：源2」
+   * 跳回「完成 3 个源，抓到 5 条」。
+   *
+   * 所以这条要**在请求在途期间**送一条**新**的进度事件，
+   * 再让请求失败，断言 `progress` 仍是那条**新**事件。
+   */
+  it('请求失败时不会用旧的汇总盖掉更新的进度', async () => {
+    const store = useMaterialStore()
+    // 先跑完一轮，拿到一条**旧**的汇总
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '处理 3 个源，抓到 5 条', done: true })
+    expect(store.progress?.msg).toBe('处理 3 个源，抓到 5 条')
+
+    // 第二次采集的请求**在途**（不立刻返回）
+    let rejectCollect: (e: unknown) => void = () => {}
+    const pending = new Promise((_r, rej) => { rejectCollect = rej })
+    api.collectMaterials.mockReset()
+    api.collectMaterials.mockImplementationOnce(() => pending)
+
+    const p = store.collect(1)
+    // 等它走到「请求在途」那一步
+    await tick()
+
+    // **在请求返回之前**，来了一条**新**的中间态进度
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 50, msg: '正在采集：源2', done: false })
+    expect(store.progress?.msg, '新事件应该已经写进 progress').toBe('正在采集：源2')
+
+    // 然后请求失败
+    rejectCollect(new Error('collect slot busy'))
+    await p
+
+    expect(store.progress?.msg, '更新的进度不能被旧的汇总盖掉').toBe('正在采集：源2')
+  })
+
+  /**
+   * **订阅失败那条出口也要回填上一轮的汇总。**
+   *
+   * 「这次压根没开始」有**两条**出口：订阅失败、请求被拒。
+   * 只补后一条的话，订阅失败（已弹中文提示）→ `collect()` 直接 return →
+   * 进度区一片空白，上一轮的汇总白丢——与「请求被拒」是**同一个**缺陷。
+   *
+   * 「页面已离开」（`gen !== listenGeneration`）那种**不回填**：
+   * 页面都没了，`stopListening()` 已经把状态复位过。
+   */
+  it('订阅失败时上一轮的汇总还在', async () => {
+    const store = useMaterialStore()
+    // 先跑完一轮，拿到一条旧的汇总
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '处理 3 个源，抓到 5 条', done: true })
+    expect(store.progress?.msg).toBe('处理 3 个源，抓到 5 条')
+    // 退订：下一次 collect 要重新订阅
+    store.stopListening()
+    // **必须 clear**：第一轮 collect 也调过它，不清的话下面那条
+    // 「订阅失败就不该发起采集」会因为上一轮而**空过**。
+    api.collectMaterials.mockClear()
+
+    // 订阅不上
+    vi.mocked(onEvent).mockRejectedValueOnce(new Error('无法订阅事件'))
+    await store.collect(1)
+
+    expect(api.collectMaterials, '订阅失败就不该发起采集').not.toHaveBeenCalled()
+    expect(store.progress, '订阅失败时该看到上一轮的汇总，而不是一片空白').not.toBeNull()
+    expect(store.progress?.msg).toBe('处理 3 个源，抓到 5 条')
+  })
+
+  /**
+   * **清空之后，在途的列表请求不能把行写回刚清空的列表。**
+   *
+   * `clearMaterials()` 只清 `materials` 的话，在途的响应回来时
+   * **照样通过 `seq` 检查**，把行写回这个刚清空的列表——
+   * 正是本轮要消灭的那个错位（「没有任何筛选条件、内容却是别人的素材」）。
+   *
+   * **转圈也必须收掉**：序号作废后，在途请求的 `finally` 不会再把
+   * `loading` 收掉（`seq !== materialsSeq`）→ 转圈永远不停。
+   * 所以 `clearMaterials()` 要自己收。
+   *
+   * **分类也必须复位**：分类是**每个人设各自**的空间，
+   * 没人被选中时却留着上一个的分类 → 筛选栏挂着「避雷内容」、列表却是空的。
+   */
+  it('清空之后，在途的列表请求不会把行写回', async () => {
+    const store = useMaterialStore()
+    let resolveList: (v: unknown) => void = () => {}
+    const pending = new Promise((r) => { resolveList = r })
+    api.listMaterials.mockReset()
+    api.listMaterials.mockImplementationOnce(() => pending)
+
+    const p = store.loadMaterials(1)
+    expect(store.loading).toBe(true)
+    // 分类是每个人设各自的空间：没人被选中时它也要被复位
+    store.category = '避雷内容'
+
+    store.clearMaterials()
+    expect(store.materials, '清空之后列表是空的').toHaveLength(0)
+    expect(store.category, '没人被选中时分类要复位').toBeNull()
+
+    // 在途的响应放回来
+    resolveList([row(1, 1, '甲')])
+    await p
+
+    expect(store.materials, '在途的响应不该把行写回刚清空的列表').toHaveLength(0)
+    expect(store.loading, '序号作废后转圈必须收掉').toBe(false)
   })
 
   /**
@@ -16326,6 +16466,185 @@ git commit -m "fix(ui): 「在看谁」与「在编辑谁」分成两个量，�
 ```bash
 git add src/stores/__tests__/material.test.ts docs/superpowers/plans/2026-12-10-s2-material-collect.md
 git commit -m "test(ui): 钉住「清空之后别的任务终态不会把素材灌回空列表」"
+```
+
+---
+
+## Task 12e: Task 12d 代码质量评审的修复轮 —— 守卫没人守、注释与代码不符、另外两条出口
+
+Task 12d 的**代码质量评审**结论：核心方向是对的（把「在看谁」与「在编辑谁」拆开），
+实现干净、注释到位，评审员自己重跑的变异都站得住，⑱ 那条「白盒 + 行为」双层用例
+是本轮质量最高的一处。合之前有 **3 条必改**、6 条建议。
+
+| # | 问题 | 后果 | 修法 |
+|---|---|---|---|
+| **I1（必改）** | `collect()` 失败回填的守卫 `progress.value === null` **一条用例都没守**——把它改成 `if (prevProgress)`，34 条用例**照样全绿** | 「加了守卫没人守」这一族，本项目已经因为这个漏掉过真实缺陷。守卫失效时的后果：用户对甲发起采集（还在跑）→ 切到乙点「采集」→ 在途期间甲的进度事件到达 → 乙的请求被拒 → 旧代码把甲的**中间态**盖成上一轮的**旧汇总** → 进度条从「正在采集：源2」跳回「完成 3 个源，抓到 5 条」 | 补一条用例：请求在途时来一条**新**进度事件、随后请求失败 → 断言 `progress` 仍是那条**新**事件 |
+| **I2（必改）** | `view()` 的注释说「『在看谁』与『在编辑谁』是两个量：前者是 `currentId`」——**与代码不符** | `currentId` 有 4 个写者，其中 3 个（`select()` / `save()` / `createNew()`）是**编辑**动作，只有 `view()` 是纯观看。照这条注释理解的人会得出「改 `currentId` 就是观看语义」，于是在人设配置页也用 `view()` → 选中人设**不载入草稿**，表单一直显示上一个人设或空草稿，**没有任何报错** | 改注释：`currentId` 是「当前选中的人设」；`view()` 是**新增的一种写法**（只改它、不动草稿），`select()` 会连草稿一起改 |
+| **I3（必改）** | 「这次压根没开始」有**两条**出口（订阅失败、请求被拒），只补了后一条 | 进度订阅失败（已弹中文提示）→ `collect()` 直接 return → 进度区一片空白，上一轮的汇总白丢——与 H4 是**同一个**缺陷 | `ensureListening()` 失败那一支也回填；但「页面已离开」（`gen !== listenGeneration`）那种**不回填**（页面都没了） |
+| M1 | `clearMaterials()` 不参与 `materialsSeq` 竞态保护 | 在途的列表响应仍会通过 `seq` 检查，把行**写回刚清空的列表**——正是本轮要消灭的那个错位 | `clearMaterials()` 里 `materialsSeq += 1`，**并且** `loading.value = false`（只加 seq 会让在途请求的 `finally` 跳过 `loading=false`，转圈永远不停） |
+| M2 | `viewedIpId` 的注释说「只有 `loadMaterials()` 与 `setCategory()` 会写它」 | 已经不成立（`clearMaterials()` 也写它） | 注释里补上第三个写者 |
+| M3 | `clearMaterials()` 不重置 `category` | 分类是**每个人设各自**的空间；没人被选中时却留着上一个的分类 → 筛选栏挂着「避雷内容」、列表是空的 | 一并 `category.value = null` |
+| M4 | `progressByTask` 的裁剪依赖「task id 单调递增」这个假设，注释里没写 | 一个老任务**迟到的**终态事件会被立刻裁掉 | 注释里把这个假设写明（**实现不改**） |
+| M5 | 人设配置页**自己**的下拉仍会无声丢弃「新建中」的草稿 | 与 H1 同一族：点「新建」→ 敲名字 → 在**配置页**的下拉里挑一个已有人设 → 刚敲的内容消失，无提示。计划原本接受了这个（那页的「选」= 明确的编辑意图），但**界面没把这个意图说出来** | 配置页在「新建中」时给一句提示：「未保存的新草稿：选别的人设会丢弃它」 |
+| M6 | `collect()` 开头清了 `progress`（单槽位）却不清 `progressByTask`（每任务表） | 两者**粒度不同**（单槽位 vs 每任务），本不是同一种东西；但 `stopListening()` 那轮刚强调过「两个口径要一致」，这里读起来像破了 | **只改注释**：说清「`progress` 是界面上那一个槽位，`progressByTask` 是每个任务各自的表」，**行为不改** |
+
+> **M5 为什么值得做**：H1 那条必改的本质是「**界面在教用户丢数据**」。
+> 配置页这一处是同一个毛病的另一面——用户以为「挑一个看看」，
+> 实际做的是「丢掉刚敲的草稿」。行为本身可以接受（明确的编辑意图），
+> 但**界面得把这句话说出来**。
+
+### Files:
+
+- Modify: `src/stores/material.ts`（`collect()` 的两条出口、`clearMaterials()`、注释）
+- Modify: `src/stores/ip.ts`（`view()` 的注释）
+- Modify: `src/pages/IpProfile.vue`（新建中的提示）
+- Modify: `src/stores/__tests__/material.test.ts`（+3 条）
+
+- [ ] **Step 1: 先写会失败的用例**
+
+`src/stores/__tests__/material.test.ts` 加 3 条：
+
+```
+⑲ 「不把更新的进度盖掉」这个守卫有人守：
+   progress 里先有一条**旧**的汇总 → collect(1)（请求在途，不让它立刻返回）
+   → 在请求返回前手动送一条**新**的中间态进度事件 → 再让请求失败
+   → progress 仍是那条**新**事件（不是旧的汇总）
+
+⑳ 订阅失败时上一轮的汇总还在：
+   progress 里先有一条旧的汇总 → 让 onEvent 失败（订阅不上）→ collect(1)
+   → progress 仍是那条汇总（不是一片空白）
+
+㉑ 清空之后，在途的列表请求不会把行写回：
+   让 listMaterials 挂起 → 发起 loadMaterials(1) → clearMaterials()
+   → 把 listMaterials 的响应放回来
+   → materials 仍然是空的，且 loading 是 false
+```
+
+- [ ] **Step 2: 跑测试确认红**
+
+```bash
+pnpm test
+```
+
+Expected: ⑳ 红（订阅失败那条出口没回填）；㉑ 红（在途的响应把行写回了刚清空的列表）。
+
+> **⑲ 是「给已有的正确实现补回归网」，写完就是绿的**——
+> 评审员说的「加了守卫没人守」指的是**实现已经对、但没有用例钉着它**，
+> 所以这条用例写完必须**绿**；它红是在 Step 5 的**变异 1**之下
+> （守卫被放宽成 `if (prevProgress)` 时，`progress` 被盖成旧汇总）。
+> 照字面期待「⑲ 在改实现之前就红」会逼人去**改坏已经正确的实现**。
+
+- [ ] **Step 3: 改实现**
+
+**`src/stores/material.ts`** —— `collect()` 里两条「没开始」的出口都要回填：
+
+```ts
+    const subscribed = await withToast(ensureListening(), '订阅采集进度')
+    if (!subscribed) {
+      // **订阅作废 ≠ 订阅失败**：
+      // - 订阅失败是真正的故障，`withToast` 已经弹过一句中文；
+      // - 订阅作废是「页面在订阅 resolve 之前就离开了」。
+      // 两者都用 false/null 表示，调用方分不清，所以这里补一句中文。
+      if (gen !== listenGeneration) {
+        // **页面已经走了**：状态由 `stopListening()` 复位，这里不用管。
+        toastError('本次采集已取消: 页面已离开')
+      } else if (progress.value === null && prevProgress) {
+        // **订阅失败 = 这次采集压根没开始**：用户看到的应该是**上一轮的汇总**，
+        // 不是一片空白。跟下面「请求被拒」是同一个缺陷的另一个出口。
+        progress.value = prevProgress
+      }
+      return
+    }
+```
+
+`clearMaterials()` 补齐「作废在途请求」与「复位分类」：
+
+```ts
+  function clearMaterials(): void {
+    materials.value = []
+    viewedIpId.value = null
+    // **分类是每个人设各自的空间**：没人被选中时却留着上一个的分类，
+    // 界面上筛选栏挂着「避雷内容」、列表却是空的——和 `loadMaterials()`
+    // 「换人设就清分类」是同一个口径。
+    category.value = null
+    // **让在途的列表请求作废**：它回来时会通过 `seq` 检查，
+    // 把行**写回这个刚清空的列表**——正是本轮要消灭的那个错位。
+    materialsSeq += 1
+    // 序号作废后，在途请求的 `finally` 不会再把 `loading` 收掉
+    // → 转圈永远不停。所以这里要自己收掉。
+    loading.value = false
+  }
+```
+
+`viewedIpId` 的注释补上第三个写者；`onProgress()` 的裁剪处补一句
+「task id 来自 SQLite 自增、单调递增，所以『id 最大的 64 条』就是『最近收到的 64 条』；
+但一个**老任务迟到的**终态事件会被立刻裁掉」。
+
+`collect()` 里 `progress.value = null` 那处补一句：
+「`progress` 是界面上那**一个**槽位，`progressByTask` 是**每个任务各自**的表——
+两者粒度不同，所以新一轮开始时只清前者；每个任务的进度是**事实**，跑完了就该留着」。
+
+**`src/stores/ip.ts`** —— 改 `view()` 的注释（**只改注释，不改行为**）：
+
+把结尾那句
+
+> 「在看谁」与「在编辑谁」是两个量：前者是 `currentId`，后者是 `draft`。
+
+换成
+
+> **`currentId` 是「当前选中的人设」，它有 4 个写者**：`select()`（编辑意图，
+> 连草稿一起改）、`save()`、`createNew()`（置 null）、以及 `view()`。
+> **`view()` 是新增的一种写法**，只改 `currentId`、不动草稿；
+> `select()` 才是「我要编辑它」。两者都是「选中一个人设」，区别只在**要不要载入草稿**。
+>
+> **别把 `view()` 用到人设配置页**：那一页的选中是要**编辑**，
+> 用 `view()` 会导致选中人设却不载入草稿，表单一直显示上一个人设或空草稿。
+
+**`src/pages/IpProfile.vue`** —— 「新建中」时给一句提示：
+
+```vue
+        <n-space>
+          <n-text v-if="store.isDraftingNew" depth="3" style="font-size: 12px">
+            未保存的新草稿：选别的人设会丢弃它
+          </n-text>
+          <n-select
+            v-if="options.length"
+            :value="store.draft.id || null"
+            ...
+```
+
+（`NText` 要加进脚本顶部的 naive-ui import 列表。）
+
+- [ ] **Step 4: 跑测试确认全绿**
+
+```bash
+pnpm test        # 期望 Test Files 5 passed / Tests 60 passed（57 + 3）
+pnpm typecheck   # 期望 0 errors
+pnpm build        # 期望成功
+```
+
+- [ ] **Step 5: 变异测试**
+
+| # | 变异 | 必须变红的用例 |
+|---|---|---|
+| 1 | `collect()` 里把 `progress.value === null && prevProgress` 改成 `prevProgress` | material ⑲ |
+| 2 | 删掉「订阅失败那条出口」的回填 | material ⑳ |
+| 3 | `clearMaterials()` 里删掉 `materialsSeq += 1` | material ㉑ |
+| 4 | `clearMaterials()` 里删掉 `loading.value = false` | material ㉑ |
+| 5 | `clearMaterials()` 里删掉 `category.value = null` | material ㉑（补一条断言：分类被复位） |
+
+- [ ] **Step 6: 同步计划**
+
+```bash
+python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s2-material-collect.md
+python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s2-material-collect.md --check
+```
+
+- [ ] **Step 7: 提交**
+
+```bash
+git add src/stores/material.ts src/stores/ip.ts src/pages/IpProfile.vue src/stores/__tests__/material.test.ts docs/superpowers/plans/2026-12-10-s2-material-collect.md
+git commit -m "fix(ui): 给「不把更新的进度盖掉」的守卫补上用例；改掉与代码不符的注释"
 ```
 
 ---

@@ -81,6 +81,9 @@ onUnmounted(() => store.cancelPreview())
     <n-card title="人设配置" :bordered="false">
       <template #header-extra>
         <n-space>
+          <n-text v-if="store.isDraftingNew" depth="3" style="font-size: 12px">
+            未保存的新草稿：选别的人设会丢弃它
+          </n-text>
           <n-select
             v-if="options.length"
             :value="store.draft.id || null"

@@ -38,7 +38,8 @@ export const useMaterialStore = defineStore('material', () => {
   /**
    * **界面上正在看的人设 id。**
    *
-   * 只有 `loadMaterials()` 与 `setCategory()` 会写它，**`collect()` 不写**。
+   * 三个写者：`loadMaterials()`、`setCategory()`、以及 `clearMaterials()`
+   * （没人被选中时清空「正在看的人设」）。**`collect()` 不写**。
    *
    * **为什么不能和「这次采集属于谁」混成一个量**：
    * 早先只有一个 `currentIpId`，`collect()` 也会写它。于是
@@ -157,6 +158,10 @@ export const useMaterialStore = defineStore('material', () => {
     progressByTask.value = { ...progressByTask.value, [p.taskId]: p }
     // **只留最近的若干条**：跑完的条目会一直留着（见 `stopListening()`），
     // 长时间开着应用、采集了很多次的话，这张表不能无限涨。
+    // **这里依赖「task id 单调递增」**：task id 来自 SQLite 自增，
+    // 所以「id 最大的 64 条」≈「最近收到的 64 条」。
+    // **代价**：一个**老任务迟到的**终态事件会被立刻裁掉——
+    // 它的 id 太小，进来就掉出去了（那条汇总本来也是旧的，丢掉可接受）。
     const ids = Object.keys(progressByTask.value)
     if (ids.length > PROGRESS_BY_TASK_MAX) {
       const keep = new Set(ids.slice(-PROGRESS_BY_TASK_MAX))
@@ -270,6 +275,16 @@ export const useMaterialStore = defineStore('material', () => {
   function clearMaterials(): void {
     materials.value = []
     viewedIpId.value = null
+    // **分类是每个人设各自的空间**：没人被选中时却留着上一个的分类，
+    // 界面上筛选栏挂着「避雷内容」、列表却是空的——和 `loadMaterials()`
+    // 「换人设就清分类」是同一个口径。
+    category.value = null
+    // **让在途的列表请求作废**：它回来时会通过 `seq` 检查，
+    // 把行**写回这个刚清空的列表**——正是本轮要消灭的那个错位。
+    materialsSeq += 1
+    // 序号作废后，在途请求的 `finally` 不会再把 `loading` 收掉
+    // → 转圈永远不停。所以这里要自己收掉。
+    loading.value = false
   }
 
   /** 切换分类筛选并重新加载。 */
@@ -317,6 +332,11 @@ export const useMaterialStore = defineStore('material', () => {
     // 进度条一直显示上一轮的 100% 成功态——看着像已经采完了。
     // **先把旧的那条存下来**：后端拒收这次采集时（同一个人设已经有采集在跑），
     // 上面这次采集压根没开始，用户看到的就该是**上一轮的汇总**，不是一片空白。
+    //
+    // **这里只清 `progress`、不清 `progressByTask`**：两者**粒度不同**——
+    // `progress` 是界面上那**一个**槽位（不分任务），`progressByTask` 是
+    // **每个任务各自**的表。每个任务的进度是**事实**（跑完了就该留着），
+    // 而那一个槽位是「界面此刻显示哪一条」。
     const prevProgress = progress.value
     progress.value = null
     // **不改 `viewedIpId`**：「这次采集属于谁」和「界面在看谁」是两件事。
@@ -329,7 +349,14 @@ export const useMaterialStore = defineStore('material', () => {
       // - 订阅失败是真正的故障，`withToast` 已经弹过一句中文；
       // - 订阅作废是「页面在订阅 resolve 之前就离开了」。
       // 两者都用 false/null 表示，调用方分不清，所以这里补一句中文。
-      if (gen !== listenGeneration) toastError('本次采集已取消: 页面已离开')
+      if (gen !== listenGeneration) {
+        // **页面已经走了**：状态由 `stopListening()` 复位，这里不用管。
+        toastError('本次采集已取消: 页面已离开')
+      } else if (progress.value === null && prevProgress) {
+        // **订阅失败 = 这次采集压根没开始**：用户看到的应该是**上一轮的汇总**，
+        // 不是一片空白。跟下面「请求被拒」是同一个缺陷的另一个出口。
+        progress.value = prevProgress
+      }
       return
     }
     pendingCollects.value += 1

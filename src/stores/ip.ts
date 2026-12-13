@@ -116,7 +116,14 @@ export const useIpStore = defineStore('ip', () => {
    * 而素材库页的空状态文案还在教用户「去上面选个人设」，
    * 等于**界面在教用户丢数据**。
    *
-   * 「在看谁」与「在编辑谁」是两个量：前者是 `currentId`，后者是 `draft`。
+   * **`currentId` 是「当前选中的人设」，它有 4 个写者**：`select()`（编辑意图，
+   * 连草稿一起改）、`save()`、`createNew()`（置 null）、以及 `view()`。
+   * **`view()` 是新增的一种写法**，只改 `currentId`、不动草稿；
+   * `select()` 才是「我要编辑它」。两者都是「选中一个人设」，
+   * 区别只在**要不要载入草稿**。
+   *
+   * **别把 `view()` 用到人设配置页**：那一页的选中是要**编辑**，
+   * 用 `view()` 会导致选中人设却不载入草稿，表单一直显示上一个人设或空草稿。
    */
   function view(id: number): void {
     currentId.value = id

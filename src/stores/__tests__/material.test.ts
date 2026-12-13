@@ -784,6 +784,119 @@ describe('素材 store', () => {
   })
 
   /**
+   * **「不把更新的进度盖掉」这个守卫必须有人守。**
+   *
+   * `collect()` 失败回填的守卫是 `progress.value === null`：
+   * 只有「我们清空的那一格到现在还空着」才把上一轮的汇总放回去。
+   * 把守卫放宽成 `if (prevProgress)` 也「说得通」——
+   * 于是这个守卫**一条用例都没守**，改掉它全部用例照样全绿。
+   *
+   * 守卫失效时的后果：用户对甲发起采集（还在跑）→ 切到乙点「采集」→
+   * 在途期间甲的进度事件到达 → 乙的请求被拒 → 旧代码把甲的**中间态**
+   * 盖成上一轮的**旧汇总** → 进度条从「正在采集：源2」
+   * 跳回「完成 3 个源，抓到 5 条」。
+   *
+   * 所以这条要**在请求在途期间**送一条**新**的进度事件，
+   * 再让请求失败，断言 `progress` 仍是那条**新**事件。
+   */
+  it('请求失败时不会用旧的汇总盖掉更新的进度', async () => {
+    const store = useMaterialStore()
+    // 先跑完一轮，拿到一条**旧**的汇总
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '处理 3 个源，抓到 5 条', done: true })
+    expect(store.progress?.msg).toBe('处理 3 个源，抓到 5 条')
+
+    // 第二次采集的请求**在途**（不立刻返回）
+    let rejectCollect: (e: unknown) => void = () => {}
+    const pending = new Promise((_r, rej) => { rejectCollect = rej })
+    api.collectMaterials.mockReset()
+    api.collectMaterials.mockImplementationOnce(() => pending)
+
+    const p = store.collect(1)
+    // 等它走到「请求在途」那一步
+    await tick()
+
+    // **在请求返回之前**，来了一条**新**的中间态进度
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 50, msg: '正在采集：源2', done: false })
+    expect(store.progress?.msg, '新事件应该已经写进 progress').toBe('正在采集：源2')
+
+    // 然后请求失败
+    rejectCollect(new Error('collect slot busy'))
+    await p
+
+    expect(store.progress?.msg, '更新的进度不能被旧的汇总盖掉').toBe('正在采集：源2')
+  })
+
+  /**
+   * **订阅失败那条出口也要回填上一轮的汇总。**
+   *
+   * 「这次压根没开始」有**两条**出口：订阅失败、请求被拒。
+   * 只补后一条的话，订阅失败（已弹中文提示）→ `collect()` 直接 return →
+   * 进度区一片空白，上一轮的汇总白丢——与「请求被拒」是**同一个**缺陷。
+   *
+   * 「页面已离开」（`gen !== listenGeneration`）那种**不回填**：
+   * 页面都没了，`stopListening()` 已经把状态复位过。
+   */
+  it('订阅失败时上一轮的汇总还在', async () => {
+    const store = useMaterialStore()
+    // 先跑完一轮，拿到一条旧的汇总
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '处理 3 个源，抓到 5 条', done: true })
+    expect(store.progress?.msg).toBe('处理 3 个源，抓到 5 条')
+    // 退订：下一次 collect 要重新订阅
+    store.stopListening()
+    // **必须 clear**：第一轮 collect 也调过它，不清的话下面那条
+    // 「订阅失败就不该发起采集」会因为上一轮而**空过**。
+    api.collectMaterials.mockClear()
+
+    // 订阅不上
+    vi.mocked(onEvent).mockRejectedValueOnce(new Error('无法订阅事件'))
+    await store.collect(1)
+
+    expect(api.collectMaterials, '订阅失败就不该发起采集').not.toHaveBeenCalled()
+    expect(store.progress, '订阅失败时该看到上一轮的汇总，而不是一片空白').not.toBeNull()
+    expect(store.progress?.msg).toBe('处理 3 个源，抓到 5 条')
+  })
+
+  /**
+   * **清空之后，在途的列表请求不能把行写回刚清空的列表。**
+   *
+   * `clearMaterials()` 只清 `materials` 的话，在途的响应回来时
+   * **照样通过 `seq` 检查**，把行写回这个刚清空的列表——
+   * 正是本轮要消灭的那个错位（「没有任何筛选条件、内容却是别人的素材」）。
+   *
+   * **转圈也必须收掉**：序号作废后，在途请求的 `finally` 不会再把
+   * `loading` 收掉（`seq !== materialsSeq`）→ 转圈永远不停。
+   * 所以 `clearMaterials()` 要自己收。
+   *
+   * **分类也必须复位**：分类是**每个人设各自**的空间，
+   * 没人被选中时却留着上一个的分类 → 筛选栏挂着「避雷内容」、列表却是空的。
+   */
+  it('清空之后，在途的列表请求不会把行写回', async () => {
+    const store = useMaterialStore()
+    let resolveList: (v: unknown) => void = () => {}
+    const pending = new Promise((r) => { resolveList = r })
+    api.listMaterials.mockReset()
+    api.listMaterials.mockImplementationOnce(() => pending)
+
+    const p = store.loadMaterials(1)
+    expect(store.loading).toBe(true)
+    // 分类是每个人设各自的空间：没人被选中时它也要被复位
+    store.category = '避雷内容'
+
+    store.clearMaterials()
+    expect(store.materials, '清空之后列表是空的').toHaveLength(0)
+    expect(store.category, '没人被选中时分类要复位').toBeNull()
+
+    // 在途的响应放回来
+    resolveList([row(1, 1, '甲')])
+    await p
+
+    expect(store.materials, '在途的响应不该把行写回刚清空的列表').toHaveLength(0)
+    expect(store.loading, '序号作废后转圈必须收掉').toBe(false)
+  })
+
+  /**
    * **`progressByTask` 与 `progress` 必须是同一个口径。**
    *
    * `progress`（最近一条）在退订时只清「还没跑完」的——跑完的那条是**汇总**，
