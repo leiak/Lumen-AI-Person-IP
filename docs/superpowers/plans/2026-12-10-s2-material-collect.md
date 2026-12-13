@@ -17893,7 +17893,10 @@ pnpm build
 
 Expected:
 - `cargo test` 全绿，**零失败零忽略**
-- `cargo clippy --all-targets -- -D warnings` 退出码 0（**零告警**）
+- `cargo clippy --all-targets -- -D warnings` 退出码 0（**clippy/rustc 零告警**）；
+  输出里仍有 **1 条 cargo manifest 层**的 `unused_dependencies` 警告
+  （`tokio-cron-scheduler`，给 S3 的调度预留，**刻意留着**，不影响退出码——
+  rustc 的 `-D warnings` 管不到 cargo 自己的 lint）
 - `pnpm test` 全绿
 - `pnpm typecheck` 零错误
 - `pnpm build` 成功
@@ -17965,7 +17968,7 @@ await listen<Progress>("task://progress", (e) => {
 **切片地图**里 S2 那一行改成：
 
 ```
-| S2 | `2026-12-10-s2-material-collect.md` | 素材录入 + RSS 采集 + 去重 + 打分 | 同一 RSS 重复采集不产生重复行 | ✅ 已验收（<实际 Rust 测试数> Rust + <实际前端测试数> 前端测试） |
+| S2 | `2026-12-10-s2-material-collect.md` | 素材录入 + RSS 采集 + 去重 + 打分 | 同一 RSS 重复采集不产生重复行 | ✅ 已验收（318 Rust + 63 前端测试） |
 ```
 
 （测试数按 Step 1 的实际输出填。）
@@ -17984,10 +17987,11 @@ await listen<Progress>("task://progress", (e) => {
 
 ```
 - [x] S2 计划写完（`2026-12-10-s2-material-collect.md`）
-- [x] S2 切片验收通过：`cargo test` <实际数> 全绿、`clippy` 退出码 0、`pnpm test` <实际数> 全绿、`pnpm typecheck` 零错误、`pnpm build` 通过
+- [x] S2 切片验收通过：`cargo test` 318 全绿、`clippy` 退出码 0、`pnpm test` 63 全绿、`pnpm typecheck` 零错误、`pnpm build` 通过
   - 核心护栏：`tests/collect_pipeline.rs` 的**端到端采集测试**（本地假 HTTP 服务，不依赖互联网）证明「同一 RSS 重复采集不产生重复行」
   - 契约护栏：`tests/material_commands.rs`（Tauri mock runtime）+ `src/api/__tests__/material.test.ts`（前端 invoke 形状）两头钉住参数名
   - 采集自律已落到代码：单域名并发 1、间隔 ≥ 2 秒、robots.txt 判定、总时长上限、一键停用
+  - 唯一未自动化的一步：**真机 GUI 上手点**（手动录一条 → 看分类与热度；采集一次 → 再采一次看行数不变）。这条依赖人工在屏幕前操作，已用端到端测试覆盖其语义，但没做端到端点击验证
 ```
 
 - [ ] **Step 5: 提交**
@@ -18018,7 +18022,7 @@ git commit -m "docs: 同步 S2 的 IPC 表、切片地图与推迟项登记"
 | ~~`SourceConfig` 的容器级 `#[serde(default)]` 会静默重置字段~~（代码质量复审 I-1） | **Task 9i 已解决**：做法不是去猜「默认值该是什么」，而是**拆出一个输入类型** `SourceConfigInput`——字段用 `Option`，`None` = **没传 = 不改它**。`SourceConfig` 本身**摘掉了 `Deserialize`**，于是「静默重置」这个 bug 在类型上不可能再发生 | 已完成 |
 | ~~同一个源可以被并发采集~~（代码质量复审 m-6） | **Task 9i 已解决**：`acquire_collect_slot` 按人设 id 占位，**同一个人设**不能同时采两次，不同的人设可以。守卫**只存在内存里**——进程重启自然清空；记进数据库反而会让「进程被杀留下的 `running` 行」**永久挡住**这个人的所有采集（那属于 S3 的任务中心） | 已完成 |
 | **`mark_task_running` 失败后仍然继续跑**（代码质量复审 m-5） | 失败要连续两次都失败才会走到这里（`write_with_retry` 已经重试过一次），实际影响只是那条任务「显示成功，但 `started_at` 为空、`attempt` 是 0」——纯外观不一致。为它改 `mark_running` 的 SQL 语义不值当 | S3 做任务中心时 |
-| **`tokio-cron-scheduler` 是未使用的依赖**（代码质量复审 m-7） | 这是**本切片之前就存在**的（本切片没碰 `Cargo.toml` 的依赖列表），从 manifest 里删它要重新解析依赖树，可能带出别的编译问题 | 单独一条依赖清理 |
+| **`tokio-cron-scheduler` 是未使用的依赖**（代码质量复审 m-7） | 这是**本切片之前就存在**的（`Cargo.toml:29-34` 说明了「为后续切片预留，先不删」的策略；S3 的调度要用它）。**S2 已查清：它不影响 clippy 的退出码**——那是 cargo **manifest 层**的警告，rustc 的 `-D warnings` 管不到 cargo 自己的 lint，删它也换不来退出码变化 | S3 做调度时真正用上它；若届时仍未用上再删 |
 | **`run_guarded` 把任务名写死成 `JOB_COLLECT`**（代码质量复审 Q-4） | 函数签名是通用的（「跑一个后台任务」），但发出去的进度里 `job` 字段是硬编码的。今天**只有采集一个调用者**，加 `job: &str` 参数属于投机性泛化；S3 要复用这套状态机做任务中心时，那一轮自然会把它参数化 | S3 做任务中心时 |
 | **`finish_if_not_finished` 的 `bool` 返回值在生产路径上无人使用**（代码质量复审 Q-5） | 两处调用点都 `.map(|_| ())` 丢掉了它。留着的理由是**将来**要按「到底改没改」区分文案时不用改签名；现在透出来只会让 `WriteOp` 的返回类型跟着变，多一处改动没多一处收益 | S3 做任务中心时 |
 | **静态守卫的实现住在 `infra/db.rs` 的 `#[cfg(test)] mod tests` 里**（代码质量复审，9h 复审提出） | 守卫扫的是 `domain/` + `commands/` + `state.rs` + `error.rs`，**与数据库毫无关系**，住在 infra 层属于语义错位；而且 `infra/db.rs` 已经 1683 行了。**复审的结论是「判断成立，但本轮不必搬」**：搬家是纯机械改动，**总数不变**（要搬的是 3 条用例 + 9 个 helper；lib 277→274、集成 13，总数仍 287），集成测试里 `env!("CARGO_MANIFEST_DIR")` 依然可用、不用动 crate 可见性——但**helper 与自检样本要整体搬**，别只搬断言 | 单独一条「把静态守卫搬成 `src-tauri/tests/style_guard.rs`」（顺带改计划里写死的条数） |

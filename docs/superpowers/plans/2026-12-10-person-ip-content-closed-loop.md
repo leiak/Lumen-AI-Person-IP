@@ -20,7 +20,7 @@
 |---|---|---|---|---|
 | S0 | `2026-12-10-s0-foundation.md` | 脚手架、DB、迁移、IPC 骨架、设置页 | 重启不丢数据；`cargo test` + `vitest` 全绿 | ✅ 已验收（53 Rust + 3 前端测试） |
 | S1 | `2026-12-10-s1-ip-profile.md` | 人设配置 + 提示词实时预览 | 改人设即时看到四段提示词全文变化 | ✅ 已验收（75 Rust + 11 前端测试） |
-| S2 | `2026-12-10-s2-material-collect.md` | 素材录入 + RSS 采集 + 去重 + 打分 | 同一 RSS 重复采集不产生重复行 | 未开始 |
+| S2 | `2026-12-10-s2-material-collect.md` | 素材录入 + RSS 采集 + 去重 + 打分 | 同一 RSS 重复采集不产生重复行 | ✅ 已验收（318 Rust + 63 前端测试） |
 | S3 | `2026-12-10-s3-generate-qc.md` | 生成 + 流式 + 质检五项 | 产出达标文并保存；禁用词拦截生效 | 未开始 |
 | S4 | `2026-12-10-s4-platform-rewrite.md` | 平台改写 + 导出 MD + 剪贴板 | 一稿四版，导出可直接发布 | 未开始 |
 | S5 | `2026-12-10-s5-publish-record.md` | 发布回填 + 状态流转 | draft→approved→published 全链路 | 未开始 |
@@ -144,14 +144,15 @@ pnpm build                                                 # vue-tsc 无错误
 
 终审提出但**不在当前切片**处理的问题，各自挂在明确的切片上。开工对应切片时先看这一节。
 
+> CSP 已于 S2 落地（`tauri.conf.json` 的 `csp` + `devCsp`）。S2 起渲染的远端 RSS 标题与摘要已在 CSP 约束内。
+
 | 项 | 问题 | 挂在 | 处置要点 |
 |---|---|---|---|
 | 设置解析失败对用户不可见 | `settings.json` 写坏时整份配置静默归零，唯一线索是 release 版看不到的 `tracing::warn!` | **S9** | `SettingsStore::load()` 回传警告 → `AppState` 存警告 → 新增 IPC 命令 → 设置页用 `n-alert` 显示。S9 做落盘日志时一并做，届时有日志兜底 |
-| CSP 为空 | `tauri.conf.json` 的 `"csp": null`，而 S2 起会渲染远端 RSS 标题、S5 的评论、S3 的大模型输出 | **S2 开工前置** | 现在加 CSP 会打断 Vite dev server 的 HMR（需 `unsafe-inline` 与 `ws:`）。S2 开始渲染远端内容**前**必须落一条 `default-src 'self'` |
 | `keyring_service` 前端可写 | 配置里的 `keyring_service` 由前端可写，将来写 `set_api_key` 时若直接采用，webview 可把密钥写进任意 Windows 凭据条目 | **S3 硬约束** | `set_api_key` 的**服务名用 Rust 侧常量** `DEFAULT_KEYRING_SERVICE`，只让 `keyring_user` 可配 |
 | updater `pubkey` 为空串 | `""` 看起来像「已配置」，更新检查会报费解的 minisign 错误 | **S9** | 做应用内更新时配真实公钥；现在改 `null` 可能让配置反序列化失败 |
 | 前端 `@tauri-apps/plugin-fs` 未用 | Rust 侧插件已删，JS 包还在（从未 import） | **S9** | 删它要动 `pnpm-lock.yaml`，本机 pnpm 环境出过问题，为零收益不冒险 |
-| `material.hot_score` / `article.sim_score` / `source_config.weight` 可空化 | 三个字段当前是不可空的数值，但「还没打分」与「打了 0 分」不可区分 | **S2 / S3** | 属表结构变更，走新的 `002_*.sql` 迁移（`001_init.sql` 已定稿不可改） |
+| `material.hot_score` / `article.sim_score` / `source_config.weight` 可空化 | 三个字段当前是不可空的数值，但「还没打分」与「打了 0 分」不可区分 | **S2 已做 `material.hot_score`；`article.sim_score` 留 S3** | S2 把 `material.hot_score` 在 Rust 侧改成 `Option<f64>`——SQL 列本来就是可空的，**不需要迁移**。但 `001_init.sql` 里该列的默认值是 `0`，省略该列的 INSERT 会存成 `0.0`（读回来是「打了 0 分」）；`001` 已定稿不可改，而 SQLite 改默认值只能重建表（`material` 被外键引用、还带三个索引），代价大于收益。所以约定「**写入路径必须显式列出该列**」，并由 `hot_score_default_zero_is_a_trap_for_omitted_columns` 这条测试守着。`source_config.weight` **不改**：默认 1.0 已经表达了「未特殊配置」。`article.sim_score` 留到 S3（与 `article` 的其它字段一起处理） |
 | 文件系统插件何时加回 | S0 摘掉了 fs 插件与 `fs:allow-appdata-write` | **S3 / S5 / S9** | 真要用时加回，但 scope 必须收窄到具体子目录，**绝不能包含应用数据目录本身**（`$APPDATA/*` 恰好命中 `app_data_dir()` 一级，插件的 `remove` 对目录是递归删除） |
 
 ---
@@ -169,3 +170,9 @@ pnpm build                                                 # vue-tsc 无错误
 - [x] S1 地基切片验收通过：`cargo test` 75 全绿、`clippy` 退出码 0、`pnpm test` 11 全绿、`pnpm typecheck` 零错误、`pnpm build` 通过；桌面端 `ip-desk.exe` 启动无 panic，`ip.db` 建表正确
   - 额外补了两条护栏：`ip_profile_persistence.rs` 的 **IPC 契约测试**（前端 camelCase JSON → 后端字段映射）与 `ip_commands.rs` 的 **命令层 IPC 测试**（Tauri mock runtime 走通 invoke → 命令 → SQLite）
   - 唯一未自动化的一步：**真机 GUI 上手点**（改「语气」一个字 → 右侧 `[系统]` 段立刻变）。这条依赖人工在屏幕前操作，已用 store 层测试 + IPC 测试覆盖其语义，但没做端到端点击验证
+- [x] S2 计划写完（`2026-12-10-s2-material-collect.md`）
+- [x] S2 切片验收通过：`cargo test` 318 全绿、`clippy` 退出码 0、`pnpm test` 63 全绿、`pnpm typecheck` 零错误、`pnpm build` 通过
+  - 核心护栏：`tests/collect_pipeline.rs` 的**端到端采集测试**（本地假 HTTP 服务，不依赖互联网）证明「同一 RSS 重复采集不产生重复行」
+  - 契约护栏：`tests/material_commands.rs`（Tauri mock runtime）+ `src/api/__tests__/material.test.ts`（前端 invoke 形状）两头钉住参数名
+  - 采集自律已落到代码：单域名并发 1、间隔 ≥ 2 秒、robots.txt 判定、总时长上限、一键停用
+  - 唯一未自动化的一步：**真机 GUI 上手点**（手动录一条 → 看分类与热度；采集一次 → 再采一次看行数不变）。这条依赖人工在屏幕前操作，已用端到端测试覆盖其语义，但没做端到端点击验证

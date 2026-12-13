@@ -360,6 +360,13 @@ CREATE TABLE IF NOT EXISTS schema_version (
 );
 ```
 
+> **上面引的是 `001_init.sql`（已定稿）。S2 又加了一条迁移**：
+> `002_material_published_at.sql` 给 `material` 增了一列 `published_at TEXT`
+> （素材的发布时间，来自 RSS 条目的 `pubDate`）。
+> 另有一条**语义约定**：`material.hot_score` 的 SQL 列可空，但列的**默认值是 `0`**——
+> 省略该列的 INSERT 会存成 `0.0`（「打了 0 分」而不是「未打分」）。
+> Rust 侧把它读成 `Option<f64>`（`None` = 未打分），所以**写入路径必须显式列出该列**。
+
 **PRAGMA 施加位置的准确表述**（`001_init.sql` 开头的注释略过时，以本段为准）：
 
 > `001_init.sql` 第 4-5 行的注释写「运行时真正生效的是 `infra/db.rs` 的连接级 `configure()`（每条连接都要单独设置）」——**现在的准确表述是**：
@@ -457,12 +464,12 @@ CREATE TABLE IF NOT EXISTS schema_version (
 | `save_ip_profile` | profile | IpProfile | 新建或更新人设（返回**落库后**的那一份，含 id 与时间戳） |
 | `list_ips` | — | Vec<IpProfile> | 人设列表（选择当前 IP） |
 | `preview_prompt` | profile, directives | PromptPreview | 预览四段提示词（profile 可传**未保存的草稿**） |
-| `list_materials` | category, limit | Vec<Material> | 素材列表 |
-| `add_material` | text / url | Material | 手动录入素材 |
-| `collect_materials` | ip_id | TaskRun | 触发采集，异步返回任务 |
+| `list_materials` | ip_id, category?, limit? | Vec<Material> | 素材列表 |
+| `add_material` | ip_id, title, content?, url?, category? | Material | 手动录入素材 |
+| `collect_materials` | ip_id | TaskRun | 触发采集，异步返回任务（进度走 `task://progress`） |
 | `list_sources` | — | Vec<SourceConfig> | 采集源列表 |
-| `save_source` | source | i64 | 新增/更新采集源 |
-| `delete_source` | id | () | 删除采集源 |
+| `save_source` | source | SourceConfig | 新增/更新采集源（返回**落库后**的那一份） |
+| `delete_source` | id | () | 删除采集源（源下有素材时拒绝） |
 | `list_articles` | status | Vec<Article> | 文章列表 |
 | `get_article` | id | Article | 读文章详情 |
 | `generate_article` | material_id, prompt_id | Article | 单篇生成（流式 + 进度事件） |
@@ -481,7 +488,7 @@ CREATE TABLE IF NOT EXISTS schema_version (
 | `create_prompt_version` | ip_id, body, spec | i64 | 由复盘派生新版本草案 |
 | `activate_prompt` | id | () | 切换生效版本 |
 | `get_dashboard` | ip_id, period | Dashboard | 看板聚合数据 |
-| `list_task_runs` | limit | Vec<TaskRun> | 任务中心 |
+| `list_task_runs` | limit? | Vec<TaskRun> | 任务中心 |
 | `get_settings` / `save_settings` | — | Settings | 模型与调度配置 |
 | `backup_db` | path | String | 一键备份 |
 | `restore_backup` | path | () | 从备份恢复 |
@@ -497,19 +504,29 @@ CREATE TABLE IF NOT EXISTS schema_version (
 > 而前后端各自的单测都还是绿的。S1 已在
 > `src-tauri/tests/ip_profile_persistence.rs`（camelCase JSON → 后端字段 → 落库）
 > 与 `src-tauri/tests/ip_commands.rs`（Tauri mock runtime 走通 invoke 链路）加了护栏，
-> 新增命令照着这两条测试的形状写。
+> S2 又补了两条：`src-tauri/tests/material_commands.rs`（Tauri mock runtime
+> 走通素材命令的 invoke 链路）与 `src/api/__tests__/material.test.ts`
+> （前端 invoke 的载荷形状）。新增命令照着这几条测试的形状写。
 
 **进度推送**：长任务用 Tauri 事件，不轮询。
 
 ```rust
-app.emit("task://progress", Progress { job: "generate".into(), pct: 10, msg: "组装提示词" })
+app.emit("task://progress", Progress { job: "collect_materials".into(), pct: 50, msg: "正在采集：阮一峰周刊", done: false })
 ```
 
 ```ts
 await listen<Progress>("task://progress", (e) => {
   taskStore.setProgress(e.payload.job, e.payload.pct, e.payload.msg)
+  if (e.payload.done) taskStore.finishProgress(e.payload.job)
 })
 ```
+
+> **`Progress` 有 `done` 字段**：进度事件是「至少发一条」而不是「恰好一条」，
+> `pct = 100` 可能出现在中间（例如先报某个源采完）。前端要靠 `done = true` 判定结束，
+> 不能靠「收到 100% 就是结束」。
+>
+> `Progress` 还带 `task_id`（任务记录 id）：同一个 `job` 可能对应多条并发任务，
+> 前端靠它把进度事件路由到对应的那一条。
 
 ---
 
