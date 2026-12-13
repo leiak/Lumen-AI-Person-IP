@@ -18,6 +18,14 @@ import { onEvent } from '../api/events'
 import { toastError, withToast } from '../api/client'
 import type { Material, Progress, SourceConfig, SourceConfigInput, TaskRun } from '../types/models'
 
+/**
+ * `progressByTask` 保留的条目数上限。
+ *
+ * 跑完的条目会一直留着（见 `stopListening()`），长时间开着应用、
+ * 采集了很多次的话，这张表不能无限涨。
+ */
+const PROGRESS_BY_TASK_MAX = 64
+
 export const useMaterialStore = defineStore('material', () => {
   /** 素材列表 */
   const materials = ref<Material[]>([])
@@ -109,7 +117,16 @@ export const useMaterialStore = defineStore('material', () => {
       progress.value = null
       progressIpId.value = null
     }
-    progressByTask.value = {}
+    // **`progressByTask` 与 `progress` 同一个口径**：也只清「还没跑完」的。
+    // 跑完的那条是**结果**（处理几个源、抓到几条），留着它——
+    // 不然同一件「跑完了」，两个口径给出两个说法。
+    // 没跑完的那条是中间态（正在采集：XXX）——退订之后它的终态永远收不到，
+    // 留着它，界面上会永远显示「正在采集：XXX」。
+    const keptProgress: Record<number, Progress> = {}
+    for (const [id, p] of Object.entries(progressByTask.value)) {
+      if (p.done) keptProgress[Number(id)] = p
+    }
+    progressByTask.value = keptProgress
     // 退订 = 这些任务的终态我永远收不到 → 「任务→人设」的映射也全是孤儿。
     // 不清掉的话，每退订一次就多一批永远删不掉的条目。
     taskIpById.clear()
@@ -138,6 +155,17 @@ export const useMaterialStore = defineStore('material', () => {
     // 终态先于 invoke 返回时就会这样。
     progressIpId.value = taskIpById.get(p.taskId) ?? null
     progressByTask.value = { ...progressByTask.value, [p.taskId]: p }
+    // **只留最近的若干条**：跑完的条目会一直留着（见 `stopListening()`），
+    // 长时间开着应用、采集了很多次的话，这张表不能无限涨。
+    const ids = Object.keys(progressByTask.value)
+    if (ids.length > PROGRESS_BY_TASK_MAX) {
+      const keep = new Set(ids.slice(-PROGRESS_BY_TASK_MAX))
+      const kept: Record<number, Progress> = {}
+      for (const [id, pr] of Object.entries(progressByTask.value)) {
+        if (keep.has(id)) kept[Number(id)] = pr
+      }
+      progressByTask.value = kept
+    }
     if (!p.done) return
     finishedTaskIds.add(p.taskId)
     // 这个集合只用来应对「终态先于 invoke 返回」那一种竞态，用完即可丢。
@@ -228,6 +256,22 @@ export const useMaterialStore = defineStore('material', () => {
     }
   }
 
+  /**
+   * 清空素材列表，并把「正在看的人设」也置空。
+   *
+   * **什么时候用**：界面上**没有人设被选中**的时候（比如正在「新建」一个人设）。
+   * 此时列表里若还留着上一个人设的行，界面上就是「没有任何筛选条件、
+   * 内容却是别人的素材」——用户会以为那是自己的。
+   *
+   * **为什么连 `viewedIpId` 一起清**：它是「正在看的人设」。
+   * 没人被选中时就没有人在看——留着它，上一个人设的采集任务结束时
+   * 会把它的素材**重新灌回**这个空列表（`onProgress` 里靠它决定要不要刷新）。
+   */
+  function clearMaterials(): void {
+    materials.value = []
+    viewedIpId.value = null
+  }
+
   /** 切换分类筛选并重新加载。 */
   async function setCategory(ipId: number, value: string | null): Promise<void> {
     const changed = category.value !== value
@@ -271,6 +315,9 @@ export const useMaterialStore = defineStore('material', () => {
     // **新一轮采集开始：把上一轮留下的进度清掉**。
     // 不清的话，第二次点「采集」之后、第一条新事件到达之前，
     // 进度条一直显示上一轮的 100% 成功态——看着像已经采完了。
+    // **先把旧的那条存下来**：后端拒收这次采集时（同一个人设已经有采集在跑），
+    // 上面这次采集压根没开始，用户看到的就该是**上一轮的汇总**，不是一片空白。
+    const prevProgress = progress.value
     progress.value = null
     // **不改 `viewedIpId`**：「这次采集属于谁」和「界面在看谁」是两件事。
     // 记下「发起时的订阅代」：退订发生在下面 await 的期间时，
@@ -288,7 +335,13 @@ export const useMaterialStore = defineStore('material', () => {
     pendingCollects.value += 1
     try {
       const task = await withToast(collectMaterials(ipId), '触发采集')
-      if (!task) return
+      if (!task) {
+        // **请求失败 → 把上一轮的进度放回去**。
+        // 只在「我们清空的那一格到现在还空着」时才放回去：
+        // 这期间若来了新事件（上一轮任务的终态），那才是更新的信息，不能盖掉。
+        if (progress.value === null && prevProgress) progress.value = prevProgress
+        return
+      }
       // 记下这次采集属于哪个人设——终态到来时按它决定刷哪份列表。
       taskIpById.set(task.id, ipId)
       if (finishedTaskIds.has(task.id)) {
@@ -350,8 +403,8 @@ export const useMaterialStore = defineStore('material', () => {
 
   return {
     materials, sources, tasks, category, progress, progressIpId, progressByTask,
-    runningTaskIds, collecting, loading,
-    loadMaterials, setCategory, add, collect,
+    runningTaskIds, collecting, loading, viewedIpId,
+    loadMaterials, clearMaterials, setCategory, add, collect,
     loadSources, saveSource, removeSource, loadTasks,
     stopListening,
   }

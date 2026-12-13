@@ -203,4 +203,65 @@ describe('ip store', () => {
     expect(store.currentId, '新建中不该去选别人').toBeNull()
     expect(getMock, '新建中不该发「读人设」请求').not.toHaveBeenCalled()
   })
+
+  /**
+   * **`view()` 只改「在看谁」，不动「在编辑谁」。**
+   *
+   * 素材库页换人设的语义是「我要**看**这个人设的素材」，
+   * 跟人设配置页正在编辑的那份草稿**没有关系**。
+   * 早先两边共用 `select()`——而 `select()` 的语义是「我要**编辑**它」，
+   * 于是在素材库页换个人设，人设配置页里**没保存的草稿**就被冲掉了，
+   * 而素材库页的空状态文案还在教用户「去上面选个人设」。
+   *
+   * 「在看谁」（`currentId`）与「在编辑谁」（`draft`）必须是**两个量**。
+   * 这条钉住 `view()` 是**纯本地**操作：不发请求、不排预览。
+   */
+  it('view() 只改「在看谁」，不动「在编辑谁」', async () => {
+    previewMock.mockResolvedValue({ system: 's', constraint: 'c', history: 'h', current: 'c2', full: 'f' })
+    getMock.mockResolvedValueOnce({ id: 1, name: '甲' })
+    const store = useIpStore()
+    await store.select(1)
+    expect(store.draft.id).toBe(1)
+    // 把 select 自己排的那次预览放掉，之后只盯着 view 有没有再排
+    await vi.advanceTimersByTimeAsync(300)
+    getMock.mockClear()
+    previewMock.mockClear()
+    // **之后任何一次「读人设」都会把草稿换成乙**：这样 `view()` 若误用
+    // `select()`，草稿被换掉这件事就能被下面的断言逮住。
+    getMock.mockResolvedValue({ id: 2, name: '乙' })
+
+    store.view(2)
+    // **必须等一等再断言**：`view()` 若误用 `select()`，
+    // 草稿要等到那个「读人设」请求 resolve 之后才会被换掉——
+    // 同步断言会「空过」，这条用例就等于没守任何东西。
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(store.currentId, '「在看谁」应该换了').toBe(2)
+    expect(store.draft.id, '「在编辑谁」不该被改').toBe(1)
+    expect(store.draft.name).toBe('甲')
+    expect(getMock, 'view 是纯本地操作，不该发请求').not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(300)
+    expect(previewMock, 'view 不该排预览').not.toHaveBeenCalled()
+  })
+
+  /**
+   * **`createNew()` 之后 `view()` 不能动那份草稿、也不能清掉「新建中」的标记。**
+   *
+   * 「新建中」时 `currentId` 是 null，用户正拿着一份**没保存**的草稿。
+   * 素材库页换个人设若顺手把标记清了（或把草稿换掉），
+   * 用户敲了一半的新人设就没了，而且**没有任何报错**。
+   */
+  it('createNew() 之后 view() 不动草稿、也不清掉「新建中」的标记', async () => {
+    const store = useIpStore()
+    store.createNew()
+    store.draft.name = '新名字'
+    expect(store.isDraftingNew).toBe(true)
+
+    store.view(1)
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(store.draft.name, '新建中的草稿不能被 view 动掉').toBe('新名字')
+    expect(store.isDraftingNew, '「新建中」的标记不能被 view 清掉').toBe(true)
+    expect(store.currentId, 'view 只改「在看谁」').toBe(1)
+  })
 })

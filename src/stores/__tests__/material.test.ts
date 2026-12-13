@@ -698,4 +698,74 @@ describe('素材 store', () => {
     expect(store.progress, '跑完的汇总要留着，用户切回页面还能看到结果').not.toBeNull()
     expect(store.progress?.msg).toBe('处理 3 个源，抓到 5 条')
   })
+
+  /**
+   * **没人被选中时，列表要连同「正在看的人设」一起清空。**
+   *
+   * 界面上**没有任何筛选条件**、内容却还是上一个人设的素材时，
+   * 用户会以为那是自己的——这比空列表危险得多。
+   *
+   * **为什么连 `viewedIpId` 一起清**：它是「正在看的人设」。
+   * 没人被选中时就没有人在看；留着它，上一个人设的采集任务结束时
+   * 会把它的素材**重新灌回**这个空列表（`onProgress` 靠它决定要不要刷新）。
+   */
+  it('没人被选中时清空列表，也清掉「正在看的人设」', async () => {
+    const store = useMaterialStore()
+    await store.loadMaterials(1)
+    expect(store.materials).toHaveLength(1)
+    expect(store.viewedIpId).toBe(1)
+
+    store.clearMaterials()
+
+    expect(store.materials, '没人被选中时列表必须清空').toHaveLength(0)
+    expect(store.viewedIpId, '没人被选中时就没有人在看').toBeNull()
+  })
+
+  /**
+   * **请求被拒时，上一轮的汇总要留着。**
+   *
+   * `collect()` 开头会把上一轮的进度清掉（否则进度条一直显示上一轮的
+   * 100% 成功态，看着像已经采完了）。但后端**拒收**这次采集时
+   * （同一个人设已经有采集在跑），这次压根没开始——
+   * 用户看到的应该是**上一轮的汇总**，而不是一片空白。
+   */
+  it('collect() 请求被拒时，上一轮的汇总还在', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 9, pct: 100, msg: '处理 3 个源，抓到 5 条', done: true })
+    expect(store.progress?.done).toBe(true)
+
+    // 后端拒收这次采集
+    api.collectMaterials.mockReset()
+    api.collectMaterials.mockRejectedValue(new Error('collect slot busy'))
+    await store.collect(1)
+
+    expect(store.progress, '请求失败时该看到上一轮的汇总，而不是一片空白').not.toBeNull()
+    expect(store.progress?.msg).toBe('处理 3 个源，抓到 5 条')
+  })
+
+  /**
+   * **`progressByTask` 与 `progress` 必须是同一个口径。**
+   *
+   * `progress`（最近一条）在退订时只清「还没跑完」的——跑完的那条是**汇总**，
+   * 留着它用户切回页面还能看到结果。而 `progressByTask` 早先被**无条件清空**，
+   * 两个口径不一致：同一件事，两份数据两个说法。
+   *
+   * 没跑完的那条是中间态（正在采集：XXX）——退订之后它的终态永远收不到，
+   * 留着它，界面上会永远显示「正在采集：XXX」。
+   */
+  it('stopListening() 与 progress 同一个口径：只清「还没跑完」的进度条目', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+    handler?.({ job: 'collect_materials', taskId: 1, pct: 50, msg: '抓取中', done: false })
+    handler?.({ job: 'collect_materials', taskId: 2, pct: 100, msg: '甲完成', done: true })
+    handler?.({ job: 'collect_materials', taskId: 3, pct: 100, msg: '乙完成', done: true })
+    expect(Object.keys(store.progressByTask).sort()).toEqual(['1', '2', '3'])
+
+    store.stopListening()
+
+    expect(store.progressByTask[1], '没跑完的那条要清掉（终态永远收不到）').toBeUndefined()
+    expect(store.progressByTask[2]?.msg, '跑完的汇总要留着').toBe('甲完成')
+    expect(store.progressByTask[3]?.msg, '跑完的汇总要留着').toBe('乙完成')
+  })
 })

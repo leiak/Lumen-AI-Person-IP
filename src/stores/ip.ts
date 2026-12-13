@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { getIpProfile, listIps, saveIpProfile, previewPrompt } from '../api/ip'
 import { withToast } from '../api/client'
 import type { IpProfile, PromptPreview } from '../types/models'
@@ -57,6 +57,15 @@ export const useIpStore = defineStore('ip', () => {
    * 两者得分开，否则「切到别的页面再回来」就把新草稿冲掉了。
    */
   const draftingNew = ref(false)
+  /**
+   * 「正在新建」的**只读**出口。
+   *
+   * 改它只能走 `createNew()` / `select()` / `save()`——
+   * 所以对外只给读，不给写。
+   * 页面用它把「正在新建」和「还没选人设」两种情况分开说清楚
+   * （`currentId` 是 null 时，这两者光看 `currentId` 分不开）。
+   */
+  const isDraftingNew = computed(() => draftingNew.value)
   /** 四段提示词预览 */
   const preview = ref<PromptPreview | null>(null)
 
@@ -92,6 +101,25 @@ export const useIpStore = defineStore('ip', () => {
       draftingNew.value = false
       schedulePreview()
     }
+  }
+
+  /**
+   * **只看**某个人设：只改「现在在看谁」，**不动草稿**。
+   *
+   * **为什么要有它**：`select()` 的语义是「我要**编辑**这个人设」——
+   * 它会写 `draft`、清掉「新建中」的标记，还排一次预览请求。
+   * 而素材库页换人设的语义只是「我要**看**这个人设的素材」，
+   * 跟人设配置页正在编辑的那份草稿**没有关系**。
+   *
+   * 早先两边共用 `select()`，于是**在素材库页换个人设**，
+   * 人设配置页里**没保存的草稿**就被冲掉了——包括刚敲了一半的「新建」草稿。
+   * 而素材库页的空状态文案还在教用户「去上面选个人设」，
+   * 等于**界面在教用户丢数据**。
+   *
+   * 「在看谁」与「在编辑谁」是两个量：前者是 `currentId`，后者是 `draft`。
+   */
+  function view(id: number): void {
+    currentId.value = id
   }
 
   /**
@@ -192,8 +220,8 @@ export const useIpStore = defineStore('ip', () => {
   }
 
   return {
-    ips, draft, currentId, preview,
-    loadIps, select, ensureSelected, createNew, save,
+    ips, draft, currentId, preview, isDraftingNew,
+    loadIps, select, view, ensureSelected, createNew, save,
     schedulePreview, refreshPreview, cancelPreview,
     fieldValue, setField,
   }

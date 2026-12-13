@@ -133,9 +133,14 @@ const emptyDescription = computed(() => {
   if (ipOptions.value.length === 0) {
     return '还没有人设。先到「人设配置」建一个，才能采集与录入素材。'
   }
-  // **有人设但当前没选中**（比如正在「新建」一个人设）：
-  // 采集与录入都要有人设，采集按钮是禁用的——别再教用户「点采集」。
+  // **有人设但当前没选中**。分两种情况说清楚：
+  // - 「正在新建」：草稿还没存下来。这时候在上面选一个人设**不会**冲掉那份草稿
+  //   （素材库页换人设只改「在看谁」），但新建的这个自己还没有素材。
+  // - 只是没选：老老实实让人先选一个。
   if (currentIpId.value == null) {
+    if (ip.isDraftingNew) {
+      return '正在新建人设：可以先在上方选一个人设看它的素材，或回「人设配置」把新建的这个存下来。'
+    }
     return '先在上方选择人设，才能查看与采集素材。'
   }
   return '还没有素材。点「采集」从订阅源抓，或在下方手动录入。'
@@ -143,7 +148,12 @@ const emptyDescription = computed(() => {
 
 /** 重新拉素材。 */
 async function reload() {
-  if (currentIpId.value == null) return
+  if (currentIpId.value == null) {
+    // **没人选中就把列表清空**：否则界面上没有任何筛选条件，
+    // 内容却还是上一个人设的素材——用户会以为那是自己的。
+    mat.clearMaterials()
+    return
+  }
   await mat.loadMaterials(currentIpId.value)
 }
 
@@ -156,7 +166,9 @@ async function onCategory(value: string | number | null) {
 /** 切换人设。 */
 function onIpChange(value: string | number | null) {
   if (value == null) return
-  void ip.select(Number(value))
+  // **只改「在看谁」，不动人设配置页的草稿**：
+  // 这里换人设是「我要看这个人设的素材」，不是「我要编辑它」。
+  ip.view(Number(value))
 }
 
 /** 手动录入。 */

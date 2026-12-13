@@ -83,7 +83,7 @@ onUnmounted(() => store.cancelPreview())
         <n-space>
           <n-select
             v-if="options.length"
-            :value="store.currentId"
+            :value="store.draft.id || null"
             :options="options"
             placeholder="选择人设"
             style="width: 220px"
