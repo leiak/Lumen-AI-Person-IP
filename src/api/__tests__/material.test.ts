@@ -28,18 +28,31 @@ import {
  * `src-tauri/tests/material_commands.rs`。
  */
 describe('api/material 命令契约', () => {
-  it('命令名与参数键不得漂移', async () => {
+  /**
+   * 依次调用全部命令，返回 invoke 的调用记录。
+   *
+   * **每次都调用同一组**：命令名、参数键、载荷都是**成对**的契约，
+   * 分开测就看不出「哪条命令配哪份参数」。
+   *
+   * **先重置 mock**：否则上一条用例的调用会混进这一条的断言里。
+   */
+  async function callAll() {
+    vi.mocked(invoke).mockReset()
     vi.mocked(invoke).mockResolvedValue([] as never)
-
     await listMaterials(7)
     await addMaterial({ ipId: 7, title: '标题' })
     await collectMaterials(7)
     await listSources()
-    await saveSource({} as never)
+    await saveSource({ id: 0, name: '源', url: 'https://example.com/feed.xml' })
     await deleteSource(3)
     await listTaskRuns()
+    return vi.mocked(invoke).mock.calls
+  }
 
-    expect(vi.mocked(invoke).mock.calls.map((c) => c[0])).toEqual([
+  it('命令名不得漂移', async () => {
+    const calls = await callAll()
+
+    expect(calls.map((c) => c[0])).toEqual([
       'list_materials',
       'add_material',
       'collect_materials',
@@ -48,22 +61,46 @@ describe('api/material 命令契约', () => {
       'delete_source',
       'list_task_runs',
     ])
+  })
 
-    // 参数键必须是 camelCase
-    expect(vi.mocked(invoke).mock.calls[0][1]).toEqual({
+  it('参数键必须是 camelCase', async () => {
+    const calls = await callAll()
+
+    expect(calls[0][1]).toEqual({
       ipId: 7,
       category: null,
       limit: null,
     })
-    expect(vi.mocked(invoke).mock.calls[1][1]).toEqual({
+    expect(calls[1][1]).toEqual({
       ipId: 7,
       title: '标题',
       content: null,
       url: null,
       category: null,
     })
-    expect(vi.mocked(invoke).mock.calls[2][1]).toEqual({ ipId: 7 })
-    expect(vi.mocked(invoke).mock.calls[4][1]).toEqual({ source: {} })
-    expect(vi.mocked(invoke).mock.calls[5][1]).toEqual({ id: 3 })
+    expect(calls[2][1]).toEqual({ ipId: 7 })
+    // `list_sources` **不带任何参数**——后端那条命令也没有参数。
+    expect(calls[3][1]).toBeUndefined()
+    expect(calls[5][1]).toEqual({ id: 3 })
+    // `list_task_runs` 的可选参数传 `null`（后端那条命令的 `limit` 也是可选的）。
+    expect(calls[6][1]).toEqual({ limit: null })
+  })
+
+  /**
+   * `save_source` 的载荷必须**原样透传**：
+   * 装在 `{ source: ... }` 里的就是调用方给的那一份，
+   * 没有被加工，也没有被丢掉任何字段。
+   *
+   * **为什么不能用空对象占位**：传 `{}` 的话，
+   * 这条断言只能证明「外层包装键叫 source」——
+   * 载荷被换成 `{}` 转发，后端会拿不到 name 与 url，
+   * 用户一个采集源都建不起来，而**没有一条测试会红**。
+   */
+  it('saveSource 的载荷必须原样透传', async () => {
+    const calls = await callAll()
+
+    expect(calls[4][1]).toEqual({
+      source: { id: 0, name: '源', url: 'https://example.com/feed.xml' },
+    })
   })
 })

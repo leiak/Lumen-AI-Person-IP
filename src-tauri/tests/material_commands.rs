@@ -7,7 +7,8 @@
 //! 它带 `tauri::AppHandle` 参数，而 `AppHandle<Wry>` 没有实现
 //! `CommandArg<'_, MockRuntime>`——注册进 mock 的 `generate_handler!` 会**编译报错**。
 //! 它的契约由前端测试（`src/api/__tests__/material.test.ts`）与
-//! `tests/collect_pipeline.rs`（端到端驱动 `collector::collect_all`）补上。
+//! **将来**的 Task 14 `tests/collect_pipeline.rs`（端到端驱动
+//! `collector::collect_all`）补上。
 
 use ip_desk_lib::commands::material;
 use ip_desk_lib::commands::task;
@@ -102,28 +103,82 @@ fn partial_source_json(id: i64, name: &str) -> Value {
     })
 }
 
-/// **部分更新不许静默重置字段**（IPC 层的契约）。
+/// **部分更新不许静默重置 `enabled`**——源甲：**启用中**。
 ///
-/// 先建一个**已停用**、权重 `2.5` 的源，再只发 `{ id, name }`：
-/// - `enabled` 必须仍是 `false`（用户刚停用的源不许又活过来）；
-/// - `weight` 必须仍是 `2.5`（不许被重置成 `1.0`）。
+/// 断言值取 `true`。这一点很关键：`true` **不等于**任何「可能的默认值」
+/// ——`SourceConfig::default().enabled` 是 `true`，但 serde 的 `bool` 默认值
+/// 恰好是 `false`。所以断言 `true` 能杀死两类变异：
+/// - `enabled: input.enabled.unwrap_or(false)`（把启用中的源静默停用）；
+/// - `SourceConfigInput.enabled` 从 `Option<bool>` 退化成 `bool` + `#[serde(default)]`
+///   （serde 的 `bool` 默认值就是 `false`）——`models.rs` 整段设计正是为了防它。
+///
+/// **只断 `false` 侧是恒真的**：`false` 既是「保留旧值」的结果，
+/// 也是「被默认值重置成 false」的结果——那样断言照样绿。
+/// 反向由源乙那条（`partial_source_update_over_ipc_keeps_enabled_false`）守着。
+///
+/// **失败场景**：用户建了一个**启用中**的源（绝大多数源都是这个状态），
+/// 在界面上改一下它的名字 → 前端发 `{ id, name }` → 后端把 `enabled` 写成 `false`
+/// → `list_enabled_rss` 把它跳过 → **采集器再也不抓这个源了**：
+/// 没有报错、没有提示，界面上的源还亮着。
 ///
 /// 以前 `save_source` 收的是 `SourceConfig`，容器级 `#[serde(default)]`
-/// 会把缺的字段补成默认值——于是这两个字段**被静默改掉**，用户毫无察觉。
+/// 会把缺的字段补成默认值——于是字段**被静默改掉**，用户毫无察觉。
 ///
 /// **Task 9i 只在 domain 层测过这一条**；IPC 这一层
 /// （`{ "source": { ... } }` 的嵌套形状）还没钉过——这里补上。
 #[test]
-fn partial_source_update_over_ipc_keeps_enabled_and_weight() {
+fn partial_source_update_over_ipc_keeps_enabled_true() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+
+    // 先建一个**启用中**、权重 2.5 的源。
+    let mut src = source_json("源甲", "https://a.com/rss");
+    src["enabled"] = json!(true);
+    src["weight"] = json!(2.5);
+    let saved = invoke(&app, "save_source", json!({ "source": src })).expect("新建应成功");
+    let id = saved["id"].as_i64().expect("应返回 id");
+    assert_eq!(saved["enabled"], true, "新建时该是启用中");
+
+    // 只发 `{ id, name }`——其余字段一个都不传。
+    let updated = invoke(
+        &app,
+        "save_source",
+        json!({ "source": partial_source_json(id, "新名字") }),
+    )
+    .expect("部分更新应成功");
+
+    assert_eq!(updated["name"], "新名字");
+    assert_eq!(
+        updated["enabled"], true,
+        "没传 enabled 不该把它停用（停用后采集器会跳过它，且没有任何提示），实际: {}",
+        updated["enabled"]
+    );
+    assert!(
+        (updated["weight"].as_f64().expect("权重应是数字") - 2.5).abs() < 1e-9,
+        "没传 weight 不该被重置成 1.0，实际: {}",
+        updated["weight"]
+    );
+}
+
+/// **部分更新不许静默重置 `enabled`**——源乙：**已停用**。
+///
+/// 这是源甲的**反向**：源甲断言「启用中不许变停用」，这条断言
+/// 「已停用不许变启用」——它杀死 `enabled: input.enabled.unwrap_or(true)`
+/// （用户刚停用的源又活过来了）。
+///
+/// **两条必须成对**：只断一边，另一边的变异就是存活的。
+#[test]
+fn partial_source_update_over_ipc_keeps_enabled_false() {
     let dir = tempfile::tempdir().expect("创建临时目录");
     let app = mock_app(dir.path());
 
     // 先建一个**已停用**、权重 2.5 的源。
-    let mut src = source_json("源", "https://a.com/rss");
+    let mut src = source_json("源乙", "https://b.com/rss");
     src["enabled"] = json!(false);
     src["weight"] = json!(2.5);
     let saved = invoke(&app, "save_source", json!({ "source": src })).expect("新建应成功");
     let id = saved["id"].as_i64().expect("应返回 id");
+    assert_eq!(saved["enabled"], false, "新建时该是停用状态");
 
     // 只发 `{ id, name }`——其余字段一个都不传。
     let updated = invoke(
@@ -136,13 +191,51 @@ fn partial_source_update_over_ipc_keeps_enabled_and_weight() {
     assert_eq!(updated["name"], "新名字");
     assert_eq!(
         updated["enabled"], false,
-        "没传 enabled 不该把它改回启用，实际: {}",
+        "没传 enabled 不该把它改回启用（用户刚停用的源不该又活过来），实际: {}",
         updated["enabled"]
     );
     assert!(
         (updated["weight"].as_f64().expect("权重应是数字") - 2.5).abs() < 1e-9,
         "没传 weight 不该被重置成 1.0，实际: {}",
         updated["weight"]
+    );
+}
+
+/// **部分更新不许静默清空 `category`**（IPC 层的契约）。
+///
+/// `SourceConfigInput.category` 是**双层** `Option<Option<String>>`：
+/// - **不传这个键** = 「不动它」；
+/// - 传 `null` = 「显式清空」。
+///
+/// 所以只发 `{ id, name }` 时，分类必须**原样保留**——
+/// 被清空的话，列表页上的分类会静悄悄消失（用户刚整理好的分类没了）。
+///
+/// **断言值取「非空分类」**：清空后的结果是 `null`，
+/// 与「保留非空分类」**不同**——这条断言才有鉴别力。
+#[test]
+fn partial_source_update_over_ipc_keeps_category() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+
+    // 建源时带一个**非空**分类。
+    let mut src = source_json("源丙", "https://c.com/rss");
+    src["category"] = json!("干货素材");
+    let saved = invoke(&app, "save_source", json!({ "source": src })).expect("新建应成功");
+    let id = saved["id"].as_i64().expect("应返回 id");
+    assert_eq!(saved["category"], "干货素材", "新建时分类应落库");
+
+    // 只发 `{ id, name }`——`category` 这个键**一个都没传**。
+    let updated = invoke(
+        &app,
+        "save_source",
+        json!({ "source": partial_source_json(id, "新名字") }),
+    )
+    .expect("部分更新应成功");
+
+    assert_eq!(
+        updated["category"], "干货素材",
+        "没传 category 不该把它清空（没传 = 不动它），实际: {}",
+        updated["category"]
     );
 }
 
@@ -214,15 +307,35 @@ fn list_materials_rejects_snake_case_ip_id() {
     );
 }
 
-/// 可选参数**不传**不能报 "missing required key"。
+/// 可选参数**不传**不能报 "missing required key"，也**不该套上筛选**。
+///
+/// **先录一条素材再断言**：表是空的时候，「返回空数组」是**恒真**的——
+/// 就算实现错误地套用了筛选条件（或者把列表查空了），它也照样绿。
+/// 录一条之后，「返回**那一条**」才有鉴别力。
 #[test]
 fn list_materials_works_without_optional_keys() {
     let dir = tempfile::tempdir().expect("创建临时目录");
     let app = mock_app(dir.path());
     let ip_id = seed_ip(&app);
 
+    // 先录一条素材——表**不为空**，断言才有鉴别力。
+    let saved = invoke(
+        &app,
+        "add_material",
+        json!({ "ipId": ip_id, "title": "一条素材" }),
+    )
+    .expect("录入应成功");
+    let material_id = saved["id"].as_i64().expect("应返回 id");
+
+    // 不传 `category` / `limit` —— 两个可选键缺失不该报错，更不该套上筛选。
     let list = invoke(&app, "list_materials", json!({ "ipId": ip_id })).expect("缺可选键不应报错");
-    assert!(list.as_array().expect("应是数组").is_empty());
+    let arr = list.as_array().expect("应是数组");
+    assert_eq!(
+        arr.len(),
+        1,
+        "不传可选键不该套筛选——刚录的那一条必须在列表里"
+    );
+    assert_eq!(arr[0]["id"], material_id, "列表里就该是刚录的那一条");
 }
 
 /// 标题为空要返回**可读的中文错误**。
