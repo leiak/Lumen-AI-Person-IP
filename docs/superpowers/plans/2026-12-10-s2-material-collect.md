@@ -6056,7 +6056,39 @@ async fn fetch_source(source: &SourceConfig) -> Result<Vec<FeedEntry>, String> {
 ///
 /// **必须在 tokio 运行时里调用**：内部用 `tokio::task::spawn_blocking` 做数据库调用。
 /// 应用的异步运行时就是 tokio（命令层的任务就跑在上面）；单元测试里用 `#[tokio::test]`。
-pub async fn collect_all<F>(pool: DbPool, ip_id: i64, mut on_progress: F) -> CollectReport
+///
+/// **总时长上限**是生产值（`COLLECT_TIME_LIMIT_SECS`）；
+/// 想跑别的上限用 `collect_all_with_limit`。
+pub async fn collect_all<F>(pool: DbPool, ip_id: i64, on_progress: F) -> CollectReport
+where
+    F: FnMut(u8, &str) + Send + 'static,
+{
+    collect_all_with_limit(
+        pool,
+        ip_id,
+        Duration::from_secs(COLLECT_TIME_LIMIT_SECS),
+        on_progress,
+    )
+    .await
+}
+
+/// 跑一轮采集，**总时长上限可注入**。
+///
+/// **为什么要能注入**：上限写死成 180 秒时，「撞上限」这条分支在测试里
+/// **根本跑不到**——把「已达上限」那两句文案改成别的字，**没有一条测试会红**。
+/// 上限做成参数之后，测试能传一个**明确小于**某个源耗时的值，
+/// 把「被掐断」这条分支真的走一遍（并顺带验「已入库的素材保不保留」）。
+///
+/// **上限的秒数要用实际注入的那个值**：写死 180 的话，
+/// 注入「0 秒」的测试会看到「已达总时长上限（180 秒）」——与实际不符。
+///
+/// 进度事件契约与 `collect_all` **完全一致**（见那个函数的注释）。
+pub async fn collect_all_with_limit<F>(
+    pool: DbPool,
+    ip_id: i64,
+    limit: Duration,
+    mut on_progress: F,
+) -> CollectReport
 where
     F: FnMut(u8, &str) + Send + 'static,
 {
@@ -6111,9 +6143,10 @@ where
         if source.kind != source_config::KIND_RSS {
             continue;
         }
-        if start.elapsed() >= Duration::from_secs(COLLECT_TIME_LIMIT_SECS) {
+        if start.elapsed() >= limit {
             report.errors.push(format!(
-                "采集已达总时长上限（{COLLECT_TIME_LIMIT_SECS} 秒），已停止"
+                "采集已达总时长上限（{} 秒），已停止",
+                limit_secs(limit)
             ));
             hit_time_limit = true;
             break;
@@ -6239,6 +6272,21 @@ where
 /// 会以为另外 250 条丢了。
 fn truncated_count(entries_len: usize, materials_len: usize) -> i64 {
     entries_len.saturating_sub(materials_len) as i64
+}
+
+/// 把总时长上限渲染成「秒数」这几个字里的那个数。
+///
+/// **整数秒就渲染成整数**（180 秒 → `180`，不是 `180.0`），
+/// 免得生产文案变成「已达总时长上限（180.0 秒）」。
+/// 不到一秒的时限（小数）照实渲染（0.3 秒）——**不取整**，
+/// 取整会把「0.3 秒」说成「0 秒」，与实际不符。
+fn limit_secs(limit: Duration) -> String {
+    let secs = limit.as_secs_f64();
+    if secs.fract() == 0.0 {
+        format!("{}", secs as u64)
+    } else {
+        format!("{secs}")
+    }
 }
 
 #[cfg(test)]
@@ -6814,6 +6862,76 @@ mod tests {
         );
     }
 
+    /// **撞上总时长上限**这条分支必须真的被走到。
+    ///
+    /// 以前上限写死成 180 秒，这条分支在测试里**根本跑不到**——
+    /// 把「已达上限」那两句文案改成别的字，全部测试照样全绿。
+    ///
+    /// 上限做成可注入之后，传 **0 秒**：第一个源还没轮到处理就被掐断。
+    /// 于是这里能验三件事：
+    /// 1. 收尾进度是「采集已停止：达到总时长上限」（**不是**「采集完成」）；
+    /// 2. 报告里记着一条时限错误（**不静默截断**）；
+    /// 3. **秒数用的是实际注入的上限**（0），不是写死的 180。
+    ///
+    /// **这条路径不联网**：上限检查在取内容之前。
+    #[tokio::test]
+    async fn collect_all_stops_when_the_time_limit_is_reached() {
+        let (_dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        // 库里**有一个源**——上限检查在循环**里面**，一个源都没有的话
+        // 那个分支根本不会走到。
+        seed_source(&pool, "源A");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u8, String)>::new()));
+        let sink = seen.clone();
+        let report = collect_all_with_limit(
+            pool.clone(),
+            ip_id,
+            Duration::from_secs(0),
+            move |pct, msg| {
+                sink.lock().expect("锁进度").push((pct, msg.to_string()));
+            },
+        )
+        .await;
+
+        assert_eq!(report.sources, 0, "撞上限时一个源都没处理");
+        assert_eq!(report.fetched, 0, "撞上限时不该抓到任何条目");
+        assert_eq!(report.inserted, 0, "撞上限时不该入库任何条目");
+        assert_eq!(
+            report.errors.len(),
+            1,
+            "撞上限必须记一条错误（不许静默截断），实际: {:?}",
+            report.errors
+        );
+        assert!(
+            report.errors[0].contains("总时长上限"),
+            "错误文案要说清是撞了总时长上限，实际: {}",
+            report.errors[0]
+        );
+        assert!(
+            report.errors[0].contains("0 秒"),
+            "秒数要用**实际注入**的上限（这里是 0），不能写死 180，实际: {}",
+            report.errors[0]
+        );
+
+        let seen = seen.lock().expect("锁进度");
+        assert_eq!(
+            *seen.last().expect("应有最后一条进度"),
+            (100, "采集已停止：达到总时长上限".to_string()),
+            "撞上限的收尾文案必须是「采集已停止：达到总时长上限」"
+        );
+    }
+
+    /// `limit_secs` 的渲染：**整数秒不拖小数点**，小数照实渲染。
+    ///
+    /// 生产上限是 180 秒——写成「180.0 秒」的话，生产文案就变了样。
+    #[test]
+    fn the_time_limit_is_rendered_in_whole_seconds() {
+        assert_eq!(limit_secs(Duration::from_secs(180)), "180");
+        assert_eq!(limit_secs(Duration::from_secs(0)), "0");
+        assert_eq!(limit_secs(Duration::from_millis(300)), "0.3");
+    }
+
     /// `collect_all` 遇到**被停用的源**时：计入 `skipped`、**不记错误**、不发网络请求。
     ///
     /// 这条路径**不联网**：停用源在 fetch 之前就 `continue` 了。
@@ -7286,7 +7404,8 @@ use crate::state::AppState;
 
 // **本文件同时承担三件事**：Tauri 命令的适配层（6 个 `#[tauri::command]`），
 // 采集任务的状态机编排（`run_collect_job` / `finish_collect_job` /
-// `mark_task_running` / `write_task_result`）与报告文案（`summarize`），
+// `mark_task_running` / 写任务结果的入口 `TaskResultWriter`）与报告文案
+// （`summarize` 与 `summarize_progress`），
 // 以及**进程级的采集位注册表**（`RUNNING_COLLECTS` / `CollectSlot`）。
 //
 // 编排部分**刻意不依赖 Tauri**——进度出口是注入的 sink，所以它能被单测直接驱动；
@@ -7376,6 +7495,23 @@ type ProgressSink = Arc<dyn Fn(Progress) + Send + Sync>;
 /// **用 `Arc<dyn Fn(..)>` 而不是泛型 `FnOnce`**：重试要把闭包**再搬一次**，
 /// `FnOnce` 只能搬一次；`Arc` 克隆的是指针，闭包本体不动。
 type WriteOp = Arc<dyn Fn(&DbConn) -> Result<(), String> + Send + Sync>;
+
+/// **写任务结果**这一步的写入口（可注入）。
+///
+/// **为什么要能注入**：「写任务结果失败 → 再尽力标一次 failed」这条恢复路径
+/// 用**同一个连接池造不出来**：
+/// - `task_run::finish` 是 `UPDATE … WHERE id = ?1`——它只在**行不存在**
+///   （或 SQL 报错）时失败；
+/// - `task_run::finish_if_not_finished` 多一个 `AND status IN ('queued','running')`，
+///   行不存在时它返回 `Ok(false)`——**不报错**。
+///
+/// 于是「第一次写报 `Err`、第二次写真的改到了行」在同一张库上**自然不可能发生**。
+/// 之前那条用例用「一张没迁移过的库」当目标库，**两次写都失败**，
+/// 任务行的 `status` 从头到尾**没人读过**——整条恢复路径零覆盖。
+///
+/// 把这一步做成**可替换的写入口**（生产传真实实现，测试传一个会失败的实现），
+/// 这条路径才**测得到**。**生产行为不变**：生产传的就是原来那个实现。
+type TaskResultWriter = Arc<dyn Fn(&DbConn, i64, &str, &str) -> Result<(), String> + Send + Sync>;
 
 /// 列出某人设的素材。
 #[tauri::command]
@@ -7613,14 +7749,45 @@ async fn finish_collect_job(
     report: &CollectReport,
     sink: ProgressSink,
 ) {
+    finish_collect_job_with(pool, task_id, report, sink, real_task_result_writer()).await
+}
+
+/// 收尾编排，**「写任务结果」这一步的写入口可注入**。
+///
+/// **生产入口是 `finish_collect_job`**（传真实的写入口）；
+/// 这里多出来的那个参数只为**测那条恢复路径**（见 `TaskResultWriter` 的注释）。
+/// **生产行为不变**。
+async fn finish_collect_job_with(
+    pool: DbPool,
+    task_id: i64,
+    report: &CollectReport,
+    sink: ProgressSink,
+    write_result: TaskResultWriter,
+) {
+    // **任务行文案**：错误语境 → 错误文案的标点口径（分句冒号**半角**）。
     let message = summarize(report);
+    // **进度文案**：进度语境 → 进度文案的标点口径（分句冒号**全角**）。
+    //
+    // **两种口径故意不同**：任务行记的是「哪里失败了、为什么」（错误文案），
+    // 进度行说的是「这一轮干完了没有」（进度文案）——语境不同，标点口径就不同。
+    // 采集器自己发的每一条进度（「正在采集：源A」）都是全角，
+    // 终态进度**必须**跟它们同口径，否则用户看到的是「前面全角、最后一条半角」。
+    let progress_message = summarize_progress(report);
     let status = if report.errors.is_empty() {
         task_run::STATUS_SUCCESS
     } else {
         task_run::STATUS_FAILED
     };
-    let final_msg = match write_task_result(pool.clone(), task_id, status, &message).await {
-        Ok(()) => message,
+    let writer = write_result.clone();
+    let status = status.to_string();
+    let write_outcome = write_with_retry(
+        pool.clone(),
+        "写入任务结果",
+        Arc::new(move |c: &DbConn| writer(c, task_id, &status, &message)),
+    )
+    .await;
+    let final_msg = match write_outcome {
+        Ok(()) => progress_message,
         Err(msg) => {
             tracing::error!(error = %msg, "写入采集任务结果失败");
             // **原因写进任务行**：任务行是**错误文案**（半角冒号），
@@ -7629,8 +7796,9 @@ async fn finish_collect_job(
             // 两者混在一条消息里会看到一半一半的冒号。
             let failure = format!("任务结果未能写入数据库: {msg}");
             // 状态写不进去 → 这条任务会永远停在 running。
-            // **再尽力把它标成失败**：这一次写也可能失败（库真的坏了），
-            // 但至少不会留下一条永远「执行中」的行。
+            // **再尽力把它标成失败**：这一次写**也可能**失败（库真的坏了）——
+            // 库彻底坏掉时，那条行**就是**会停在 running，所以这里只能说「尽力」，
+            // 不能承诺「一定不会留下永远执行中的行」。
             let _ = write_with_retry(
                 pool.clone(),
                 "标记任务失败",
@@ -7648,7 +7816,7 @@ async fn finish_collect_job(
             // 至少要让用户从文案里知道「结果没记上」，不能还报喜。
             // **不把 `{msg}` 拼进来**：它是**错误文案**（半角冒号），
             // 拼进**进度文案**（全角冒号）会让同一条消息里两种冒号混用。
-            format!("{message}（任务结果未能写入数据库）")
+            format!("{progress_message}（任务结果未能写入数据库）")
         }
     };
     sink(Progress {
@@ -7714,24 +7882,21 @@ async fn mark_task_running(pool: DbPool, task_id: i64) -> Result<(), String> {
     .await
 }
 
-/// 写任务的最终状态。**失败重试一次**。
-async fn write_task_result(
-    pool: DbPool,
-    task_id: i64,
-    status: &str,
-    message: &str,
-) -> Result<(), String> {
-    let s = status.to_string();
-    let m = message.to_string();
-    write_with_retry(
-        pool,
-        "写入任务结果",
-        Arc::new(move |c: &DbConn| task_run::finish(c, task_id, &s, Some(&m))),
-    )
-    .await
+/// 生产用的「写任务结果」写入口：真的去写 `task_run` 表。
+///
+/// **这是生产路径上唯一实际生效的实现**——`finish_collect_job` 传的就是它。
+/// 之所以把它单独拿出来，是为了让「写任务结果失败」这一步**可以被替换**
+/// （见 `TaskResultWriter`）。
+fn real_task_result_writer() -> TaskResultWriter {
+    Arc::new(|c: &DbConn, task_id: i64, status: &str, message: &str| {
+        task_run::finish(c, task_id, status, Some(message))
+    })
 }
 
-/// 把采集报告压成一句话。
+/// 把采集报告压成一句话（**任务行**文案）。
+///
+/// **口径**：**错误文案**——分句冒号是**半角**「: 」。
+/// 任务行记的是「哪里失败了、为什么」，与后端所有错误文案同一口径。
 ///
 /// **「出错」的口径**：命令层与采集器的收尾文案**必须同源同口径**——
 /// 采集器数的是「出错的**源**」（`report.failed_sources`），
@@ -7743,6 +7908,44 @@ async fn write_task_result(
 /// 会以为另外 250 条丢了。条数取 `report.truncated`（真的被砍掉的），
 /// **不能**用 `fetched - inserted`——那会把「已存在而被更新」的条目也算成被砍掉的。
 fn summarize(report: &CollectReport) -> String {
+    summarize_with(report, |msg| msg.to_string())
+}
+
+/// 把采集报告压成一句话（**进度文案**）。
+///
+/// **与 `summarize` 的唯一区别**：错误详情里的**分句冒号**从半角「: 」
+/// 换成全角「：」——进度文案是这个口径（采集器发的每一条进度都是全角：
+/// 「正在采集：源A」「已跳过停用的源：源A」）。
+///
+/// **信息一个字都不许丢**：任务列表要到 S3 才渲染，
+/// **终态进度文案是 S2 里用户唯一的诊断入口**——
+/// 把错误详情删掉 = 把「哪个源失败了、为什么」从用户眼前拿走。
+/// 所以这里只换标点，不换内容。
+///
+/// **两种口径并存是故意的**：任务行是**错误文案**、进度行是**进度文案**，
+/// 语境不同，标点口径就不同。
+fn summarize_progress(report: &CollectReport) -> String {
+    summarize_with(report, to_progress_punctuation)
+}
+
+/// 把错误文案里的**分句冒号**（半角「: 」）换成进度文案的全角「：」。
+///
+/// **只换「冒号 + 空格」**：URL 里的冒号（`https://…`）后面跟的是 `/`
+/// 不是空格，属于**技术记号**（和 `ip_id` 同性质），**一个字都不许动**——
+/// 把 `https:` 换成 `https：`，用户点不开链接。
+fn to_progress_punctuation(msg: &str) -> String {
+    msg.replace(": ", "：")
+}
+
+/// 汇总文案的**公共骨架**：计数部分与错误详情怎么渲染是分开的两件事。
+///
+/// - 计数部分（几个源、几条、跳过几个、超限几条）**两种口径完全一致**；
+/// - 错误详情由 `render_error` 决定用哪种标点口径
+///   （任务行半角 / 进度行全角）。
+fn summarize_with<F>(report: &CollectReport, render_error: F) -> String
+where
+    F: Fn(&str) -> String,
+{
     let mut s = format!(
         "处理 {} 个源，抓到 {} 条，新增 {} 条，更新 {} 条",
         report.sources, report.fetched, report.inserted, report.updated
@@ -7765,7 +7968,7 @@ fn summarize(report: &CollectReport) -> String {
             s.push_str(&format!("，另有 {system_errors} 处系统级问题"));
         }
         for msg in report.errors.iter().take(3) {
-            s.push_str(&format!("；{msg}"));
+            s.push_str(&format!("；{}", render_error(msg)));
         }
         if report.errors.len() > 3 {
             s.push_str(&format!("；其余 {} 条错误未列出", report.errors.len() - 3));
@@ -8187,18 +8390,231 @@ mod tests {
         // 错误文案用半角冒号、进度文案用全角，
         // 两者混在同一条消息里会看到一半一半的冒号。
         //
-        // **钉后缀，不钉整条消息**：整条消息的前半截来自 `summarize()`，
-        // 它**可能**包含别的源报错的半角冒号（那是错误文案，本就该是半角）——
-        // 钉整条会误伤。后缀是我们自己拼的，钉它最准。
+        // **现在可以钉整条消息了**：终态进度文案走的是**进度口径**的渲染
+        // （`summarize_progress`），错误详情里的分句冒号**已经**被换成全角，
+        // 所以整条消息里**不该再有半角「: 」**。
+        // 以前钉不了整条，是因为错误详情原样进进度（半角）——
+        // 那时只能退而求其次钉后缀；口径统一之后就不必了。
         //
-        // **为什么不用「不含半角冒号」来判**：只有当错误详情那一支恰好带冒号
-        // （「更新任务状态失败: …」）时才抓得住；换成不带冒号的那一支
-        // （「任务不存在，可能已被删除」）就会**漏**——
-        // 断言看着在，其实在放行。
+        // 这条报告**没有错误**，所以整条消息里连一个分句冒号都没有——
+        // 真正带错误详情的那条由
+        // `the_terminal_progress_message_uses_progress_punctuation` 钉。
+        assert!(
+            !last.msg.contains(": "),
+            "终态进度文案里不该有半角冒号（进度文案用全角），实际: {}",
+            last.msg
+        );
         let suffix = last.msg.rsplit_once('（').map(|(_, s)| s).unwrap_or("");
         assert_eq!(
             suffix, "任务结果未能写入数据库）",
             "进度文案的后缀不该嵌错误详情（错误文案用半角冒号、进度文案用全角，混在一起一条消息里两种冒号并存），实际: {}",
+            last.msg
+        );
+    }
+
+    /// **任务行半角、进度行全角**——两种口径**各自钉住**。
+    ///
+    /// **为什么要两种都钉**：它们是**故意**不同的（语境不同）：
+    /// - **任务行**是**错误文案**（「哪里失败了、为什么」）→ 分句冒号**半角**；
+    /// - **进度行**是**进度文案** → 分句冒号**全角**。
+    ///
+    /// 只钉一种的话，把另一种改掉没有测试会红——
+    /// 而用户看到的是「前面全角、最后一条半角」的混排。
+    ///
+    /// **URL 里的冒号不许动**：`https://` 的冒号后面跟的是 `/` 不是空格，
+    /// 属于**技术记号**（和 `ip_id` 同性质）——换成全角会让用户点不开链接。
+    #[test]
+    fn the_task_row_keeps_half_width_colons_and_the_progress_text_does_not() {
+        let mut r = report();
+        r.failed_sources = 1;
+        r.errors = vec!["源A: 采集源返回状态码 404: https://example.com/feed.xml".to_string()];
+
+        // 任务行：半角。
+        let task_text = summarize(&r);
+        assert!(
+            task_text.contains(": "),
+            "任务行是错误文案，分句冒号应是半角，实际: {task_text}"
+        );
+        assert!(
+            task_text.contains("源A: 采集源返回状态码 404"),
+            "任务行应保留错误详情原文，实际: {task_text}"
+        );
+
+        // 进度行：全角。
+        let progress_text = summarize_progress(&r);
+        assert!(
+            !progress_text.contains(": "),
+            "进度文案不该有半角冒号，实际: {progress_text}"
+        );
+        assert!(
+            progress_text.contains("源A：采集源返回状态码 404"),
+            "进度文案应把分句冒号换成全角，实际: {progress_text}"
+        );
+        assert!(
+            progress_text.contains("https://example.com/feed.xml"),
+            "URL 里的冒号是技术记号，不许被换成全角，实际: {progress_text}"
+        );
+        // **信息一个字都不许丢**。
+        assert!(
+            progress_text.contains("源A") && progress_text.contains("404"),
+            "错误详情不许丢（终态进度是 S2 里唯一的诊断入口），实际: {progress_text}"
+        );
+        assert!(
+            progress_text.contains("1 个源出错"),
+            "应报出出错的源数，实际: {progress_text}"
+        );
+    }
+
+    /// **终态进度文案**（用户屏幕上最后那一行）必须按**进度口径**渲染。
+    ///
+    /// 以前终态进度直接用 `summarize()` 的结果——那是**任务行**的口径
+    /// （错误详情半角冒号）。于是用户看到的是：
+    /// 「正在采集：源A」（全角）…… 最后一条「…；源A: 采集源返回状态码 404: https://…」（半角），
+    /// **一条消息里两种冒号并存**。
+    ///
+    /// 这里钉的是**整条**终态进度文案：不含半角「: 」，
+    /// 但**「源A」「404」「1 个源出错」一个都不许丢**——
+    /// 任务列表要到 S3 才渲染，终态进度是 S2 里用户**唯一的诊断入口**。
+    #[tokio::test]
+    async fn the_terminal_progress_message_uses_progress_punctuation() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let t = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+        let (seen, sink) = progress_sink();
+
+        let r = CollectReport {
+            sources: 1,
+            failed_sources: 1,
+            errors: vec!["源A: 采集源返回状态码 404: https://example.com/feed.xml".to_string()],
+            ..Default::default()
+        };
+        finish_collect_job(pool.clone(), t.id, &r, sink).await;
+
+        let seen = seen.lock().expect("锁进度");
+        let last = seen.last().expect("应至少发一条进度");
+        assert!(last.done, "最后一条进度必须是终态（done = true）");
+        let msg = &last.msg;
+        assert!(
+            !msg.contains(": "),
+            "终态进度文案里不该有半角冒号（进度文案用全角），实际: {msg}"
+        );
+        assert!(msg.contains("源A"), "信息不许丢：应指出是哪个源，实际: {msg}");
+        assert!(msg.contains("404"), "信息不许丢：应说清状态码，实际: {msg}");
+        assert!(msg.contains("1 个源出错"), "应报出出错源数，实际: {msg}");
+        assert!(
+            msg.contains("https://example.com/feed.xml"),
+            "URL 里的冒号是技术记号，不许被换成全角，实际: {msg}"
+        );
+
+        // **任务行仍然是错误文案口径**：分句冒号保持半角，详情原文保留。
+        let row = task_row(&pool, t.id);
+        assert_eq!(row.status, task_run::STATUS_FAILED, "有错误应记失败");
+        let row_msg = row.message.as_deref().expect("失败任务应有说明");
+        assert!(
+            row_msg.contains(": "),
+            "任务行是错误文案，分句冒号应是半角，实际: {row_msg}"
+        );
+        assert!(
+            row_msg.contains("源A: 采集源返回状态码 404: https://example.com/feed.xml"),
+            "任务行应保留错误详情原文，实际: {row_msg}"
+        );
+    }
+
+    /// **没有错误时，终态进度文案里不该有多余的分号。**
+    ///
+    /// 错误详情是用「；」串进汇总的——一条错误都没有时，
+    /// 那个「；」不该出现（否则末尾挂着一个孤零零的分号）。
+    #[tokio::test]
+    async fn the_terminal_progress_message_has_no_stray_separator_without_errors() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let t = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+        let (seen, sink) = progress_sink();
+
+        let r = CollectReport {
+            sources: 2,
+            fetched: 5,
+            inserted: 5,
+            ..Default::default()
+        };
+        finish_collect_job(pool.clone(), t.id, &r, sink).await;
+
+        let seen = seen.lock().expect("锁进度");
+        let last = seen.last().expect("应至少发一条进度");
+        assert!(last.done, "最后一条进度必须是终态（done = true）");
+        assert!(
+            !last.msg.contains("；"),
+            "没有错误时不该有多余的分号，实际: {}",
+            last.msg
+        );
+        assert!(
+            last.msg.contains("处理 2 个源"),
+            "计数部分仍应说清处理了几个源，实际: {}",
+            last.msg
+        );
+    }
+
+    /// **「写任务结果失败 → 再尽力标一次 failed」这条恢复路径必须真的走到。**
+    ///
+    /// 以前这条路径**零覆盖**：整块删掉，318 条 Rust 测试 + 63 条前端测试
+    /// 照样全绿。原因是它**造不出来**——
+    /// `task_run::finish` 与 `task_run::finish_if_not_finished` 的失败条件不同，
+    /// 同一个池上「第一次写报 Err、第二次写真的改到了行」自然不可能发生。
+    ///
+    /// 现在「写任务结果」这一步是**可注入的**（见 `TaskResultWriter`）：
+    /// 这里注入一个**必定失败**的写入口，而随后的「标 failed」走**真实**的库。
+    ///
+    /// **断言四件事**：
+    /// 1. 任务行最终是 `failed`（不是永远停在 `running`）；
+    /// 2. `ended_at` 非空；
+    /// 3. `message` 以「任务结果未能写入数据库」开头；
+    /// 4. **终态进度照样发出来了**（`done = true`）——写库失败不能让界面卡住。
+    #[tokio::test]
+    async fn a_failed_task_result_write_still_marks_the_task_failed() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let t = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+        let (seen, sink) = progress_sink();
+
+        // 注入一个**必定失败**的写入口：写任务结果这一步失败，
+        // 而随后的「标 failed」用的是**真实**的写入口（走同一个池）。
+        let failing: TaskResultWriter = Arc::new(
+            |_c: &DbConn, _task_id: i64, _status: &str, _message: &str| {
+                Err("注入的失败：模拟写任务结果失败".to_string())
+            },
+        );
+
+        finish_collect_job_with(
+            pool.clone(),
+            t.id,
+            &CollectReport::default(),
+            sink,
+            failing,
+        )
+        .await;
+
+        let row = task_row(&pool, t.id);
+        assert_eq!(
+            row.status,
+            task_run::STATUS_FAILED,
+            "写任务结果失败后，应尽力把任务标成失败（而不是永远停在 running）"
+        );
+        assert!(row.ended_at.is_some(), "失败的任务应有结束时间");
+        let msg = row.message.as_deref().expect("失败任务应有说明");
+        assert!(
+            msg.starts_with("任务结果未能写入数据库"),
+            "任务行应写明结果没记上，实际: {msg}"
+        );
+
+        let seen = seen.lock().expect("锁进度");
+        let last = seen.last().expect("应至少发一条进度");
+        assert!(
+            last.done,
+            "即使写库失败也必须发终态进度，否则前端进度条永远转圈"
+        );
+        assert!(
+            last.msg.contains("任务结果未能写入数据库"),
+            "终态进度也要告诉用户结果没记上，实际: {}",
             last.msg
         );
     }
@@ -17251,6 +17667,28 @@ describe('api/material 命令契约', () => {
       source: { id: 0, name: '源', url: 'https://example.com/feed.xml' },
     })
   })
+
+  /**
+   * `deleteSource` 成功时必须返回 **`true`**，不能把后端的 `null` 透传出去。
+   *
+   * **后端返回的是 `()`**：Tauri 把它序列化成 JSON `null`。
+   * 直接透传的话，调用方拿到的是 `null`——
+   * 而 `withToast` 在**失败**时也返回 `null`，
+   * 于是「删成功了」与「删失败了」**分不清**，
+   * 页面会把「删失败」当成「删成功」来更新列表。
+   *
+   * **为什么这条断言以前钉不住**：`stores/__tests__/material.test.ts` 里那条
+   * 「删除采集源成功时返回 true 并刷新列表」把**整个 api 层 mock 掉了**
+   * （`vi.mock('../../api/material')` → `mockResolvedValue(true)`），
+   * 真正的包装层根本没被执行；而这个文件里的用例只断言**命令名与参数键**，
+   * 从没断言过**返回值**——把 `return true` 去掉，63 条前端测试照样全绿。
+   */
+  it('deleteSource 成功时必须返回 true（后端的 () 序列化成 null）', async () => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue(null as never)
+
+    await expect(deleteSource(3)).resolves.toBe(true)
+  })
 })
 ```
 
@@ -17408,6 +17846,34 @@ const FEED_UPDATED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 /// 假源站的 robots.txt：禁止抓 `/private`。
 const ROBOTS: &str = "User-agent: *\nDisallow: /private\n";
 
+/// **慢端点**返回的 RSS：只有 1 条条目。
+///
+/// 用来测「撞上总时长上限」那条分支：这个端点会**真的睡够**
+/// （见 `start_server` 里的 `SLOW_DELAY`），于是测试可以传一个
+/// **明确小于**它耗时的上限，把那条分支真的走一遍。
+const SLOW_FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>慢源</title>
+    <link>http://127.0.0.1/</link>
+    <description>测试</description>
+    <item>
+      <title>慢源的一条：耗时足够长</title>
+      <link>http://127.0.0.1/slow/1</link>
+      <description>慢源的摘要</description>
+    </item>
+  </channel>
+</rss>"#;
+
+/// 慢端点**真的睡多久**。
+///
+/// **必须真的睡**（而不是「假装慢」）：撞上限这条分支是靠
+/// `Instant::elapsed()` 判的，端点不真的慢，测试就永远撞不上上限。
+///
+/// 取 **1.5 秒**：比测试用的上限（0.8 秒）**明确大**——
+/// 不取「刚好卡在边界上」的值，那种值在机器负载高时会 flaky。
+const SLOW_DELAY: Duration = Duration::from_millis(1500);
+
 /// 生成一个含 `n` 条条目的 RSS。
 ///
 /// 条目的**标题与链接各不相同**——指纹是 `sha256(source_id \x1f url \x1f title)`
@@ -17506,6 +17972,17 @@ fn start_server() -> u16 {
                     "/private/feed.xml" => {
                         ("200 OK", "application/rss+xml; charset=utf-8", FEED)
                     }
+                    // **慢端点**：先真的睡够，再回响应。
+                    // 睡在**这条连接的线程**里——每个连接一个线程，
+                    // 所以不会挡住别的请求（`/robots.txt` 照常秒回）。
+                    "/slow/feed.xml" => {
+                        thread::sleep(SLOW_DELAY);
+                        (
+                            "200 OK",
+                            "application/rss+xml; charset=utf-8",
+                            SLOW_FEED,
+                        )
+                    }
                     "/big/feed.xml" => (
                         "200 OK",
                         "application/rss+xml; charset=utf-8",
@@ -17564,6 +18041,29 @@ fn setup(port: u16, path: &str) -> (tempfile::TempDir, db::DbPool, i64) {
         .expect("保存采集源");
         (dir, pool, ip_id)
     }
+}
+
+/// 再加一个采集源，返回它的 id。
+///
+/// 源按 **id 升序**被采集（`source_config::list` 是 `ORDER BY id`），
+/// 所以「先加的源先被采」——这决定了「第一个源很慢、第二个源快」
+/// 那种场景的顺序。
+fn add_source(pool: &db::DbPool, name: &str, url: &str) -> i64 {
+    let saved = source_config::save(
+        pool,
+        &SourceConfig {
+            id: 0,
+            kind: "rss".to_string(),
+            name: name.to_string(),
+            url: url.to_string(),
+            category: None,
+            weight: 1.0,
+            enabled: true,
+            created_at: None,
+        },
+    )
+    .expect("保存采集源");
+    saved.id
 }
 
 /// **同一 RSS 重复采集不产生重复行** —— S2 的核心验收点。
@@ -17807,6 +18307,76 @@ async fn collected_materials_are_classified_and_scored() {
     assert!(
         other.hot_score.is_some(),
         "没有 pubDate 的条目也要打分（时效未知不等于不打分）"
+    );
+}
+
+/// **撞上总时长上限**：已经入库的素材**必须保留**，计数不许丢。
+///
+/// 这条守的是「上限把采集掐断」这条分支的**后果**：
+/// 以前上限写死成 180 秒，这条分支在测试里**根本跑不到**——
+/// 把「已达上限」的文案改掉，没有一条测试会红。
+///
+/// **场景**：第一个源很慢（假服务真的睡 1.5 秒），第二个源很快。
+/// 上限取 **0.8 秒**——**明确小于**慢源耗时，不取「刚好卡在边界上」的值
+/// （那种值在机器负载高时会 flaky）。
+///
+/// 于是：第一个源处理完（素材入库、`inserted = 1`），
+/// 进第二个源之前撞上限 → 第二个源**没被处理**。
+///
+/// **断言**：
+/// - 第一个源的素材**确实在库里**（掐断**不许**回滚已入库的数据）；
+/// - `inserted == 1`（计数不许丢）；
+/// - `sources == 1`（第二个源没被处理）；
+/// - 时限错误已记进报告（**不静默截断**）。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_time_limit_stops_the_run_but_keeps_what_was_already_collected() {
+    http::set_min_interval(Duration::from_millis(10));
+
+    let port = start_server();
+    let (_dir, pool, ip_id) = setup(port, "/slow/feed.xml");
+    // 第二个源排在后面（源按 id 升序被采）。
+    add_source(
+        &pool,
+        "第二个源",
+        &format!("http://127.0.0.1:{port}/feed.xml"),
+    );
+
+    let report = collector::collect_all_with_limit(
+        pool.clone(),
+        ip_id,
+        Duration::from_millis(800),
+        |_pct, _msg| {},
+    )
+    .await;
+
+    assert_eq!(
+        report.inserted, 1,
+        "第一个源的素材必须已入库（掐断不许回滚），实际报告: {report:?}"
+    );
+    assert_eq!(
+        report.fetched, 1,
+        "第一个源抓到 1 条，实际报告: {report:?}"
+    );
+    assert_eq!(
+        report.sources, 1,
+        "撞上限后第二个源不该被处理，实际报告: {report:?}"
+    );
+    assert!(
+        report.errors.iter().any(|e| e.contains("总时长上限")),
+        "撞上限必须记进报告的错误里（不许静默截断），实际: {:?}",
+        report.errors
+    );
+
+    let conn = db::conn(&pool).expect("取连接");
+    assert_eq!(
+        material::count(&conn, ip_id).expect("计数"),
+        1,
+        "已入库的素材必须保留在库里"
+    );
+    let list = material::list(&pool, ip_id, None, None).expect("列素材");
+    assert!(
+        list.iter().any(|m| m.title.contains("慢源的一条")),
+        "留下的是第一个源的素材，实际: {list:?}"
     );
 }
 
