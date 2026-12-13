@@ -16976,11 +16976,16 @@ fn list_task_runs_over_ipc() {
 
 /// **缺字段的采集源不能报英文错误**。
 ///
-/// 前端表单的第一版形状往往只有 `{ name, url }`——少了 `kind` / `weight` / `enabled`。
+/// 前端表单的第一版形状往往只有 `{ id, name, url }`——少了
+/// `kind` / `weight` / `enabled`。
 /// serde 缺字段的报错原文是 `missing field \`kind\``，会**原样**从 IPC 层漏给用户。
 /// `SourceConfigInput` 的字段全是 `Option`（外加容器级 `#[serde(default)]`），
 /// 缺的字段是「没传」，由 `source_config::save_input` 在**新建**分支上补默认值，
 /// 再由 `source_config::validate` 出中文错误。
+///
+/// **`id` 必须传**（新建传 `0`）：`SourceConfigInput.id` 是 `Option<i64>`，
+/// **没传 id 分不清是「新建」还是「更新」**——那由 domain 层给中文错误
+/// （见 `save_input_without_id_is_refused_in_chinese`），不是这里守的东西。
 ///
 /// **注意语义**：默认值只在**新建**（`id == 0`）时补；
 /// 更新（`id > 0`）时缺字段是「不改它」，沿用库里的旧值。
@@ -16992,7 +16997,7 @@ fn save_source_with_missing_fields_fills_defaults() {
     let saved = invoke(
         &app,
         "save_source",
-        json!({ "source": { "name": "本地源", "url": "https://example.com/feed.xml" } }),
+        json!({ "source": { "id": 0, "name": "本地源", "url": "https://example.com/feed.xml" } }),
     )
     .expect("缺字段不该报英文错");
     assert_eq!(saved["kind"], "rss", "缺省类型应是 rss");
@@ -17008,7 +17013,7 @@ fn save_source_with_missing_and_bad_field_returns_chinese_error() {
     let err = invoke(
         &app,
         "save_source",
-        json!({ "source": { "name": "本地源", "url": "ftp://example.com/feed.xml" } }),
+        json!({ "source": { "id": 0, "name": "本地源", "url": "ftp://example.com/feed.xml" } }),
     )
     .expect_err("非 http(s) 地址应报错");
     let msg = err.to_string();
@@ -17100,7 +17105,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --test material_commands
 pnpm test
 ```
 
-Expected: 后端 7 条绿；前端多 1 个文件绿
+Expected: 后端 10 条绿；前端多 1 个文件绿
 
 > `list_materials_rejects_snake_case_ip_id` 这条断言错误信息里含 `ipId`。
 > 若实际文案不同（例如只说 "missing required key"），**按实际文案调整断言**，
@@ -17109,7 +17114,7 @@ Expected: 后端 7 条绿；前端多 1 个文件绿
 - [ ] **Step 4: 提交**
 
 ```bash
-git add src-tauri/tests/material_commands.rs src/api/__tests__/material.test.ts
+git add src-tauri/tests/material_commands.rs src/api/__tests__/material.test.ts docs/superpowers/plans/2026-12-10-s2-material-collect.md
 git commit -m "test: 素材命令的 IPC 契约（后端 mock runtime + 前端 invoke 形状）"
 ```
 
