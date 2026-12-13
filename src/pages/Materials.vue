@@ -326,7 +326,7 @@ onUnmounted(() => mat.stopListening())
             />
           </n-form-item>
         </div>
-        <n-button type="primary" :disabled="!draft.title.trim()" @click="onAdd">
+        <n-button type="primary" :disabled="!draft.title.trim() || currentIpId == null" @click="onAdd">
           录入
         </n-button>
       </n-form>
