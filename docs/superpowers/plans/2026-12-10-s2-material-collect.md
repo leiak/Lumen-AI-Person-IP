@@ -18738,7 +18738,7 @@ const unlisten = await onEvent<Progress>(PROGRESS_EVENT, (p) => {
 **切片地图**里 S2 那一行改成：
 
 ```
-| S2 | `2026-12-10-s2-material-collect.md` | 素材录入 + RSS 采集 + 去重 + 打分 | 同一 RSS 重复采集不产生重复行 | ✅ 已验收（318 Rust + 63 前端测试） |
+| S2 | `2026-12-10-s2-material-collect.md` | 素材录入 + RSS 采集 + 去重 + 打分 | 同一 RSS 重复采集不产生重复行 | ✅ 已验收（336 Rust + 65 前端测试） |
 ```
 
 （测试数按 Step 1 的实际输出填。）
@@ -18757,7 +18757,7 @@ const unlisten = await onEvent<Progress>(PROGRESS_EVENT, (p) => {
 
 ```
 - [x] S2 计划写完（`2026-12-10-s2-material-collect.md`）
-- [x] S2 切片验收通过：`cargo test` 318 全绿、`clippy` 退出码 0、`pnpm test` 63 全绿、`pnpm typecheck` 零错误、`pnpm build` 通过
+- [x] S2 切片验收通过：`cargo test` 336 全绿、`clippy` 退出码 0、`pnpm test` 65 全绿、`pnpm typecheck` 零错误、`pnpm build` 通过
   - 核心护栏：`tests/collect_pipeline.rs` 的**端到端采集测试**（本地假 HTTP 服务，不依赖互联网）证明「同一 RSS 重复采集不产生重复行」
   - 契约护栏：`tests/material_commands.rs`（Tauri mock runtime）+ `src/api/__tests__/material.test.ts`（前端 invoke 形状）两头钉住参数名
   - 采集自律已落到代码：单域名并发 1、间隔 ≥ 2 秒、robots.txt 判定、总时长上限、一键停用
