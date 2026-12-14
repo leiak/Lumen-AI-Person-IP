@@ -1304,6 +1304,14 @@ mod tests {
     /// **按 [`str::lines`] 的口径切分**（`\r\n` 也算一个换行、末尾的换行
     /// 不额外产出一行）——这样骨架的第 i 行就**正好**是源文件的第 i 行，
     /// 可以直接拿行号去索引别的按行处理的列表。
+    ///
+    /// **这条「行数一致」不是自然成立的**，是各处**逐个补换行**换来的：
+    /// 块注释（`keep_newlines`）、原始字符串（`keep_newlines`）、
+    /// 以及**普通字符串的 `\` 续行**（[`skip_escape`]）。
+    /// 少补一处，骨架就比源文件少 N 行——
+    /// [`strip_test_module`] 用骨架算出的截断点去索引**另一个**列表，
+    /// 截断点就会**前移 N 行**，紧邻测试模块的那几行生产代码
+    /// **根本没进扫描窗口**，守卫**照样绿**。
     fn code_skeleton(src: &str) -> Vec<String> {
         let b: Vec<char> = src.chars().collect();
         let mut out = String::new();
@@ -1362,12 +1370,12 @@ mod tests {
                     continue;
                 }
             }
-            // **普通字符串**：Rust 的字符串不跨行（续行 `\` 除外，这里不区分）。
+            // **普通字符串**：Rust 的字符串可以用 `\` 续行（跨两行）。
             if c == '"' {
                 i += 1;
                 while i < b.len() {
                     if b[i] == '\\' {
-                        i += 2;
+                        i = skip_escape(&b, i, &mut out);
                         continue;
                     }
                     if b[i] == '"' {
@@ -1390,7 +1398,7 @@ mod tests {
                     i += 1;
                     while i < b.len() {
                         if b[i] == '\\' {
-                            i += 2;
+                            i = skip_escape(&b, i, &mut out);
                             continue;
                         }
                         if b[i] == '\'' {
@@ -1406,6 +1414,40 @@ mod tests {
             i += 1;
         }
         out.lines().map(|s| s.to_string()).collect()
+    }
+
+    /// 跳过字符串/字符字面量里的**一段转义**，返回**新的下标**。
+    ///
+    /// **为什么要把被转义的换行补回去**：Rust 的普通字符串可以用 `\` 续行
+    /// （`"abc\` + 换行 + `def"` 是**一个**字符串、**占两行**）。
+    /// 转义把那个换行**吃掉**了——不补回去，骨架就比源文件**少一行**，
+    /// 而 [`strip_test_module`] 的截断点是**按骨架的行号**算的、
+    /// 却拿去索引 [`strip_comments`] 的输出（行数与骨架**不一定**相等），
+    /// 截断点就会**落错行**，守卫**静默少扫**生产代码。
+    ///
+    /// `\r\n` 只算**一个**换行（与 [`str::lines`] 的口径一致）。
+    fn skip_escape(b: &[char], i: usize, out: &mut String) -> usize {
+        let mut j = i + 1; // 跳过反斜杠
+        if j >= b.len() {
+            return j;
+        }
+        match b[j] {
+            '\r' => {
+                j += 1;
+                if j < b.len() && b[j] == '\n' {
+                    j += 1;
+                }
+                out.push('\n');
+            }
+            '\n' => {
+                j += 1;
+                out.push('\n');
+            }
+            _ => {
+                j += 1;
+            }
+        }
+        j
     }
 
     /// 一行**代码骨架**里 `{` 与 `}` 的净个数。
@@ -1744,6 +1786,48 @@ mod tests {
         assert!(
             codes.iter().any(|c| find_bare_error_interpolations(c)),
             "原始字符串里的 \"mod tests {{\" 不该把它后面的生产代码截断掉：{codes:?}"
+        );
+    }
+
+    /// **骨架的行数必须与源文件一致**。
+    ///
+    /// **为什么这是硬要求**：[`strip_test_module`] 的截断点是
+    /// **按骨架的行号**算出来的，却拿去索引 [`strip_comments`] 的输出。
+    /// 两者行数一旦不等，截断点就**落错行**——
+    /// 紧邻测试模块的那几行生产代码**根本没进扫描窗口**，
+    /// 而守卫**照样绿**，**没有任何症状**。
+    ///
+    /// **曾经的漏检形态**：普通字符串用 `\` 续行
+    /// （`"abc\` + 换行 + `def"` 是**一个**字符串、**占两行**）。
+    /// 转义把那个换行吃掉，骨架就比源文件**少一行**；
+    /// 续行越多，截断点前移得越多——三处续行时，
+    /// 生产代码里的裸插值**完全漏检**。
+    #[test]
+    fn the_skeleton_keeps_the_line_count_when_a_string_uses_a_line_continuation() {
+        let src = "fn a() {\n    let s0 = \"abc\\\n    def\";\n    let s1 = \"abc\\\n    def\";\n    let s2 = \"abc\\\n    def\";\n}\nfn production(err: &str) -> String {\n    format!(\"失败: {err}\")\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert!(true); }\n}\n";
+        let source_lines = src.lines().count();
+        assert_eq!(
+            code_skeleton(src).len(),
+            source_lines,
+            "骨架的行数必须与源文件一致"
+        );
+        assert_eq!(
+            strip_comments(src).len(),
+            source_lines,
+            "strip_comments 的行数必须与源文件一致"
+        );
+        // 裸插值在源文件第 10 行；截断点必须落在**真的** `mod tests`（第 13 行）上。
+        let codes = strip_test_module(src);
+        let found: Vec<usize> = codes
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| find_bare_error_interpolations(c))
+            .map(|(i, _)| i + 1)
+            .collect();
+        assert_eq!(
+            found,
+            vec![10],
+            "续行字符串不该让守卫漏检紧邻测试模块的生产代码，行号也不能偏：{found:?}"
         );
     }
 

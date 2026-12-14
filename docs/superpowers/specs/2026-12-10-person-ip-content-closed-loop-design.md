@@ -454,7 +454,7 @@ CREATE TABLE IF NOT EXISTS schema_version (
 
 ## 6. IPC 接口
 
-命令统一 `动词_名词` 命名，返回 `Result<T, String>`，错误文案直接可展示给用户。下表共 **32 行 / 33 个命令**——设计时按「技术方案 16 个 + 增量 16 个」枚举出 32 个命令，而 `get_settings` 与 `save_settings` 合并在同一行里，故实际命令数是 33 个。
+命令统一 `动词_名词` 命名，返回 `Result<T, String>`，错误文案直接可展示给用户。下表共 **32 行 / 33 个命令**——其中 `get_settings` 与 `save_settings` 合并在同一行，所以命令数比行数多一个。
 
 **对技术方案「命令控制在 20 个以内」的偏离**：V0.3 的来源管理、提示词版本草案、看板聚合、备份恢复、设置读写等能力无处安放，压到 20 个以内会导致命令语义过载。33 个按域分组（ip / material / article / publish / feedback / prompt / task / settings / dashboard），前端 `api/` 层按域分文件封装，用户侧仍是一个入口。
 
