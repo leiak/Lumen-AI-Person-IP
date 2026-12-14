@@ -1247,14 +1247,33 @@ mod tests {
     /// **保持行号不变**：截断点之后的行**内容清空**、行号照旧，
     /// 这样报出来的行号仍然对得上。
     ///
-    /// 判据用的是**已剥离注释**的代码——文档注释里提到 `mod tests` 不算数；
-    /// 判据本身见 [`is_test_module_start`]。
-    fn strip_test_module(lines: &[String]) -> Vec<String> {
-        let cut = lines
+    /// **定位必须按代码骨架**（[`code_skeleton`]）：
+    /// **注释**与**字符串**里出现的 `mod tests {` **不是**声明——
+    /// 拿它当起点，就等于把**后面真正的生产代码**静默地排除在扫描之外，
+    /// 而守卫**照样绿**，**没有任何症状**。
+    ///
+    /// - **注释**：[`strip_comments`] 已经剥掉了，所以注释里的那处
+    ///   本来就到不了这里；
+    /// - **字符串**：`strip_comments` 会**保留**字符串内容
+    ///   （`{err}` 就住在字符串里，抹掉就抓不到裸插值了），
+    ///   所以**多行原始字符串**（`r#"…"#`）里顶格写的 `mod tests {`
+    ///   会被当成声明——**这正是要堵的洞**。
+    ///
+    /// **与 [`test_module_is_last_item`] 共用同一套定位**：一个判
+    /// 「测试模块在哪儿结束」，一个判「从哪儿开始清空」；
+    /// 两处若用不同逻辑，守卫就成了摆设。
+    ///
+    /// **今天行为完全不变**：受扫的 17 个文件里，真声明**之前**
+    /// 没有任何一处「注释/字符串里的 `mod tests`」，
+    /// 骨架定位与原始行定位找到的是**同一个位置**。
+    /// 它拦的是**将来**。
+    fn strip_test_module(src: &str) -> Vec<String> {
+        let mut out = strip_comments(src);
+        let skeleton = code_skeleton(src);
+        let cut = skeleton
             .iter()
             .position(|l| is_test_module_start(l))
-            .unwrap_or(lines.len());
-        let mut out = lines.to_vec();
+            .unwrap_or(out.len());
         for l in out.iter_mut().skip(cut) {
             l.clear();
         }
@@ -1281,6 +1300,10 @@ mod tests {
     /// **多行原始字符串**（`r#"…"#`），只处理普通字符串是不够的。
     ///
     /// **行数与源文件一致**（逐行产出），行号因此对得上。
+    ///
+    /// **按 [`str::lines`] 的口径切分**（`\r\n` 也算一个换行、末尾的换行
+    /// 不额外产出一行）——这样骨架的第 i 行就**正好**是源文件的第 i 行，
+    /// 可以直接拿行号去索引别的按行处理的列表。
     fn code_skeleton(src: &str) -> Vec<String> {
         let b: Vec<char> = src.chars().collect();
         let mut out = String::new();
@@ -1382,7 +1405,7 @@ mod tests {
             out.push(c);
             i += 1;
         }
-        out.split('\n').map(|s| s.to_string()).collect()
+        out.lines().map(|s| s.to_string()).collect()
     }
 
     /// 一行**代码骨架**里 `{` 与 `}` 的净个数。
@@ -1458,7 +1481,7 @@ mod tests {
             let src = std::fs::read_to_string(&path).expect("读源文件");
             let lines: Vec<&str> = src.lines().collect();
             // **只扫生产代码**：测试模块里的调用不算违规。
-            let code_lines = strip_test_module(&strip_comments(&src));
+            let code_lines = strip_test_module(&src);
             for (i, code) in code_lines.iter().enumerate() {
                 if find_brief_error_calls(code) {
                     offenders.push(format!(
@@ -1528,7 +1551,7 @@ mod tests {
             let src = std::fs::read_to_string(&path).expect("读源文件");
             let lines: Vec<&str> = src.lines().collect();
             // **只扫生产代码**：测试模块里的断言消息不算违规。
-            let code_lines = strip_test_module(&strip_comments(&src));
+            let code_lines = strip_test_module(&src);
             for (i, code) in code_lines.iter().enumerate() {
                 if find_bare_error_interpolations(code) {
                     offenders.push(format!(
@@ -1621,7 +1644,7 @@ mod tests {
     }
 }
 "#;
-        let codes = strip_test_module(&strip_comments(in_tests));
+        let codes = strip_test_module(in_tests);
         assert!(
             !codes.iter().any(|c| find_bare_error_interpolations(c)),
             "测试模块里的断言消息不该被判违规"
@@ -1636,7 +1659,7 @@ fn production(err: &str) -> String {
 mod tests {
 }
 "#;
-        let codes = strip_test_module(&strip_comments(in_production));
+        let codes = strip_test_module(in_production);
         assert!(
             codes.iter().any(|c| find_bare_error_interpolations(c)),
             "生产代码里的裸插值必须被抓住"
@@ -1653,7 +1676,7 @@ fn production(err: &str) -> String {
     format!("失败: {err}")
 }
 "#;
-        let codes = strip_test_module(&strip_comments(literal_trap));
+        let codes = strip_test_module(literal_trap);
         assert!(
             codes.iter().any(|c| find_bare_error_interpolations(c)),
             "字符串里的 \"mod tests {{\" 不该把后面的生产代码截断掉"
@@ -1684,6 +1707,44 @@ fn production(err: &str) -> String {
                 "不该被认成测试模块起点: {decl}"
             );
         }
+    }
+
+    /// **定位必须按代码骨架，不能按原始行**。
+    ///
+    /// **为什么这条独立于上一条**：上一条守的是「单行**字符串字面量**」，
+    /// 靠 [`strip_comments`] 保留字符串内容就能绕开；
+    /// 而**多行原始字符串**（`r#"…"#`）里顶格写的 `mod tests {`
+    /// ——[`strip_comments`] 只认普通字符串，**不认原始字符串**，
+    /// 那行会**原样留在**输出里。
+    /// 若定位改成「拿原始行去匹配」，守卫就会从那行开始清空，
+    /// **中间那段生产代码从此再也扫不到**——
+    /// 而且守卫**照样绿**，**没有任何症状**（静默少扫半个文件）。
+    ///
+    /// **今天行为不变**：受扫的 17 个文件里，真声明之前没有任何一处
+    /// 注释/字符串里的 `mod tests`。这条拦的是**将来**。
+    #[test]
+    fn the_test_module_is_located_by_code_skeleton_not_by_raw_lines() {
+        // 原始字符串里顶格的 `mod tests {` **不是**声明；
+        // 它与真正的测试模块之间，还夹着一段**生产代码**。
+        let source = r##"
+const SNIPPET: &str = r#"
+mod tests {
+    fn never_scanned() {}
+"#;
+
+fn production(err: &str) -> String {
+    format!("失败: {err}")
+}
+
+#[cfg(test)]
+mod tests {
+}
+"##;
+        let codes = strip_test_module(source);
+        assert!(
+            codes.iter().any(|c| find_bare_error_interpolations(c)),
+            "原始字符串里的 \"mod tests {{\" 不该把它后面的生产代码截断掉：{codes:?}"
+        );
     }
 
     /// **守卫本身的正确性**：注释里的 `brief_error(` 不算违规，
