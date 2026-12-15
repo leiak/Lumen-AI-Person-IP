@@ -179,3 +179,8 @@ pnpm build                                                 # vue-tsc 无错误
   - 契约护栏：`tests/material_commands.rs`（Tauri mock runtime）+ `src/api/__tests__/material.test.ts`（前端 invoke 形状）两头钉住参数名
   - 采集自律已落到代码：单域名并发 1、间隔 ≥ 2 秒、robots.txt 判定、总时长上限、一键停用
   - **真机 GUI 上手点已做**（2026-12-15，Windows 11 真机跑 `ip-desk.exe`，界面截图逐屏核对）：手动录「千万别买一款」→ 分类「避雷内容」、热度「未打分」、来源「手动」；加真实 RSS 源（少数派 `https://sspai.com/feed`）→ 采集「处理 1 个源，抓到 10 条，新增 10 条，更新 0 条」；**再采一次行数不变**（11 → 11，汇总「新增 0 条，更新 10 条」）；停用该源 → 采集「处理 1 个源，抓到 0 条，新增 0 条，更新 0 条，跳过 1 个停用的源」，行数仍为 11。启动与全程**无 panic**，日志只有那条已知的 `tokio-cron-scheduler` 未用依赖警告
+- [x] Windows 打包与安装全链路验证（2026-12-15）：`pnpm tauri build` 产出 NSIS 的 `个人IP内容闭环系统_0.1.0_x64-setup.exe`（4.77 MiB）与 MSI 的 `个人IP内容闭环系统_0.1.0_x64_zh-CN.msi`（6.56 MiB），两个安装包都实测装得上、跑得起来、卸得干净
+  - **NSIS 安装包**：静默安装 → 启动**已安装目录里**的 exe → 界面逐屏核对（人设配置页读出已保存的人设、素材库 12 行、实采一次「处理 1 个源，抓到 10 条，新增 1 条，更新 9 条」、控制台无输出）→ 静默卸载，安装目录与进程均清理干净
+  - **MSI 安装包**：默认是**每机安装**（Tauri 的 WiX 模板把 `InstallScope` 写死为 `perMachine`，没有可配的每用户开关），非管理员直接 `msiexec /i` 会在 `InstallFinalize` 报**错误 1925**（权限不足）→ 1603。免提权安装要加 `ALLUSERS=2 MSIINSTALLPERUSER=1` 走每用户安装，实测退出码 0：文件落到 `INSTALLDIR`、开始菜单快捷方式与「应用和功能」条目齐全，卸载同样干净
+  - **踩坑**：MSI 数据库默认代码页是 1252，产品名是中文时 WiX `light` 报 `LGHT0311 code page '1252'`；必须在 `bundle.windows.wix.language` 写 `zh-CN`（映射到代码页 936），否则中文产品名根本编不出 MSI
+  - **踩坑**：打包工具链（WiX 3.14.1 / NSIS 3.13）默认从 GitHub 下载，本机到 GitHub 只有约 115 KB/s，41 MB 的 WiX 包要 6 分钟起。已按 `%LOCALAPPDATA%\tauri` 的缓存布局预置并逐个校验哈希，`pnpm tauri build` 可离线完成
