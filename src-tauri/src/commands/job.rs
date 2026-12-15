@@ -5,8 +5,14 @@
 //! 抄一遍的话，「panic 之后任务永远停在 running」这类坑要踩两次，
 //! 而且两边的修法会慢慢分叉。
 //!
-//! **编排刻意不依赖 Tauri**：进度出口是注入的 sink，
+//! **进度出口刻意不依赖 Tauri**：进度出口是注入的 sink，
 //! 所以它能被单测直接驱动；命令层只负责把 `AppHandle::emit` 适配成 sink。
+//!
+//! **唯一的例外是 `start_task`**：它用 `tauri::async_runtime::spawn_blocking`
+//! 把同步的数据库调用挪出 worker 线程——这跟 `commands/` 下别的命令一致，
+//! 也跟仓库里「命令层用 Tauri 的异步运行时」的做法一致。
+//! 任务主体与写库重试那部分（`write_with_retry` / `run_guarded`）
+//! 则刻意只用 `tokio::task::spawn_blocking`，不碰 `tauri::`。
 
 use std::sync::Arc;
 
@@ -51,9 +57,13 @@ pub type TaskResultWriter = Arc<dyn Fn(&DbConn, i64, &str, &str) -> Result<(), S
 /// 等 `mark_running` 时再填真正的开始时间。
 ///
 /// `ctx` 写**动作**（「创建采集任务」），用于把底层英文错误翻成中文。
-pub async fn start_task(pool: &DbPool, job: &str, ctx: &'static str) -> Result<TaskRun, String> {
+pub async fn start_task(
+    pool: &DbPool,
+    job_name: &str,
+    ctx: &'static str,
+) -> Result<TaskRun, String> {
     let p = pool.clone();
-    let name = job.to_string();
+    let name = job_name.to_string();
     tauri::async_runtime::spawn_blocking(move || {
         let c = conn(&p)?;
         task_run::start(&c, &name)

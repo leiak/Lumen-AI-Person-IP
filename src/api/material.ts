@@ -7,7 +7,7 @@ import type {
   TaskRun,
 } from '../types/models'
 
-/** 进度事件名。与后端 `commands::material::PROGRESS_EVENT` 一致。 */
+/** 进度事件名。与后端 `commands::job::PROGRESS_EVENT` 一致。 */
 export const PROGRESS_EVENT = 'task://progress'
 
 /**
