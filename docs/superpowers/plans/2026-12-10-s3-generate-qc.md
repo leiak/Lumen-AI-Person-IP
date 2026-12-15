@@ -1090,7 +1090,7 @@ pub mod task_run;
 cargo test --manifest-path src-tauri/Cargo.toml --lib qc:: -j 1
 ```
 
-Expected: PASS（13 条）。
+Expected: PASS（12 条）。
 
 - [ ] **Step 3: 提交**
 
@@ -1914,7 +1914,7 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cargo test --manifest-path src-tauri/Cargo.toml --lib infra::llm:: -j 1
 ```
 
-Expected: PASS（11 条）。
+Expected: PASS（12 条）。
 
 - [ ] **Step 3: 提交**
 
