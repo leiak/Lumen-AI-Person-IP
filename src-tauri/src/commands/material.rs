@@ -3,24 +3,22 @@ use tauri::Emitter;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::commands::job::{self, ProgressSink, TaskResultWriter};
 use crate::domain::{collector, ip_profile, material, source_config, task_run};
-use crate::infra::db::{conn, DbConn, DbPool};
+use crate::infra::db::{DbConn, DbPool};
 use crate::models::{CollectReport, Material, Progress, SourceConfig, SourceConfigInput, TaskRun};
 use crate::state::AppState;
 
-// **本文件同时承担三件事**：Tauri 命令的适配层（6 个 `#[tauri::command]`），
-// 采集任务的状态机编排（`run_collect_job` / `finish_collect_job` /
-// `mark_task_running` / 写任务结果的入口 `TaskResultWriter`）与报告文案
+// **本文件现在只承担采集这一件事**：Tauri 命令的适配层（6 个 `#[tauri::command]`）、
+// 采集任务的编排（`run_collect_job` / `finish_collect_job`）与报告文案
 // （`summarize` 与 `summarize_progress`），
 // 以及**进程级的采集位注册表**（`RUNNING_COLLECTS` / `CollectSlot`）。
 //
+// **任务状态机在 `commands/job.rs`**：采集与生成共用同一套，
+// 这里只调 `job::` 里的函数。
+//
 // 编排部分**刻意不依赖 Tauri**——进度出口是注入的 sink，所以它能被单测直接驱动；
 // 命令层只负责把 `AppHandle::emit` 适配成 sink。
-// 把编排抽到独立模块是 S3 的事（任务中心要复用同一套状态机），本切片先留在这里。
-
-/// 进度事件名。**前端必须用同一个字符串**（前端那侧叫 `PROGRESS_EVENT`，
-/// 见 `src/api/material.ts`——Task 10 建）。
-pub const PROGRESS_EVENT: &str = "task://progress";
 
 /// **正在进行中的采集**（按人设 id 记）。
 ///
@@ -90,35 +88,6 @@ fn acquire_collect_slot(ip_id: i64) -> Result<CollectSlot, String> {
 /// 采集任务名。
 const JOB_COLLECT: &str = "collect_materials";
 
-/// 进度出口：把一条进度交给调用方。
-///
-/// **做成注入的 sink**（而不是在采集流程里直接 `app.emit`）是为了让后台任务
-/// 主体不依赖 Tauri——这样它能被单测直接驱动，任务状态机才有覆盖。
-type ProgressSink = Arc<dyn Fn(Progress) + Send + Sync>;
-
-/// 写库操作：拿一条连接，做一次写库。
-///
-/// **用 `Arc<dyn Fn(..)>` 而不是泛型 `FnOnce`**：重试要把闭包**再搬一次**，
-/// `FnOnce` 只能搬一次；`Arc` 克隆的是指针，闭包本体不动。
-type WriteOp = Arc<dyn Fn(&DbConn) -> Result<(), String> + Send + Sync>;
-
-/// **写任务结果**这一步的写入口（可注入）。
-///
-/// **为什么要能注入**：「写任务结果失败 → 再尽力标一次 failed」这条恢复路径
-/// 用**同一个连接池造不出来**：
-/// - `task_run::finish` 是 `UPDATE … WHERE id = ?1`——它只在**行不存在**
-///   （或 SQL 报错）时失败；
-/// - `task_run::finish_if_not_finished` 多一个 `AND status IN ('queued','running')`，
-///   行不存在时它返回 `Ok(false)`——**不报错**。
-///
-/// 于是「第一次写报 `Err`、第二次写真的改到了行」在同一张库上**自然不可能发生**。
-/// 之前那条用例用「一张没迁移过的库」当目标库，**两次写都失败**，
-/// 任务行的 `status` 从头到尾**没人读过**——整条恢复路径零覆盖。
-///
-/// 把这一步做成**可替换的写入口**（生产传真实实现，测试传一个会失败的实现），
-/// 这条路径才**测得到**。**生产行为不变**：生产传的就是原来那个实现。
-type TaskResultWriter = Arc<dyn Fn(&DbConn, i64, &str, &str) -> Result<(), String> + Send + Sync>;
-
 /// 列出某人设的素材。
 #[tauri::command]
 pub async fn list_materials(
@@ -180,15 +149,7 @@ pub async fn collect_materials(
     let slot = acquire_collect_slot(ip_id)?;
 
     // 先落一条 queued 任务记录——前端马上就能看到「任务已创建」。
-    let task = tauri::async_runtime::spawn_blocking({
-        let p = pool.clone();
-        move || {
-            let c = conn(&p)?;
-            task_run::start(&c, JOB_COLLECT)
-        }
-    })
-    .await
-    .map_err(|e| crate::error::blocked_task_failed("创建采集任务", &e))??;
+    let task = job::start_task(&pool, JOB_COLLECT, "创建采集任务").await?;
 
     let work_pool = pool.clone();
     let task_id = task.id;
@@ -203,7 +164,7 @@ pub async fn collect_materials(
         // 外层据此把任务标成失败——否则任务体一 panic，任务行就永远停在 `running`，
         // 前端也永远收不到 `done = true`。
         let sink: ProgressSink = Arc::new(move |p: Progress| {
-            let _ = emit_app.emit(PROGRESS_EVENT, p);
+            let _ = emit_app.emit(job::PROGRESS_EVENT, p);
         });
         // 同一个出口克隆一份给守卫用：`ProgressSink` 是 `Arc`，
         // 克隆的是指针，两边发的是同一条通道。
@@ -241,59 +202,6 @@ async fn ensure_persona_exists(pool: DbPool, ip_id: i64) -> Result<(), String> {
     Ok(())
 }
 
-/// 跑一个后台任务，**并保证任务行一定落到终态**。
-///
-/// **为什么要单独抽出来**：panic → 标 failed 这条路径没法在
-/// `collect_materials` 里测（那个命令要 `AppHandle`）。
-/// 把「接 panic + 标终态 + 发终态进度」抽成一个**能注入 job 体**的函数，
-/// 测试就能塞一个 `panic!()` 的 job 进去——否则这条路径**零覆盖**，
-/// 谁把 `tokio::spawn` 改回去都没人拦得住。
-///
-/// **job 体自己不发终态进度**（那是 `run_collect_job` 的事）；
-/// 这里发的是「异常中断」那一条。
-async fn run_guarded(
-    pool: DbPool,
-    task_id: i64,
-    job: impl std::future::Future<Output = ()> + Send + 'static,
-    sink: ProgressSink,
-) {
-    let handle = tokio::spawn(job);
-    if let Err(e) = handle.await {
-        tracing::error!(error = %e, "采集任务异常中断");
-        // **必须补发终态进度**：前端只等 `done = true`，
-        // 不发的话采集页的进度条会永远转圈——
-        // 用户看到的是「界面卡住」，而不是「任务失败」。
-        //
-        // **文案说的是「任务体崩了」，不是「任务失败了」**：
-        // panic 可能发生在 success 已经写进库之后（最后那次进度发送里炸了），
-        // 此时任务行仍是「成功」——见 domain::task_run::finish_if_not_finished 的守卫。
-        sink(Progress {
-            job: JOB_COLLECT.to_string(),
-            task_id,
-            pct: 100,
-            msg: "任务异常中断".to_string(),
-            done: true,
-        });
-        // 标终态。**用带守卫的那版**：panic 可能发生在任务已经写完
-        // success 之后（最后那次进度发送里炸了），
-        // 无守卫的 finish 会把那条成功的任务改回 failed，还把采集汇总文案抹掉。
-        let _ = write_with_retry(
-            pool,
-            "标记任务失败",
-            Arc::new(move |c: &DbConn| {
-                task_run::finish_if_not_finished(
-                    c,
-                    task_id,
-                    task_run::STATUS_FAILED,
-                    Some("任务异常中断"),
-                )
-                .map(|_| ())
-            }),
-        )
-        .await;
-    }
-}
-
 /// 跑一次采集任务，**并把采集位守卫持有到任务结束**。
 ///
 /// **为什么要单独抽一层**：`collect_materials` 命令要 `AppHandle`，
@@ -313,10 +221,10 @@ async fn run_collect_guarded(
     _slot: CollectSlot,
     pool: DbPool,
     task_id: i64,
-    job: impl std::future::Future<Output = ()> + Send + 'static,
+    body: impl std::future::Future<Output = ()> + Send + 'static,
     sink: ProgressSink,
 ) {
-    run_guarded(pool, task_id, job, sink).await;
+    job::run_guarded(pool, JOB_COLLECT, task_id, body, sink).await;
 }
 
 /// 跑一轮采集：标记任务开始 → 采集 → 写任务结果 → 发终态进度。
@@ -326,7 +234,7 @@ async fn run_collect_guarded(
 async fn run_collect_job(pool: DbPool, ip_id: i64, task_id: i64, sink: ProgressSink) {
     // 标记开始执行。**写失败不能吞**：吞了这条任务会一直停在「排队中」。
     // 但它不致命——下面的 `finish_collect_job` 仍会把状态写成 success/failed。
-    if let Err(e) = mark_task_running(pool.clone(), task_id).await {
+    if let Err(e) = job::mark_task_running(pool.clone(), task_id).await {
         tracing::error!(error = %e, "标记采集任务开始执行失败");
     }
 
@@ -355,7 +263,7 @@ async fn finish_collect_job(
     report: &CollectReport,
     sink: ProgressSink,
 ) {
-    finish_collect_job_with(pool, task_id, report, sink, real_task_result_writer()).await
+    finish_collect_job_with(pool, task_id, report, sink, job::real_task_result_writer()).await
 }
 
 /// 收尾编排，**「写任务结果」这一步的写入口可注入**。
@@ -386,7 +294,7 @@ async fn finish_collect_job_with(
     };
     let writer = write_result.clone();
     let status = status.to_string();
-    let write_outcome = write_with_retry(
+    let write_outcome = job::write_with_retry(
         pool.clone(),
         "写入任务结果",
         Arc::new(move |c: &DbConn| writer(c, task_id, &status, &message)),
@@ -405,7 +313,7 @@ async fn finish_collect_job_with(
             // **再尽力把它标成失败**：这一次写**也可能**失败（库真的坏了）——
             // 库彻底坏掉时，那条行**就是**会停在 running，所以这里只能说「尽力」，
             // 不能承诺「一定不会留下永远执行中的行」。
-            let _ = write_with_retry(
+            let _ = job::write_with_retry(
                 pool.clone(),
                 "标记任务失败",
                 Arc::new(move |c: &DbConn| {
@@ -432,71 +340,6 @@ async fn finish_collect_job_with(
         msg: final_msg,
         done: true,
     });
-}
-
-/// 在阻塞任务里写库，**失败重试一次**。
-///
-/// 本地 SQLite 偶发「数据库正忙」（采集器正用写锁写素材）是常态，
-/// 写失败不重试 = 这条任务永远停在 queued，用户在任务中心看不到它在跑。
-///
-/// **用 `tokio::task::spawn_blocking` 而不是 `tauri::async_runtime::spawn_blocking`**：
-/// 这段编排本就不该依赖 Tauri（进度出口是注入的 sink），留着 `tauri::` 符号
-/// 就等于把「不依赖 Tauri」的承诺又漏了一半。
-///
-/// `op` 拿到的连接来自连接池（`PRAGMA foreign_keys = ON`）。
-///
-/// `op` 用 `Arc<dyn Fn(..)>` 而不是泛型 `FnOnce`：重试要把闭包**再搬一次**，
-/// `FnOnce` 只能搬一次。`Arc` 克隆的是指针，闭包本体不动。
-async fn write_with_retry(
-    pool: DbPool,
-    ctx: &'static str,
-    op: WriteOp,
-) -> Result<(), String> {
-    let mut last = String::new();
-    for attempt in 1..=2 {
-        let p = pool.clone();
-        let op = op.clone();
-        let r = tokio::task::spawn_blocking(move || {
-            let c = conn(&p)?;
-            op(&c)
-        })
-        .await;
-        match r {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, attempt, "{}", ctx);
-                last = e;
-            }
-            Err(e) => {
-                // `JoinError` 的原文是英文的，**不许进用户可见文案**——
-                // 原始信息已经进上面的日志了。
-                tracing::warn!(error = %e, attempt, "{}", ctx);
-                last = crate::error::blocked_task_failed(ctx, &e);
-            }
-        }
-    }
-    Err(last)
-}
-
-/// 标记任务开始执行。**失败重试一次**。
-async fn mark_task_running(pool: DbPool, task_id: i64) -> Result<(), String> {
-    write_with_retry(
-        pool,
-        "标记任务状态",
-        Arc::new(move |c: &DbConn| task_run::mark_running(c, task_id)),
-    )
-    .await
-}
-
-/// 生产用的「写任务结果」写入口：真的去写 `task_run` 表。
-///
-/// **这是生产路径上唯一实际生效的实现**——`finish_collect_job` 传的就是它。
-/// 之所以把它单独拿出来，是为了让「写任务结果失败」这一步**可以被替换**
-/// （见 `TaskResultWriter`）。
-fn real_task_result_writer() -> TaskResultWriter {
-    Arc::new(|c: &DbConn, task_id: i64, status: &str, message: &str| {
-        task_run::finish(c, task_id, status, Some(message))
-    })
 }
 
 /// 把采集报告压成一句话（**任务行**文案）。
@@ -628,6 +471,7 @@ mod tests {
 
     use std::sync::Mutex;
 
+    use crate::infra::db::conn;
     use crate::models::IpProfile;
 
     /// 造一份报告（只填关心的字段，其余留默认）。
@@ -840,25 +684,6 @@ mod tests {
         let r = report();
         let s = summarize(&r);
         assert!(!s.contains("出错"), "没有错误时不该提「出错」，实际: {s}");
-    }
-
-    /// `mark_task_running` 必须真的把任务标成「执行中」。
-    ///
-    /// 以前这一步的失败被 `let _ =` 吞掉：任务永远停在 queued，
-    /// 而用户看到的终态进度却说「做完了」——两个真相互相矛盾。
-    #[tokio::test]
-    async fn mark_task_running_marks_the_task_as_running() {
-        let (_dir, pool) = temp_pool();
-        let c = conn(&pool).expect("取连接");
-        let t = task_run::start(&c, JOB_COLLECT).expect("创建任务");
-
-        mark_task_running(pool.clone(), t.id).await.expect("标记执行中");
-
-        let row = task_row(&pool, t.id);
-        assert_eq!(row.status, task_run::STATUS_RUNNING, "任务应处于执行中");
-        assert!(row.attempt >= 1, "应记录尝试次数，实际: {}", row.attempt);
-        assert!(row.started_at.is_some(), "执行中的任务应有开始时间");
-        assert!(row.ended_at.is_none(), "还没结束，不该有结束时间");
     }
 
     /// 没有错误时，任务必须被写成「成功」，且终态进度 `done = true`。
@@ -1237,95 +1062,6 @@ mod tests {
         assert!(
             !msg.contains("panicked") && !msg.contains("boom"),
             "不该漏出英文原文，实际: {msg}"
-        );
-    }
-
-    /// panic 的任务体 → 任务行必须落到 `failed`，且必须发出终态进度。
-    ///
-    /// **这条守的是「panic → 标失败」这条路径**：
-    /// 它在 `collect_materials` 里没法驱动（那个命令要 `AppHandle`），
-    /// 所以被抽成了 `run_guarded`——这里塞一个 `panic!()` 的 job 进去。
-    /// 没有这条的话，把 `tokio::spawn` 改回直接 `.await` 也照样全绿，
-    /// 而「任务行永远停在 running」就静悄悄复活了。
-    ///
-    /// **断言两件事**：
-    /// 1. 任务行落到了 `failed`（且有结束时间）；
-    /// 2. **发过一条 `done = true` 的进度**——不发的话前端进度条永远转圈。
-    #[tokio::test]
-    async fn panicking_job_marks_task_failed_and_emits_terminal_progress() {
-        let (_dir, pool) = temp_pool();
-        let c = conn(&pool).expect("取连接");
-        let task = task_run::start(&c, JOB_COLLECT).expect("创建任务");
-        task_run::mark_running(&c, task.id).expect("标记运行");
-
-        let (seen, sink) = progress_sink();
-
-        run_guarded(pool.clone(), task.id, async { panic!("采集任务炸了") }, sink).await;
-
-        // **用一条新连接读**（`task_row` 走的是池子）：
-        // 失败标记是在池子的另一条连接上写的，读要能看到它已提交。
-        let row = task_row(&pool, task.id);
-        assert_eq!(row.status, task_run::STATUS_FAILED, "panic 的任务应标成失败");
-        assert!(row.ended_at.is_some(), "失败的任务应有结束时间");
-
-        let seen = seen.lock().expect("锁进度");
-        assert!(
-            seen.iter().any(|p| p.done),
-            "panic 后必须发出 done = true 的终态进度，否则前端进度条永远转圈"
-        );
-    }
-
-    /// panic 发生在**任务已经写完 success 之后**时，那条任务必须**保持成功**——
-    /// 不能被改回 failed，原来那条采集汇总文案也不能被抹掉。
-    ///
-    /// **这个时序是真的**：panic 发生在**最后一次进度发送**里
-    /// （`finish_collect_job` 写完 success 之后、发终态进度时炸了）。
-    ///
-    /// **这条守的是 `run_guarded` 选用哪个写库函数**：
-    /// - `domain` 层那条同名测试直接调 domain 函数，**绕过**了 `run_guarded`；
-    /// - 「panic 标失败」那条测试的任务还在 `running` 态——
-    ///   带守卫与不带守卫的结果**完全一样**（都标成 failed）。
-    ///
-    /// 两条现有用例都杀不掉「把 `finish_if_not_finished` 换成 `finish`」这个变异，
-    /// 只能靠这条。
-    ///
-    /// **注意**：任务行**预先处于终态**是本用例的**前提**，不是异常——
-    /// `run_guarded` 在 `tokio::spawn` 之前不碰任务行，所以这是合法入参状态。
-    #[tokio::test]
-    async fn panic_after_a_successful_write_keeps_the_task_successful() {
-        let (_dir, pool) = temp_pool();
-        let c = conn(&pool).expect("取连接");
-        let task = task_run::start(&c, JOB_COLLECT).expect("创建任务");
-        task_run::mark_running(&c, task.id).expect("标记运行");
-        // 采集已经跑完，结果也已经写进库了。
-        task_run::finish(&c, task.id, task_run::STATUS_SUCCESS, Some("采到 3 条")).expect("写成功");
-
-        let (seen, sink) = progress_sink();
-        // 最后那次进度发送里炸了。
-        run_guarded(
-            pool.clone(),
-            task.id,
-            async { panic!("最后一条进度炸了") },
-            sink,
-        )
-        .await;
-
-        let row = task_row(&pool, task.id);
-        assert_eq!(
-            row.status,
-            task_run::STATUS_SUCCESS,
-            "已经成功的任务不该被改回失败"
-        );
-        assert_eq!(
-            row.message.as_deref(),
-            Some("采到 3 条"),
-            "原来的采集汇总文案不该被抹掉"
-        );
-        // 前端仍然要收到一条终态进度，否则进度条永远转圈。
-        let seen = seen.lock().expect("锁进度");
-        assert!(
-            seen.iter().any(|p| p.done),
-            "panic 后仍必须发一条 done = true 的终态进度"
         );
     }
 

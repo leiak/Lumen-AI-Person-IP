@@ -1998,7 +1998,7 @@ pub async fn start_task(pool: &DbPool, job: &str, ctx: &'static str) -> Result<T
         task_run::start(&c, &name)
     })
     .await
-    .map_err(|e| crate::error::blocked_task_failed(ctx, &e))??
+    .map_err(|e| crate::error::blocked_task_failed(ctx, &e))?
 }
 
 /// 在阻塞任务里写库，**失败重试一次**。
@@ -2126,6 +2126,8 @@ pub async fn run_guarded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::Mutex;
 
     use crate::infra::db::conn;
 
