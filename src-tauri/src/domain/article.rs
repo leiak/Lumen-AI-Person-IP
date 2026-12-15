@@ -1,0 +1,333 @@
+use crate::infra::db::{brief_db_error, DbConn};
+use crate::models::Article;
+use rusqlite::params;
+
+const COLUMNS: &str = "id, ip_id, material_id, prompt_id, title, content_md, variants, \
+                       status, quality_note, content_words, sim_score, created_at, updated_at";
+
+/// 列表默认条数。
+pub const DEFAULT_LIMIT: i64 = 100;
+
+/// 列表条数上限。
+pub const MAX_LIMIT: i64 = 1000;
+
+/// 把传入的 limit 夹到 `[1, MAX_LIMIT]`；`None` 用默认条数。
+fn effective_limit(limit: Option<i64>) -> i64 {
+    limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
+}
+
+/// 写入一篇文章，返回**落库后**的那份。
+///
+/// **`sim_score` 必须显式列出**：该列的默认值是 `0`，省略它会存成 `0.0`——
+/// 读回来就成了「比过且相似度为 0」，与「没比过」混为一谈。
+/// 护栏见 `insert_writes_sim_score_explicitly`。
+///
+/// **不列 `created_at` / `updated_at`**：两列由数据库默认值填充，
+/// 显式写空串会覆盖掉 `datetime('now','localtime')`。
+pub fn insert(conn: &DbConn, a: &Article) -> Result<Article, String> {
+    if a.title.trim().is_empty() {
+        return Err("文章标题不能为空".to_string());
+    }
+    conn.execute(
+        "INSERT INTO article (ip_id, material_id, prompt_id, title, content_md, variants,
+                              status, quality_note, content_words, sim_score)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            a.ip_id,
+            a.material_id,
+            a.prompt_id,
+            a.title.trim(),
+            a.content_md,
+            a.variants,
+            a.status,
+            a.quality_note,
+            a.content_words,
+            a.sim_score,
+        ],
+    )
+    .map_err(|e| format!("写入文章失败: {}", brief_db_error(&e)))?;
+    let id = conn.last_insert_rowid();
+    get(conn, id)
+}
+
+/// 读一篇文章。
+pub fn get(conn: &DbConn, id: i64) -> Result<Article, String> {
+    let sql = format!("SELECT {COLUMNS} FROM article WHERE id = ?1");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备文章查询失败: {}", brief_db_error(&e)))?;
+    let row = stmt
+        .query_row(params![id], row_to_article)
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => "文章不存在".to_string(),
+            other => format!("读取文章失败: {}", brief_db_error(&other)),
+        })?;
+    Ok(row)
+}
+
+/// 列出某人设的文章。
+///
+/// `status` 为 `None` 表示不限状态。排序：id 降序（新的在前）。
+pub fn list(
+    conn: &DbConn,
+    ip_id: i64,
+    status: Option<&str>,
+    limit: Option<i64>,
+) -> Result<Vec<Article>, String> {
+    let limit = effective_limit(limit);
+    let sql = format!(
+        "SELECT {COLUMNS} FROM article \
+         WHERE ip_id = ?1 AND (?2 IS NULL OR status = ?2) \
+         ORDER BY id DESC LIMIT ?3"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备文章列表查询失败: {}", brief_db_error(&e)))?;
+    let rows = stmt
+        .query_map(params![ip_id, status, limit], row_to_article)
+        .map_err(|e| format!("查询文章列表失败: {}", brief_db_error(&e)))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("读取文章出错: {}", brief_db_error(&e)))?);
+    }
+    Ok(out)
+}
+
+/// 更新一篇草稿的标题、正文与质检报告。
+///
+/// **`updated_at` 必须显式写**：它是「最后修改时间」，
+/// 省掉它的话文章改了也看不出改过。
+///
+/// **不碰 `status`**：升 `approved` 是 S5 的事，草稿保存不该顺手改状态。
+pub fn update_draft(
+    conn: &DbConn,
+    id: i64,
+    title: &str,
+    content_md: &str,
+    content_words: i64,
+    quality_note: Option<&str>,
+) -> Result<Article, String> {
+    if title.trim().is_empty() {
+        return Err("文章标题不能为空".to_string());
+    }
+    let n = conn
+        .execute(
+            "UPDATE article SET title = ?2, content_md = ?3, content_words = ?4,
+             quality_note = ?5, updated_at = datetime('now','localtime')
+             WHERE id = ?1",
+            params![id, title.trim(), content_md, content_words, quality_note],
+        )
+        .map_err(|e| format!("更新文章失败: {}", brief_db_error(&e)))?;
+    if n == 0 {
+        return Err("文章不存在，可能已被删除".to_string());
+    }
+    get(conn, id)
+}
+
+/// 取某人设最近若干篇文章的正文（用来比相似度）。
+///
+/// **排除 `exclude_id`**：局部重写时正在改的这一篇不该跟它自己比。
+pub fn history_contents(
+    conn: &DbConn,
+    ip_id: i64,
+    exclude_id: i64,
+    limit: i64,
+) -> Result<Vec<String>, String> {
+    let sql = "SELECT content_md FROM article WHERE ip_id = ?1 AND id <> ?2 \
+               ORDER BY id DESC LIMIT ?3";
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| format!("准备历史正文查询失败: {}", brief_db_error(&e)))?;
+    let rows = stmt
+        .query_map(params![ip_id, exclude_id, limit], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("查询历史正文失败: {}", brief_db_error(&e)))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("读取历史正文出错: {}", brief_db_error(&e)))?);
+    }
+    Ok(out)
+}
+
+/// 行 → 实体（按列名取值）。
+fn row_to_article(row: &rusqlite::Row<'_>) -> rusqlite::Result<Article> {
+    Ok(Article {
+        id: row.get("id")?,
+        ip_id: row.get("ip_id")?,
+        material_id: row.get("material_id")?,
+        prompt_id: row.get("prompt_id")?,
+        title: row.get("title")?,
+        content_md: row.get("content_md")?,
+        variants: row.get("variants")?,
+        status: row.get("status")?,
+        quality_note: row.get("quality_note")?,
+        content_words: row.get("content_words")?,
+        // `sim_score` 列可空，而模型里是 `Option<f64>`：NULL 正好是「没比过」。
+        sim_score: row.get("sim_score")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infra::db::{conn, DbPool};
+
+    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        (dir, pool)
+    }
+
+    /// 建一个人设，返回它的 id。
+    fn seed_ip(conn: &DbConn) -> i64 {
+        conn.execute(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
+            [],
+        )
+        .expect("插入人设");
+        conn.last_insert_rowid()
+    }
+
+    fn draft(ip_id: i64, title: &str) -> Article {
+        Article {
+            ip_id,
+            title: title.to_string(),
+            content_md: "正文".to_string(),
+            content_words: 2,
+            ..Default::default()
+        }
+    }
+
+    /// **`sim_score` 必须被显式写进 SQL**。
+    ///
+    /// 该列的默认值是 `0`：省略它会存成 `0.0`，读回来就成了
+    /// 「比过且相似度为 0」，与「没比过」混为一谈——
+    /// 而且**没有任何测试会红**（这是 S2 在 `material.hot_score` 上踩过的坑）。
+    #[test]
+    fn insert_writes_sim_score_explicitly() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+
+        let a = draft(ip_id, "标题");
+        assert!(a.sim_score.is_none(), "前提：这条没比过");
+        let stored = insert(&conn, &a).expect("写入");
+        assert_eq!(stored.sim_score, None, "读回来应是「没比过」");
+
+        // 直接查库确认存的是 NULL 而不是 0.0。
+        let raw: Option<f64> = conn
+            .query_row("SELECT sim_score FROM article WHERE id = ?1", params![stored.id], |r| {
+                r.get(0)
+            })
+            .expect("读库");
+        assert!(raw.is_none(), "库里必须存成 NULL，实际: {raw:?}");
+    }
+
+    /// 「没比过」与「比过且相似度为 0」在库里必须分得开。
+    #[test]
+    fn unscored_and_zero_similarity_are_different_in_the_database() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+
+        let none = insert(&conn, &draft(ip_id, "没比过")).expect("写入");
+        let zero = insert(
+            &conn,
+            &Article {
+                sim_score: Some(0.0),
+                ..draft(ip_id, "比过")
+            },
+        )
+        .expect("写入");
+
+        assert_eq!(none.sim_score, None);
+        assert_eq!(zero.sim_score, Some(0.0));
+        let raw: Option<f64> = conn
+            .query_row(
+                "SELECT sim_score FROM article WHERE title = '没比过'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("读库");
+        assert!(raw.is_none(), "没比过必须是 NULL，实际: {raw:?}");
+    }
+
+    #[test]
+    fn insert_rejects_an_empty_title() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let err = insert(&conn, &draft(ip_id, "   ")).expect_err("空标题应被拒绝");
+        assert!(err.contains("标题"), "实际: {err}");
+    }
+
+    #[test]
+    fn update_draft_keeps_the_status_and_bumps_updated_at() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let a = insert(&conn, &draft(ip_id, "标题")).expect("写入");
+
+        let updated = update_draft(&conn, a.id, "新标题", "新正文", 3, Some("{}"))
+            .expect("更新");
+        assert_eq!(updated.title, "新标题");
+        assert_eq!(updated.content_md, "新正文");
+        assert_eq!(updated.status, "draft", "保存草稿不该改状态");
+        assert!(updated.updated_at.is_some(), "更新后应有修改时间");
+    }
+
+    #[test]
+    fn update_draft_of_a_missing_article_fails() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let err = update_draft(&conn, 999, "t", "c", 1, None).expect_err("不存在的文章应报错");
+        assert!(err.contains("不存在"), "实际: {err}");
+    }
+
+    #[test]
+    fn list_filters_by_status() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        insert(&conn, &draft(ip_id, "甲")).expect("写入");
+        let b = insert(&conn, &draft(ip_id, "乙")).expect("写入");
+        conn.execute(
+            "UPDATE article SET status = 'archived' WHERE id = ?1",
+            params![b.id],
+        )
+        .expect("改状态");
+
+        let drafts = list(&conn, ip_id, Some("draft"), None).expect("列出");
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].title, "甲");
+        let all = list(&conn, ip_id, None, None).expect("列出");
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn list_clamps_limit() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        insert(&conn, &draft(ip_id, "甲")).expect("写入");
+        insert(&conn, &draft(ip_id, "乙")).expect("写入");
+        assert_eq!(list(&conn, ip_id, None, Some(0)).expect("列出").len(), 1);
+        assert_eq!(list(&conn, ip_id, None, Some(9999)).expect("列出").len(), 2);
+    }
+
+    /// 历史正文要**排除自己**——局部重写时正在改的这一篇不该跟它自己比。
+    #[test]
+    fn history_contents_excludes_the_article_being_edited() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let a = insert(&conn, &draft(ip_id, "甲")).expect("写入");
+        let b = insert(&conn, &draft(ip_id, "乙")).expect("写入");
+
+        let hist = history_contents(&conn, ip_id, a.id, 10).expect("取历史");
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0], "正文");
+        let _ = b;
+    }
+}

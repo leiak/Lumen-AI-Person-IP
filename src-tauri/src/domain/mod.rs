@@ -1,3 +1,4 @@
+pub mod article;
 pub mod classify;
 pub mod collector;
 pub mod fingerprint;
