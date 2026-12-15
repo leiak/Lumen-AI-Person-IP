@@ -1,0 +1,7559 @@
+# S3 切片：长文生成 + 流式 + 质检五项 + 创作台 Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 从素材库选一条素材，调本地模型**流式**生成一篇 1200-2000 字的长文，跑完**质检五项**（禁用词、字数区间、结构完整性、与历史文章相似度、人设一致性），落库为 `draft`；禁用词命中的稿子**标红拦在 draft**，`save_draft` 二次校验直接拒绝；创作台能边流边看、能编辑保存、能选段局部重写；任务中心能查到这次生成的成败与原因。
+
+**Architecture:** 新增五层，仍是「渲染层 → 命令层 → 领域层 → 基础层」单向依赖。`infra/llm.rs` 是**出网**层（OpenAI 兼容的 SSE 流式客户端）；`domain/{similarity,qc,article,generate}.rs` 是**纯逻辑 + SQL**（相似度、质检五项、文章读写、生成编排，都不依赖 `tauri::`）；`commands/{job,article}.rs` 是**参数校验与编排**（`job.rs` 是从 S2 的 `commands/material.rs` 里抽出来的**任务状态机**，采集与生成共用）；前端新增 `api/article.ts`、`stores/{article,task}.ts`、`pages/{Studio,Tasks}.vue`。
+
+**Tech Stack:** Rust 2024 / Tauri 2.13 / rusqlite 0.43 + r2d2 / reqwest 0.13（`stream` feature 已开）/ serde_json / Vue 3.5 + TS + Naive UI + Pinia + vitest
+
+---
+
+## 上下文
+
+- 上一切片：**S2 素材录入 + RSS 采集 + 去重 + 打分**（已完成并终审通过）。
+- 整体切片地图见 `docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md`。
+- 设计文档见 `docs/superpowers/specs/2026-12-10-person-ip-content-closed-loop-design.md`（§5.1 提示词、§5.2 质检、§6 IPC 表、§9.1 错误处理、§9.2 成本闸门）。
+- S1 切片计划见 `docs/superpowers/plans/2026-12-10-s1-ip-profile.md`（提示词四段）。
+- S2 切片计划见 `docs/superpowers/plans/2026-12-10-s2-material-collect.md`（采集链路、任务状态机）。
+- **格式与代码风格照 S2 抄**：注释写「为什么」不写「是什么」，错误文案一律中文，
+  错误文案用半角「: 」、进度文案用全角「：」，一条消息里不许两种冒号并存。
+
+## 切片验收标准（来自整体计划）
+
+> 生成 + 流式 + 质检 ｜ **能产出一篇达标文并保存，含禁用词拦截**
+
+必须由**自动化测试**证明：
+
+1. `src-tauri/tests/generate_pipeline.rs`（本地假模型服务，不依赖互联网、不依赖真实模型）证明
+   「生成 → 质检 → 落库 → 保存」整条链路通；
+2. 同一份测试证明**禁用词命中时 `save_draft` 被拒绝**（不是静默放过）；
+3. 同一份测试证明**单日调用上限**会挡住第 N+1 次生成（且**不发请求**）。
+
+---
+
+## 开工前必须知道的十条
+
+### 1. 关掉模型推理的开关是 `reasoning_effort: "none"`，不是 `think: false`
+
+这是本切片**最贵的一条实测结论**，写错了整篇生成就是废的。
+
+`qwen3` 是推理模型，默认会把 token 烧在推理上，正文为空或被截断。
+设计文档的「提示词铁律 #2」要求正文生成必须带 `"think": false`，
+但**实测（2026-12-15，对 `http://192.168.18.14:11434` 的 Ollama 0.40.21）**：
+OpenAI 兼容端点 `/v1/chat/completions` **根本不理 `think`**。
+
+实测对照（同一句「用一句话说明什么是幂等。」，同一个模型）：
+
+| 请求里带的参数 | 耗时 | 第一个字出现 | 推理字数 | 正文 |
+|---|---|---|---|---|
+| 什么都不带 | 47.9 s | 43.6 s | 668 字 | 26 字 |
+| `think: false` | **无效**（同上） | — | — | — |
+| `reasoning_format: "none"` | 57.2 s | 53.9 s | 829 字 | 48 字 |
+| **`reasoning_effort: "none"`** | **2.0 s** | **0.2 s** | **0 字** | 26 字 |
+
+也就是说：
+
+- `think: false` 被**静默忽略**；
+- `reasoning_format: "none"` 也被**静默忽略**；
+- 只有 `reasoning_effort: "none"` 真正生效——推理从 668 字降到 0 字，
+  耗时从 47.9 s 降到 2.0 s（**23 倍**）。
+
+再补一条实测：带 `reasoning_effort: "none"` 生成一篇 1723 字的正文，
+总耗时 **125.1 s**，第一个字 1.44 s 出现，1079 个 SSE 分片，
+`finish_reason = stop`，**正文没有一行是推理内容**。
+所以 300 s 的总超时对一篇 1200-2000 字的长文**是够的**（余量约 2.4 倍）。
+
+> **为什么这条必须写进计划**：设计文档的铁律是照着「`think: false` 能用」写的，
+> 而那个前提**已被实测推翻**。照抄设计文档会得到一个「能生成但慢 23 倍、
+> 且经常被推理吃光 token 预算」的切片。
+
+### 2. 推理增量必须**丢弃**，且不能混进正文
+
+即便发了 `reasoning_effort: "none"`，也不能假设服务端一定听话。
+SSE 分片里的 `delta.reasoning`（OpenAI 兼容端点的字段名）
+与 `delta.content` 是**两个并列字段**，前者是推理、后者才是正文。
+
+- 客户端**只**把 `delta.content` 拼进正文；
+- `delta.reasoning` **一律丢弃**，一个字都不许进正文，也不许显示给用户。
+
+这条是设计文档「提示词铁律 #4」，本切片由 `infra/llm.rs` 的一条测试钉住：
+喂一段「只有 reasoning、没有 content」的分片，正文必须是空串。
+
+### 3. `article.quality_note` 存的是**质检报告的 JSON 原文**
+
+`article` 表已经有 `quality_note TEXT` 这一列（`001_init.sql` 里定的），
+S3 拿它装 `QualityReport` 的 JSON：
+
+- **不新增列、不改 `001_init.sql`**（它已定稿）。
+- 前端拿到的 `Article.qualityNote` 是**一个 JSON 字符串**，
+  前端 `types/models.ts` 里有一个同名的 `QualityReport` 接口负责解析它。
+- 解析失败（老数据、被人手改过）时前端要**兜住**，不能白屏。
+
+### 4. `article.sim_score` 改成可空——但**必须显式写这一列**
+
+`article.sim_score REAL DEFAULT 0`：**省略这一列就会存成 `0.0`**，
+读回来是「打了 0 分」，与「还没比过」混为一谈，而且**没有任何测试会红**
+（这就是 S2 在 `material.hot_score` 上踩过的坑，护栏叫
+`hot_score_default_zero_is_a_trap_for_omitted_columns`）。
+
+S3 的处置与 S2 一致，**不开迁移**（`article` 被 `publish_record` 外键引用，
+重建表代价大于收益）：
+
+- Rust 侧 `Article.sim_score` 改成 `Option<f64>`（`None` = 没比过）；
+- **所有写入路径必须显式列出 `sim_score` 这一列**；
+- `domain/article.rs` 里有一条测试守着（`insert_writes_sim_score_explicitly`）。
+
+### 5. 禁用词拦截的口径：**生成落库 + 标红**，`save_draft` 二次校验**拒绝**
+
+「拦在 draft」不是「不生成」也不是「删掉」：
+
+1. 生成出来的正文**照常落库**（`status = 'draft'`），质检报告里 `blocked = true`，
+   创作台顶部一条**红条**告诉用户「正文包含禁用词：xxx」；
+2. 用户**改完再保存**时，`save_draft` 会**重新跑一遍禁用词检查**，
+   命中就返回中文错误「正文包含禁用词: 最」，**拒绝保存**；
+3. 改干净了就能存。状态永远是 `draft`——升 `approved` 是 S5 的事。
+
+所以「禁用词拦截生效」= **改之前存不进去**，而不是「生成不出来」。
+
+### 6. 成本闸门的两道闸，各用哪个配置项
+
+设计文档 §9.2：「单篇 token 上限、单日调用次数上限写进配置，超限直接拒绝并提示。」
+
+| 闸门 | 用哪个配置 | 怎么算 | 超了怎么办 |
+|---|---|---|---|
+| 单篇 token 上限 | `settings.maxTokensPerArticle`（默认 4096） | 直接作为请求的 `max_tokens` | 模型自己写不下就截断（`finish_reason = length`），质检会报「字数不足」 |
+| 单日调用次数上限 | `settings.maxCallsPerDay`（默认 200） | 数**今天** `task_run` 里 `job = 'generate_article'` 的条数 | **直接拒绝**，中文错误「今日生成次数已达上限」，**一个请求都不发** |
+
+单日计数用的是 `task_run.started_at`：`mark_running` 才写它，
+所以「排队中还没开始」的任务**不计入**（它还没消耗任何一次调用）。
+
+### 7. API Key 只进系统钥匙串，服务名用 **Rust 侧常量**
+
+总览计划的推迟项里有一条**硬约束**：
+`keyring_service` 是**前端可写**的配置项，若 `set_api_key` 直接采用它，
+webview 就能把密钥写进**任意** Windows 凭据条目。
+
+所以 `set_api_key` 的规矩是：
+
+- **服务名**用 Rust 侧常量 `infra::config::DEFAULT_KEYRING_SERVICE`（`com.lumen.personip`），
+  **前端碰不到**；
+- **只有 `keyring_user`** 可配（取 `settings.llm.keyring_user`）；
+- 密钥明文**永远不回前端**——`has_api_key` 只回 `true` / `false`。
+
+### 8. 局部重写的区间是 **UTF-16 偏移**（前端原生下标），后端转字节偏移
+
+设计文档 §7.2：「前端记录选中文本的字符区间 → 传 `range` → 领域层只重写该区间并回填。」
+
+坑在坐标系：JS 的 `String.prototype.slice` / DOM 的选区下标都是
+**UTF-16 code unit** 下标；Rust 的 `&str` 是**字节**下标。
+中文一个字在 JS 里是 1 个 code unit、在 Rust 里是 **3 个字节**——
+直接当字节下标用会切在字符中间，`&str` 切片直接 panic。
+
+S3 的口径：
+
+- 前端**原样传** JS 的 `selectionStart` / `selectionEnd`（UTF-16 下标），不做任何换算；
+- 后端用 `domain/generate.rs` 里的 `utf16_to_byte_offset()` 换算成字节下标再切片；
+- 换算越界（前端下标与后端正文对不上）时返回中文错误，**不 panic**。
+
+### 9. 冒号口径：S3 起**进度文案不再嵌错误文案**
+
+S2 放宽过这条（终态进度里保留错误详情，因为当时没有任务中心界面，
+那条进度是用户唯一的诊断入口）。S3 有了任务中心（`/tasks` 页面），
+**按总览计划推迟项的约定回退到严格口径**：
+
+- **任务行**（`task_run.message`）：错误文案，半角「: 」；
+- **进度文案**（`task://progress` 的 `msg`）：进度文案，全角「：」，
+  **不嵌**错误详情——原因只进任务行，用户去任务中心看。
+
+### 10. 环境与门禁（已实测，勿改）
+
+| 项 | 值 |
+|---|---|
+| 包管理器 | **只用 pnpm**（本机 npm 是坏的） |
+| 前端类型检查 | `pnpm exec vue-tsc --noEmit` |
+| 前端测试 | `pnpm test`（vitest，`environment: 'node'`，**不要写组件测试**——本机 jsdom 31 是坏的） |
+| Rust 测试 | `cargo test --manifest-path src-tauri/Cargo.toml` |
+| Rust 门禁 | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`，**退出码必须 0** |
+| `cargo fmt` | **不是门禁**，不必跑 |
+| 并行度 | cargo 命令一律加 `-j 1`（并行构建会撞 `os error 1455` 页面文件不足） |
+| 链接器 | Git Bash 里跑任何 cargo 命令前先 `export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"` |
+
+**Git Bash 里跑 cargo 前必须先导出 MSVC 链接器的 PATH**，否则报
+「linker `link.exe` not found」——那是**缺链接器**不是**缺 C 编译器**。
+
+---
+
+## 本切片要处置的推迟项
+
+总览计划的「推迟项登记」里有三条挂在 S3，本切片必须处置：
+
+| 推迟项 | 本切片的处置 |
+|---|---|
+| 同一条源里「既无标题又无链接」的条目会**塌缩成一行**（静默丢数据） | **不动指纹公式**（改了会让所有现存素材的指纹全变、下次采集把每行重插一遍）。改为**显式计数**：`CollectReport` 加 `collapsed` 字段，采集器统计「同一个源里有几条既无标题又无链接」，汇总文案里报出来。至少**不静默**。 |
+| 终态进度文案里**保留**了错误详情 | **回退到严格口径**：进度文案不再嵌错误详情，原因只进任务行。前提是 S3 落地**任务中心**页面（`/tasks`）。见 Task 15。 |
+| 采集时控制台报 `[Vue warn]: Duplicate keys found during update: 1` | 根因在第三方（naive-ui 的 `n-space` 给每个子元素写死 `key: 1`）。S3 改 `Materials.vue`：把 `n-space` 里**条件渲染**的子元素改成 `v-show`（子元素数量恒定 → 不触发 keyed diff）。见 Task 17。 |
+
+**不在本切片处置**（原样留着，别顺手改）：
+
+- `settings.json` 解析失败对用户不可见 → **S9**；
+- `updater.pubkey` 为空串 → **S9**；
+- 前端 `@tauri-apps/plugin-fs` 未用 → **S9**；
+- 文件系统插件何时加回 → **S5 / S9**（S3 不需要读写文件，**不加回 fs 插件**）。
+
+---
+
+## 文件结构
+
+```
+src-tauri/src/
+├── domain/
+│   ├── similarity.rs      ← 新建：字符 shingle + Jaccard 相似度
+│   ├── qc.rs              ← 新建：质检五项（禁用词/字数/结构/相似度/跑偏）
+│   ├── article.rs         ← 新建：article 表的 SQL（insert/get/list/update/history）
+│   ├── generate.rs        ← 新建：生成编排（提示词 → 模型 → 质检 → 落库）
+│   ├── material.rs        ← 改：加 get / bump_used_count
+│   └── task_run.rs        ← 改：加 count_started_today / ensure_daily_budget（成本闸门）
+├── infra/
+│   └── llm.rs             ← 新建：OpenAI 兼容的 SSE 流式客户端
+├── commands/
+│   ├── job.rs             ← 新建：任务状态机（从 material.rs 抽出来，采集与生成共用）
+│   ├── article.rs         ← 新建：生成/列表/详情/保存草稿/局部重写/取消
+│   ├── material.rs        ← 改：状态机迁到 job.rs；终态进度回退到严格口径
+│   └── settings.rs        ← 改：set_api_key / has_api_key / delete_api_key
+├── models.rs              ← 改：Article.sim_score 可空；加 QualityReport / StreamChunk / ArticleReady
+├── state.rs               ← 不改
+└── lib.rs                 ← 改：注册 9 个新命令
+src-tauri/tests/
+├── generate_pipeline.rs   ← 新建：端到端「生成 → 质检 → 落库 → 保存」
+├── article_commands.rs    ← 新建：IPC 契约（参数名 camelCase）
+└── model_defaults.rs      ← 改：sim_score 可空的默认值断言
+src/
+├── api/article.ts         ← 新建：文章相关 invoke 封装
+├── api/settings.ts        ← 改：三个密钥命令
+├── stores/article.ts      ← 新建：创作台状态（流式正文、质检报告、当前文章）
+├── stores/task.ts         ← 新建：任务中心状态
+├── types/models.ts        ← 改：Article.simScore 可空；加 QualityReport / StreamChunk / ArticleReady
+├── pages/Studio.vue       ← 改：左素材右编辑器、流式生成、质检红标、局部重写
+├── pages/Tasks.vue        ← 新建：任务中心
+├── pages/Materials.vue    ← 改：修 n-space 重复键
+├── pages/Settings.vue     ← 改：填 API 密钥
+└── router/index.ts        ← 改：加 /tasks 路由
+src/layouts/AppShell.vue   ← 改：导航加「任务中心」
+```
+
+---
+## Task 1：模型层——文章可空相似度 + 质检报告 + 流式分片
+
+**Files:**
+- Modify: `src-tauri/src/models.rs`
+- Test: `src-tauri/tests/model_defaults.rs`
+
+- [ ] **Step 1: 写失败的测试**
+
+`src-tauri/src/models.rs` 改成：
+
+```rust
+    /// 与历史文章的最高相似度。`None` = **没比过**。
+    ///
+    /// 与 `Some(0.0)` 语义不同：0 是「比过且相似度为 0」，`None` 是「没比过」。
+    ///
+    /// **写入时必须显式列出这一列**：省略它会命中 `001_init.sql` 里的
+    /// `DEFAULT 0`，存成 `0.0`——读回来就成了「比过且完全不相似」，
+    /// 与「没比过」混为一谈，而且没有任何测试会红。
+    /// 护栏见 `domain::article` 的 `insert_writes_sim_score_explicitly`。
+    pub sim_score: Option<f64>,
+```
+
+在 `src-tauri/src/models.rs` 的 `mod tests` 里追加：
+
+```rust
+    /// 「没比过」与「比过且相似度为 0」必须分得开。
+    ///
+    /// 这与 `Material::hot_score` 是同一个坑：`article.sim_score` 的列默认值
+    /// 也是 `0`，省略该列的 INSERT 会存成 `0.0`。用 `f64` 的话，
+    /// 「没比过」与「打了 0 分」在序列化之后长得一模一样。
+    #[test]
+    fn article_sim_score_is_optional() {
+        let a = Article::default();
+        assert!(a.sim_score.is_none(), "默认应是「没比过」");
+        let v = serde_json::to_value(&a).expect("序列化");
+        assert_eq!(
+            v.as_object().expect("应是对象").get("simScore"),
+            Some(&serde_json::Value::Null),
+            "没比过应序列化为显式的 null（键必须存在），实际: {v}"
+        );
+        let zero = Article { sim_score: Some(0.0), ..Default::default() };
+        let zv = serde_json::to_value(&zero).expect("序列化");
+        assert_eq!(zv["simScore"], serde_json::json!(0.0), "0 分应序列化为 0");
+    }
+
+    /// 质检报告必须整体以 camelCase 出参——前端 `types/models.ts` 靠这个对应。
+    #[test]
+    fn quality_report_serializes_camel_case() {
+        let r = QualityReport {
+            words: 1234,
+            blocked: true,
+            banned_hits: vec!["最".to_string()],
+            structure_ok: false,
+            sim_score: Some(0.42),
+            persona_ok: false,
+            notes: vec!["命中禁用词: 最".to_string()],
+        };
+        let text = serde_json::to_string(&r).expect("序列化");
+        assert!(text.contains("\"bannedHits\""), "实际: {text}");
+        assert!(text.contains("\"structureOk\""), "实际: {text}");
+        assert!(text.contains("\"simScore\""), "实际: {text}");
+        assert!(text.contains("\"personaOk\""), "实际: {text}");
+    }
+
+    /// 流式分片与回执也要 camelCase。
+    #[test]
+    fn stream_chunk_and_article_ready_serialize_camel_case() {
+        let c = StreamChunk {
+            task_id: 3,
+            article_id: Some(9),
+            delta: "正文".into(),
+            done: true,
+        };
+        let text = serde_json::to_string(&c).expect("序列化");
+        assert!(text.contains("\"taskId\""), "实际: {text}");
+        assert!(text.contains("\"articleId\""), "实际: {text}");
+        assert!(text.contains("\"done\":true"), "实际: {text}");
+
+        let ready = ArticleReady {
+            task_id: 3,
+            article: Article::default(),
+            report: QualityReport::default(),
+        };
+        let text = serde_json::to_string(&ready).expect("序列化");
+        assert!(text.contains("\"taskId\""), "实际: {text}");
+        assert!(text.contains("\"article\""), "实际: {text}");
+        assert!(text.contains("\"report\""), "实际: {text}");
+    }
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml --lib models:: -- -j 1
+```
+
+Expected: 编译失败——`QualityReport` / `StreamChunk` / `ArticleReady` 未定义，`sim_score` 类型不匹配。
+
+- [ ] **Step 3: 实现**
+
+在 `src-tauri/src/models.rs` 里，`Article` 的 `Default` 实现改成：
+
+```rust
+            quality_note: None,
+            content_words: 0,
+            sim_score: None,
+            created_at: None,
+            updated_at: None,
+```
+
+在 `src-tauri/src/models.rs` 的 `impl Default for Article` **之后**追加三个新结构体：
+
+```rust
+/// 一次质检的结果。
+///
+/// **整份报告以 JSON 原文存进 `article.quality_note`**——
+/// 不新增列、不改 `001_init.sql`（它已定稿）。
+///
+/// 字段名全部 camelCase 出参，前端 `src/types/models.ts` 与之一一对应。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QualityReport {
+    /// 正文字数（不含空白）。
+    pub words: i64,
+    /// **是否命中禁用词**。
+    ///
+    /// 命中时文章**照常落库**（状态 `draft`），创作台标红；
+    /// 但 `save_draft` 会二次校验并**拒绝保存**。
+    pub blocked: bool,
+    /// 命中的禁用词（去重、保持词表顺序）。
+    pub banned_hits: Vec<String>,
+    /// 结构是否完整：有标题、至少三个小节、结尾有互动段。
+    pub structure_ok: bool,
+    /// 与历史文章的最高相似度。`None` = 没有可比的历史文章。
+    pub sim_score: Option<f64>,
+    /// 人设一致性：是否命中固定观点或口头禅。
+    pub persona_ok: bool,
+    /// 每一项的人话提示。
+    ///
+    /// **冒号用半角「: 」**：质检报告是「检查结果 / 问题清单」，
+    /// 与 `save_draft` 的错误文案同一口径。**一条笔记里不许两种冒号并存**。
+    pub notes: Vec<String>,
+}
+
+/// 流式生成的一个文本增量（事件 `task://stream`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamChunk {
+    /// 任务记录 id（`task_run.id`）。
+    pub task_id: i64,
+    /// 文章 id。生成过程中还没落库，所以是 `None`；
+    /// 终态那一块（`done = true`）才有值。
+    pub article_id: Option<i64>,
+    /// 本次新增的正文片段。
+    pub delta: String,
+    /// 最后一块。`done = false` 的后面可能还有。
+    pub done: bool,
+}
+
+/// 生成结束时的完整回执。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ArticleReady {
+    /// 任务记录 id。
+    pub task_id: i64,
+    /// 落库后的文章。
+    pub article: Article,
+    /// 质检报告。
+    pub report: QualityReport,
+}
+```
+
+在 `src-tauri/src/models.rs` 的 `CollectReport` 结构体里追加一个字段：
+
+```rust
+    /// **塌缩掉的条目数**：同一条源里「既无标题又无链接」的条目指纹相同，
+    /// 会被 `ON CONFLICT` 静默合并成一行——等于丢了数据。
+    ///
+    /// 指纹公式已被 `001_init.sql` 冻结，改公式会让所有现存素材的指纹全变，
+    /// 所以本轮**不改公式**，改为**显式计数**：至少**不静默**。
+    pub collapsed: i64,
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --lib models:: -- -j 1
+```
+
+Expected: PASS（`article_sim_score_is_optional`、`quality_report_serializes_camel_case`、`stream_chunk_and_article_ready_serialize_camel_case` 全绿）。
+
+- [ ] **Step 5: 补一条「时间戳不列」的护栏（`src-tauri/tests/model_defaults.rs`）**
+
+`src-tauri/tests/model_defaults.rs` 改成：
+
+```rust
+/// `article.sim_score` 的列默认值是 `0`——省略该列的 INSERT 会存成 `0.0`。
+///
+/// 「没比过」与「比过且相似度为 0」在业务上完全不同，
+/// 所以 `domain::article::insert` 必须**显式列出**该列。
+/// 这条护栏钉的是**列的默认值**：将来有人给 `001_init.sql` 加迁移改了默认值，
+/// 这里会红。
+#[test]
+fn article_sim_score_column_defaults_to_zero() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let pool = db::open(&dir.path().join("sim_score.db")).expect("打开数据库");
+    let conn = db::conn(&pool).expect("取连接");
+    conn.execute_batch("INSERT INTO ip_profile (name, domain, persona) VALUES ('t','d','p');")
+        .expect("插入 ip_profile");
+    conn.execute(
+        "INSERT INTO article (ip_id, title, content_md) VALUES (1, 't', 'c')",
+        [],
+    )
+    .expect("省略 sim_score 插入");
+    let raw: Option<f64> = conn
+        .query_row("SELECT sim_score FROM article WHERE id = 1", [], |r| r.get(0))
+        .expect("读回 sim_score");
+    assert_eq!(
+        raw,
+        Some(0.0),
+        "sim_score 的列默认值是 0——这正是「省略该列会静默变成 0 分」的陷阱来源"
+    );
+}
+```
+
+- [ ] **Step 6: 跑全量 Rust 测试并提交**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml -- -j 1
+git add src-tauri/src/models.rs src-tauri/tests/model_defaults.rs
+git commit -m "feat(models): 文章相似度可空化并新增质检报告与流式分片"
+```
+
+---
+
+## Task 2：相似度——字符 shingle + Jaccard
+
+**Files:**
+- Create: `src-tauri/src/domain/similarity.rs`
+- Modify: `src-tauri/src/domain/mod.rs`
+
+- [ ] **Step 1: 创建文件**
+
+创建 `src-tauri/src/domain/similarity.rs`：
+
+```rust
+use std::collections::HashSet;
+
+/// shingle 的长度（**字符**数，不是字节数）。
+///
+/// 中文一个字是 3 个字节，按字节切会把一个字切成三半，
+/// 拼出来的 shingle 永远对不上——相似度会恒等于 0。
+pub const SHINGLE_SIZE: usize = 4;
+
+/// 相似度达到这个值就算「和历史文章太像」。
+pub const SIMILARITY_THRESHOLD: f64 = 0.6;
+
+/// 取文本的字符 shingle 集合。
+///
+/// **先去掉空白**：正文里的换行与缩进不影响内容相似度，
+/// 留着会让「同一篇文章的不同排版」算出不同的相似度。
+pub fn shingles(text: &str, size: usize) -> HashSet<String> {
+    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if chars.is_empty() || size == 0 {
+        return HashSet::new();
+    }
+    if chars.len() < size {
+        // 文本比一个 shingle 还短：整段当成一个 shingle。
+        let whole: String = chars.iter().collect();
+        return HashSet::from([whole]);
+    }
+    let mut out = HashSet::new();
+    for w in chars.windows(size) {
+        out.insert(w.iter().collect::<String>());
+    }
+    out
+}
+
+/// 两个 shingle 集合的 Jaccard 相似度：`|A ∩ B| / |A ∪ B|`。
+///
+/// **两个都空时返回 0**（不是 1）：两篇都没内容的稿子不该算「完全一样」。
+pub fn jaccard_sets(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    let inter = a.iter().filter(|s| b.contains(*s)).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        return 0.0;
+    }
+    inter as f64 / union as f64
+}
+
+/// 两段正文的 Jaccard 相似度。
+pub fn jaccard(a: &str, b: &str) -> f64 {
+    jaccard_sets(&shingles(a, SHINGLE_SIZE), &shingles(b, SHINGLE_SIZE))
+}
+
+/// 与一组历史正文的**最高**相似度。
+///
+/// 返回 `None` = **没有可比的历史文章**（历史全为空）。
+/// 这与「相似度是 0」是两种不同的意思，别混成 0——
+/// `article.sim_score` 存的就是这个值，`None` 才能表达「没比过」。
+pub fn max_similarity(content: &str, history: &[String]) -> Option<f64> {
+    let base = shingles(content, SHINGLE_SIZE);
+    let mut best: Option<f64> = None;
+    for h in history {
+        if h.trim().is_empty() {
+            continue;
+        }
+        let s = jaccard_sets(&base, &shingles(h, SHINGLE_SIZE));
+        best = Some(match best {
+            None => s,
+            Some(m) => m.max(s),
+        });
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identical_texts_are_fully_similar() {
+        let a = "今天聊聊幂等设计的三个要点";
+        let s = jaccard(a, a);
+        assert!((s - 1.0).abs() < f64::EPSILON, "同一段文本应完全相似，实际: {s}");
+    }
+
+    #[test]
+    fn unrelated_texts_are_not_similar() {
+        let s = jaccard("今天聊聊幂等设计的三个要点", "完全不相干的另一段内容讲的是园艺与施肥");
+        assert!(s < 0.2, "不相干的文本不该相似，实际: {s}");
+    }
+
+    /// 空白**不该**影响相似度——排版变了不等于内容变了。
+    #[test]
+    fn whitespace_does_not_change_similarity() {
+        let a = "今天聊聊幂等设计的三个要点";
+        let b = "今天聊聊\n幂等 设计的\n三个要点\n";
+        let s = jaccard(a, b);
+        assert!((s - 1.0).abs() < f64::EPSILON, "空白不该影响相似度，实际: {s}");
+    }
+
+    /// 两段都空 → 0，**不是 1**。
+    ///
+    /// 返回 1 会让「两篇空稿」被判成「完全重复」——
+    /// 而空稿本来就该被字数检查拦下来，不该在这里再叠一条误报。
+    #[test]
+    fn empty_text_scores_zero_not_one() {
+        assert_eq!(jaccard("", ""), 0.0, "两段都空不该算「完全一样」");
+    }
+
+    /// 没有可比的历史文章 → `None`（「没比过」），不是 `Some(0.0)`。
+    #[test]
+    fn max_similarity_returns_none_when_there_is_nothing_to_compare() {
+        assert_eq!(max_similarity("正文", &[]), None, "没有历史文章时是「没比过」");
+        assert_eq!(
+            max_similarity("正文", &[String::new()]),
+            None,
+            "历史全是空串时也是「没比过」"
+        );
+    }
+
+    #[test]
+    fn max_similarity_picks_the_highest_history_score() {
+        let content = "今天聊聊幂等设计的三个要点";
+        let history = [
+            "完全不相干的内容讲园艺与施肥".to_string(),
+            "今天聊聊幂等设计的三个要点".to_string(),
+        ];
+        let best = max_similarity(content, &history).expect("有可比的历史文章");
+        assert!((best - 1.0).abs() < f64::EPSILON, "应取最高分，实际: {best}");
+    }
+
+    /// shingle 必须按**字符**切，不按字节。
+    ///
+    /// 「中文测试」是 4 个字 = 12 个字节。按字节切 4 字节会切出
+    /// 3 个乱码碎片，跟任何别的文本都对不上——相似度恒为 0。
+    #[test]
+    fn shingles_are_cut_by_character_not_by_byte() {
+        let s = shingles("中文测试", 4);
+        assert_eq!(s.len(), 1, "四个字正好一个 shingle，实际: {s:?}");
+        assert!(s.contains("中文测试"), "实际: {s:?}");
+    }
+}
+```
+
+`src-tauri/src/domain/mod.rs` 改成：
+
+```rust
+pub mod classify;
+pub mod collector;
+pub mod fingerprint;
+pub mod ip_profile;
+pub mod material;
+pub mod prompt;
+pub mod score;
+pub mod similarity;
+pub mod source_config;
+pub mod task_run;
+```
+
+- [ ] **Step 2: 运行测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --lib similarity:: -- -j 1
+```
+
+Expected: PASS（7 条）。
+
+- [ ] **Step 3: 提交**
+
+```bash
+git add src-tauri/src/domain/similarity.rs src-tauri/src/domain/mod.rs
+git commit -m "feat(domain): 字符 shingle 与 Jaccard 相似度"
+```
+
+---
+
+## Task 3：质检五项
+
+**Files:**
+- Create: `src-tauri/src/domain/qc.rs`
+- Modify: `src-tauri/src/domain/mod.rs`
+
+- [ ] **Step 1: 创建文件**
+
+创建 `src-tauri/src/domain/qc.rs`：
+
+```rust
+use crate::domain::prompt;
+use crate::domain::similarity;
+use crate::models::{IpProfile, QualityReport};
+
+/// 质检需要的输入。
+pub struct QcInput<'a> {
+    /// 人设（禁用词、固定观点、口头禅都从这里来）。
+    pub profile: &'a IpProfile,
+    /// 文章标题。
+    pub title: &'a str,
+    /// 正文（Markdown）。
+    pub content: &'a str,
+    /// 历史正文，用来比相似度。
+    pub history: &'a [String],
+}
+
+/// 最少几个小节才算「结构完整」。
+pub const MIN_SECTIONS: usize = 3;
+
+/// 结尾互动段的标志词。
+///
+/// **为什么用标志词而不是「必须以问号结尾」**：实测模型的结尾互动段是
+/// 「欢迎在评论区留言，一起交流、共同成长！」——以感叹号收尾。
+/// 只认问号会把正常的稿子全判成结构残缺。
+pub const ENDING_MARKERS: [&str; 6] = ["欢迎", "留言", "评论", "一起交流", "你怎么看", "求评论"];
+
+/// 按换行与逗号切词表（禁用词）。
+pub fn split_terms(raw: &str) -> Vec<String> {
+    raw.split(['\n', '\r', ',', '，', '、', ';', '；'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 只按换行切（口头禅与固定观点是**短语**，不能按顿号切碎）。
+pub fn split_lines(raw: &str) -> Vec<String> {
+    raw.split(['\n', '\r'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 正文字数（不含空白）。
+pub fn count_words(content: &str) -> i64 {
+    content.chars().filter(|c| !c.is_whitespace()).count() as i64
+}
+
+/// 从 `1200-2000 字` 里解析出 (下限, 上限)。
+///
+/// **解析不出来返回 (0, 0)**，由调用方当作「区间未知」处理——
+/// 宁可不做字数检查，也不要用一个猜出来的区间把好稿子判成残缺。
+pub fn parse_word_range(spec: &str) -> (i64, i64) {
+    let nums = digit_runs(spec);
+    match nums.len() {
+        0 => (0, 0),
+        1 => (nums[0], nums[0]),
+        _ => (nums[0], nums[1]),
+    }
+}
+
+/// 取文本里所有**连续的数字**。
+fn digit_runs(spec: &str) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let mut cur = String::new();
+    for ch in spec.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            out.push(cur.parse::<i64>().unwrap_or(0));
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur.parse::<i64>().unwrap_or(0));
+    }
+    out
+}
+
+/// 正文里命中的禁用词（去重、保持词表顺序）。
+pub fn banned_hits(profile: &IpProfile, content: &str) -> Vec<String> {
+    let words = split_terms(profile.banned_words.as_deref().unwrap_or(""));
+    let mut hits = Vec::new();
+    for w in words {
+        if content.contains(&w) && !hits.contains(&w) {
+            hits.push(w);
+        }
+    }
+    hits
+}
+
+/// 小节数：正文里以 `###` 开头的行数。
+pub fn section_count(content: &str) -> usize {
+    content
+        .lines()
+        .filter(|l| l.trim_start().starts_with("###"))
+        .count()
+}
+
+/// 结尾有没有互动段（只看最后 120 个字符）。
+pub fn has_ending_interaction(content: &str) -> bool {
+    let chars: Vec<char> = content.chars().collect();
+    let start = chars.len().saturating_sub(120);
+    let tail: String = chars[start..].iter().collect();
+    ENDING_MARKERS.iter().any(|m| tail.contains(m))
+}
+
+/// 人设一致性：正文里命中的固定观点 / 口头禅。
+pub fn persona_hits(profile: &IpProfile, content: &str) -> Vec<String> {
+    let mut terms = split_lines(profile.catchphrases.as_deref().unwrap_or(""));
+    terms.extend(split_lines(profile.fixed_views.as_deref().unwrap_or("")));
+    let mut hits = Vec::new();
+    for term in terms {
+        if !term.is_empty() && content.contains(&term) && !hits.contains(&term) {
+            hits.push(term);
+        }
+    }
+    hits
+}
+
+/// 跑完质检五项：禁用词、字数区间、结构完整性、相似度、人设一致性。
+///
+/// **纯函数**：不碰数据库、不碰网络——同样的入参永远得到同样的报告。
+/// 落库由 `domain::generate` 负责。
+///
+/// **报告里的文案用半角「: 」**：质检报告是「检查结果 / 问题清单」，
+/// 与 `save_draft` 的错误文案同一口径；**一条笔记里不许两种冒号并存**。
+pub fn check(input: &QcInput<'_>) -> QualityReport {
+    let words = count_words(input.content);
+    let hits = banned_hits(input.profile, input.content);
+    let blocked = !hits.is_empty();
+    let mut notes: Vec<String> = Vec::new();
+
+    // 1) 禁用词
+    if blocked {
+        notes.push(format!("命中禁用词: {}", hits.join("、")));
+    } else {
+        notes.push("未命中禁用词".to_string());
+    }
+
+    // 2) 字数区间
+    let (min, max) = parse_word_range(prompt::DEFAULT_WORD_RANGE);
+    let words_ok = if min <= 0 || max <= 0 {
+        true
+    } else {
+        (min..=max).contains(&words)
+    };
+    if !words_ok {
+        let side = if words < min { "低于下限" } else { "高于上限" };
+        notes.push(format!("字数 {words} {side}，区间是 {min}-{max} 字"));
+    } else {
+        notes.push(format!("字数 {words}，在区间 {min}-{max} 字内"));
+    }
+
+    // 3) 结构完整性
+    let sections = section_count(input.content);
+    let title_ok = !input.title.trim().is_empty();
+    let ending_ok = has_ending_interaction(input.content);
+    let structure_ok = title_ok && sections >= MIN_SECTIONS && ending_ok;
+    if structure_ok {
+        notes.push(format!("结构完整: {sections} 个小节，结尾有互动段"));
+    } else {
+        let mut missing: Vec<&str> = Vec::new();
+        if !title_ok {
+            missing.push("标题");
+        }
+        if sections < MIN_SECTIONS {
+            missing.push("小节");
+        }
+        if !ending_ok {
+            missing.push("结尾互动段");
+        }
+        notes.push(format!("结构不完整: 缺少{}", missing.join("、")));
+    }
+
+    // 4) 与历史文章的相似度
+    let sim_score = similarity::max_similarity(input.content, input.history);
+    match sim_score {
+        None => notes.push("没有可比的历史文章，未做相似度检查".to_string()),
+        Some(s) if s >= similarity::SIMILARITY_THRESHOLD => {
+            notes.push(format!("与历史文章相似度 {:.0}%，偏高", s * 100.0));
+        }
+        Some(s) => notes.push(format!("与历史文章相似度 {:.0}%", s * 100.0)),
+    }
+
+    // 5) 人设一致性
+    let has_persona_terms = !split_lines(input.profile.catchphrases.as_deref().unwrap_or("")).is_empty()
+        || !split_lines(input.profile.fixed_views.as_deref().unwrap_or("")).is_empty();
+    let hits_of_persona = persona_hits(input.profile, input.content);
+    let persona_ok = if !has_persona_terms {
+        notes.push("人设未设置固定观点与口头禅，未做人设一致性检查".to_string());
+        true
+    } else if hits_of_persona.is_empty() {
+        notes.push("正文未命中人设的固定观点或口头禅".to_string());
+        false
+    } else {
+        notes.push(format!("人设一致性命中: {}", hits_of_persona.join("、")));
+        true
+    };
+
+    QualityReport {
+        words,
+        blocked,
+        banned_hits: hits,
+        structure_ok,
+        sim_score,
+        persona_ok,
+        notes,
+    }
+}
+
+/// 禁用词拦截的**错误文案**（`save_draft` 用）。
+///
+/// **半角「: 」**：这是错误文案，与后端所有错误文案同一口径。
+pub fn blocked_message(hits: &[String]) -> String {
+    format!("正文包含禁用词: {}", hits.join("、"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::IpProfile;
+
+    fn profile() -> IpProfile {
+        IpProfile {
+            name: "测试".into(),
+            domain: "技术".into(),
+            persona: "写技术长文的人".into(),
+            catchphrases: Some("一起交流".into()),
+            fixed_views: Some("小步快跑".into()),
+            banned_words: Some("最好\n第一".into()),
+            ..Default::default()
+        }
+    }
+
+    fn good_content() -> String {
+        let mut s = String::new();
+        s.push_str("小步快跑，才是稳稳的进步。\n");
+        s.push_str("### 一、先想清楚问题\n");
+        s.push_str("### 二、再动手实现\n");
+        s.push_str("### 三、回头复盘\n");
+        s.push_str("欢迎在评论区留言，一起交流、共同成长！\n");
+        s
+    }
+
+    fn input<'a>(p: &'a IpProfile, content: &'a str, history: &'a [String]) -> QcInput<'a> {
+        QcInput {
+            profile: p,
+            title: "标题",
+            content,
+            history,
+        }
+    }
+
+    #[test]
+    fn word_range_is_parsed_from_the_prompt_spec() {
+        assert_eq!(parse_word_range("1200-2000 字"), (1200, 2000));
+        assert_eq!(parse_word_range("800 字"), (800, 800));
+        assert_eq!(parse_word_range("没有数字"), (0, 0));
+    }
+
+    #[test]
+    fn words_exclude_whitespace() {
+        assert_eq!(count_words("一 二\n三\t四"), 4);
+    }
+
+    #[test]
+    fn a_clean_article_passes_every_check() {
+        let p = profile();
+        let c = good_content();
+        let r = check(&input(&p, &c, &[]));
+        assert!(!r.blocked, "不该命中禁用词");
+        assert!(r.structure_ok, "结构应完整，实际: {:?}", r.notes);
+        assert!(r.persona_ok, "应命中人设口头禅");
+        assert_eq!(r.sim_score, None, "没有历史文章时是「没比过」");
+    }
+
+    /// 禁用词命中 → `blocked = true`。
+    #[test]
+    fn a_banned_word_blocks_the_article() {
+        let p = profile();
+        let c = format!("{}这里写了最好两个字", good_content());
+        let r = check(&input(&p, &c, &[]));
+        assert!(r.blocked, "应命中禁用词");
+        assert_eq!(r.banned_hits, vec!["最好".to_string()]);
+        assert!(
+            r.notes.iter().any(|n| n.contains("命中禁用词")),
+            "提示里要说清命中了什么，实际: {:?}",
+            r.notes
+        );
+    }
+
+    /// 禁用词表里的多个词命中时，**全部**报出来（用户要一次改干净）。
+    #[test]
+    fn every_hit_banned_word_is_reported() {
+        let p = profile();
+        let c = format!("{}最好第一", good_content());
+        let r = check(&input(&p, &c, &[]));
+        assert_eq!(r.banned_hits, vec!["最好".to_string(), "第一".to_string()]);
+    }
+
+    /// 结构残缺要**说清缺什么**，不能只说「结构不完整」。
+    #[test]
+    fn structure_report_names_the_missing_parts() {
+        let p = profile();
+        let c = "小步快跑\n### 一、只有一个小节\n";
+        let r = check(&input(&p, &c, &[]));
+        assert!(!r.structure_ok);
+        let note = r.notes.iter().find(|n| n.contains("结构不完整")).expect("应有结构提示");
+        assert!(note.contains("小节"), "应指出缺小节，实际: {note}");
+        assert!(note.contains("结尾互动段"), "应指出缺结尾互动段，实际: {note}");
+    }
+
+    /// 结尾以**感叹号**收尾的互动段要被认出来。
+    ///
+    /// 这是实测踩过的坑：只认问号会把正常稿子全判成结构残缺。
+    #[test]
+    fn ending_with_an_exclamation_mark_still_counts_as_interaction() {
+        let p = profile();
+        let mut c = good_content();
+        c.push_str("欢迎在评论区留言，一起交流、共同成长！");
+        let r = check(&input(&p, &c, &[]));
+        assert!(r.structure_ok, "感叹号结尾的互动段应被认出来，实际: {:?}", r.notes);
+    }
+
+    /// 与历史文章高度雷同时要报出来，且 `sim_score` 要有值。
+    #[test]
+    fn a_near_duplicate_is_flagged() {
+        let p = profile();
+        let c = good_content();
+        let history = [c.clone()];
+        let r = check(&input(&p, &c, &history));
+        let s = r.sim_score.expect("有历史文章就该有相似度");
+        assert!(s > 0.9, "应判定为高度雷同，实际: {s}");
+        assert!(
+            r.notes.iter().any(|n| n.contains("偏高")),
+            "应提示相似度偏高，实际: {:?}",
+            r.notes
+        );
+    }
+
+    /// 人设的固定观点一个都没命中 → 人设一致性不通过。
+    #[test]
+    fn missing_every_persona_marker_fails_the_persona_check() {
+        let p = profile();
+        let c = "### 一、换个说法\n### 二、再换个说法\n### 三、还是换个说法\n欢迎留言交流\n";
+        let r = check(&input(&p, &c, &[]));
+        assert!(!r.persona_ok, "没命中人设标记应不通过");
+    }
+
+    /// 人设什么都没设 → **不做检查**（判过），而不是判不过。
+    #[test]
+    fn no_persona_markers_means_no_persona_check() {
+        let mut p = profile();
+        p.catchphrases = None;
+        p.fixed_views = None;
+        let c = good_content();
+        let r = check(&input(&p, &c, &[]));
+        assert!(r.persona_ok, "没设标记时不该判不过");
+        assert!(
+            r.notes.iter().any(|n| n.contains("未做人设一致性检查")),
+            "应说明没做这项检查，实际: {:?}",
+            r.notes
+        );
+    }
+
+    /// 拦截文案用**半角冒号**，与后端所有错误文案同口径。
+    #[test]
+    fn blocked_message_uses_a_half_width_colon() {
+        let msg = blocked_message(&["最".to_string()]);
+        assert_eq!(msg, "正文包含禁用词: 最");
+        assert!(!msg.contains("："), "不该用全角冒号，实际: {msg}");
+    }
+
+    /// 一条笔记里不许两种冒号并存。
+    #[test]
+    fn no_note_mixes_half_width_and_full_width_colons() {
+        let p = profile();
+        let c = format!("{}最好第一", good_content());
+        let r = check(&input(&p, &c, &[]));
+        for n in &r.notes {
+            assert!(!n.contains("："), "笔记里不该出现全角冒号，实际: {n}");
+        }
+    }
+}
+```
+
+`src-tauri/src/domain/mod.rs` 改成：
+
+```rust
+pub mod classify;
+pub mod collector;
+pub mod fingerprint;
+pub mod ip_profile;
+pub mod material;
+pub mod prompt;
+pub mod qc;
+pub mod score;
+pub mod similarity;
+pub mod source_config;
+pub mod task_run;
+```
+
+- [ ] **Step 2: 运行测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --lib qc:: -- -j 1
+```
+
+Expected: PASS（13 条）。
+
+- [ ] **Step 3: 提交**
+
+```bash
+git add src-tauri/src/domain/qc.rs src-tauri/src/domain/mod.rs
+git commit -m "feat(domain): 质检五项与禁用词拦截文案"
+```
+
+---
+
+## Task 4：文章表读写
+
+**Files:**
+- Create: `src-tauri/src/domain/article.rs`
+- Modify: `src-tauri/src/domain/mod.rs`
+
+- [ ] **Step 1: 创建文件**
+
+创建 `src-tauri/src/domain/article.rs`：
+
+```rust
+use crate::infra::db::{brief_db_error, DbConn};
+use crate::models::Article;
+use rusqlite::params;
+
+const COLUMNS: &str = "id, ip_id, material_id, prompt_id, title, content_md, variants, \
+                       status, quality_note, content_words, sim_score, created_at, updated_at";
+
+/// 列表默认条数。
+pub const DEFAULT_LIMIT: i64 = 100;
+
+/// 列表条数上限。
+pub const MAX_LIMIT: i64 = 1000;
+
+/// 把传入的 limit 夹到 `[1, MAX_LIMIT]`；`None` 用默认条数。
+fn effective_limit(limit: Option<i64>) -> i64 {
+    limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
+}
+
+/// 写入一篇文章，返回**落库后**的那份。
+///
+/// **`sim_score` 必须显式列出**：该列的默认值是 `0`，省略它会存成 `0.0`——
+/// 读回来就成了「比过且相似度为 0」，与「没比过」混为一谈。
+/// 护栏见 `insert_writes_sim_score_explicitly`。
+///
+/// **不列 `created_at` / `updated_at`**：两列由数据库默认值填充，
+/// 显式写空串会覆盖掉 `datetime('now','localtime')`。
+pub fn insert(conn: &DbConn, a: &Article) -> Result<Article, String> {
+    if a.title.trim().is_empty() {
+        return Err("文章标题不能为空".to_string());
+    }
+    conn.execute(
+        "INSERT INTO article (ip_id, material_id, prompt_id, title, content_md, variants,
+                              status, quality_note, content_words, sim_score)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            a.ip_id,
+            a.material_id,
+            a.prompt_id,
+            a.title.trim(),
+            a.content_md,
+            a.variants,
+            a.status,
+            a.quality_note,
+            a.content_words,
+            a.sim_score,
+        ],
+    )
+    .map_err(|e| format!("写入文章失败: {}", brief_db_error(&e)))?;
+    let id = conn.last_insert_rowid();
+    get(conn, id)
+}
+
+/// 读一篇文章。
+pub fn get(conn: &DbConn, id: i64) -> Result<Article, String> {
+    let sql = format!("SELECT {COLUMNS} FROM article WHERE id = ?1");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备文章查询失败: {}", brief_db_error(&e)))?;
+    let row = stmt
+        .query_row(params![id], row_to_article)
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => "文章不存在".to_string(),
+            other => format!("读取文章失败: {}", brief_db_error(&other)),
+        })?;
+    Ok(row)
+}
+
+/// 列出某人设的文章。
+///
+/// `status` 为 `None` 表示不限状态。排序：id 降序（新的在前）。
+pub fn list(
+    conn: &DbConn,
+    ip_id: i64,
+    status: Option<&str>,
+    limit: Option<i64>,
+) -> Result<Vec<Article>, String> {
+    let limit = effective_limit(limit);
+    let sql = format!(
+        "SELECT {COLUMNS} FROM article \
+         WHERE ip_id = ?1 AND (?2 IS NULL OR status = ?2) \
+         ORDER BY id DESC LIMIT ?3"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备文章列表查询失败: {}", brief_db_error(&e)))?;
+    let rows = stmt
+        .query_map(params![ip_id, status, limit], row_to_article)
+        .map_err(|e| format!("查询文章列表失败: {}", brief_db_error(&e)))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("读取文章出错: {}", brief_db_error(&e)))?);
+    }
+    Ok(out)
+}
+
+/// 更新一篇草稿的标题、正文与质检报告。
+///
+/// **`updated_at` 必须显式写**：它是「最后修改时间」，
+/// 省掉它的话文章改了也看不出改过。
+///
+/// **不碰 `status`**：升 `approved` 是 S5 的事，草稿保存不该顺手改状态。
+pub fn update_draft(
+    conn: &DbConn,
+    id: i64,
+    title: &str,
+    content_md: &str,
+    content_words: i64,
+    quality_note: Option<&str>,
+) -> Result<Article, String> {
+    if title.trim().is_empty() {
+        return Err("文章标题不能为空".to_string());
+    }
+    let n = conn
+        .execute(
+            "UPDATE article SET title = ?2, content_md = ?3, content_words = ?4,
+             quality_note = ?5, updated_at = datetime('now','localtime')
+             WHERE id = ?1",
+            params![id, title.trim(), content_md, content_words, quality_note],
+        )
+        .map_err(|e| format!("更新文章失败: {}", brief_db_error(&e)))?;
+    if n == 0 {
+        return Err("文章不存在，可能已被删除".to_string());
+    }
+    get(conn, id)
+}
+
+/// 取某人设最近若干篇文章的正文（用来比相似度）。
+///
+/// **排除 `exclude_id`**：局部重写时正在改的这一篇不该跟它自己比。
+pub fn history_contents(
+    conn: &DbConn,
+    ip_id: i64,
+    exclude_id: i64,
+    limit: i64,
+) -> Result<Vec<String>, String> {
+    let sql = "SELECT content_md FROM article WHERE ip_id = ?1 AND id <> ?2 \
+               ORDER BY id DESC LIMIT ?3";
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| format!("准备历史正文查询失败: {}", brief_db_error(&e)))?;
+    let rows = stmt
+        .query_map(params![ip_id, exclude_id, limit], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("查询历史正文失败: {}", brief_db_error(&e)))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("读取历史正文出错: {}", brief_db_error(&e)))?);
+    }
+    Ok(out)
+}
+
+/// 行 → 实体（按列名取值）。
+fn row_to_article(row: &rusqlite::Row<'_>) -> rusqlite::Result<Article> {
+    Ok(Article {
+        id: row.get("id")?,
+        ip_id: row.get("ip_id")?,
+        material_id: row.get("material_id")?,
+        prompt_id: row.get("prompt_id")?,
+        title: row.get("title")?,
+        content_md: row.get("content_md")?,
+        variants: row.get("variants")?,
+        status: row.get("status")?,
+        quality_note: row.get("quality_note")?,
+        content_words: row.get("content_words")?,
+        // `sim_score` 列可空，而模型里是 `Option<f64>`：NULL 正好是「没比过」。
+        sim_score: row.get("sim_score")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infra::db::{conn, DbPool};
+
+    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        (dir, pool)
+    }
+
+    /// 建一个人设，返回它的 id。
+    fn seed_ip(conn: &DbConn) -> i64 {
+        conn.execute(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
+            [],
+        )
+        .expect("插入人设");
+        conn.last_insert_rowid()
+    }
+
+    fn draft(ip_id: i64, title: &str) -> Article {
+        Article {
+            ip_id,
+            title: title.to_string(),
+            content_md: "正文".to_string(),
+            content_words: 2,
+            ..Default::default()
+        }
+    }
+
+    /// **`sim_score` 必须被显式写进 SQL**。
+    ///
+    /// 该列的默认值是 `0`：省略它会存成 `0.0`，读回来就成了
+    /// 「比过且相似度为 0」，与「没比过」混为一谈——
+    /// 而且**没有任何测试会红**（这是 S2 在 `material.hot_score` 上踩过的坑）。
+    #[test]
+    fn insert_writes_sim_score_explicitly() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+
+        let a = draft(ip_id, "标题");
+        assert!(a.sim_score.is_none(), "前提：这条没比过");
+        let stored = insert(&conn, &a).expect("写入");
+        assert_eq!(stored.sim_score, None, "读回来应是「没比过」");
+
+        // 直接查库确认存的是 NULL 而不是 0.0。
+        let raw: Option<f64> = conn
+            .query_row("SELECT sim_score FROM article WHERE id = ?1", params![stored.id], |r| {
+                r.get(0)
+            })
+            .expect("读库");
+        assert!(raw.is_none(), "库里必须存成 NULL，实际: {raw:?}");
+    }
+
+    /// 「没比过」与「比过且相似度为 0」在库里必须分得开。
+    #[test]
+    fn unscored_and_zero_similarity_are_different_in_the_database() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+
+        let none = insert(&conn, &draft(ip_id, "没比过")).expect("写入");
+        let zero = insert(
+            &conn,
+            &Article {
+                sim_score: Some(0.0),
+                ..draft(ip_id, "比过")
+            },
+        )
+        .expect("写入");
+
+        assert_eq!(none.sim_score, None);
+        assert_eq!(zero.sim_score, Some(0.0));
+        let raw: Option<f64> = conn
+            .query_row(
+                "SELECT sim_score FROM article WHERE title = '没比过'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("读库");
+        assert!(raw.is_none(), "没比过必须是 NULL，实际: {raw:?}");
+    }
+
+    #[test]
+    fn insert_rejects_an_empty_title() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let err = insert(&conn, &draft(ip_id, "   ")).expect_err("空标题应被拒绝");
+        assert!(err.contains("标题"), "实际: {err}");
+    }
+
+    #[test]
+    fn update_draft_keeps_the_status_and_bumps_updated_at() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let a = insert(&conn, &draft(ip_id, "标题")).expect("写入");
+
+        let updated = update_draft(&conn, a.id, "新标题", "新正文", 3, Some("{}"))
+            .expect("更新");
+        assert_eq!(updated.title, "新标题");
+        assert_eq!(updated.content_md, "新正文");
+        assert_eq!(updated.status, "draft", "保存草稿不该改状态");
+        assert!(updated.updated_at.is_some(), "更新后应有修改时间");
+    }
+
+    #[test]
+    fn update_draft_of_a_missing_article_fails() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let err = update_draft(&conn, 999, "t", "c", 1, None).expect_err("不存在的文章应报错");
+        assert!(err.contains("不存在"), "实际: {err}");
+    }
+
+    #[test]
+    fn list_filters_by_status() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        insert(&conn, &draft(ip_id, "甲")).expect("写入");
+        let b = insert(&conn, &draft(ip_id, "乙")).expect("写入");
+        conn.execute(
+            "UPDATE article SET status = 'archived' WHERE id = ?1",
+            params![b.id],
+        )
+        .expect("改状态");
+
+        let drafts = list(&conn, ip_id, Some("draft"), None).expect("列出");
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].title, "甲");
+        let all = list(&conn, ip_id, None, None).expect("列出");
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn list_clamps_limit() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        insert(&conn, &draft(ip_id, "甲")).expect("写入");
+        insert(&conn, &draft(ip_id, "乙")).expect("写入");
+        assert_eq!(list(&conn, ip_id, None, Some(0)).expect("列出").len(), 1);
+        assert_eq!(list(&conn, ip_id, None, Some(9999)).expect("列出").len(), 2);
+    }
+
+    /// 历史正文要**排除自己**——局部重写时正在改的这一篇不该跟它自己比。
+    #[test]
+    fn history_contents_excludes_the_article_being_edited() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let a = insert(&conn, &draft(ip_id, "甲")).expect("写入");
+        let b = insert(&conn, &draft(ip_id, "乙")).expect("写入");
+
+        let hist = history_contents(&conn, ip_id, a.id, 10).expect("取历史");
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0], "正文");
+        let _ = b;
+    }
+}
+```
+
+`src-tauri/src/domain/mod.rs` 改成：
+
+```rust
+pub mod article;
+pub mod classify;
+pub mod collector;
+pub mod fingerprint;
+pub mod ip_profile;
+pub mod material;
+pub mod prompt;
+pub mod qc;
+pub mod score;
+pub mod similarity;
+pub mod source_config;
+pub mod task_run;
+```
+
+- [ ] **Step 2: 运行测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --lib domain::article:: -- -j 1
+```
+
+Expected: PASS（8 条）。
+
+- [ ] **Step 3: 提交**
+
+```bash
+git add src-tauri/src/domain/article.rs src-tauri/src/domain/mod.rs
+git commit -m "feat(domain): 文章表读写与相似度显式落库"
+```
+
+---
+## Task 5：模型客户端——OpenAI 兼容的 SSE 流式调用
+
+**Files:**
+- Create: `src-tauri/src/infra/llm.rs`
+- Modify: `src-tauri/src/infra/mod.rs`
+
+- [ ] **Step 1: 创建文件**
+
+创建 `src-tauri/src/infra/llm.rs`：
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::infra::http::{brief_http_error, USER_AGENT};
+
+/// 连接超时（比整体超时短，避免连不上时干等）。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 一次生成请求。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmRequest {
+    /// 系统段。
+    pub system: String,
+    /// 用户段：四段提示词拼成的完整提示词。
+    pub user: String,
+    /// 模型名。
+    pub model: String,
+    /// 采样温度。
+    pub temperature: f64,
+    /// 单次生成的最大 token 数（成本闸门的第一道）。
+    pub max_tokens: i64,
+}
+
+/// 增量回调：每收到一块正文就被调一次。
+///
+/// **用 `Arc` 而不是裸闭包引用**：回调要跨 `await` 存活，
+/// 而 `Send + Sync` 的要求也让 `Arc<dyn Fn(&str) + Send + Sync>` 最省事。
+pub type ChunkSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// 文本生成器。
+///
+/// **做成 trait 而不是直接调 HTTP**：领域层与命令层要能在单测里塞一个
+/// 假的生成器（不联网、不依赖真实模型），整条链路照样跑通。
+///
+/// **不用 `async_trait`**：那要加一个依赖。返回 `Pin<Box<dyn Future>>`
+/// 就能保持 dyn-safe，且不引入新依赖。
+pub trait TextGenerator: Send + Sync {
+    /// 生成正文。`on_chunk` 每收到一块正文就被调一次（用于流式展示）。
+    fn generate(
+        &self,
+        req: LlmRequest,
+        on_chunk: ChunkSink,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>>;
+}
+
+/// OpenAI 兼容端点的流式客户端。
+///
+/// **只支持 `/v1/chat/completions` 这一种形态**：本项目用的是本地
+/// Ollama 的 OpenAI 兼容层，别的形态（SSE 的 `event:` 行、
+/// 非流式的 `choices[0].message`）一律不认——认了也用不上。
+pub struct OpenAiCompatClient {
+    /// 基地址，形如 `http://192.168.18.14:11434/v1`。
+    base_url: String,
+    /// API Key。**`None` 表示不带头**（本地模型通常不需要）。
+    api_key: Option<String>,
+    /// HTTP 客户端。
+    client: reqwest::Client,
+}
+
+impl OpenAiCompatClient {
+    /// 建一个客户端。
+    ///
+    /// `timeout_secs` 是**整篇生成**的超时，不是单次请求的超时：
+    /// 一篇 1200-2000 字的长文实测要 125 秒，默认给 300 秒（约 2.4 倍余量）。
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        timeout_secs: u64,
+    ) -> Result<Self, String> {
+        let client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(timeout_secs))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .map_err(|e| {
+                // 英文原文只进日志，不进用户可见文案。
+                tracing::debug!(error = %e, "创建模型客户端失败");
+                "创建模型客户端失败: 无法初始化网络组件".to_string()
+            })?;
+        Ok(Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key,
+            client,
+        })
+    }
+
+    /// 拼请求体。
+    ///
+    /// `suppress_reasoning` 为真时带 `"reasoning_effort": "none"`——
+    /// 这是**唯一实测有效**的关推理开关：`think: false` 与
+    /// `reasoning_format: "none"` 都被服务端**静默忽略**
+    /// （实测见计划开头「开工前必须知道的十条」第 1 条）。
+    pub fn request_body(&self, req: &LlmRequest, suppress_reasoning: bool) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "model": req.model,
+            "messages": [
+                {"role": "system", "content": req.system},
+                {"role": "user", "content": req.user},
+            ],
+            "temperature": req.temperature,
+            "max_tokens": req.max_tokens,
+            "stream": true,
+        });
+        if suppress_reasoning {
+            body["reasoning_effort"] = serde_json::json!("none");
+        }
+        body
+    }
+
+    /// 发一次请求。**不检查状态码**——状态码由调用方判断。
+    async fn post(&self, body: &serde_json::Value) -> Result<reqwest::Response, String> {
+        let mut req = self
+            .client
+            .post(format!("{}/chat/completions", self.base_url))
+            .json(body);
+        if let Some(key) = &self.api_key {
+            let key = key.trim();
+            if !key.is_empty() {
+                req = req.bearer_auth(key);
+            }
+        }
+        req.send().await.map_err(|e| brief_http_error(&e))
+    }
+
+    /// 发起一次流式生成，返回**拼好的完整正文**。
+    ///
+    /// **每收到一块正文就调一次 `on_chunk`**——创作台靠它边生成边显示。
+    pub async fn stream(&self, req: &LlmRequest, on_chunk: ChunkSink) -> Result<String, String> {
+        let body = self.request_body(req, true);
+        let first = self.post(&body).await?;
+        let resp = if first.status().as_u16() == 400 {
+            // **服务端不认 `reasoning_effort` 这个字段**：去掉它再试一次。
+            // 不重试的话整个生成直接失败，而用户什么都没配错——
+            // 换一家 OpenAI 兼容服务就彻底用不了。
+            //
+            // **注意代价**：去掉之后推理会回来（实测慢 23 倍），
+            // 所以这里必须留一条日志，别让它变成「悄悄变慢」。
+            tracing::warn!("模型服务不接受 reasoning_effort，去掉后重试一次");
+            let body = self.request_body(req, false);
+            self.post(&body).await?
+        } else {
+            first
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            // 原始响应体**只进日志**：它是服务端自己的英文报错，
+            // 漏给用户既看不懂也不是我们的问题。
+            let detail = resp.text().await.unwrap_or_default();
+            tracing::warn!(status = status.as_u16(), body = %detail, "模型服务返回错误");
+            return Err(format!("模型服务返回状态码 {}", status.as_u16()));
+        }
+
+        let mut resp = resp;
+        let mut text = String::new();
+        let mut buf = String::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| brief_http_error(&e))? {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            // **按行切**：SSE 的事件以换行分隔，一行可能同时带来半块正文。
+            loop {
+                let Some(pos) = buf.find('\n') else {
+                    break;
+                };
+                let line: String = buf.drain(..pos + 1).collect();
+                if handle_sse_line(&line, &mut text, &on_chunk) {
+                    return Ok(text);
+                }
+            }
+        }
+        // 最后一行可能没有换行符（服务端直接断流）。
+        if !buf.trim().is_empty() {
+            handle_sse_line(&buf, &mut text, &on_chunk);
+        }
+        Ok(text)
+    }
+}
+
+impl TextGenerator for OpenAiCompatClient {
+    fn generate(
+        &self,
+        req: LlmRequest,
+        on_chunk: ChunkSink,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+        Box::pin(async move { self.stream(&req, on_chunk).await })
+    }
+}
+
+/// 处理一行 SSE 数据。
+///
+/// 返回 `true` 表示流已结束（收到 `[DONE]`）。
+///
+/// **只取 `delta.content`**：`delta.reasoning` 是推理增量，
+/// **一个字都不许进正文**，也不许显示给用户
+/// （见「提示词铁律 #4」，实测见计划开头第 2 条）。
+///
+/// **一行解析不了就跳过这一行**，不该中断整条流：
+/// 服务端偶尔会发心跳行、注释行、非 JSON 的事件行。
+pub fn handle_sse_line(line: &str, text: &mut String, on_chunk: &ChunkSink) -> bool {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with(':') {
+        return false;
+    }
+    let Some(payload) = line.strip_prefix("data:") else {
+        // 不是 `data:` 行（事件名、注释等）——不认，跳过。
+        return false;
+    };
+    let payload = payload.trim();
+    if payload == "[DONE]" {
+        return true;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        tracing::debug!(payload, "跳过无法解析的 SSE 分片");
+        return false;
+    };
+    let Some(choices) = value.get("choices").and_then(|c| c.as_array()) else {
+        return false;
+    };
+    for choice in choices {
+        let Some(delta) = choice.get("delta") else {
+            continue;
+        };
+        // **只读 `content`**。`delta.reasoning`（推理增量）在这里被**完全忽略**——
+        // 读了它就等于把推理混进正文。
+        let Some(content) = delta.get("content").and_then(|c| c.as_str()) else {
+            continue;
+        };
+        if content.is_empty() {
+            continue;
+        }
+        text.push_str(content);
+        on_chunk(content);
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::Mutex;
+
+    fn request() -> LlmRequest {
+        LlmRequest {
+            system: "系统段".into(),
+            user: "用户段".into(),
+            model: "qwen3:14b".into(),
+            temperature: 0.7,
+            max_tokens: 4096,
+        }
+    }
+
+    fn client() -> OpenAiCompatClient {
+        OpenAiCompatClient::new("http://127.0.0.1:1/v1", None, 5).expect("建客户端")
+    }
+
+    /// 收增量回调的收集器。
+    fn sink() -> (Arc<Mutex<Vec<String>>>, ChunkSink) {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s = seen.clone();
+        let cb: ChunkSink = Arc::new(move |part: &str| {
+            s.lock().expect("锁增量").push(part.to_string());
+        });
+        (seen, cb)
+    }
+
+    /// 关推理的开关必须是 `reasoning_effort: "none"`。
+    #[test]
+    fn the_request_body_carries_reasoning_effort_none() {
+        let body = client().request_body(&request(), true);
+        assert_eq!(body["reasoning_effort"], serde_json::json!("none"));
+    }
+
+    /// **`think` 字段不许出现**。
+    ///
+    /// 实测 `think: false` 被服务端**静默忽略**（推理字数不降、耗时不变）。
+    /// 谁「顺手」把 `think` 加回来，谁就把生成速度打回 1/23。
+    /// 这条断言把那个开关钉死在 `reasoning_effort` 上。
+    #[test]
+    fn the_request_body_never_carries_a_think_field() {
+        let body = client().request_body(&request(), true);
+        assert!(
+            body.get("think").is_none(),
+            "think 字段实测无效，不许出现在请求体里，实际: {body}"
+        );
+    }
+
+    #[test]
+    fn the_request_body_is_a_streaming_chat_completion() {
+        let body = client().request_body(&request(), true);
+        assert_eq!(body["model"], serde_json::json!("qwen3:14b"));
+        assert_eq!(body["stream"], serde_json::json!(true));
+        assert_eq!(body["max_tokens"], serde_json::json!(4096));
+        assert_eq!(body["temperature"], serde_json::json!(0.7));
+        let messages = body["messages"].as_array().expect("messages 应是数组");
+        assert_eq!(messages.len(), 2, "应有一段系统、一段用户，实际: {messages:?}");
+        assert_eq!(messages[0]["role"], serde_json::json!("system"));
+        assert_eq!(messages[0]["content"], serde_json::json!("系统段"));
+        assert_eq!(messages[1]["role"], serde_json::json!("user"));
+        assert_eq!(messages[1]["content"], serde_json::json!("用户段"));
+    }
+
+    /// 不抑制推理时**不该**带这个字段（400 重试走这条路）。
+    #[test]
+    fn the_request_body_can_omit_reasoning_effort() {
+        let body = client().request_body(&request(), false);
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "不抑制推理时不该带该字段，实际: {body}"
+        );
+    }
+
+    /// **推理增量一个字都不许进正文**。
+    ///
+    /// 这是「提示词铁律 #4」：SSE 分片里 `delta.reasoning` 与
+    /// `delta.content` 是**两个并列字段**，前者是推理、后者才是正文。
+    /// 把它当正文拼进去，用户看到的就是一堆自言自语。
+    #[test]
+    fn reasoning_chunks_never_reach_the_text() {
+        let (seen, cb) = sink();
+        let mut text = String::new();
+        let line = r#"data: {"choices":[{"delta":{"reasoning":"让我想想，幂等是指"}}]}"#;
+        assert!(!handle_sse_line(line, &mut text, &cb));
+        assert_eq!(text, "", "推理增量不许进正文，实际: {text}");
+        assert!(
+            seen.lock().expect("锁增量").is_empty(),
+            "推理增量不许回调给界面"
+        );
+    }
+
+    /// 正文增量既进正文，也回调给界面。
+    #[test]
+    fn content_chunks_reach_both_the_text_and_the_callback() {
+        let (seen, cb) = sink();
+        let mut text = String::new();
+        let line = r#"data: {"choices":[{"delta":{"content":"幂等是指"}}]}"#;
+        assert!(!handle_sse_line(line, &mut text, &cb));
+        assert_eq!(text, "幂等是指");
+        assert_eq!(seen.lock().expect("锁增量").clone(), vec!["幂等是指".to_string()]);
+    }
+
+    /// 同一块里既有推理又有正文时，**只取正文**。
+    #[test]
+    fn a_chunk_with_both_reasoning_and_content_keeps_only_the_content() {
+        let (_seen, cb) = sink();
+        let mut text = String::new();
+        let line = r#"data: {"choices":[{"delta":{"reasoning":"思考中","content":"答案"}}]}"#;
+        handle_sse_line(line, &mut text, &cb);
+        assert_eq!(text, "答案", "实际: {text}");
+    }
+
+    /// `[DONE]` 表示流结束。
+    #[test]
+    fn the_done_marker_ends_the_stream() {
+        let (_seen, cb) = sink();
+        let mut text = String::new();
+        assert!(handle_sse_line("data: [DONE]", &mut text, &cb));
+    }
+
+    /// 空行、注释行、非 `data:` 行都**不该**报错，也**不该**产出内容。
+    #[test]
+    fn non_data_lines_are_ignored() {
+        let (seen, cb) = sink();
+        let mut text = String::new();
+        for line in ["", "   ", ": ping", "event: message", "id: 42"] {
+            assert!(!handle_sse_line(line, &mut text, &cb));
+        }
+        assert_eq!(text, "");
+        assert!(seen.lock().expect("锁增量").is_empty());
+    }
+
+    /// 坏 JSON **跳过这一行**就完了，不该把整条流打断。
+    #[test]
+    fn a_malformed_chunk_is_skipped() {
+        let (_seen, cb) = sink();
+        let mut text = String::new();
+        assert!(!handle_sse_line("data: {不是 JSON", &mut text, &cb));
+        assert!(!handle_sse_line("data: {}", &mut text, &cb));
+        assert_eq!(text, "");
+    }
+
+    /// 一行里多个 choice 时**都要取**。
+    #[test]
+    fn every_choice_in_a_chunk_is_read() {
+        let (_seen, cb) = sink();
+        let mut text = String::new();
+        let line = r#"data: {"choices":[{"delta":{"content":"甲"}},{"delta":{"content":"乙"}}]}"#;
+        handle_sse_line(line, &mut text, &cb);
+        assert_eq!(text, "甲乙");
+    }
+
+    /// 空正文分片不产出内容（只推一个空串会让界面闪一下）。
+    #[test]
+    fn an_empty_content_chunk_produces_nothing() {
+        let (seen, cb) = sink();
+        let mut text = String::new();
+        let line = r#"data: {"choices":[{"delta":{"content":""}}]}"#;
+        handle_sse_line(line, &mut text, &cb);
+        assert_eq!(text, "");
+        assert!(seen.lock().expect("锁增量").is_empty());
+    }
+}
+```
+
+`src-tauri/src/infra/mod.rs` 改成：
+
+```rust
+pub mod config;
+pub mod db;
+pub mod http;
+pub mod keyring;
+pub mod llm;
+pub mod robots;
+```
+
+- [ ] **Step 2: 运行测试确认通过**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml --lib infra::llm:: -- -j 1
+```
+
+Expected: PASS（11 条）。
+
+- [ ] **Step 3: 提交**
+
+```bash
+git add src-tauri/src/infra/llm.rs src-tauri/src/infra/mod.rs
+git commit -m "feat(infra): OpenAI 兼容的流式模型客户端"
+```
+
+---
+
+## Task 6：把任务状态机抽成 `commands/job.rs`（采集与生成共用）
+
+**Files:**
+- Create: `src-tauri/src/commands/job.rs`
+- Modify: `src-tauri/src/commands/material.rs`
+- Modify: `src-tauri/src/commands/mod.rs`
+
+- [ ] **Step 1: 创建文件**
+
+创建 `src-tauri/src/commands/job.rs`：
+
+```rust
+//! 任务状态机：**采集与生成共用**。
+//!
+//! **为什么从 `commands/material.rs` 抽出来**：生成任务要走同一套
+//! 「落一条 queued → 标记 running → 写结果 → 保证落终态」的流程。
+//! 抄一遍的话，「panic 之后任务永远停在 running」这类坑要踩两次，
+//! 而且两边的修法会慢慢分叉。
+//!
+//! **编排刻意不依赖 Tauri**：进度出口是注入的 sink，
+//! 所以它能被单测直接驱动；命令层只负责把 `AppHandle::emit` 适配成 sink。
+
+use std::sync::Arc;
+
+use crate::domain::task_run;
+use crate::infra::db::{conn, DbConn, DbPool};
+use crate::models::{Progress, TaskRun};
+
+/// 进度事件名。**前端必须用同一个字符串**（前端那侧叫 `PROGRESS_EVENT`，
+/// 见 `src/api/material.ts`）。
+pub const PROGRESS_EVENT: &str = "task://progress";
+
+/// 进度出口：把一条进度交给调用方。
+///
+/// **做成注入的 sink**（而不是在任务流程里直接 `app.emit`）是为了让后台任务
+/// 主体不依赖 Tauri——这样它能被单测直接驱动，任务状态机才有覆盖。
+pub type ProgressSink = Arc<dyn Fn(Progress) + Send + Sync>;
+
+/// 写库操作：拿一条连接，做一次写库。
+///
+/// **用 `Arc<dyn Fn(..)>` 而不是泛型 `FnOnce`**：重试要把闭包**再搬一次**，
+/// `FnOnce` 只能搬一次；`Arc` 克隆的是指针，闭包本体不动。
+pub type WriteOp = Arc<dyn Fn(&DbConn) -> Result<(), String> + Send + Sync>;
+
+/// **写任务结果**这一步的写入口（可注入）。
+///
+/// **为什么要能注入**：「写任务结果失败 → 再尽力标一次 failed」这条恢复路径
+/// 用**同一个连接池造不出来**：
+/// - `task_run::finish` 是 `UPDATE … WHERE id = ?1`——它只在**行不存在**
+///   （或 SQL 报错）时失败；
+/// - `task_run::finish_if_not_finished` 多一个 `AND status IN ('queued','running')`，
+///   行不存在时它返回 `Ok(false)`——**不报错**。
+///
+/// 于是「第一次写报 `Err`、第二次写真的改到了行」在同一张库上**自然不可能发生**。
+/// 把这一步做成**可替换的写入口**（生产传真实实现，测试传一个会失败的实现），
+/// 这条路径才**测得到**。**生产行为不变**：生产传的就是原来那个实现。
+pub type TaskResultWriter = Arc<dyn Fn(&DbConn, i64, &str, &str) -> Result<(), String> + Send + Sync>;
+
+/// 新建一条**排队中**的任务记录，返回落库后的那一份。
+///
+/// **不填 `started_at`**：那列有 DEFAULT，会在 INSERT 的瞬间就写入，
+/// 于是「排队中」的任务看起来已经开始了。`domain::task_run::start` 显式写 NULL，
+/// 等 `mark_running` 时再填真正的开始时间。
+///
+/// `ctx` 写**动作**（「创建采集任务」），用于把底层英文错误翻成中文。
+pub async fn start_task(pool: &DbPool, job: &str, ctx: &'static str) -> Result<TaskRun, String> {
+    let p = pool.clone();
+    let name = job.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = conn(&p)?;
+        task_run::start(&c, &name)
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed(ctx, &e))??
+}
+
+/// 在阻塞任务里写库，**失败重试一次**。
+///
+/// 本地 SQLite 偶发「数据库正忙」（采集器正用写锁写素材）是常态，
+/// 写失败不重试 = 这条任务永远停在 queued，用户在任务中心看不到它在跑。
+///
+/// **用 `tokio::task::spawn_blocking` 而不是 `tauri::async_runtime::spawn_blocking`**：
+/// 这段编排本就不该依赖 Tauri（进度出口是注入的 sink），留着 `tauri::` 符号
+/// 就等于把「不依赖 Tauri」的承诺又漏了一半。
+///
+/// `op` 拿到的连接来自连接池（`PRAGMA foreign_keys = ON`）。
+///
+/// `op` 用 `Arc<dyn Fn(..)>` 而不是泛型 `FnOnce`：重试要把闭包**再搬一次**，
+/// `FnOnce` 只能搬一次。`Arc` 克隆的是指针，闭包本体不动。
+pub async fn write_with_retry(
+    pool: DbPool,
+    ctx: &'static str,
+    op: WriteOp,
+) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 1..=2 {
+        let p = pool.clone();
+        let op = op.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            let c = conn(&p)?;
+            op(&c)
+        })
+        .await;
+        match r {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, attempt, "{}", ctx);
+                last = e;
+            }
+            Err(e) => {
+                // `JoinError` 的原文是英文的，**不许进用户可见文案**——
+                // 原始信息已经进上面的日志了。
+                tracing::warn!(error = %e, attempt, "{}", ctx);
+                last = crate::error::blocked_task_failed(ctx, &e);
+            }
+        }
+    }
+    Err(last)
+}
+
+/// 标记任务开始执行。**失败重试一次**。
+pub async fn mark_task_running(pool: DbPool, task_id: i64) -> Result<(), String> {
+    write_with_retry(
+        pool,
+        "标记任务状态",
+        Arc::new(move |c: &DbConn| task_run::mark_running(c, task_id)),
+    )
+    .await
+}
+
+/// 生产用的「写任务结果」写入口：真的去写 `task_run` 表。
+///
+/// **这是生产路径上唯一实际生效的实现**——`finish_collect_job` 传的就是它。
+/// 之所以把它单独拿出来，是为了让「写任务结果失败」这一步**可以被替换**
+/// （见 `TaskResultWriter`）。
+pub fn real_task_result_writer() -> TaskResultWriter {
+    Arc::new(|c: &DbConn, task_id: i64, status: &str, message: &str| {
+        task_run::finish(c, task_id, status, Some(message))
+    })
+}
+
+/// 跑一个后台任务，**并保证任务行一定落到终态**。
+///
+/// **为什么要单独抽出来**：panic → 标 failed 这条路径没法在
+/// `collect_materials` 里测（那个命令要 `AppHandle`）。
+/// 把「接 panic + 标终态 + 发终态进度」抽成一个**能注入 job 体**的函数，
+/// 测试就能塞一个 `panic!()` 的 job 进去——否则这条路径**零覆盖**，
+/// 谁把 `tokio::spawn` 改回去都没人拦得住。
+///
+/// **`job_name` 是参数**：采集与生成的任务名不同，
+/// 终态进度必须报出**自己那个**任务名——前端靠它把进度路由到对应任务。
+///
+/// **job 体自己不发终态进度**（那是各 job 自己的事）；
+/// 这里发的是「异常中断」那一条。
+pub async fn run_guarded(
+    pool: DbPool,
+    job_name: &'static str,
+    task_id: i64,
+    body: impl std::future::Future<Output = ()> + Send + 'static,
+    sink: ProgressSink,
+) {
+    let handle = tokio::spawn(body);
+    if let Err(e) = handle.await {
+        tracing::error!(error = %e, job = %job_name, "任务异常中断");
+        // **必须补发终态进度**：前端只等 `done = true`，
+        // 不发的话采集页的进度条会永远转圈——
+        // 用户看到的是「界面卡住」，而不是「任务失败」。
+        //
+        // **文案说的是「任务体崩了」，不是「任务失败了」**：
+        // panic 可能发生在 success 已经写进库之后（最后那次进度发送里炸了），
+        // 此时任务行仍是「成功」——见 domain::task_run::finish_if_not_finished 的守卫。
+        sink(Progress {
+            job: job_name.to_string(),
+            task_id,
+            pct: 100,
+            msg: "任务异常中断".to_string(),
+            done: true,
+        });
+        // 标终态。**用带守卫的那版**：panic 可能发生在任务已经写完
+        // success 之后（最后那次进度发送里炸了），
+        // 无守卫的 finish 会把那条成功的任务改回 failed，还把汇总文案抹掉。
+        let _ = write_with_retry(
+            pool,
+            "标记任务失败",
+            Arc::new(move |c: &DbConn| {
+                task_run::finish_if_not_finished(
+                    c,
+                    task_id,
+                    task_run::STATUS_FAILED,
+                    Some("任务异常中断"),
+                )
+                .map(|_| ())
+            }),
+        )
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::infra::db::conn;
+
+    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        (dir, pool)
+    }
+
+    /// 造一个**收集进度**的 sink，并把收到的进度存进 `Arc<Mutex<Vec<Progress>>>`。
+    fn progress_sink() -> (Arc<Mutex<Vec<Progress>>>, ProgressSink) {
+        let seen = Arc::new(Mutex::new(Vec::<Progress>::new()));
+        let s = seen.clone();
+        let sink: ProgressSink = Arc::new(move |p: Progress| {
+            s.lock().expect("锁进度").push(p);
+        });
+        (seen, sink)
+    }
+
+    /// 读回一条任务记录（按 id）。
+    fn task_row(pool: &DbPool, id: i64) -> TaskRun {
+        let c = conn(pool).expect("取连接");
+        task_run::list(&c, Some(1000))
+            .expect("列出任务")
+            .into_iter()
+            .find(|t| t.id == id)
+            .expect("任务记录应存在")
+    }
+
+    /// `mark_task_running` 必须真的把任务标成「执行中」。
+    ///
+    /// 以前这一步的失败被 `let _ =` 吞掉：任务永远停在 queued，
+    /// 而用户看到的终态进度却说「做完了」——两个真相互相矛盾。
+    #[tokio::test]
+    async fn mark_task_running_marks_the_task_as_running() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let t = task_run::start(&c, "collect_materials").expect("创建任务");
+
+        mark_task_running(pool.clone(), t.id).await.expect("标记执行中");
+
+        let row = task_row(&pool, t.id);
+        assert_eq!(row.status, task_run::STATUS_RUNNING, "任务应处于执行中");
+        assert!(row.attempt >= 1, "应记录尝试次数，实际: {}", row.attempt);
+        assert!(row.started_at.is_some(), "执行中的任务应有开始时间");
+        assert!(row.ended_at.is_none(), "还没结束，不该有结束时间");
+    }
+
+    /// 新建的任务**一开始是排队中**，且**没有开始时间**。
+    ///
+    /// `started_at` 有 DEFAULT：若不显式写 NULL，任务一落库就带着开始时间，
+    /// 「排队中」看起来像「已经在跑」。
+    #[tokio::test]
+    async fn a_new_task_starts_queued_without_a_start_time() {
+        let (_dir, pool) = temp_pool();
+        let t = start_task(&pool, "generate_article", "创建生成任务")
+            .await
+            .expect("创建任务");
+        assert_eq!(t.status, task_run::STATUS_QUEUED, "新任务应是排队中");
+        assert!(t.started_at.is_none(), "新任务不该有开始时间");
+        assert_eq!(t.job, "generate_article", "任务名要如实记下");
+    }
+
+    /// panic 的任务体 → 任务行必须落到 `failed`，且必须发出终态进度。
+    ///
+    /// **这条守的是「panic → 标失败」这条路径**：
+    /// 它在 `collect_materials` 里没法驱动（那个命令要 `AppHandle`），
+    /// 所以被抽成了 `run_guarded`——这里塞一个 `panic!()` 的 job 进去。
+    /// 没有这条的话，把 `tokio::spawn` 改回直接 `.await` 也照样全绿，
+    /// 而「任务行永远停在 running」就静悄悄复活了。
+    ///
+    /// **断言两件事**：
+    /// 1. 任务行落到了 `failed`（且有结束时间）；
+    /// 2. **发过一条 `done = true` 的进度**——不发的话前端进度条永远转圈。
+    #[tokio::test]
+    async fn panicking_job_marks_task_failed_and_emits_terminal_progress() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, "collect_materials").expect("创建任务");
+        task_run::mark_running(&c, task.id).expect("标记运行");
+
+        let (seen, sink) = progress_sink();
+
+        run_guarded(
+            pool.clone(),
+            "collect_materials",
+            task.id,
+            async { panic!("采集任务炸了") },
+            sink,
+        )
+        .await;
+
+        // **用一条新连接读**（`task_row` 走的是池子）：
+        // 失败标记是在池子的另一条连接上写的，读要能看到它已提交。
+        let row = task_row(&pool, task.id);
+        assert_eq!(row.status, task_run::STATUS_FAILED, "panic 的任务应标成失败");
+        assert!(row.ended_at.is_some(), "失败的任务应有结束时间");
+
+        let seen = seen.lock().expect("锁进度");
+        assert!(
+            seen.iter().any(|p| p.done),
+            "panic 后必须发出 done = true 的终态进度，否则前端进度条永远转圈"
+        );
+    }
+
+    /// **终态进度必须报出它自己的任务名**。
+    ///
+    /// 采集与生成共用这一套状态机，两者的任务名不同
+    /// （`collect_materials` / `generate_article`）。前端靠这个字段把进度
+    /// 路由到对应的那条任务——写死成某一个的话，生成任务的进度会跑到采集页去。
+    #[tokio::test]
+    async fn the_terminal_progress_carries_the_given_job_name() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, "generate_article").expect("创建任务");
+        task_run::mark_running(&c, task.id).expect("标记运行");
+
+        let (seen, sink) = progress_sink();
+        run_guarded(
+            pool.clone(),
+            "generate_article",
+            task.id,
+            async { panic!("生成任务炸了") },
+            sink,
+        )
+        .await;
+
+        let seen = seen.lock().expect("锁进度");
+        let last = seen.last().expect("应至少发一条进度");
+        assert_eq!(last.job, "generate_article", "任务名应如实报出");
+        assert_eq!(last.task_id, task.id, "任务 id 应如实报出");
+    }
+
+    /// panic 发生在**任务已经写完 success 之后**时，那条任务必须**保持成功**——
+    /// 不能被改回 failed，原来那条采集汇总文案也不能被抹掉。
+    ///
+    /// **这个时序是真的**：panic 发生在**最后一次进度发送**里
+    /// （`finish_collect_job` 写完 success 之后、发终态进度时炸了）。
+    ///
+    /// **这条守的是 `run_guarded` 选用哪个写库函数**：
+    /// - `domain` 层那条同名测试直接调 domain 函数，**绕过**了 `run_guarded`；
+    /// - 「panic 标失败」那条测试的任务还在 `running` 态——
+    ///   带守卫与不带守卫的结果**完全一样**（都标成 failed）。
+    ///
+    /// 两条现有用例都杀不掉「把 `finish_if_not_finished` 换成 `finish`」这个变异，
+    /// 只能靠这条。
+    ///
+    /// **注意**：任务行**预先处于终态**是本用例的**前提**，不是异常——
+    /// `run_guarded` 在 `tokio::spawn` 之前不碰任务行，所以这是合法入参状态。
+    #[tokio::test]
+    async fn panic_after_a_successful_write_keeps_the_task_successful() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, "collect_materials").expect("创建任务");
+        task_run::mark_running(&c, task.id).expect("标记运行");
+        // 采集已经跑完，结果也已经写进库了。
+        task_run::finish(&c, task.id, task_run::STATUS_SUCCESS, Some("采到 3 条")).expect("写成功");
+
+        let (seen, sink) = progress_sink();
+        // 最后那次进度发送里炸了。
+        run_guarded(
+            pool.clone(),
+            "collect_materials",
+            task.id,
+            async { panic!("最后一条进度炸了") },
+            sink,
+        )
+        .await;
+
+        let row = task_row(&pool, task.id);
+        assert_eq!(
+            row.status,
+            task_run::STATUS_SUCCESS,
+            "已经成功的任务不该被改回失败"
+        );
+        assert_eq!(
+            row.message.as_deref(),
+            Some("采到 3 条"),
+            "原来的采集汇总文案不该被抹掉"
+        );
+        // 前端仍然要收到一条终态进度，否则进度条永远转圈。
+        let seen = seen.lock().expect("锁进度");
+        assert!(
+            seen.iter().any(|p| p.done),
+            "panic 后仍必须发一条 done = true 的终态进度"
+        );
+    }
+}
+```
+
+- [ ] **Step 2: 运行测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --lib commands::job:: -- -j 1
+```
+
+Expected: PASS（5 条）。
+
+- [ ] **Step 3: 改 `commands/material.rs`——把搬走的东西删掉**
+
+`src-tauri/src/commands/material.rs` 改成：
+
+```rust
+use tauri::Emitter;
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::commands::job::{self, ProgressSink, TaskResultWriter};
+use crate::domain::{collector, ip_profile, material, source_config, task_run};
+use crate::infra::db::{DbConn, DbPool};
+use crate::models::{CollectReport, Material, Progress, SourceConfig, SourceConfigInput, TaskRun};
+use crate::state::AppState;
+
+// **本文件现在只承担采集这一件事**：Tauri 命令的适配层（6 个 `#[tauri::command]`）、
+// 采集任务的编排（`run_collect_job` / `finish_collect_job`）与报告文案
+// （`summarize` 与 `summarize_progress`），
+// 以及**进程级的采集位注册表**（`RUNNING_COLLECTS` / `CollectSlot`）。
+//
+// **任务状态机在 `commands/job.rs`**：采集与生成共用同一套，
+// 这里只调 `job::` 里的函数。
+//
+// 编排部分**刻意不依赖 Tauri**——进度出口是注入的 sink，所以它能被单测直接驱动；
+// 命令层只负责把 `AppHandle::emit` 适配成 sink。
+```
+
+然后**逐段删除**下面这些内容（它们已经搬到 `commands/job.rs`）：
+
+| 搬走的东西 | 原位置（`commands/material.rs`） | 新位置 |
+|---|---|---|
+| `pub const PROGRESS_EVENT` | 文件头常量区 | `job::PROGRESS_EVENT` |
+| `type ProgressSink` | 常量区 | `job::ProgressSink` |
+| `type WriteOp` | 常量区 | `job::WriteOp` |
+| `type TaskResultWriter` | 常量区 | `job::TaskResultWriter` |
+| `async fn write_with_retry` | 文件中部 | `job::write_with_retry` |
+| `async fn mark_task_running` | 文件中部 | `job::mark_task_running` |
+| `fn real_task_result_writer` | 文件中部 | `job::real_task_result_writer` |
+| `async fn run_guarded` | 文件中部 | `job::run_guarded` |
+
+**保留**在 `material.rs` 的：`RUNNING_COLLECTS` / `CollectSlot` / `acquire_collect_slot`
+（采集位是**采集专有**的）、`JOB_COLLECT`、`run_collect_guarded`、
+`run_collect_job`、`finish_collect_job` / `finish_collect_job_with`、
+`summarize` / `summarize_progress` / `to_progress_punctuation` / `summarize_with`。
+
+- [ ] **Step 4: 改 `commands/material.rs` 的调用点**
+
+`src-tauri/src/commands/material.rs` 改成：
+
+```rust
+    // 先落一条 queued 任务记录——前端马上就能看到「任务已创建」。
+    let task = job::start_task(&pool, JOB_COLLECT, "创建采集任务").await?;
+```
+
+`src-tauri/src/commands/material.rs` 改成：
+
+```rust
+        let sink: ProgressSink = Arc::new(move |p: Progress| {
+            let _ = emit_app.emit(job::PROGRESS_EVENT, p);
+        });
+```
+
+`src-tauri/src/commands/material.rs` 改成：
+
+```rust
+async fn run_collect_guarded(
+    _slot: CollectSlot,
+    pool: DbPool,
+    task_id: i64,
+    body: impl std::future::Future<Output = ()> + Send + 'static,
+    sink: ProgressSink,
+) {
+    job::run_guarded(pool, JOB_COLLECT, task_id, body, sink).await;
+}
+```
+
+`src-tauri/src/commands/material.rs` 改成：
+
+```rust
+    if let Err(e) = job::mark_task_running(pool.clone(), task_id).await {
+        tracing::error!(error = %e, "标记采集任务开始执行失败");
+    }
+```
+
+`src-tauri/src/commands/material.rs` 改成：
+
+```rust
+    finish_collect_job_with(pool, task_id, report, sink, job::real_task_result_writer()).await
+```
+
+`src-tauri/src/commands/material.rs` 改成：
+
+```rust
+    let write_outcome = job::write_with_retry(
+        pool.clone(),
+        "写入任务结果",
+        Arc::new(move |c: &DbConn| writer(c, task_id, &status, &message)),
+    )
+    .await;
+```
+
+`src-tauri/src/commands/material.rs` 改成：
+
+```rust
+            let _ = job::write_with_retry(
+                pool.clone(),
+                "标记任务失败",
+                Arc::new(move |c: &DbConn| {
+                    task_run::finish_if_not_finished(
+                        c,
+                        task_id,
+                        task_run::STATUS_FAILED,
+                        Some(&failure),
+                    )
+                    .map(|_| ())
+                }),
+            )
+            .await;
+```
+
+- [ ] **Step 5: 把三条测试搬去 `commands/job.rs`**
+
+**从 `commands/material.rs` 的 `mod tests` 里删掉**这三条（它们已经写进
+`commands/job.rs` 的 `mod tests`）：
+
+- `mark_task_running_marks_the_task_as_running`
+- `panicking_job_marks_task_failed_and_emits_terminal_progress`
+- `panic_after_a_successful_write_keeps_the_task_successful`
+
+`commands/material.rs` 的 `mod tests` 里**还要留**的辅助函数：`report` / `temp_pool` /
+`unmigrated_pool` / `seed_ip` / `progress_sink` / `task_row`。
+
+**注意**：`material.rs` 的 `mod tests` 里，`progress_sink` 与 `task_row`
+在搬走三条测试后**仍然被用到**（`finish_collect_job_*` 那几条还要用），
+**不许删**——删了会编译不过，而「用不到就删」是最容易犯的错。
+
+另外：`conn` 原来在 `material.rs` 的顶层 `use` 里，搬走任务创建代码之后
+**生产代码里不再用它**（只有测试用）。留着会报 `unused_imports`，
+**clippy `-D warnings` 会因此失败**。所以：
+
+- 顶层改成 `use crate::infra::db::{DbConn, DbPool};`（**去掉 `conn`**）；
+- 在 `mod tests` 里补一行 `use crate::infra::db::conn;`。
+
+`src-tauri/src/commands/material.rs` 改成：
+
+```rust
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::Mutex;
+
+    use crate::infra::db::conn;
+    use crate::models::IpProfile;
+```
+
+- [ ] **Step 6: 注册新模块**
+
+`src-tauri/src/commands/mod.rs` 改成：
+
+```rust
+/// 命令层：**只做参数校验与事务编排**，不写业务规则。
+///
+/// **SQL 只允许出现在 `domain/<实体>.rs`**；
+/// `infra/db.rs` 只留连接池与迁移，不放一行业务查询。
+/// 这样切 S1–S9 时分层不会腐化：查询语句有了唯一的落点。
+pub mod ip;
+pub mod job;
+pub mod material;
+pub mod settings;
+pub mod task;
+```
+
+> `article` 模块是 Task 9 才建的，**本任务不许加**——
+> 多加一个还不存在的模块会直接编译不过。
+
+- [ ] **Step 7: 跑全量 Rust 测试确认没有回归**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml -- -j 1
+```
+
+Expected: PASS，测试条数与改动前**持平**（搬走的 3 条在 `job` 模块里重新出现，
+不是新增也不是丢失）。
+
+- [ ] **Step 8: 提交**
+
+```bash
+git add src-tauri/src/commands/job.rs src-tauri/src/commands/material.rs src-tauri/src/commands/mod.rs
+git commit -m "refactor(commands): 把任务状态机抽到 job.rs 供采集与生成共用"
+```
+
+---
+
+## Task 7：生成编排——提示词、UTF-16 偏移、标题正文拆分、落库
+
+**Files:**
+- Create: `src-tauri/src/domain/generate.rs`
+- Modify: `src-tauri/src/domain/mod.rs`
+
+- [ ] **Step 1: 创建文件**
+
+创建 `src-tauri/src/domain/generate.rs`：
+
+```rust
+use crate::domain::{article as article_store, prompt, qc};
+use crate::infra::db::DbConn;
+use crate::infra::llm::LlmRequest;
+use crate::models::{Article, IpProfile, QualityReport};
+
+/// 草稿状态。`article.status` 的 CHECK 约束允许它。
+pub const STATUS_DRAFT: &str = "draft";
+
+/// 生成用的系统段。
+///
+/// **只是一句「怎么写」的交代**：人设、领域、语气、读者那些全在四段提示词里。
+/// 系统段**不重复人设**——重复一遍等于白烧 token。
+pub const GENERATE_SYSTEM: &str =
+    "你是一名中文长文作者。严格按用户给出的四段提示词写作，只输出标题与正文，不要解释。";
+
+/// 拼一次生成请求。
+///
+/// **用户段就是四段提示词拼出来的完整提示词**（`prompt::build` 的 `full`），
+/// 不再拆开——拆开就等于把「系统段」的内容又抄一遍。
+pub fn build_request(
+    profile: &IpProfile,
+    options: &prompt::PromptOptions<'_>,
+    model: &str,
+    temperature: f64,
+    max_tokens: i64,
+) -> LlmRequest {
+    let preview = prompt::build(profile, options);
+    LlmRequest {
+        system: GENERATE_SYSTEM.to_string(),
+        user: preview.full,
+        model: model.to_string(),
+        temperature,
+        max_tokens,
+    }
+}
+
+/// 把 JS 的 **UTF-16 下标**换成 Rust 的**字节下标**。
+///
+/// **为什么**：前端 `selectionStart` / `selectionEnd` 是 UTF-16 code unit 下标，
+/// Rust 的 `&str` 是**字节**下标。中文一个字在 JS 里是 1 个 code unit、
+/// 在 Rust 里是 3 个字节——直接当字节下标用会切在字符中间，`&str` 切片直接 panic。
+///
+/// 返回 `None` = **越界**，或落在一个代理对（emoji）中间。
+/// 调用方必须把它变成一句中文错误，**不许 panic**。
+pub fn utf16_to_byte_offset(text: &str, utf16_offset: usize) -> Option<usize> {
+    let mut units = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if units == utf16_offset {
+            return Some(byte_idx);
+        }
+        units += ch.len_utf16();
+        if units > utf16_offset {
+            // 落在一个代理对中间：那里没有合法的字节边界。
+            return None;
+        }
+    }
+    if units == utf16_offset {
+        return Some(text.len());
+    }
+    None
+}
+
+/// 用 `replacement` 替换 UTF-16 区间 `[start, end)`。
+///
+/// **两端都必须换算成功才动手**：只换算一端就切片，切出来的正文是半截的，
+/// 而用户看不出来。
+pub fn replace_utf16_range(
+    text: &str,
+    start: usize,
+    end: usize,
+    replacement: &str,
+) -> Result<String, String> {
+    if start > end {
+        return Err("选区起点不能大于终点".to_string());
+    }
+    let s = utf16_to_byte_offset(text, start)
+        .ok_or_else(|| "选区起点不在正文范围内，请重新选中".to_string())?;
+    let e = utf16_to_byte_offset(text, end)
+        .ok_or_else(|| "选区终点不在正文范围内，请重新选中".to_string())?;
+    let mut out = String::with_capacity(text.len() + replacement.len());
+    out.push_str(&text[..s]);
+    out.push_str(replacement);
+    out.push_str(&text[e..]);
+    Ok(out)
+}
+
+/// 把模型输出拆成标题与正文。
+///
+/// **模型按提示词输出「标题 + 空行 + 正文」**（见 `prompt::CURRENT_TEMPLATE`）：
+/// 第一行是标题，其余是正文。
+///
+/// 标题前的 `#` 会被去掉：模型很爱输出 Markdown 标题标记，
+/// 而 `article.title` 是纯文本，前端直接显示它。
+///
+/// **第一行是空行时标题留空**（不往后找）：标题是给人看的，
+/// 猜一个「第一段非空行」当标题，常常把正文第一句当成了标题。
+/// 标题为空时由调用方报错，让用户重试。
+pub fn split_title_content(raw: &str) -> (String, String) {
+    let cleaned = raw.trim().trim_start_matches('\u{feff}');
+    let mut title = String::new();
+    let mut body: Vec<&str> = Vec::new();
+    for (idx, line) in cleaned.lines().enumerate() {
+        if idx == 0 {
+            let t = line.trim().trim_start_matches('#').trim();
+            if !t.is_empty() {
+                title = t.to_string();
+                continue;
+            }
+        }
+        body.push(line);
+    }
+    (title, body.join("\n").trim().to_string())
+}
+
+/// 质检 + 落库：把生成出来的正文存成一篇草稿。
+///
+/// **落库顺序**：先质检再落库——质检报告要写进 `article.quality_note`，
+/// 所以必须先拿到报告再插。
+///
+/// **命中禁用词也照常落库**（状态 `draft`）：拦截的语义是
+/// 「改干净之前存不进草稿」，不是「不生成」。
+/// 真正拒绝的是 `save_draft`——见 `domain::qc::blocked_message`。
+///
+/// **`sim_score` 显式写**：报告里的 `sim_score` 是 `Option<f64>`，
+/// 「没比过」时是 `None`——省略这一列会存成 `0.0`（列默认值），
+/// 「没比过」与「打了 0 分」就混成了一件事。
+///
+/// **不写 `created_at` / `updated_at`**：两列由数据库默认值填充。
+pub fn store_generated(
+    conn: &DbConn,
+    profile: &IpProfile,
+    material_id: Option<i64>,
+    title: &str,
+    content: &str,
+    history: &[String],
+) -> Result<(Article, QualityReport), String> {
+    let report = qc::check(&qc::QcInput {
+        profile,
+        title,
+        content,
+        history,
+    });
+    let note = serde_json::to_string(&report).map_err(|e| {
+        tracing::error!(error = %e, "序列化质检报告失败");
+        "序列化质检报告失败".to_string()
+    })?;
+    let draft = Article {
+        ip_id: profile.id,
+        material_id,
+        prompt_id: None,
+        title: title.to_string(),
+        content_md: content.to_string(),
+        variants: None,
+        status: STATUS_DRAFT.to_string(),
+        quality_note: Some(note),
+        content_words: report.words,
+        sim_score: report.sim_score,
+        created_at: None,
+        updated_at: None,
+    };
+    let stored = article_store::insert(conn, &draft)?;
+    Ok((stored, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::infra::db::{conn, DbPool};
+    use crate::models::IpProfile;
+
+    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        (dir, pool)
+    }
+
+    fn profile() -> IpProfile {
+        IpProfile {
+            name: "测试".into(),
+            domain: "技术".into(),
+            persona: "写技术长文的人".into(),
+            catchphrases: Some("一起交流".into()),
+            banned_words: Some("最好".into()),
+            ..Default::default()
+        }
+    }
+
+    /// 造一个已落库的人设。
+    fn seed_profile(pool: &DbPool) -> IpProfile {
+        crate::domain::ip_profile::save(pool, &profile()).expect("建人设")
+    }
+
+    /// 纯 ASCII：UTF-16 下标 == 字节下标。
+    #[test]
+    fn utf16_offsets_match_byte_offsets_for_ascii() {
+        let text = "hello";
+        assert_eq!(utf16_to_byte_offset(text, 0), Some(0));
+        assert_eq!(utf16_to_byte_offset(text, 3), Some(3));
+        assert_eq!(utf16_to_byte_offset(text, 5), Some(5));
+        assert_eq!(utf16_to_byte_offset(text, 6), None, "越界应是 None");
+    }
+
+    /// **中文一个字是 3 个字节，但只占 1 个 UTF-16 码元**。
+    ///
+    /// 这是整套局部重写最容易踩的坑：把 JS 下标当字节下标用会切在字中间。
+    #[test]
+    fn utf16_offsets_are_not_byte_offsets_for_chinese() {
+        let text = "中文测试";
+        assert_eq!(utf16_to_byte_offset(text, 0), Some(0));
+        assert_eq!(utf16_to_byte_offset(text, 1), Some(3), "第二个字在第 3 个字节");
+        assert_eq!(utf16_to_byte_offset(text, 4), Some(12), "整串是 12 个字节");
+    }
+
+    /// 落在一个代理对（emoji）中间 → `None`。
+    ///
+    /// JS 的 `selectionStart` **不会**落在代理对中间，但前端传错下标时可能。
+    /// 那里没有合法的字节边界，返回 `None` 让调用方报中文错误，
+    /// 而不是 panic。
+    #[test]
+    fn an_offset_inside_a_surrogate_pair_is_rejected() {
+        let text = "a😀b";
+        assert_eq!(utf16_to_byte_offset(text, 1), Some(1), "a 之后");
+        assert_eq!(utf16_to_byte_offset(text, 2), None, "落在代理对中间");
+        assert_eq!(utf16_to_byte_offset(text, 3), Some(5), "😀 之后");
+    }
+
+    /// 用 UTF-16 下标替换中文区间，替换后其余内容一字不动。
+    #[test]
+    fn replace_by_utf16_range_keeps_the_rest_intact() {
+        let text = "前面中文后面";
+        // 「中文」是第 2、3 个码元（字节 3..9）。
+        let out = replace_utf16_range(text, 2, 4, "改写").expect("替换");
+        assert_eq!(out, "前面改写后面");
+    }
+
+    /// 越界时返回**中文错误**，不是 panic。
+    #[test]
+    fn replacing_an_out_of_range_selection_fails_in_chinese() {
+        let err = replace_utf16_range("正文", 0, 99, "x").expect_err("越界应报错");
+        assert!(err.contains("选区"), "实际: {err}");
+        assert!(!err.contains("panic"), "实际: {err}");
+    }
+
+    /// 起点大于终点 → 报错。
+    #[test]
+    fn a_reversed_selection_is_rejected() {
+        let err = replace_utf16_range("正文", 2, 1, "x").expect_err("反了应报错");
+        assert!(err.contains("起点"), "实际: {err}");
+    }
+
+    /// 模型输出「标题 + 空行 + 正文」→ 拆成标题与正文。
+    #[test]
+    fn the_title_is_the_first_line_and_the_body_is_the_rest() {
+        let (title, content) = split_title_content("幂等设计三问\n\n第一问是什么\n第二问怎么做");
+        assert_eq!(title, "幂等设计三问");
+        assert_eq!(content, "第一问是什么\n第二问怎么做");
+    }
+
+    /// 标题前的 `#` 要去掉。
+    #[test]
+    fn a_markdown_heading_marker_is_stripped_from_the_title() {
+        let (title, _content) = split_title_content("## 幂等设计三问\n\n正文");
+        assert_eq!(title, "幂等设计三问");
+    }
+
+    /// 第一行是空行时，标题留空（**不猜**）。
+    #[test]
+    fn an_empty_first_line_leaves_the_title_empty() {
+        let (title, content) = split_title_content("\n正文第一句");
+        assert_eq!(title, "", "标题不该猜");
+        assert_eq!(content, "正文第一句");
+    }
+
+    /// 落库：文章是草稿、质检报告进了 `quality_note`。
+    #[test]
+    fn a_generated_article_is_stored_as_a_draft_with_its_report() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let p = seed_profile(&pool);
+
+        let content = "小步快跑\n### 一、先想清楚\n### 二、再动手\n### 三、回头看\n欢迎留言交流\n";
+        let (stored, report) = store_generated(&c, &p, None, "标题", content, &[])
+            .expect("落库");
+
+        assert_eq!(stored.status, STATUS_DRAFT, "生成出来就是草稿");
+        assert!(stored.quality_note.is_some(), "应存质检报告");
+        assert_eq!(stored.content_words, report.words);
+        assert!(stored.created_at.is_some(), "创建时间应由数据库默认值填上");
+    }
+
+    /// **「没比过」必须落成 NULL**，不是 `0.0`。
+    ///
+    /// 没有历史文章时相似度是 `None`；`sim_score` 的列默认值是 `0`，
+    /// 省略这一列就存成了「打了 0 分」——与「没比过」混为一谈。
+    #[test]
+    fn an_unscored_article_stores_a_null_similarity() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let p = seed_profile(&pool);
+
+        let (stored, report) = store_generated(&c, &p, None, "标题", "正文", &[]).expect("落库");
+        assert_eq!(report.sim_score, None, "没有历史文章时是「没比过」");
+        assert_eq!(stored.sim_score, None, "库里必须存成 NULL");
+    }
+
+    /// 命中禁用词的文章**照样落库**（拦截发生在保存时，不在生成时）。
+    #[test]
+    fn a_blocked_article_is_still_stored() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let p = seed_profile(&pool);
+
+        let content = "这里写了最好两个字\n### 一、甲\n### 二、乙\n### 三、丙\n欢迎留言交流\n";
+        let (stored, report) = store_generated(&c, &p, None, "标题", content, &[])
+            .expect("命中禁用词也要落库");
+        assert!(report.blocked, "应命中禁用词");
+        assert_eq!(stored.status, STATUS_DRAFT, "仍是草稿");
+    }
+}
+```
+
+`src-tauri/src/domain/mod.rs` 改成：
+
+```rust
+pub mod article;
+pub mod classify;
+pub mod collector;
+pub mod fingerprint;
+pub mod generate;
+pub mod ip_profile;
+pub mod material;
+pub mod prompt;
+pub mod qc;
+pub mod score;
+pub mod similarity;
+pub mod source_config;
+pub mod task_run;
+```
+
+- [ ] **Step 2: 运行测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --lib domain::generate:: -- -j 1
+```
+
+Expected: PASS（12 条）。
+
+- [ ] **Step 3: 提交**
+
+```bash
+git add src-tauri/src/domain/generate.rs src-tauri/src/domain/mod.rs
+git commit -m "feat(domain): 生成编排与 UTF-16 选区换算"
+```
+
+---
+
+## Task 8：成本闸门的计数 + 素材的读取与使用次数
+
+**Files:**
+- Modify: `src-tauri/src/domain/task_run.rs`
+- Modify: `src-tauri/src/domain/material.rs`
+
+- [ ] **Step 1: 给 `task_run` 加「今天跑了多少次」**
+
+`src-tauri/src/domain/task_run.rs` 改成：
+
+```rust
+/// 数**今天已经开始执行过**的某类任务有多少个。
+///
+/// **为什么按 `started_at` 算**：成本闸门要数的是「今天真的发出去几次请求」。
+/// `started_at` 由 `mark_running` 写入，正是任务真正开始的那一刻；
+/// 排队中的任务（`started_at` 是 NULL）**不计入**——它还没消耗任何一次调用。
+///
+/// **按本地日期算**：`started_at` 存的是 `datetime('now','localtime')`，
+/// 格式 `YYYY-MM-DD HH:MM:SS`；与 `date('now','localtime')`（`YYYY-MM-DD`）
+/// 做字符串比较，昨天的行自然小于今天的起点。
+pub fn count_started_today(conn: &DbConn, job: &str) -> Result<i64, String> {
+    let sql = "SELECT COUNT(*) FROM task_run WHERE job = ?1 \
+               AND started_at IS NOT NULL AND started_at >= date('now','localtime')";
+    let n: i64 = conn
+        .query_row(sql, params![job], |r| r.get(0))
+        .map_err(|e| format!("统计今日任务数失败: {}", brief_db_error(&e)))?;
+    Ok(n)
+}
+
+/// **单日调用闸门**。
+///
+/// 数今天已经开始了多少次 `job`——**排队中的不算**
+/// （它还没消耗任何一次调用）。
+///
+/// 超限直接返回中文错误，**一个模型请求都不发**：
+/// 调用方必须**在创建任务记录之前**问它——
+/// 闸门放在创建任务之后的话，界面上会多出一条「没跑成」的任务记录，
+/// 用户以为模型被叫了但其实没有，白白心疼一次配额。
+///
+/// `label` 是给人看的用途名（「生成」），拼进错误文案里。
+pub fn ensure_daily_budget(
+    conn: &DbConn,
+    job: &str,
+    label: &str,
+    max_per_day: i64,
+) -> Result<(), String> {
+    let today = count_started_today(conn, job)?;
+    if today >= max_per_day {
+        return Err(format!(
+            "今日{label}次数已达上限（{max_per_day} 次），请明天再试"
+        ));
+    }
+    Ok(())
+}
+```
+
+- [ ] **Step 2: 写这条计数的测试**
+
+在 `src-tauri/src/domain/task_run.rs` 的 `mod tests` 里追加：
+
+```rust
+    /// **排队中的任务不计入**——它还没消耗任何一次调用。
+    ///
+    /// 「今天已经用了几次」是成本闸门的依据，
+    /// 把还没开始的排队任务算进去等于凭空少叫一次模型。
+    #[test]
+    fn queued_tasks_do_not_count_towards_todays_total() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let queued = start(&c, "generate_article").expect("创建任务");
+        assert_eq!(
+            count_started_today(&c, "generate_article").expect("计数"),
+            0,
+            "排队中的任务不该计数"
+        );
+        mark_running(&c, queued.id).expect("标记运行");
+        assert_eq!(
+            count_started_today(&c, "generate_article").expect("计数"),
+            1,
+            "开始执行后才计数"
+        );
+    }
+
+    /// **只数同一个任务名**：采集任务不该占掉生成任务的配额。
+    #[test]
+    fn only_the_given_job_is_counted() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let t = start(&c, "collect_materials").expect("创建任务");
+        mark_running(&c, t.id).expect("标记运行");
+        assert_eq!(
+            count_started_today(&c, "generate_article").expect("计数"),
+            0,
+            "采集任务不该计入生成配额"
+        );
+        assert_eq!(
+            count_started_today(&c, "collect_materials").expect("计数"),
+            1
+        );
+    }
+
+    /// **闸门在第 N+1 次拦住**，且**拦住时不留下任何任务记录**。
+    ///
+    /// 「一个请求都不发」是命令层的事，这里守的是**它能守的那一半**：
+    /// 闸门问的是「今天还能不能叫模型」，答「不能」时**连任务记录都不该建**——
+    /// 建了的话界面上会多出一条「没跑成」的任务，
+    /// 用户以为模型被叫了、其实没有，白白心疼一次配额。
+    #[test]
+    fn the_daily_budget_stops_the_next_call() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+
+        // 配额 2 次。
+        ensure_daily_budget(&c, "generate_article", "生成", 2).expect("第一次应放行");
+        let t = start(&c, "generate_article").expect("创建任务");
+        mark_running(&c, t.id).expect("标记运行");
+        ensure_daily_budget(&c, "generate_article", "生成", 2).expect("第二次应放行");
+
+        // 第三次：超限。
+        let err = ensure_daily_budget(&c, "generate_article", "生成", 2)
+            .expect_err("超限应被拦住");
+        assert!(
+            err.contains("今日生成次数已达上限"),
+            "错误文案应说清是今日次数超限，实际: {err}"
+        );
+        assert!(
+            err.contains("2 次"),
+            "错误文案应带上限值，实际: {err}"
+        );
+
+        // **拦住时不该新建任务记录**：任务表里还是那两条（一条 running、
+        // 一条连创建都没有——上面只创建了一条）。
+        assert_eq!(
+            count_started_today(&c, "generate_article").expect("计数"),
+            1,
+            "超限的那次不该留下开始执行的任务记录"
+        );
+    }
+```
+
+> **注意**：本文件自己的测试里，函数**不带 `task_run::` 前缀**
+> （`use super::*` 已经把它们引进来了）。写成 `task_run::start` 会编译不过
+> ——本模块里没有名为 `task_run` 的东西。
+
+- [ ] **Step 3: 给 `material` 加 `get` 与 `bump_used_count`**
+
+`src-tauri/src/domain/material.rs` 改成：
+
+```rust
+/// 读一条素材（按 id）。
+///
+/// **连接必须来自连接池**：`foreign_keys` 与 `busy_timeout` 都是连接级设置，
+/// 裸 `rusqlite::Connection` 默认**不开外键**。
+pub fn get(conn: &rusqlite::Connection, id: i64) -> Result<Material, String> {
+    let sql = format!("SELECT {COLUMNS} FROM material WHERE id = ?1");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备素材查询失败: {}", brief_db_error(&e)))?;
+    let row = stmt
+        .query_row(params![id], row_to_material)
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => "素材不存在，可能已被删除".to_string(),
+            other => format!("读取素材失败: {}", brief_db_error(&other)),
+        })?;
+    Ok(row)
+}
+
+/// 把素材的「被用过次数」加一。
+///
+/// **选题消费时累加**：同一条素材被反复用来生成文章，
+/// 用户要能从「用过几次」看出哪条是主力素材。
+///
+/// **`COALESCE(used_count, 0)`**：该列可空，NULL 直接加一会得到 NULL。
+pub fn bump_used_count(conn: &rusqlite::Connection, id: i64) -> Result<(), String> {
+    let n = conn
+        .execute(
+            "UPDATE material SET used_count = COALESCE(used_count, 0) + 1 WHERE id = ?1",
+            params![id],
+        )
+        .map_err(|e| format!("更新素材使用次数失败: {}", brief_db_error(&e)))?;
+    if n == 0 {
+        return Err("素材不存在，可能已被删除".to_string());
+    }
+    Ok(())
+}
+```
+
+- [ ] **Step 4: 写这两条的测试**
+
+在 `src-tauri/src/domain/material.rs` 的 `mod tests` 里追加：
+
+```rust
+    /// 读回一条素材，`used_count` 从 0 起。
+    #[test]
+    fn a_material_can_be_read_back_by_id() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let m = add_manual(&pool, ip_id, "标题", Some("正文"), None, None).expect("录入");
+        let got = get(&conn, m.id).expect("读取");
+        assert_eq!(got.id, m.id);
+        assert_eq!(got.title, "标题");
+        assert_eq!(got.used_count, 0, "新素材的用过次数是 0");
+    }
+
+    /// **用过次数要真的加一**，且素材不存在时要报错。
+    #[test]
+    fn bumping_the_used_count_adds_one_and_fails_for_a_missing_row() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let m = add_manual(&pool, ip_id, "标题", Some("正文"), None, None).expect("录入");
+
+        bump_used_count(&conn, m.id).expect("第一次加一");
+        bump_used_count(&conn, m.id).expect("第二次加一");
+        assert_eq!(get(&conn, m.id).expect("读取").used_count, 2);
+
+        let err = bump_used_count(&conn, 9999).expect_err("不存在的素材应报错");
+        assert!(err.contains("不存在"), "实际: {err}");
+    }
+```
+
+> `seed_ip` 与 `add_manual` 的用法**照本文件既有的测试写**——
+> 它们已经在 `mod tests` 里了，直接用即可。
+
+- [ ] **Step 5: 运行测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --lib domain:: -- -j 1
+```
+
+Expected: PASS。
+
+- [ ] **Step 6: 提交**
+
+```bash
+git add src-tauri/src/domain/task_run.rs src-tauri/src/domain/material.rs
+git commit -m "feat(domain): 今日任务计数与素材使用次数"
+```
+
+---
+
+## Task 9：生成命令——发起、流式、保存、局部重写、取消
+
+**Files:**
+- Create: `src-tauri/src/commands/article.rs`
+- Modify: `src-tauri/src/commands/mod.rs`
+
+- [ ] **Step 1: 创建文件**
+
+创建 `src-tauri/src/commands/article.rs`：
+
+```rust
+use tauri::Emitter;
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::commands::job::{self, ProgressSink};
+use crate::domain::{
+    article as article_store, generate, ip_profile, material as material_store, prompt, qc,
+    task_run,
+};
+use crate::infra::config::{Settings, DEFAULT_KEYRING_SERVICE};
+use crate::infra::db::{conn, DbConn, DbPool};
+use crate::infra::keyring;
+use crate::infra::llm::{ChunkSink, LlmRequest, OpenAiCompatClient, TextGenerator};
+use crate::models::{Article, ArticleReady, IpProfile, Progress, StreamChunk, TaskRun};
+use crate::state::AppState;
+
+/// 生成任务名。**局部重写也用这个任务名**——
+/// 成本闸门数的是「今天发出去几次模型请求」，两种都得算。
+pub const JOB_GENERATE: &str = "generate_article";
+
+/// 流式正文事件名。前端靠它边生成边显示。
+pub const STREAM_EVENT: &str = "task://stream";
+
+/// 生成完成事件名。载荷是**整篇回执**（文章 + 质检报告）。
+pub const READY_EVENT: &str = "task://ready";
+
+/// **已请求取消的任务**（按任务 id 记）。
+///
+/// **只存在内存里**：进程重启后集合自然清空——这正是我们要的。
+/// 取消标记留在数据库里的话，重启之后那些任务会被永远判成「已取消」。
+static CANCELLED: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+
+fn cancelled_tasks() -> &'static Mutex<HashSet<i64>> {
+    CANCELLED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// 标记一个任务要取消。
+fn mark_cancelled(task_id: i64) {
+    let mut set = match cancelled_tasks().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    set.insert(task_id);
+}
+
+/// 这个任务是不是被要求取消了。
+fn is_cancelled(task_id: i64) -> bool {
+    match cancelled_tasks().lock() {
+        Ok(set) => set.contains(&task_id),
+        Err(poisoned) => poisoned.into_inner().contains(&task_id),
+    }
+}
+
+/// 任务结束时把取消标记清掉——**集合不能只进不出**，
+/// 否则跑久了它会一直涨。
+fn clear_cancelled(task_id: i64) {
+    let mut set = match cancelled_tasks().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    set.remove(&task_id);
+}
+
+/// 完成回执的出口：把「生成完了，文章在这儿」交给调用方。
+///
+/// **为什么做成注入的 sink**：**顺序**是这个出口存在的全部理由。
+/// 成功时必须**先发完成回执、再发终态进度**——
+/// 终态进度只说「生成完成」/「生成失败」，**不带详情**（严格口径），
+/// 前端只能靠「有没有收到回执」判断成败。
+/// 要是先发终态进度，前端会在回执到达之前就把这次生成当成失败，
+/// 然后把回执丢掉——用户看到的是「失败了」，可文章其实好好地躺在库里。
+///
+/// 顺序写在这个函数里（而不是命令里），**才能被单测钉住**。
+pub type ReadySink = Arc<dyn Fn(&ArticleReady) + Send + Sync>;
+
+/// 这次生成要做的事。
+enum Target {
+    /// 整篇生成：产出一篇**新**文章。
+    NewArticle {
+        /// 用了哪条素材（可选）。
+        material_id: Option<i64>,
+    },
+    /// 局部重写：把现有文章的某个区间改写掉，**回填**原文章。
+    Section {
+        /// 被改写的文章 id。
+        article_id: i64,
+        /// UTF-16 起点（含）。
+        start: usize,
+        /// UTF-16 终点（不含）。
+        end: usize,
+    },
+}
+
+/// 取模型密钥。**取不到不算错**——本地模型往往不需要密钥。
+///
+/// **服务名用 Rust 侧的常量**，不用 `settings.llm.keyring_service`：
+/// 那个字段前端可写，照它取就等于允许 webview 把密钥写进任意凭据条目。
+/// 前端只能配**条目名**（`keyring_user`）。
+fn api_key(settings: &Settings) -> Option<String> {
+    match keyring::get_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user) {
+        Ok(k) if !k.trim().is_empty() => Some(k),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::debug!(error = %e, "读取模型密钥失败，按「没有密钥」处理");
+            None
+        }
+    }
+}
+
+/// 发起一次生成。**立刻返回**任务记录，实际生成在后台跑。
+///
+/// **单日调用闸门在这里**：超限直接拒绝，**一个请求都不发**。
+#[tauri::command]
+pub async fn generate_article(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    ip_id: i64,
+    material_id: Option<i64>,
+) -> Result<TaskRun, String> {
+    let pool = state.db().clone();
+    let settings = state.settings()?;
+
+    // **先确认人设还在**：否则生成会白跑一百多秒，最后什么也没落库。
+    let profile = tauri::async_runtime::spawn_blocking({
+        let p = pool.clone();
+        move || ip_profile::get(&p, ip_id)
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("读取人设", &e))??;
+
+    // **单日调用闸门**：数今天已经跑了多少次生成。
+    // 计数用的是 `started_at`——排队中的任务不计入（它还没消耗调用）。
+    //
+    // **闸门在创建任务记录之前**：超限时连一条任务记录都不留，
+    // 界面上的任务列表不会多出一条「没跑成」，
+    // 用户也不会以为模型被叫过了。
+    let max_calls_per_day = settings.max_calls_per_day as i64;
+    tauri::async_runtime::spawn_blocking({
+        let p = pool.clone();
+        move || {
+            let c = conn(&p)?;
+            task_run::ensure_daily_budget(&c, JOB_GENERATE, "生成", max_calls_per_day)
+        }
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("统计今日生成次数", &e))??;
+
+    // 素材（可选）。
+    let material = match material_id {
+        Some(id) => Some(
+            tauri::async_runtime::spawn_blocking({
+                let p = pool.clone();
+                move || {
+                    let c = conn(&p)?;
+                    material_store::get(&c, id)
+                }
+            })
+            .await
+            .map_err(|e| crate::error::blocked_task_failed("读取素材", &e))??,
+        ),
+        None => None,
+    };
+
+    let options = prompt::PromptOptions {
+        directives: None,
+        topic: material.as_ref().map(|m| m.title.as_str()),
+        material_summary: material
+            .as_ref()
+            .and_then(|m| m.summary.as_deref().or(m.content.as_deref())),
+    };
+    let req = generate::build_request(
+        &profile,
+        &options,
+        &settings.llm.model,
+        settings.llm.temperature as f64,
+        settings.max_tokens_per_article as i64,
+    );
+
+    let generator: Arc<dyn TextGenerator> = Arc::new(OpenAiCompatClient::new(
+        settings.llm.base_url.clone(),
+        api_key(&settings),
+        settings.llm.timeout_secs,
+    )?);
+
+    // 落一条 queued 任务记录——前端马上就能看到「任务已创建」。
+    let task = job::start_task(&pool, JOB_GENERATE, "创建生成任务").await?;
+
+    let work_pool = pool.clone();
+    let task_id = task.id;
+    let emit_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let sink: ProgressSink = Arc::new(move |p: Progress| {
+            let _ = emit_app.emit(job::PROGRESS_EVENT, p);
+        });
+        let emit_app2 = app.clone();
+        let chunk_sink: ChunkSink = Arc::new(move |delta: &str| {
+            let _ = emit_app2.emit(
+                STREAM_EVENT,
+                StreamChunk {
+                    task_id,
+                    article_id: None,
+                    delta: delta.to_string(),
+                    done: false,
+                },
+            );
+        });
+        // 同一个出口克隆一份给守卫用：`ProgressSink` 是 `Arc`，
+        // 克隆的是指针，两边发的是同一条通道。
+        let panic_sink = sink.clone();
+        let guard_pool = work_pool.clone();
+        let body_pool = work_pool.clone();
+        let body_sink = sink.clone();
+        // **完成回执的出口**：流式终态那一块 + 完整回执。
+        //
+        // **做成注入的 sink**（而不是在命令里直接 emit）是为了让
+        // 「ready 先于终态进度」这个**顺序**能被单测钉住——
+        // 前端靠这个顺序区分成功与失败（终态进度只说「生成失败」，不带详情）。
+        let emit_app3 = app.clone();
+        let ready_sink: ReadySink = Arc::new(move |ready: &ArticleReady| {
+            let _ = emit_app3.emit(
+                STREAM_EVENT,
+                StreamChunk {
+                    task_id,
+                    article_id: Some(ready.article.id),
+                    delta: String::new(),
+                    done: true,
+                },
+            );
+            let _ = emit_app3.emit(READY_EVENT, ready.clone());
+        });
+        job::run_guarded(
+            guard_pool,
+            JOB_GENERATE,
+            task_id,
+            async move {
+                let outcome = run_generate_job(
+                    body_pool.clone(),
+                    generator,
+                    profile,
+                    req,
+                    Target::NewArticle { material_id },
+                    task_id,
+                    body_sink,
+                    chunk_sink,
+                    ready_sink,
+                )
+                .await;
+                if let Err(e) = outcome {
+                    tracing::error!(error = %e, "生成失败");
+                }
+                clear_cancelled(task_id);
+            },
+            panic_sink,
+        )
+        .await;
+    });
+
+    Ok(task)
+}
+
+/// 局部重写：把文章里选中的一段改写掉，**回填原文章**。
+///
+/// **区间是 UTF-16 下标**（前端原生下标），后端换算成字节下标再切片。
+///
+/// **不做成流式**：整篇生成要流式是因为它慢（上百秒）；
+/// 局部重写只出一小段，前端一个 loading 就够了，多一套流式协议不值当。
+#[tauri::command]
+pub async fn regenerate_section(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    id: i64,
+    start: usize,
+    end: usize,
+) -> Result<TaskRun, String> {
+    let pool = state.db().clone();
+    let settings = state.settings()?;
+
+    if start > end {
+        return Err("选区起点不能大于终点".to_string());
+    }
+
+    // 把文章、选中的原文、人设一起取出来。
+    let (profile, article, selected) =
+        tauri::async_runtime::spawn_blocking({
+            let p = pool.clone();
+            move || {
+                let c = conn(&p)?;
+                let article = article_store::get(&c, id)?;
+                let profile = ip_profile::get(&p, article.ip_id)?;
+                // **换算越界要报错，不许 panic**：前端下标与后端正文对不上时，
+                // 直接切片会切在字符中间。
+                let s = generate::utf16_to_byte_offset(&article.content_md, start)
+                    .ok_or_else(|| "选区起点不在正文范围内，请重新选中".to_string())?;
+                let e = generate::utf16_to_byte_offset(&article.content_md, end)
+                    .ok_or_else(|| "选区终点不在正文范围内，请重新选中".to_string())?;
+                let selected = article.content_md[s..e].to_string();
+                Ok::<_, String>((profile, article, selected))
+            }
+        })
+        .await
+        .map_err(|e| crate::error::blocked_task_failed("读取待改写的文章", &e))??;
+
+    let req = build_rewrite_request(&profile, &article, &selected, &settings);
+
+    let generator: Arc<dyn TextGenerator> = Arc::new(OpenAiCompatClient::new(
+        settings.llm.base_url.clone(),
+        api_key(&settings),
+        settings.llm.timeout_secs,
+    )?);
+
+    let task = job::start_task(&pool, JOB_GENERATE, "创建重写任务").await?;
+
+    let work_pool = pool.clone();
+    let task_id = task.id;
+    let emit_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let sink: ProgressSink = Arc::new(move |p: Progress| {
+            let _ = emit_app.emit(job::PROGRESS_EVENT, p);
+        });
+        let panic_sink = sink.clone();
+        let guard_pool = work_pool.clone();
+        let body_pool = work_pool.clone();
+        let body_sink = sink.clone();
+        // **局部重写也发完成回执**：前端靠它把改写后的文章换上去。
+        // 不发流式分片——重写只出一小段，前端一个 loading 就够了。
+        let emit_app2 = app.clone();
+        let ready_sink: ReadySink = Arc::new(move |ready: &ArticleReady| {
+            let _ = emit_app2.emit(READY_EVENT, ready.clone());
+        });
+        job::run_guarded(
+            guard_pool,
+            JOB_GENERATE,
+            task_id,
+            async move {
+                let outcome = run_generate_job(
+                    body_pool.clone(),
+                    generator,
+                    profile,
+                    req,
+                    Target::Section {
+                        article_id: id,
+                        start,
+                        end,
+                    },
+                    task_id,
+                    body_sink,
+                    Arc::new(|_: &str| {}),
+                    ready_sink,
+                )
+                .await;
+                if let Err(e) = outcome {
+                    tracing::error!(error = %e, "局部重写失败");
+                }
+                clear_cancelled(task_id);
+            },
+            panic_sink,
+        )
+        .await;
+    });
+
+    Ok(task)
+}
+
+/// 取消一次生成。
+///
+/// **只是打标记**：真正停下来要等模型吐完当前这一块——
+/// 一次 `await` 中途强行砍掉 SSE 流会漏掉半个响应，
+/// 那种「取消」反而更容易留下半截文章。
+#[tauri::command]
+pub async fn cancel_generate(task_id: i64) -> Result<(), String> {
+    mark_cancelled(task_id);
+    Ok(())
+}
+
+/// 列出某人设的文章。
+#[tauri::command]
+pub async fn list_articles(
+    state: tauri::State<'_, AppState>,
+    ip_id: i64,
+    status: Option<String>,
+    limit: Option<i64>,
+) -> Result<Vec<Article>, String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = conn(&pool)?;
+        article_store::list(&c, ip_id, status.as_deref(), limit)
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("读取文章列表", &e))?
+}
+
+/// 读一篇文章。
+#[tauri::command]
+pub async fn get_article(state: tauri::State<'_, AppState>, id: i64) -> Result<Article, String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = conn(&pool)?;
+        article_store::get(&c, id)
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("读取文章", &e))?
+}
+
+/// 保存草稿。
+///
+/// **禁用词在这里二次校验并拒绝**：生成时只是**标红**（照常落库），
+/// 真正拦住的是保存这一步——「改之前存不进去」。
+#[tauri::command]
+pub async fn save_draft(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+    title: String,
+    content_md: String,
+) -> Result<Article, String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = conn(&pool)?;
+        let article = article_store::get(&c, id)?;
+        let profile = ip_profile::get(&pool, article.ip_id)?;
+
+        // **二次校验禁用词**：命中就拒绝保存。
+        let hits = qc::banned_hits(&profile, &content_md);
+        if !hits.is_empty() {
+            return Err(qc::blocked_message(&hits));
+        }
+
+        let history = article_store::history_contents(&c, article.ip_id, id, 20)?;
+        let report = qc::check(&qc::QcInput {
+            profile: &profile,
+            title: &title,
+            content: &content_md,
+            history: &history,
+        });
+        let note = serde_json::to_string(&report).map_err(|e| {
+            tracing::error!(error = %e, "序列化质检报告失败");
+            "序列化质检报告失败".to_string()
+        })?;
+        article_store::update_draft(
+            &c,
+            id,
+            &title,
+            &content_md,
+            report.words,
+            Some(&note),
+        )
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("保存草稿", &e))?
+}
+
+/// 拼「局部重写」的提示词。
+///
+/// **只把选中那一段给模型**：整篇给过去，模型会把没选中的地方也重写一遍——
+/// 用户选三句话，结果整段被推翻。
+fn build_rewrite_request(
+    profile: &IpProfile,
+    article: &Article,
+    selected: &str,
+    settings: &Settings,
+) -> LlmRequest {
+    let user = format!(
+        "以下是这篇文章里的一段，请**只重写这一段**，保持人设与语气，不要加标题、不要解释：\n\n{selected}\n\n文章标题：{}\n人设：{}",
+        article.title, profile.persona
+    );
+    LlmRequest {
+        system: generate::GENERATE_SYSTEM.to_string(),
+        user,
+        model: settings.llm.model.clone(),
+        temperature: settings.llm.temperature as f64,
+        max_tokens: settings.max_tokens_per_article as i64,
+    }
+}
+
+/// 跑一次生成：标记开始 → 调模型 → 质检 → 落库 → 收尾。
+///
+/// **不依赖 Tauri**：进度出口与流式出口都是注入的 sink，
+/// 所以这段编排能被单测直接驱动。
+async fn run_generate_job(
+    pool: DbPool,
+    generator: Arc<dyn TextGenerator>,
+    profile: IpProfile,
+    req: LlmRequest,
+    target: Target,
+    task_id: i64,
+    sink: ProgressSink,
+    chunk_sink: ChunkSink,
+    on_ready: ReadySink,
+) -> Result<ArticleReady, String> {
+    // 标记开始执行。**写失败不能吞**：吞了这条任务会一直停在「排队中」。
+    if let Err(e) = job::mark_task_running(pool.clone(), task_id).await {
+        tracing::error!(error = %e, "标记生成任务开始执行失败");
+    }
+    sink(Progress {
+        job: JOB_GENERATE.to_string(),
+        task_id,
+        pct: 5,
+        msg: "正在生成".to_string(),
+        done: false,
+    });
+
+    let raw = match generator.generate(req, chunk_sink).await {
+        Ok(raw) => raw,
+        Err(e) => {
+            finish_task(
+                &pool,
+                task_id,
+                task_run::STATUS_FAILED,
+                &e,
+                "生成失败",
+                &sink,
+            )
+            .await;
+            return Err(e);
+        }
+    };
+
+    // **取消在拿到整篇之后才生效**：一次 `await` 中途砍流会漏掉半个响应。
+    if is_cancelled(task_id) {
+        let msg = "生成已取消".to_string();
+        finish_task(
+            &pool,
+            task_id,
+            task_run::STATUS_FAILED,
+            &msg,
+            "生成已取消",
+            &sink,
+        )
+        .await;
+        return Err(msg);
+    }
+
+    // **落库/回填失败也要把任务标成失败**。
+    //
+    // 少了这一段，这条任务会永远停在「执行中」——任务中心里看得见，
+    // 但它既不是成功也不是失败，用户完全没法判断发生了什么。
+    let ready = match store_result(&pool, &profile, &target, &raw, task_id).await {
+        Ok(r) => r,
+        Err(e) => {
+            finish_task(
+                &pool,
+                task_id,
+                task_run::STATUS_FAILED,
+                &e,
+                "生成失败",
+                &sink,
+            )
+            .await;
+            return Err(e);
+        }
+    };
+
+    // **素材的「被用过次数」加一**：素材是消费的原料，
+    // 用户要能从这个数看出哪条是主力素材。
+    //
+    // **加一失败不影响生成结果**：素材已经用过了，
+    // 计数只是统计口径问题，不该让整次生成变成失败。
+    if let Target::NewArticle {
+        material_id: Some(id),
+    } = &target
+    {
+        let _ = tauri::async_runtime::spawn_blocking({
+            let p = pool.clone();
+            let id = *id;
+            move || {
+                let c = conn(&p)?;
+                material_store::bump_used_count(&c, id)
+            }
+        })
+        .await;
+    }
+
+    let task_message = if ready.report.blocked {
+        format!(
+            "生成完成，共 {} 字，正文包含禁用词: {}",
+            ready.report.words,
+            ready.report.banned_hits.join("、")
+        )
+    } else {
+        format!("生成完成，共 {} 字", ready.report.words)
+    };
+    // **先写任务行，再发回执，最后发终态进度**——
+    // 顺序是有讲究的，见下面 `on_ready` 的说明。
+    write_task_result(&pool, task_id, task_run::STATUS_SUCCESS, &task_message).await;
+    on_ready(&ready);
+    emit_terminal_progress(&sink, task_id, "生成完成");
+
+    Ok(ready)
+}
+
+/// 落库或回填。**两种目标走两条路**，但对外是同一个结果形状。
+async fn store_result(
+    pool: &DbPool,
+    profile: &IpProfile,
+    target: &Target,
+    raw: &str,
+    task_id: i64,
+) -> Result<ArticleReady, String> {
+    match target {
+        Target::NewArticle { material_id } => {
+            store_new_article(pool, profile, *material_id, raw, task_id).await
+        }
+        Target::Section {
+            article_id,
+            start,
+            end,
+        } => rewrite_section(pool, profile, *article_id, *start, *end, raw, task_id).await,
+    }
+}
+
+/// 把整篇生成的结果落成一篇新文章。
+async fn store_new_article(
+    pool: &DbPool,
+    profile: &IpProfile,
+    material_id: Option<i64>,
+    raw: &str,
+    task_id: i64,
+) -> Result<ArticleReady, String> {
+    let (title, content) = generate::split_title_content(raw);
+    if title.is_empty() {
+        return Err("模型没有输出标题，请重试".to_string());
+    }
+    if content.is_empty() {
+        return Err("模型没有输出正文，请重试".to_string());
+    }
+    let c = conn(pool)?;
+    // **历史正文**用来比相似度：新文章不能跟旧文章长得一模一样。
+    let history = article_store::history_contents(&c, profile.id, 0, 20)?;
+    let (article, report) =
+        generate::store_generated(&c, profile, material_id, &title, &content, &history)?;
+    Ok(ArticleReady {
+        task_id,
+        article,
+        report,
+    })
+}
+
+/// 把局部重写的结果回填到原文章。
+async fn rewrite_section(
+    pool: &DbPool,
+    profile: &IpProfile,
+    article_id: i64,
+    start: usize,
+    end: usize,
+    raw: &str,
+    task_id: i64,
+) -> Result<ArticleReady, String> {
+    let replacement = raw.trim();
+    if replacement.is_empty() {
+        return Err("模型没有输出改写内容，请重试".to_string());
+    }
+    let c = conn(pool)?;
+    let article = article_store::get(&c, article_id)?;
+    let new_content = generate::replace_utf16_range(&article.content_md, start, end, replacement)?;
+
+    // **改完要重新质检**：字数、结构、相似度都可能变了。
+    let history = article_store::history_contents(&c, article.ip_id, article_id, 20)?;
+    let report = qc::check(&qc::QcInput {
+        profile,
+        title: &article.title,
+        content: &new_content,
+        history: &history,
+    });
+    let note = serde_json::to_string(&report).map_err(|e| {
+        tracing::error!(error = %e, "序列化质检报告失败");
+        "序列化质检报告失败".to_string()
+    })?;
+    let updated = article_store::update_draft(
+        &c,
+        article_id,
+        &article.title,
+        &new_content,
+        report.words,
+        Some(&note),
+    )?;
+    Ok(ArticleReady {
+        task_id,
+        article: updated,
+        report,
+    })
+}
+
+/// 给任务收尾：**失败路径**专用——写任务行 + 发终态进度。
+///
+/// **任务行**是错误文案（半角「: 」）；**进度文案不嵌错误详情**
+/// （原因去任务中心看），所以两句话是分开的两个参数。
+///
+/// **成功路径不走这里**：成功要先发完成回执再发终态进度，
+/// 顺序由 `run_generate_job` 自己排（见那里的说明）。
+async fn finish_task(
+    pool: &DbPool,
+    task_id: i64,
+    status: &str,
+    task_message: &str,
+    progress_message: &str,
+    sink: &ProgressSink,
+) {
+    write_task_result(pool, task_id, status, task_message).await;
+    emit_terminal_progress(sink, task_id, progress_message);
+}
+
+/// 只写任务行（**不发终态进度**）。
+async fn write_task_result(pool: &DbPool, task_id: i64, status: &str, task_message: &str) {
+    let st = status.to_string();
+    let msg = task_message.to_string();
+    let _ = job::write_with_retry(
+        pool.clone(),
+        "写入任务结果",
+        Arc::new(move |c: &DbConn| task_run::finish(c, task_id, &st, Some(msg.as_str()))),
+    )
+    .await;
+}
+
+/// 发终态进度。
+fn emit_terminal_progress(sink: &ProgressSink, task_id: i64, progress_message: &str) {
+    sink(Progress {
+        job: JOB_GENERATE.to_string(),
+        task_id,
+        pct: 100,
+        msg: progress_message.to_string(),
+        done: true,
+    });
+}
+```
+
+- [ ] **Step 2: 注册模块**
+
+`src-tauri/src/commands/mod.rs` 改成：
+
+```rust
+/// 命令层：**只做参数校验与事务编排**，不写业务规则。
+///
+/// **SQL 只允许出现在 `domain/<实体>.rs`**；
+/// `infra/db.rs` 只留连接池与迁移，不放一行业务查询。
+/// 这样切 S1–S9 时分层不会腐化：查询语句有了唯一的落点。
+pub mod article;
+pub mod ip;
+pub mod job;
+pub mod material;
+pub mod settings;
+pub mod task;
+```
+
+- [ ] **Step 3: 写命令层的测试**
+
+在 `src-tauri/src/commands/article.rs` 的末尾追加测试模块：
+
+```rust
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::infra::llm::TextGenerator;
+    use std::future::Future;
+    use std::pin::Pin;
+
+    /// **假模型**：不联网，按预设的片段吐出正文。
+    struct FakeGenerator {
+        /// 依次吐出的片段。
+        chunks: Vec<String>,
+        /// 吐完之后返回的整体正文。
+        full: String,
+        /// 失败时返回这句话（`None` 表示成功）。
+        fail: Option<String>,
+    }
+
+    impl FakeGenerator {
+        fn ok(full: &str) -> Self {
+            Self {
+                chunks: vec![full.to_string()],
+                full: full.to_string(),
+                fail: None,
+            }
+        }
+
+        fn failing(msg: &str) -> Self {
+            Self {
+                chunks: vec![],
+                full: String::new(),
+                fail: Some(msg.to_string()),
+            }
+        }
+    }
+
+    impl TextGenerator for FakeGenerator {
+        fn generate(
+            &self,
+            _req: LlmRequest,
+            on_chunk: ChunkSink,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+            Box::pin(async move {
+                if let Some(msg) = &self.fail {
+                    return Err(msg.clone());
+                }
+                for c in &self.chunks {
+                    on_chunk(c);
+                }
+                Ok(self.full.clone())
+            })
+        }
+    }
+
+    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        (dir, pool)
+    }
+
+    fn seed_profile(pool: &DbPool) -> IpProfile {
+        let p = IpProfile {
+            name: "测试".into(),
+            domain: "技术".into(),
+            persona: "写技术长文的人".into(),
+            catchphrases: Some("一起交流".into()),
+            banned_words: Some("最好".into()),
+            ..Default::default()
+        };
+        ip_profile::save(pool, &p).expect("建人设")
+    }
+
+    /// 一篇能过质检的正文。
+    fn good_body() -> String {
+        "小步快跑，才是稳稳的进步。\n### 一、先想清楚问题\n### 二、再动手实现\n### 三、回头复盘\n欢迎在评论区留言，一起交流、共同成长！\n".to_string()
+    }
+
+    /// 事件日志：把「回执」与「进度」按**发生顺序**记在一起。
+    ///
+    /// **顺序本身就是被测的东西**：成功时必须**先回执、后终态进度**。
+    /// 前端靠这个顺序区分成功与失败（终态进度不带详情）。
+    ///
+    /// 条目格式：`ready` / `progress:<文案>` / `progress-done:<文案>`。
+    #[derive(Clone)]
+    struct EventLog {
+        entries: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl EventLog {
+        fn new() -> Self {
+            Self {
+                entries: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn push(&self, tag: &str) {
+            self.entries.lock().expect("锁日志").push(tag.to_string());
+        }
+
+        fn tags(&self) -> Vec<String> {
+            self.entries.lock().expect("锁日志").clone()
+        }
+
+        /// 最后一条终态进度的文案。
+        fn last_terminal_progress(&self) -> String {
+            let entries = self.entries.lock().expect("锁日志");
+            let last = entries
+                .iter()
+                .filter(|t| t.starts_with("progress-done:"))
+                .next_back()
+                .expect("应有终态进度")
+                .clone();
+            last.trim_start_matches("progress-done:").to_string()
+        }
+    }
+
+    /// 造一对出口：回执出口与进度出口，**都记进同一份日志**。
+    fn sinks(log: &EventLog) -> (ReadySink, ProgressSink) {
+        let l1 = log.clone();
+        let ready: ReadySink = Arc::new(move |_r: &ArticleReady| l1.push("ready"));
+        let l2 = log.clone();
+        let progress: ProgressSink = Arc::new(move |p: Progress| {
+            if p.done {
+                l2.push(&format!("progress-done:{}", p.msg))
+            } else {
+                l2.push(&format!("progress:{}", p.msg))
+            }
+        });
+        (ready, progress)
+    }
+
+    /// 造一个任务行（`run_generate_job` 不会自己建任务）。
+    fn seed_task(pool: &DbPool) -> i64 {
+        let c = conn(pool).expect("取连接");
+        task_run::start(&c, JOB_GENERATE).expect("创建任务").id
+    }
+
+    /// **生成成功**：正文落库、质检报告也落库、任务行记成功。
+    #[tokio::test]
+    async fn a_successful_generation_stores_the_article_and_the_report() {
+        let (_dir, pool) = temp_pool();
+        let p = seed_profile(&pool);
+        let task_id = seed_task(&pool);
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        let generator: Arc<dyn TextGenerator> = Arc::new(FakeGenerator::ok(&format!(
+            "幂等设计三问\n\n{}",
+            good_body()
+        )));
+
+        let req = generate::build_request(
+            &p,
+            &prompt::PromptOptions::default(),
+            "qwen3:14b",
+            0.7,
+            4096,
+        );
+        let ready = run_generate_job(
+            pool.clone(),
+            generator,
+            p,
+            req,
+            Target::NewArticle { material_id: None },
+            task_id,
+            sink,
+            Arc::new(|_: &str| {}),
+            ready_sink,
+        )
+        .await
+        .expect("生成");
+
+        assert_eq!(ready.article.status, "draft", "生成出来就是草稿");
+        assert_eq!(ready.article.title, "幂等设计三问");
+        assert!(ready.article.quality_note.is_some(), "应存质检报告");
+        assert!(!ready.report.blocked, "不该命中禁用词");
+
+        let c = conn(&pool).expect("取连接");
+        let rows = task_run::list(&c, Some(10)).expect("列任务");
+        let row = rows.iter().find(|t| t.id == task_id).expect("任务行");
+        assert_eq!(row.status, task_run::STATUS_SUCCESS, "任务应成功");
+    }
+
+    /// **回执必须先于终态进度**。
+    ///
+    /// 前端靠「有没有收到回执」判断这次生成是成是败——
+    /// 终态进度只说「生成完成」/「生成失败」，**不带详情**。
+    /// 要是终态进度先到，前端会在回执到达前就把这次生成判成失败，
+    /// 然后把回执丢掉：用户看到「失败了」，可文章其实好好地躺在库里。
+    #[tokio::test]
+    async fn the_ready_receipt_precedes_the_terminal_progress() {
+        let (_dir, pool) = temp_pool();
+        let p = seed_profile(&pool);
+        let task_id = seed_task(&pool);
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        let generator: Arc<dyn TextGenerator> = Arc::new(FakeGenerator::ok(&format!(
+            "幂等设计三问\n\n{}",
+            good_body()
+        )));
+
+        let req = generate::build_request(
+            &p,
+            &prompt::PromptOptions::default(),
+            "qwen3:14b",
+            0.7,
+            4096,
+        );
+        run_generate_job(
+            pool.clone(),
+            generator,
+            p,
+            req,
+            Target::NewArticle { material_id: None },
+            task_id,
+            sink,
+            Arc::new(|_: &str| {}),
+            ready_sink,
+        )
+        .await
+        .expect("生成");
+
+        let tags = log.tags();
+        let ready_at = tags.iter().position(|t| t == "ready").expect("应有回执");
+        let done_at = tags
+            .iter()
+            .position(|t| t.starts_with("progress-done"))
+            .expect("应有终态进度");
+        assert!(
+            ready_at < done_at,
+            "回执必须先于终态进度，实际顺序: {tags:?}"
+        );
+    }
+
+    /// **终态进度不许嵌错误详情**：失败原因只进任务行。
+    #[tokio::test]
+    async fn a_failed_generation_keeps_the_reason_in_the_task_row_only() {
+        let (_dir, pool) = temp_pool();
+        let p = seed_profile(&pool);
+        let task_id = seed_task(&pool);
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        let generator: Arc<dyn TextGenerator> =
+            Arc::new(FakeGenerator::failing("模型服务返回状态码 400"));
+
+        let req = generate::build_request(
+            &p,
+            &prompt::PromptOptions::default(),
+            "qwen3:14b",
+            0.7,
+            4096,
+        );
+        let err = run_generate_job(
+            pool.clone(),
+            generator,
+            p,
+            req,
+            Target::NewArticle { material_id: None },
+            task_id,
+            sink,
+            Arc::new(|_: &str| {}),
+            ready_sink,
+        )
+        .await
+        .expect_err("应失败");
+
+        assert!(err.contains("400"), "错误本身要如实返回，实际: {err}");
+
+        let c = conn(&pool).expect("取连接");
+        let rows = task_run::list(&c, Some(10)).expect("列任务");
+        let row = rows.iter().find(|t| t.id == task_id).expect("任务行");
+        assert_eq!(row.status, task_run::STATUS_FAILED, "任务应失败");
+        let msg = row.message.as_deref().expect("失败任务应有说明");
+        assert!(msg.contains("400"), "原因要进任务行，实际: {msg}");
+
+        // **失败时没有回执**：前端据此判定失败。
+        assert!(
+            !log.tags().iter().any(|t| t == "ready"),
+            "失败不该有回执，实际: {:?}",
+            log.tags()
+        );
+
+        // **终态进度只说「生成失败」，不带详情**。
+        let terminal = log.last_terminal_progress();
+        assert_eq!(terminal, "生成失败", "进度文案不该嵌错误详情");
+        assert!(
+            !terminal.contains("400"),
+            "原因只进任务行，进度文案里不该有，实际: {terminal}"
+        );
+    }
+
+    /// **命中禁用词的文章照常落库**，但质检报告标红。
+    #[tokio::test]
+    async fn a_blocked_article_is_stored_and_flagged() {
+        let (_dir, pool) = temp_pool();
+        let p = seed_profile(&pool);
+        let task_id = seed_task(&pool);
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        let generator: Arc<dyn TextGenerator> = Arc::new(FakeGenerator::ok(&format!(
+            "标题\n\n这里写了最好两个字\n{}",
+            good_body()
+        )));
+
+        let req = generate::build_request(
+            &p,
+            &prompt::PromptOptions::default(),
+            "qwen3:14b",
+            0.7,
+            4096,
+        );
+        let ready = run_generate_job(
+            pool.clone(),
+            generator,
+            p,
+            req,
+            Target::NewArticle { material_id: None },
+            task_id,
+            sink,
+            Arc::new(|_: &str| {}),
+            ready_sink,
+        )
+        .await
+        .expect("生成");
+
+        assert!(ready.report.blocked, "应命中禁用词");
+        assert_eq!(ready.article.status, "draft", "仍是草稿");
+    }
+}
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --lib commands::article:: -- -j 1
+```
+
+Expected: PASS（5 条）。
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add src-tauri/src/commands/article.rs src-tauri/src/commands/mod.rs
+git commit -m "feat(commands): 生成、保存草稿、局部重写与取消"
+```
+
+---
+
+## Task 10：模型密钥的三个命令
+
+**Files:**
+- Modify: `src-tauri/src/infra/keyring.rs`
+- Modify: `src-tauri/src/commands/settings.rs`
+
+- [ ] **Step 1: 先给钥匙串加一个「删不存在的记录不算错」的函数**
+
+在 `src-tauri/src/infra/keyring.rs` 的 `delete_secret` 后面追加：
+
+```rust
+/// 删掉一条记录。**记录不存在时返回 `Ok`**。
+///
+/// 「清除密钥」按钮点两遍不该报错——第一次删成功，第二次是空操作。
+///
+/// **为什么不在 `delete_secret` 里直接这么干**：那个函数是通用出口，
+/// 「删一个确实存在的东西」失败了要报错；本函数专供「清除密钥」这类
+/// **幂等删除**的场景用。
+pub fn delete_secret_if_exists(service: &str, user: &str) -> Result<(), String> {
+    let entry =
+        Entry::new(service, user).map_err(|e| keyring_error("打开钥匙串条目失败", &e))?;
+    match entry.delete_credential() {
+        Ok(()) => Ok(()),
+        // **只放过「没有这条记录」**：其它错误（钥匙串打不开、内容坏了）
+        // 照样要报出来——静默吞掉它们会让用户以为密钥删掉了，其实还在。
+        Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(keyring_error("删除钥匙串条目失败", &e)),
+    }
+}
+```
+
+- [ ] **Step 2: 给钥匙串补一条测试**
+
+在 `src-tauri/src/infra/keyring.rs` 的 `mod tests` 里追加：
+
+```rust
+    /// 幂等删除：删一条不存在的记录**不算错**。
+    #[test]
+    fn deleting_a_missing_entry_is_not_an_error() {
+        let service = "com.lumen.personip.test";
+        let user = "delete-missing-test";
+        let _ = delete_secret_if_exists(service, user);
+        delete_secret_if_exists(service, user).expect("删不存在的记录不该报错");
+    }
+```
+
+- [ ] **Step 3: 在命令层加三个密钥命令**
+
+把 `src-tauri/src/commands/settings.rs` 改成下面这样（在原有三个命令之后追加）：
+
+```rust
+use crate::infra::config::{Settings, DEFAULT_KEYRING_SERVICE};
+use crate::infra::keyring;
+use crate::state::AppState;
+
+/// 读取应用设置。API Key 不在此返回——它只在系统钥匙串里。
+///
+/// **async**：Tauri v2 里同步命令跑在**主线程**上。同文件的 `save_settings`/`ping`
+/// 是 async，这里保持一致——下一个给本命令加数据库查询的人不会踩到
+/// 「主线程上跑 rusqlite 阻塞调用」的坑（`infra/db.rs` 里明确警告过这一点）。
+#[tauri::command]
+pub async fn get_settings(state: tauri::State<'_, AppState>) -> Result<Settings, String> {
+    state.settings()
+}
+
+/// 保存应用设置并落盘。
+///
+/// 写盘是阻塞操作，整个「写盘 + 更新内存」放进 `spawn_blocking`——
+/// 直接在 async 命令里调 `std::fs::write` 会占住 tokio worker。
+///
+/// 返回**归一化后**的设置：用户填了非法值（如采集间隔 0）时，
+/// 后端会夹到合法值，前端据此回显，避免界面显示 0 而实际按 2 秒跑。
+#[tauri::command]
+pub async fn save_settings(
+    state: tauri::State<'_, AppState>,
+    settings: Settings,
+) -> Result<Settings, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.save_settings(settings))
+        .await
+        .map_err(|e| crate::error::blocked_task_failed("保存设置", &e))?
+}
+
+/// 健康检查：确认数据库连接可用，且**已应用的迁移集合 == 期望集合**。
+#[tauri::command]
+pub async fn ping(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let db = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = crate::infra::db::conn(&db)?;
+        let applied = crate::infra::db::applied_versions_sorted(&conn)?;
+        let expected = crate::infra::db::expected_versions();
+        if applied != expected {
+            tracing::warn!("迁移版本不一致: 已应用 {applied:?}, 期望 {expected:?}");
+            // 版本号集合不含本机路径，可以安全地展示给用户。
+            let msg = if applied.len() < expected.len() {
+                format!("数据库迁移版本不完整（已应用 {applied:?}，期望 {expected:?}）")
+            } else if applied.len() > expected.len() {
+                format!("数据库迁移版本超出预期（已应用 {applied:?}，期望 {expected:?}）")
+            } else {
+                format!("数据库迁移版本不匹配（已应用 {applied:?}，期望 {expected:?}）")
+            };
+            return Err(msg);
+        }
+        let version = applied.last().copied().unwrap_or(0);
+        Ok::<String, String>(format!("ok, schema=v{version}"))
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("健康检查", &e))?
+}
+
+/// 写入模型密钥。
+///
+/// **明文只进系统钥匙串**：不落配置文件、不进日志、**不回前端**。
+/// 命令返回 `()`——没有任何明文会穿过这条边界。
+#[tauri::command]
+pub async fn set_api_key(
+    state: tauri::State<'_, AppState>,
+    api_key: String,
+) -> Result<(), String> {
+    let settings = state.settings()?;
+    tauri::async_runtime::spawn_blocking(move || store_api_key(&settings, &api_key))
+        .await
+        .map_err(|e| crate::error::blocked_task_failed("保存模型密钥", &e))?
+}
+
+/// 查有没有配模型密钥。**只回有没有，绝不回明文**。
+///
+/// 钥匙串读不出来（没这条记录 / 钥匙串打不开）都算「没有」——
+/// 这里问的是「配没配」，不是「钥匙串健康吗」。
+#[tauri::command]
+pub async fn has_api_key(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    let settings = state.settings()?;
+    Ok(api_key_present(&settings))
+}
+
+/// 删掉模型密钥。**删不存在的记录不算错**。
+#[tauri::command]
+pub async fn delete_api_key(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let settings = state.settings()?;
+    tauri::async_runtime::spawn_blocking(move || clear_api_key(&settings))
+        .await
+        .map_err(|e| crate::error::blocked_task_failed("删除模型密钥", &e))?
+}
+
+/// 把密钥写进钥匙串。
+///
+/// **服务名用 Rust 侧的常量** `DEFAULT_KEYRING_SERVICE`，
+/// **不用** `settings.llm.keyring_service`：后者前端可写，
+/// 照它取就等于允许 webview 把密钥写进任意凭据条目。
+/// 前端能配的只有**条目名**（`keyring_user`）。
+pub fn store_api_key(settings: &Settings, api_key: &str) -> Result<(), String> {
+    let secret = api_key.trim();
+    if secret.is_empty() {
+        return Err("模型密钥不能为空".to_string());
+    }
+    keyring::set_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user, secret)
+}
+
+/// 有没有配密钥。**只回有没有**。
+pub fn api_key_present(settings: &Settings) -> bool {
+    match keyring::get_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user) {
+        Ok(k) => !k.trim().is_empty(),
+        Err(e) => {
+            tracing::debug!(error = %e, "读取模型密钥失败，按「没配」处理");
+            false
+        }
+    }
+}
+
+/// 删掉密钥。**没有这条记录也算成功**。
+pub fn clear_api_key(settings: &Settings) -> Result<(), String> {
+    keyring::delete_secret_if_exists(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user)
+}
+```
+
+- [ ] **Step 4: 给密钥命令补测试**
+
+在 `src-tauri/src/commands/settings.rs` 的末尾追加：
+
+```rust
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 造一份**只用于测试**的设置：钥匙串条目名带测试前缀，
+    /// 不碰用户真实的那条。
+    fn test_settings(user: &str) -> Settings {
+        let mut s = Settings::default();
+        s.llm.keyring_user = user.to_string();
+        s
+    }
+
+    /// 写入 → 有 → 删除 → 没有。
+    ///
+    /// **全程不把明文回前端**：`api_key_present` 的返回类型是 `bool`，
+    /// 结构上就带不出明文——这是「明文永不回前端」这条硬约束的落点。
+    #[test]
+    fn api_key_round_trip_never_exposes_the_plaintext() {
+        let settings = test_settings("test-api-key-round-trip");
+        let secret = "sk-test-1234567890";
+        // 清掉可能的残留
+        let _ = clear_api_key(&settings);
+
+        store_api_key(&settings, secret).expect("写入密钥");
+        assert!(api_key_present(&settings), "写入后应查得到");
+
+        clear_api_key(&settings).expect("删除密钥");
+        assert!(!api_key_present(&settings), "删除后应查不到");
+    }
+
+    /// 空密钥是**配置错误**，不该写进钥匙串。
+    #[test]
+    fn an_empty_api_key_is_rejected() {
+        let settings = test_settings("test-api-key-empty");
+        let err = store_api_key(&settings, "   ").expect_err("空密钥应报错");
+        assert!(err.contains("不能为空"), "实际: {err}");
+        assert!(!api_key_present(&settings), "空密钥不该写进去");
+    }
+
+    /// 删一条不存在的记录**不算错**——「清除密钥」按钮点两遍不该报错。
+    #[test]
+    fn deleting_a_missing_api_key_is_not_an_error() {
+        let settings = test_settings("test-api-key-missing");
+        let _ = clear_api_key(&settings);
+        clear_api_key(&settings).expect("删不存在的记录不该报错");
+    }
+
+    /// **服务名必须是 Rust 侧的常量**：前端能改的只有条目名。
+    ///
+    /// 守的是头号硬约束的前半截——若有人改成读 `settings.llm.keyring_service`
+    /// （那个字段前端可写），webview 就能把密钥写进任意凭据条目。
+    #[test]
+    fn the_keyring_service_name_is_not_user_configurable() {
+        let mut settings = test_settings("test-api-key-service-name");
+        // 前端把服务名改成了别的。
+        settings.llm.keyring_service = "evil-service".to_string();
+
+        let _ = clear_api_key(&settings);
+        store_api_key(&settings, "sk-test-9999").expect("写入密钥");
+
+        // 密钥必须落在**常量**那个服务名下：改后的 `keyring_service` 被无视。
+        let under_constant =
+            keyring::get_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user)
+                .expect("常量服务名下应能读到");
+        assert_eq!(under_constant, "sk-test-9999");
+        // 前端指定的那个服务名下**不该有**这条记录。
+        let under_evil = keyring::get_secret("evil-service", &settings.llm.keyring_user);
+        assert!(under_evil.is_err(), "前端指定的服务名必须被无视");
+
+        let _ = clear_api_key(&settings);
+    }
+}
+```
+
+- [ ] **Step 5: 运行测试确认通过**
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --lib keyring -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml --lib commands::settings -- -j 1
+```
+
+Expected: PASS（钥匙串 4 条 + 密钥命令 4 条）。
+
+- [ ] **Step 6: 提交**
+
+```bash
+git add src-tauri/src/infra/keyring.rs src-tauri/src/commands/settings.rs
+git commit -m "feat(settings): 密钥三命令——写入、查询、清除"
+```
+
+---
+
+## Task 11：注册命令
+
+**Files:**
+- Modify: `src-tauri/src/lib.rs`
+
+- [ ] **Step 1: 把新命令加进 `generate_handler!`**
+
+把 `src-tauri/src/lib.rs` 的 `invoke_handler` 那一段改成：
+
+```rust
+        .invoke_handler(tauri::generate_handler![
+            commands::settings::get_settings,
+            commands::settings::save_settings,
+            commands::settings::ping,
+            commands::settings::set_api_key,
+            commands::settings::has_api_key,
+            commands::settings::delete_api_key,
+            commands::ip::list_ips,
+            commands::ip::get_ip_profile,
+            commands::ip::save_ip_profile,
+            commands::ip::preview_prompt,
+            commands::material::list_materials,
+            commands::material::add_material,
+            commands::material::collect_materials,
+            commands::material::list_sources,
+            commands::material::save_source,
+            commands::material::delete_source,
+            commands::task::list_task_runs,
+            commands::article::generate_article,
+            commands::article::regenerate_section,
+            commands::article::cancel_generate,
+            commands::article::list_articles,
+            commands::article::get_article,
+            commands::article::save_draft,
+        ])
+```
+
+- [ ] **Step 2: 编译确认通过**
+
+```bash
+cargo build --manifest-path src-tauri/Cargo.toml -j 1
+```
+
+Expected: 编译成功，无警告。
+
+- [ ] **Step 3: 提交**
+
+```bash
+git add src-tauri/src/lib.rs
+git commit -m "feat(lib): 注册生成与密钥命令"
+```
+
+---
+
+## Task 12：前端类型与 API 封装
+
+**Files:**
+- Modify: `src/types/models.ts`
+- Create: `src/api/article.ts`
+- Modify: `src/api/settings.ts`
+- Create: `src/api/__tests__/article.test.ts`
+
+- [ ] **Step 1: 改前端类型**
+
+在 `src/types/models.ts` 里把 `Article` 的 `simScore` 改成可空：
+
+```ts
+  /**
+   * 与历史文章的最高相似度。
+   *
+   * `null` = **没有可比的历史文章**（这个人设下的第一篇）。
+   * 与 `0` 语义不同：0 是「比过了，最高相似度是 0」。
+   */
+  simScore: number | null
+```
+
+并在文件末尾追加三个类型：
+
+```ts
+/**
+ * 一次质检的结果（后端 `models::QualityReport`）。
+ *
+ * 整份报告以 JSON 原文存进 `article.qualityNote`——
+ * 后端不新增列，`001_init.sql` 已定稿。
+ */
+export interface QualityReport {
+  /** 正文字数（不含空白）。 */
+  words: number
+  /**
+   * 是否命中禁用词。
+   *
+   * 命中时文章**照常落库**（状态 `draft`），创作台标红；
+   * 但 `save_draft` 会二次校验并**拒绝保存**。
+   */
+  blocked: boolean
+  /** 命中的禁用词（去重、保持词表顺序）。 */
+  bannedHits: string[]
+  /** 结构是否完整：有标题、至少三个小节、结尾有互动段。 */
+  structureOk: boolean
+  /** 与历史文章的最高相似度。`null` = 没有可比的历史文章。 */
+  simScore: number | null
+  /** 人设一致性：是否命中固定观点或口头禅。 */
+  personaOk: boolean
+  /** 每一项的人话提示。 */
+  notes: string[]
+}
+
+/**
+ * 流式生成的一个文本增量（事件 `task://stream`）。
+ *
+ * **只带增量不带全量**：正文是拼出来的，
+ * 前端必须自己按到达顺序拼接。
+ */
+export interface StreamChunk {
+  /** 任务记录 id（`task_run.id`）。 */
+  taskId: number
+  /** 文章 id。生成过程中还没落库，所以是 `null`；终态那一块才有值。 */
+  articleId: number | null
+  /** 本次新增的正文片段。 */
+  delta: string
+  /** 最后一块。`done = false` 的后面可能还有。 */
+  done: boolean
+}
+
+/** 生成结束时的完整回执（事件 `task://ready`）。 */
+export interface ArticleReady {
+  /** 任务记录 id。 */
+  taskId: number
+  /** 落库后的文章。 */
+  article: Article
+  /** 质检报告。 */
+  report: QualityReport
+}
+```
+
+- [ ] **Step 2: 建文章 API**
+
+创建 `src/api/article.ts`：
+
+```ts
+import { invokeApi } from './client'
+import type { Article, TaskRun } from '../types/models'
+
+/** 流式正文事件名。与后端 `commands::article::STREAM_EVENT` 一致。 */
+export const STREAM_EVENT = 'task://stream'
+
+/** 生成完成事件名。与后端 `commands::article::READY_EVENT` 一致。 */
+export const READY_EVENT = 'task://ready'
+
+/**
+ * 列出文章。
+ *
+ * **参数名是 camelCase**：后端 Rust 侧写的是 `ip_id`，
+ * 但 tauri-macros 默认 `argument_case = ArgumentCase::Camel`，
+ * 所以这里必须传 `ipId`——传 `ip_id` 会得到 "missing required key"。
+ */
+export const listArticles = (ipId: number, status?: string | null, limit?: number | null) =>
+  invokeApi<Article[]>('list_articles', {
+    ipId,
+    status: status ?? null,
+    limit: limit ?? null,
+  })
+
+/** 读一篇文章。 */
+export const getArticle = (id: number) => invokeApi<Article>('get_article', { id })
+
+/**
+ * 保存草稿。
+ *
+ * **命中禁用词时后端会拒绝**（抛错），错误文案是
+ * 「正文包含禁用词: …」。这里**不包 try/catch**——
+ * 让错误原样冒到调用方，由 `withToast` 弹一句中文。
+ */
+export const saveDraft = (id: number, title: string, contentMd: string) =>
+  invokeApi<Article>('save_draft', { id, title, contentMd })
+
+/**
+ * 发起生成。**立刻返回**任务记录，正文在后台流式产出。
+ *
+ * `materialId` 传 `null` 表示「不用素材，凭人设写」。
+ */
+export const generateArticle = (ipId: number, materialId?: number | null) =>
+  invokeApi<TaskRun>('generate_article', { ipId, materialId: materialId ?? null })
+
+/**
+ * 局部重写。**区间是 UTF-16 下标**（前端原生下标），
+ * 后端换算成字节下标再切片——前端**不要**自己换算。
+ */
+export const regenerateSection = (id: number, start: number, end: number) =>
+  invokeApi<TaskRun>('regenerate_section', { id, start, end })
+
+/**
+ * 取消生成。
+ *
+ * **Rust 侧返回 `()`，序列化成 JSON 就是 `null`**——直接透传的话，
+ * 调用方拿到的是 `null`，跟 `withToast` 的「失败也返回 `null`」撞在一起，
+ * 分不清「取消成功了」和「取消失败了」。这里包一层：成功返回 `true`。
+ */
+export const cancelGenerate = async (taskId: number): Promise<boolean> => {
+  await invokeApi<null>('cancel_generate', { taskId })
+  return true
+}
+```
+
+- [ ] **Step 3: 给设置 API 加三个密钥命令**
+
+在 `src/api/settings.ts` 末尾追加：
+
+```ts
+/**
+ * 写入模型密钥。
+ *
+ * **明文只进系统钥匙串**：不落配置文件、不进日志、**后端不回显**。
+ * 后端返回 `null`（Rust 侧的 `()`），所以这里包一层，
+ * 让调用方拿到的是「成功 / 失败」而不是 `null`。
+ */
+export const setApiKey = async (apiKey: string): Promise<boolean> => {
+  await invokeApi<null>('set_api_key', { apiKey })
+  return true
+}
+
+/**
+ * 有没有配模型密钥。**只回有没有，绝不回明文**。
+ */
+export const hasApiKey = () => invokeApi<boolean>('has_api_key')
+
+/** 删掉密钥。**删不存在的记录也算成功**（后端是幂等删除）。 */
+export const deleteApiKey = async (): Promise<boolean> => {
+  await invokeApi<null>('delete_api_key')
+  return true
+}
+```
+
+- [ ] **Step 4: 写 API 契约测试**
+
+创建 `src/api/__tests__/article.test.ts`：
+
+```ts
+import { describe, expect, it, vi } from 'vitest'
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+
+// client.ts 在模块顶层 import 了 naive-ui 的 createDiscreteApi。
+// 这里替换成空实现，避免把整个 naive-ui 拖进 node 环境。
+vi.mock('naive-ui', () => ({
+  createDiscreteApi: vi.fn(() => ({ message: { error: vi.fn() } })),
+}))
+
+import { invoke } from '@tauri-apps/api/core'
+import {
+  cancelGenerate,
+  generateArticle,
+  getArticle,
+  listArticles,
+  regenerateSection,
+  saveDraft,
+} from '../article'
+import { deleteApiKey, hasApiKey, setApiKey } from '../settings'
+
+/**
+ * IPC 契约护栏：命令名与参数键不得漂移。
+ *
+ * 后端 Rust 侧写的是 `ip_id` / `material_id`，
+ * 但 tauri-macros 默认 `argument_case = ArgumentCase::Camel`——
+ * 前端必须发 `ipId` / `materialId`。传 snake_case 会得到
+ * "missing required key"，而那是**运行期**才炸，编译期看不出来。
+ */
+describe('api/article 命令契约', () => {
+  /** 依次调用全部命令，返回 invoke 的调用记录。 */
+  async function callAll() {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue([] as never)
+    await listArticles(7)
+    await getArticle(3)
+    await saveDraft(3, '标题', '正文')
+    await generateArticle(7)
+    await regenerateSection(3, 10, 20)
+    await cancelGenerate(9)
+    return vi.mocked(invoke).mock.calls
+  }
+
+  it('命令名不得漂移', async () => {
+    const calls = await callAll()
+
+    expect(calls.map((c) => c[0])).toEqual([
+      'list_articles',
+      'get_article',
+      'save_draft',
+      'generate_article',
+      'regenerate_section',
+      'cancel_generate',
+    ])
+  })
+
+  it('参数键必须是 camelCase', async () => {
+    const calls = await callAll()
+
+    expect(calls[0][1]).toEqual({ ipId: 7, status: null, limit: null })
+    expect(calls[1][1]).toEqual({ id: 3 })
+    expect(calls[2][1]).toEqual({ id: 3, title: '标题', contentMd: '正文' })
+    expect(calls[3][1]).toEqual({ ipId: 7, materialId: null })
+    // **区间是 UTF-16 下标**：原样传，不在前端换算。
+    expect(calls[4][1]).toEqual({ id: 3, start: 10, end: 20 })
+    expect(calls[5][1]).toEqual({ taskId: 9 })
+  })
+
+  it('取消命令成功时回 true 而不是 null', async () => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue(null as never)
+
+    await expect(cancelGenerate(9)).resolves.toBe(true)
+  })
+})
+
+/**
+ * 密钥三命令的契约。
+ *
+ * **明文只进系统钥匙串**：后端不回显，前端也拿不到。
+ */
+describe('api/settings 密钥命令契约', () => {
+  it('命令名与参数键不得漂移', async () => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue(null as never)
+
+    await setApiKey('sk-test')
+    await hasApiKey()
+    await deleteApiKey()
+
+    const calls = vi.mocked(invoke).mock.calls
+    expect(calls.map((c) => c[0])).toEqual(['set_api_key', 'has_api_key', 'delete_api_key'])
+    expect(calls[0][1]).toEqual({ apiKey: 'sk-test' })
+    // **没有参数**：少传一个键后端会当成缺参数。
+    expect(calls[1][1]).toBeUndefined()
+    expect(calls[2][1]).toBeUndefined()
+  })
+
+  it('写入与删除成功时回 true 而不是 null', async () => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue(null as never)
+
+    await expect(setApiKey('sk-test')).resolves.toBe(true)
+    await expect(deleteApiKey()).resolves.toBe(true)
+  })
+})
+```
+
+- [ ] **Step 5: 运行测试确认通过**
+
+```bash
+pnpm test -- src/api/__tests__/article.test.ts
+```
+
+Expected: PASS（5 条）。
+
+- [ ] **Step 6: 类型检查**
+
+```bash
+pnpm exec vue-tsc --noEmit
+```
+
+Expected: 无错误。
+
+- [ ] **Step 7: 提交**
+
+```bash
+git add src/types/models.ts src/api/article.ts src/api/settings.ts src/api/__tests__/article.test.ts
+git commit -m "feat(web): 文章与密钥的前端类型和 API 封装"
+```
+
+---
+
+## Task 13：创作台状态
+
+**Files:**
+- Create: `src/stores/article.ts`
+- Create: `src/stores/__tests__/article.test.ts`
+
+- [ ] **Step 1: 写失败测试**
+
+创建 `src/stores/__tests__/article.test.ts`：
+
+```ts
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+
+/**
+ * **必须用 `vi.hoisted`**：`vi.mock` 的工厂函数会被 vitest 提升到文件顶部，
+ * 而 `import` 语句又比模块体先执行。若把 `vi.fn()` 写在普通 `const` 里，
+ * 工厂在模块体执行**之前**就跑到了 → 变量还在 TDZ。
+ */
+const { api, toast } = vi.hoisted(() => ({
+  api: {
+    listArticles: vi.fn(),
+    getArticle: vi.fn(),
+    saveDraft: vi.fn(),
+    generateArticle: vi.fn(),
+    regenerateSection: vi.fn(),
+    cancelGenerate: vi.fn(),
+  },
+  toast: vi.fn(),
+}))
+
+vi.mock('../../api/article', () => ({
+  STREAM_EVENT: 'task://stream',
+  READY_EVENT: 'task://ready',
+  listArticles: api.listArticles,
+  getArticle: api.getArticle,
+  saveDraft: api.saveDraft,
+  generateArticle: api.generateArticle,
+  regenerateSection: api.regenerateSection,
+  cancelGenerate: api.cancelGenerate,
+}))
+
+/** 捕获事件订阅的处理器，测试里手动触发。 */
+const handlers: Record<string, (p: unknown) => void> = {}
+
+vi.mock('../../api/events', () => ({
+  onEvent: vi.fn(async (name: string, h: (p: unknown) => void) => {
+    handlers[name] = h
+    return vi.fn()
+  }),
+}))
+
+/**
+ * 必须 mock 掉 `api/client`：它在模块顶层 import 了 naive-ui 的
+ * `createDiscreteApi`，而本机 vitest 是 `environment: 'node'`（没有 DOM）。
+ *
+ * **语义要跟真的 `withToast` 一致**：失败时返回 `null`。
+ */
+vi.mock('../../api/client', () => ({
+  withToast: async (p: Promise<unknown>) => {
+    try {
+      return await p
+    } catch {
+      return null
+    }
+  },
+  toastError: toast,
+}))
+
+import { useArticleStore } from '../article'
+import type { Article, QualityReport } from '../../types/models'
+
+/** 让挂起的 promise 有机会推进。 */
+const flush = () => new Promise((r) => setTimeout(r, 0))
+
+/** 一篇够用的文章。 */
+function anArticle(id = 1, ipId = 7): Article {
+  return {
+    id,
+    ipId,
+    materialId: null,
+    promptId: null,
+    title: '标题',
+    contentMd: '正文',
+    variants: null,
+    status: 'draft',
+    qualityNote: null,
+    contentWords: 2,
+    simScore: null,
+    createdAt: null,
+    updatedAt: null,
+  }
+}
+
+/** 一份「全绿」的质检报告。 */
+function aReport(): QualityReport {
+  return {
+    words: 2,
+    blocked: false,
+    bannedHits: [],
+    structureOk: true,
+    simScore: null,
+    personaOk: true,
+    notes: [],
+  }
+}
+
+describe('创作台 store', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    for (const k of Object.keys(handlers)) delete handlers[k]
+    vi.mocked(toast).mockReset()
+    for (const fn of Object.values(api)) vi.mocked(fn).mockReset()
+    api.listArticles.mockResolvedValue([anArticle()])
+    api.getArticle.mockResolvedValue(anArticle())
+    api.saveDraft.mockResolvedValue(anArticle())
+    api.generateArticle.mockResolvedValue({
+      id: 42,
+      job: 'generate_article',
+      status: 'queued',
+      message: null,
+      attempt: 0,
+      startedAt: null,
+      endedAt: null,
+    })
+    api.regenerateSection.mockResolvedValue({
+      id: 43,
+      job: 'generate_article',
+      status: 'queued',
+      message: null,
+      attempt: 0,
+      startedAt: null,
+      endedAt: null,
+    })
+    api.cancelGenerate.mockResolvedValue(true)
+  })
+
+  it('流式片段按到达顺序拼成正文', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    handlers['task://stream']?.({ taskId: 42, articleId: null, delta: '第一段', done: false })
+    handlers['task://stream']?.({ taskId: 42, articleId: null, delta: '第二段', done: false })
+
+    expect(store.streaming).toBe('第一段第二段')
+  })
+
+  it('别人任务的片段不许拼进来', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    handlers['task://stream']?.({ taskId: 999, articleId: null, delta: '别人的', done: false })
+
+    expect(store.streaming).toBe('')
+  })
+
+  it('收到完成回执后文章与质检报告都到位', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    handlers['task://ready']?.({ taskId: 42, article: anArticle(5), report: aReport() })
+
+    expect(store.current?.id).toBe(5)
+    expect(store.report?.blocked).toBe(false)
+    expect(store.generating).toBe(false)
+  })
+
+  it('保存命中禁用词时报错并把原因留在界面上', async () => {
+    const store = useArticleStore()
+    await store.selectArticle(1)
+    api.saveDraft.mockRejectedValue(new Error('正文包含禁用词: 最好'))
+
+    const ok = await store.save('标题', '这里有最好两个字')
+
+    expect(ok).toBe(false)
+    expect(store.lastError).toContain('正文包含禁用词')
+  })
+
+  it('取消生成会调后端的取消命令', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    await store.cancel()
+
+    expect(api.cancelGenerate).toHaveBeenCalledWith(42)
+  })
+
+  it('收到终态进度却没收到回执 = 这次失败了', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    handlers['task://progress']?.({
+      job: 'generate_article',
+      taskId: 42,
+      pct: 100,
+      msg: '生成失败',
+      done: true,
+    })
+
+    expect(store.generating).toBe(false)
+    expect(store.lastError).toContain('生成失败')
+  })
+
+  it('采集任务的进度不影响创作台', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    handlers['task://progress']?.({
+      job: 'collect_materials',
+      taskId: 42,
+      pct: 100,
+      msg: '采集完成',
+      done: true,
+    })
+
+    expect(store.generating).toBe(true)
+    expect(store.lastError).toBeNull()
+  })
+})
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+```bash
+pnpm test -- src/stores/__tests__/article.test.ts
+```
+
+Expected: FAIL（`src/stores/article.ts` 不存在）。
+
+- [ ] **Step 3: 写实现**
+
+创建 `src/stores/article.ts`：
+
+```ts
+import { defineStore } from 'pinia'
+import { computed, onScopeDispose, ref } from 'vue'
+import {
+  cancelGenerate,
+  generateArticle,
+  getArticle,
+  listArticles,
+  regenerateSection,
+  saveDraft,
+  READY_EVENT,
+  STREAM_EVENT,
+} from '../api/article'
+import { onEvent } from '../api/events'
+import { toastError, withToast } from '../api/client'
+import type { Article, ArticleReady, QualityReport, StreamChunk } from '../types/models'
+
+/** 进度事件名。与后端 `commands::job::PROGRESS_EVENT` 一致。 */
+const PROGRESS_EVENT = 'task://progress'
+
+/**
+ * `finishedTaskIds` 的上限。
+ *
+ * 这个集合只用来应对「终态先于 invoke 返回」那一种竞态，用完即可丢。
+ * 应用长时间开着时它会一直涨，所以留个上限。
+ */
+const FINISHED_TASK_IDS_MAX = 64
+
+export const useArticleStore = defineStore('article', () => {
+  /** 当前人设 id。创作台围绕一个人设工作。 */
+  const ipId = ref<number | null>(null)
+  /** 文章列表。 */
+  const articles = ref<Article[]>([])
+  /** 当前编辑的文章。 */
+  const current = ref<Article | null>(null)
+  /**
+   * **正在流式产出的正文**。
+   *
+   * 生成过程中它比 `current.contentMd` 新——
+   * 界面显示的是它，保存时才写回 `current`。
+   */
+  const streaming = ref('')
+  /**
+   * 正在流式生成的任务 id。`null` = 没在生成。
+   *
+   * **不因 `done = true` 的分片而清空**：那份分片只说「流结束了」，
+   * 文章与质检报告要等 `task://ready` 事件才到。
+   * 提前清空的话，`onReady` 会因为「不是自己那个任务」而把回执丢掉。
+   */
+  const streamingTaskId = ref<number | null>(null)
+  /** 最近一次质检报告。 */
+  const report = ref<QualityReport | null>(null)
+  /** 最近一次失败的原因（中文）。 */
+  const lastError = ref<string | null>(null)
+  /** 已发起但还没拿到任务记录的生成次数。 */
+  const pendingGenerates = ref(0)
+
+  /** 是否正在生成。 */
+  const generating = computed(
+    () => pendingGenerates.value > 0 || streamingTaskId.value !== null,
+  )
+
+  /** 各事件的退订函数。 */
+  let unlistenStream: (() => void) | null = null
+  let unlistenReady: (() => void) | null = null
+  let unlistenProgress: (() => void) | null = null
+  /** 订阅的「代」。用来防止并发时重复订阅。 */
+  let listenGeneration = 0
+  /** 已经收到终态的任务 id。用来处理「终态先于 invoke 返回」的竞态。 */
+  const finishedTaskIds = new Set<number>()
+
+  /**
+   * 退订所有事件监听，并**复位状态**。
+   *
+   * 退订 = 这些任务的终态我永远收不到，所以必须复位：
+   * 不清 `streamingTaskId` 的话，`generating` 会永久为 true——
+   * 用户看到的转圈永远不消失，而且没有任何报错。
+   */
+  function stopListening(): void {
+    listenGeneration += 1
+    streamingTaskId.value = null
+    streaming.value = ''
+    if (unlistenStream) {
+      unlistenStream()
+      unlistenStream = null
+    }
+    if (unlistenReady) {
+      unlistenReady()
+      unlistenReady = null
+    }
+    if (unlistenProgress) {
+      unlistenProgress()
+      unlistenProgress = null
+    }
+  }
+
+  onScopeDispose(stopListening)
+
+  /** 处理一块流式正文。 */
+  function onChunk(c: StreamChunk): void {
+    // **只认自己那个任务**：并发两个生成时，别人的片段不能拼进来。
+    if (c.taskId !== streamingTaskId.value) return
+    streaming.value += c.delta
+  }
+
+  /** 处理「生成完成」回执。 */
+  function onReady(ready: ArticleReady): void {
+    if (ready.taskId !== streamingTaskId.value) return
+    streamingTaskId.value = null
+    current.value = ready.article
+    report.value = ready.report
+    // **生成成功就把流式正文收进正文**：界面上显示的仍是同一段文字，
+    // 用户接着编辑的就是这一份。
+    streaming.value = ready.article.contentMd
+    // **文章已经落库，左边的列表要跟上**——否则用户看不到刚生成的那篇，
+    // 只能靠刷新页面才发现。`ipId` 是 `loadArticles` 时记下的；
+    // 没加载过列表就不刷（`loadArticles` 也得有个 id 才有意义）。
+    if (ipId.value !== null) void loadArticles(ipId.value)
+    finishedTaskIds.add(ready.taskId)
+    while (finishedTaskIds.size > FINISHED_TASK_IDS_MAX) {
+      const oldest = finishedTaskIds.values().next().value
+      if (oldest === undefined) break
+      finishedTaskIds.delete(oldest)
+    }
+  }
+
+  /**
+   * 处理生成任务的进度事件。
+   *
+   * **只用它收尾**：失败的详情在**任务行**里（任务中心看），
+   * 进度文案只有「生成失败」四个字——这是 S3 起的严格口径。
+   *
+   * **成功时这条事件会被忽略**：后端**先发完成回执、再发终态进度**，
+   * 回执已经把 `streamingTaskId` 清成 `null`了。
+   * 于是「终态进度到达时任务 id 还在」= **这次失败了**。
+   */
+  function onProgress(p: { job: string; taskId: number; done: boolean; msg: string }): void {
+    if (p.job !== 'generate_article') return
+    if (!p.done) return
+    if (p.taskId !== streamingTaskId.value) return
+    // **还没收到回执就收到终态进度 = 这次失败了**。
+    streamingTaskId.value = null
+    lastError.value = '生成失败，详情见任务中心'
+  }
+
+  /**
+   * 订阅三个事件。**全部订阅成功才算成功**——
+   * 少订一个就会出现「正文在流但界面不显示」这类半吊子状态。
+   */
+  async function ensureListening(): Promise<boolean> {
+    if (unlistenStream && unlistenReady && unlistenProgress) return true
+    const gen = listenGeneration
+    try {
+      const [us, ur, up] = await Promise.all([
+        onEvent<StreamChunk>(STREAM_EVENT, onChunk),
+        onEvent<ArticleReady>(READY_EVENT, onReady),
+        onEvent<{ job: string; taskId: number; done: boolean; msg: string }>(
+          PROGRESS_EVENT,
+          onProgress,
+        ),
+      ])
+      // 退订发生在订阅 resolve 之前 → 这次订阅作废，立刻退掉。
+      if (gen !== listenGeneration) {
+        us()
+        ur()
+        up()
+        return false
+      }
+      unlistenStream = us
+      unlistenReady = ur
+      unlistenProgress = up
+      return true
+    } catch (e) {
+      console.error('[创作台] 订阅事件失败', e)
+      return false
+    }
+  }
+
+  /** 拉文章列表。 */
+  async function loadArticles(id: number): Promise<void> {
+    ipId.value = id
+    const list = await withToast(listArticles(id), '读取文章列表')
+    if (list) articles.value = list
+  }
+
+  /** 打开一篇文章。 */
+  async function selectArticle(id: number): Promise<void> {
+    const a = await withToast(getArticle(id), '读取文章')
+    if (!a) return
+    current.value = a
+    streaming.value = a.contentMd
+    report.value = null
+    lastError.value = null
+  }
+
+  /**
+   * 发起生成。**立刻返回**，正文在后台流式产出。
+   *
+   * **订阅失败就不发起**：没有流式事件就看不到正文，
+   * 界面上会是一片空白——比「这次没生成成」更糟。
+   */
+  async function generate(id: number, materialId: number | null): Promise<void> {
+    lastError.value = null
+    const subscribed = await withToast(ensureListening(), '订阅生成事件')
+    if (!subscribed) return
+    pendingGenerates.value += 1
+    try {
+      const task = await withToast(generateArticle(id, materialId), '发起生成')
+      if (!task) return
+      streamingTaskId.value = task.id
+      streaming.value = ''
+      // **终态可能比 invoke 返回先到**（后端先起后台任务、再返回任务记录）。
+      // 这时文章已经落库了，要把列表刷一次。
+      if (finishedTaskIds.has(task.id)) {
+        finishedTaskIds.delete(task.id)
+        await loadArticles(id)
+      }
+    } finally {
+      pendingGenerates.value -= 1
+    }
+  }
+
+  /**
+   * 保存草稿。
+   *
+   * **命中禁用词时后端会拒绝**：错误文案原样留在 `lastError` 里，
+   * 界面据此标红——不改一个字，因为那是后端给的准确原因。
+   */
+  async function save(title: string, contentMd: string): Promise<boolean> {
+    const a = current.value
+    if (!a) {
+      lastError.value = '没有正在编辑的文章'
+      return false
+    }
+    try {
+      const saved = await saveDraft(a.id, title, contentMd)
+      current.value = saved
+      streaming.value = saved.contentMd
+      lastError.value = null
+      return true
+    } catch (e) {
+      const raw = e instanceof Error ? e.message : String(e)
+      lastError.value = raw
+      toastError(raw)
+      return false
+    }
+  }
+
+  /**
+   * 局部重写。
+   *
+   * **区间是 UTF-16 下标**（`textarea.selectionStart` / `selectionEnd`），
+   * 原样传给后端——前端**不换算**。
+   */
+  async function rewriteSection(start: number, end: number): Promise<void> {
+    const a = current.value
+    if (!a) return
+    lastError.value = null
+    const subscribed = await withToast(ensureListening(), '订阅生成事件')
+    if (!subscribed) return
+    pendingGenerates.value += 1
+    try {
+      const task = await withToast(regenerateSection(a.id, start, end), '发起局部重写')
+      if (!task) return
+      streamingTaskId.value = task.id
+      streaming.value = ''
+    } finally {
+      pendingGenerates.value -= 1
+    }
+  }
+
+  /** 取消生成。 */
+  async function cancel(): Promise<void> {
+    const id = streamingTaskId.value
+    if (id === null) return
+    const ok = await withToast(cancelGenerate(id), '取消生成')
+    if (!ok) return
+    toastError('已请求取消，模型会在当前这一段结束后停下')
+  }
+
+  return {
+    ipId, articles, current, streaming, streamingTaskId, report, lastError, generating,
+    loadArticles, selectArticle, generate, save, rewriteSection, cancel,
+    stopListening,
+  }
+})
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+```bash
+pnpm test -- src/stores/__tests__/article.test.ts
+```
+
+Expected: PASS（7 条）。
+
+- [ ] **Step 5: 类型检查**
+
+```bash
+pnpm exec vue-tsc --noEmit
+```
+
+Expected: 无错误。
+
+- [ ] **Step 6: 提交**
+
+```bash
+git add src/stores/article.ts src/stores/__tests__/article.test.ts
+git commit -m "feat(web): 创作台状态——流式正文、质检报告、保存与重写"
+```
+
+---
+
+## Task 14：创作台页面 + 设置页的密钥输入
+
+**Files:**
+- Modify: `src/pages/Studio.vue`
+- Modify: `src/pages/Settings.vue`
+
+> **这一页为什么没有单元测试**：本仓库的 vitest 是 `environment: 'node'`，jsdom 31 在本机是坏的，
+> 所以**不许写组件测试**。创作台的行为全部落在**已经测过的**两层里——
+> 状态在 `src/stores/article.ts`（Task 13，七条测试），
+> 后端调用在 `src/api/article.ts`（Task 12，五条测试）。
+> 这一层只做「把状态画出来、把点击翻译成 store 调用」，靠 `vue-tsc` 与 `pnpm build` 把关。
+
+- [ ] **Step 1: 写 `src/pages/Studio.vue`**
+
+整个文件替换成：
+
+```vue
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { NAlert, NButton, NCard, NEmpty, NSpace, NTag, NText } from 'naive-ui'
+import { useArticleStore } from '../stores/article'
+import { useIpStore } from '../stores/ip'
+import { useMaterialStore } from '../stores/material'
+import { toastError } from '../api/client'
+
+const ip = useIpStore()
+const mat = useMaterialStore()
+const art = useArticleStore()
+
+/**
+ * 正文编辑框的 DOM 引用。
+ *
+ * **用原生 `<textarea>` 而不是 `NInput`**：局部重写要拿选区下标
+ * （`selectionStart` / `selectionEnd`），naive-ui 的 `NInput` 不把
+ * 这个作为稳定接口暴露出来，跨版本就可能取不到。
+ * 原生 textarea 的选区下标是浏览器标准行为，
+ * 而且**正好是 UTF-16 code unit 下标**——后端要的就是这个。
+ */
+const bodyEl = ref<HTMLTextAreaElement | null>(null)
+
+/** 标题草稿。 */
+const draftTitle = ref('')
+/** 正文草稿。 */
+const draftBody = ref('')
+/** 选中的素材 id；`null` = 不带素材生成。 */
+const materialId = ref<number | null>(null)
+/** 正在保存。 */
+const saving = ref(false)
+
+/** 当前人设 id。 */
+const ipId = computed(() => ip.currentId)
+/** 创作台只看前 20 条素材，够用又不至于把左栏撑爆。 */
+const usableMaterials = computed(() => mat.materials.slice(0, 20))
+
+/** 质检面板每一行的三种状态。 */
+type QcState = 'ok' | 'warn' | 'info'
+
+/**
+ * 质检面板的五行。
+ *
+ * **相似度一行不判对错**：阈值是后端的 `similarity::SIMILARITY_THRESHOLD`，
+ * 前端再抄一份就会漂移——抄的值一旦过期，界面显示「合格」而实际偏高，
+ * 是比不显示更糟的错。判定结论由后端写在 `notes` 里，前端原样显示。
+ */
+const qcRows = computed<{ label: string; state: QcState; detail: string }[]>(() => {
+  const r = art.report
+  if (!r) return []
+  return [
+    { label: '字数', state: 'ok', detail: `${r.words} 字` },
+    {
+      label: '禁用词',
+      state: r.blocked ? 'warn' : 'ok',
+      detail: r.blocked ? `命中 ${r.bannedHits.join('、')}` : '未命中',
+    },
+    { label: '结构', state: r.structureOk ? 'ok' : 'warn', detail: r.structureOk ? '完整' : '不完整' },
+    {
+      label: '相似度',
+      state: 'info',
+      detail:
+        r.simScore === null ? '没有可比的历史文章' : `最高 ${(r.simScore * 100).toFixed(0)}%`,
+    },
+    { label: '人设', state: r.personaOk ? 'ok' : 'warn', detail: r.personaOk ? '一致' : '跑偏' },
+  ]
+})
+
+/**
+ * 人设切换时重新拉文章与素材。
+ *
+ * `immediate: true` 覆盖「打开页面时人设已经选好了」这一种
+ * （`currentId` 是异步加载的，首帧可能是 `null`）。
+ */
+watch(
+  () => ip.currentId,
+  async (id) => {
+    if (id == null) return
+    await art.loadArticles(id)
+    await mat.loadMaterials(id)
+  },
+  { immediate: true },
+)
+
+/**
+ * 生成中的正文实时灌进编辑框。
+ *
+ * 生成期间编辑框是**禁用**的（见模板里的 `:disabled`），
+ * 所以这里的覆盖不会吃掉用户刚敲的字。
+ */
+watch(
+  () => art.streaming,
+  (v) => {
+    draftBody.value = v
+  },
+)
+
+/** 换一篇文章时，标题与正文一起换。 */
+watch(
+  () => art.current,
+  (a) => {
+    if (!a) return
+    draftTitle.value = a.title
+    draftBody.value = a.contentMd
+  },
+)
+
+/** 发起生成。 */
+async function onGenerate() {
+  const id = ipId.value
+  if (id == null) {
+    toastError('先在「人设配置」里选一个人设')
+    return
+  }
+  if (art.generating) return
+  await art.generate(id, materialId.value)
+}
+
+/** 取消生成。 */
+async function onCancel() {
+  await art.cancel()
+}
+
+/** 保存草稿。 */
+async function onSave() {
+  if (!art.current) {
+    toastError('还没有可保存的文章')
+    return
+  }
+  saving.value = true
+  try {
+    await art.save(draftTitle.value, draftBody.value)
+  } finally {
+    saving.value = false
+  }
+}
+
+/**
+ * 重写选中的那一段。
+ *
+ * 选区下标是 **UTF-16 code unit**，**原样**传给后端——
+ * 前端不换算，后端换算成字节偏移（`generate::utf16_to_byte_offset`）。
+ */
+async function onRewrite() {
+  const el = bodyEl.value
+  if (!el) return
+  if (!art.current) {
+    toastError('先打开一篇文章')
+    return
+  }
+  const start = el.selectionStart
+  const end = el.selectionEnd
+  if (start === end) {
+    toastError('先选中要重写的一段')
+    return
+  }
+  await art.rewriteSection(start, end)
+}
+</script>
+
+<template>
+  <!--
+    **这一层不用 `n-space`**：naive-ui 的 `n-space` 给**每一个**子元素包一层
+    `<div key="1">`——同一个 `n-space` 里有多个子元素时，它们的 key 全是 1。
+    子元素里只要有一个是 `v-if` 条件渲染的，它「不渲染」时是个**注释节点**
+    （naive-ui 不给注释节点包 div），新旧子元素的类型便对不上，
+    Vue 的 keyed diff 就会报「Duplicate keys found during update」。
+    普通 flex 容器没有这层 key 包裹，`v-if` 可以照常用。
+  -->
+  <div style="display: flex; flex-direction: column; gap: 16px">
+    <n-alert v-if="art.lastError" type="error" :show-icon="false">
+      {{ art.lastError }}
+    </n-alert>
+
+    <div style="display: flex; gap: 16px; align-items: flex-start">
+      <n-space vertical size="medium" style="width: 300px; flex: none">
+        <n-card title="素材" size="small">
+          <n-space vertical size="small">
+            <n-button
+              size="small"
+              :type="materialId === null ? 'primary' : 'default'"
+              @click="materialId = null"
+            >
+              不带素材
+            </n-button>
+            <n-button
+              v-for="m in usableMaterials"
+              :key="m.id"
+              size="small"
+              :type="materialId === m.id ? 'primary' : 'default'"
+              style="text-align: left"
+              @click="materialId = m.id"
+            >
+              {{ m.title }}
+            </n-button>
+          </n-space>
+          <!--
+            **空状态放在 `n-space` 外面**：`n-space` 里带 `v-if` 的子元素
+            会让 naive-ui 的 key 包裹与 Vue 的 keyed diff 打架
+            （见本文件开头那段说明）。
+          -->
+          <n-empty v-if="usableMaterials.length === 0" description="素材库还是空的" size="small" />
+        </n-card>
+
+        <n-card title="文章" size="small">
+          <n-space vertical size="small">
+            <n-button
+              v-for="a in art.articles"
+              :key="a.id"
+              size="small"
+              :type="art.current?.id === a.id ? 'primary' : 'default'"
+              style="text-align: left"
+              @click="art.selectArticle(a.id)"
+            >
+              {{ a.title }}
+            </n-button>
+          </n-space>
+          <!-- **空状态放在 `n-space` 外面**，理由同上。 -->
+          <n-empty v-if="art.articles.length === 0" description="还没有文章" size="small" />
+        </n-card>
+      </n-space>
+
+      <n-space vertical size="medium" style="flex: 1; min-width: 0">
+        <n-card title="正文" size="small">
+          <template #header-extra>
+            <n-space>
+              <n-button size="small" type="primary" :loading="art.generating" @click="onGenerate">
+                生成
+              </n-button>
+              <n-button size="small" :disabled="!art.generating" @click="onCancel">取消</n-button>
+              <n-button size="small" :loading="saving" :disabled="!art.current" @click="onSave">
+                保存
+              </n-button>
+              <n-button
+                size="small"
+                :disabled="!art.current || art.generating"
+                @click="onRewrite"
+              >
+                重写选中段
+              </n-button>
+            </n-space>
+          </template>
+
+          <!-- **不用 `n-space`**：里面有一个 `v-if` 的子元素（见开头那段说明）。 -->
+          <div style="display: flex; flex-direction: column; gap: 8px">
+            <n-input
+              v-model:value="draftTitle"
+              placeholder="标题"
+              size="small"
+              :disabled="art.generating"
+            />
+            <textarea
+              ref="bodyEl"
+              v-model="draftBody"
+              placeholder="生成后在这里继续编辑"
+              :disabled="art.generating"
+              style="
+                width: 100%;
+                min-height: 420px;
+                padding: 12px;
+                font-family: inherit;
+                font-size: 14px;
+                line-height: 1.7;
+                border: 1px solid rgb(224, 224, 230);
+                border-radius: 3px;
+                resize: vertical;
+              "
+            ></textarea>
+            <n-alert v-if="art.report?.blocked" type="error" :show-icon="false">
+              命中禁用词「{{ art.report.bannedHits.join('」「') }}」，正文已保存，修改后再发布。
+            </n-alert>
+          </div>
+        </n-card>
+
+        <n-card title="质检" size="small">
+          <template #header-extra>
+            <n-tag v-if="art.report" :type="art.report.blocked ? 'error' : 'success'" size="small">
+              {{ art.report.blocked ? '有禁用词' : '通过' }}
+            </n-tag>
+          </template>
+          <n-space v-if="art.report" vertical size="small">
+            <div
+              v-for="row in qcRows"
+              :key="row.label"
+              style="display: flex; gap: 8px; align-items: center"
+            >
+              <n-tag
+                :type="row.state === 'warn' ? 'error' : row.state === 'ok' ? 'success' : 'default'"
+                size="small"
+              >
+                {{ row.label }}
+              </n-tag>
+              <n-text :depth="row.state === 'warn' ? 1 : 3">{{ row.detail }}</n-text>
+            </div>
+            <n-text v-for="(note, i) in art.report.notes" :key="i" depth="3" style="display: block">
+              · {{ note }}
+            </n-text>
+          </n-space>
+          <n-text v-else depth="3">还没有质检报告</n-text>
+        </n-card>
+      </n-space>
+    </div>
+  </div>
+</template>
+```
+
+- [ ] **Step 2: 给 `src/pages/Settings.vue` 加密钥输入**
+
+在 `<script setup>` 里把 import 改成：
+
+```ts
+import { onMounted, ref } from 'vue'
+import {
+  NButton,
+  NCard,
+  NDescriptions,
+  NDescriptionsItem,
+  NDivider,
+  NInput,
+  NSpace,
+  NSpin,
+  NTag,
+  NText,
+} from 'naive-ui'
+import { deleteApiKey, getSettings, hasApiKey, ping, setApiKey } from '../api/settings'
+import { withToast } from '../api/client'
+import type { Settings } from '../types/models'
+```
+
+在 `check` 函数后面追加：
+
+```ts
+/**
+ * 密钥输入框的内容。**不回显**——
+ * 后端只回答「有没有」，明文不回前端，界面也不留。
+ */
+const keyInput = ref('')
+/** 有没有配密钥。 */
+const keyPresent = ref(false)
+/** 正在保存密钥。 */
+const keySaving = ref(false)
+
+/** 读密钥的存在状态。 */
+async function loadKeyState() {
+  const r = await withToast(hasApiKey(), '查询模型密钥')
+  keyPresent.value = r === true
+}
+
+/** 保存密钥。 */
+async function onSaveKey() {
+  keySaving.value = true
+  try {
+    const ok = await withToast(setApiKey(keyInput.value), '保存模型密钥')
+    if (!ok) return
+    keyInput.value = ''
+    await loadKeyState()
+  } finally {
+    keySaving.value = false
+  }
+}
+
+/** 删除密钥。 */
+async function onDeleteKey() {
+  const ok = await withToast(deleteApiKey(), '删除模型密钥')
+  if (!ok) return
+  await loadKeyState()
+}
+```
+
+在 `onMounted(load)` 改成：
+
+```ts
+onMounted(() => {
+  void load()
+  void loadKeyState()
+})
+```
+
+在 `</n-card>` 之前（`n-card` 的内容里，`n-text v-if="health"` 那段**前面**）插入：
+
+```vue
+<n-divider style="margin: 16px 0" />
+<n-space vertical size="small">
+  <n-space align="center">
+    <n-text strong>模型密钥</n-text>
+    <n-tag v-if="keyPresent" type="success" size="small">已配置</n-tag>
+    <n-tag v-else type="default" size="small">未配置</n-tag>
+  </n-space>
+  <n-text depth="3">
+    密钥只写进系统钥匙串，不落库、不回显。删掉之后需要在模型服务方重新取一次。
+  </n-text>
+  <n-space align="center">
+    <n-input
+      v-model:value="keyInput"
+      type="password"
+      show-password-on="click"
+      placeholder="粘贴模型服务的密钥"
+      style="max-width: 480px"
+      :disabled="keySaving"
+    />
+    <n-button type="primary" :loading="keySaving" :disabled="keyInput === ''" @click="onSaveKey">
+      保存
+    </n-button>
+    <n-button :disabled="!keyPresent || keySaving" @click="onDeleteKey">删除</n-button>
+  </n-space>
+</n-space>
+```
+
+- [ ] **Step 3: 类型检查**
+
+```bash
+pnpm exec vue-tsc --noEmit
+```
+
+Expected: 无错误。
+
+- [ ] **Step 4: 构建**
+
+```bash
+pnpm build
+```
+
+Expected: 构建成功。
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add src/pages/Studio.vue src/pages/Settings.vue
+git commit -m "feat(web): 创作台页面与设置页的密钥输入"
+```
+
+---
+
+## Task 15：任务中心
+
+**Files:**
+- Create: `src/stores/task.ts`
+- Create: `src/stores/__tests__/task.test.ts`
+- Create: `src/pages/Tasks.vue`
+- Modify: `src/router/index.ts`
+- Modify: `src/layouts/AppShell.vue`
+
+> **为什么任务中心排在「回退严格口径」前面**：任务中心把**任务行**渲染出来之后，
+> 任务行才是用户唯一的诊断入口——那时才能把错误详情从进度行里撤掉
+> （Task 16）。顺序反过来就会有一段「两边都没有诊断入口」的空窗。
+
+- [ ] **Step 1: 写失败测试**
+
+创建 `src/stores/__tests__/task.test.ts`：
+
+```ts
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+
+/**
+ * **必须用 `vi.hoisted`**：`vi.mock` 的工厂函数会被 vitest 提升到文件顶部，
+ * 而 `import` 语句又比模块体先执行。若把 `vi.fn()` 写在普通 `const` 里，
+ * 工厂在模块体执行**之前**就跑到了 → 变量还在 TDZ。
+ */
+const { api } = vi.hoisted(() => ({
+  api: { listTaskRuns: vi.fn() },
+}))
+
+vi.mock('../../api/material', () => ({
+  listTaskRuns: api.listTaskRuns,
+}))
+
+/**
+ * 必须 mock 掉 `api/client`：它在模块顶层 import 了 naive-ui 的
+ * `createDiscreteApi`，而本机 vitest 是 `environment: 'node'`（没有 DOM）。
+ *
+ * **语义要跟真的 `withToast` 一致**：失败时返回 `null`。
+ */
+vi.mock('../../api/client', () => ({
+  withToast: async (p: Promise<unknown>) => {
+    try {
+      return await p
+    } catch {
+      return null
+    }
+  },
+  toastError: vi.fn(),
+}))
+
+import { useTaskStore } from '../task'
+import type { TaskRun } from '../../types/models'
+
+/** 一条够用的任务记录。 */
+function aTask(over: Partial<TaskRun> = {}): TaskRun {
+  return {
+    id: 1,
+    job: 'collect_materials',
+    status: 'success',
+    message: '处理 2 个源，抓到 5 条',
+    attempt: 1,
+    startedAt: '2026-12-14 10:00:00',
+    endedAt: '2026-12-14 10:00:01',
+    ...over,
+  }
+}
+
+describe('任务中心 store', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.mocked(api.listTaskRuns).mockReset()
+  })
+
+  it('拉到的任务原样进列表', async () => {
+    api.listTaskRuns.mockResolvedValue([aTask(), aTask({ id: 2, job: 'generate_article' })])
+    const store = useTaskStore()
+
+    await store.loadTasks()
+
+    expect(store.tasks).toHaveLength(2)
+    expect(store.tasks[1]?.job).toBe('generate_article')
+  })
+
+  it('只看失败时把别的都滤掉', async () => {
+    api.listTaskRuns.mockResolvedValue([
+      aTask({ id: 1, status: 'success' }),
+      aTask({ id: 2, status: 'failed' }),
+      aTask({ id: 3, status: 'running' }),
+    ])
+    const store = useTaskStore()
+    await store.loadTasks()
+
+    store.onlyFailed = true
+
+    expect(store.visibleTasks.map((t) => t.id)).toEqual([2])
+  })
+
+  it('机器名翻成中文', async () => {
+    const store = useTaskStore()
+
+    expect(store.jobLabel('collect_materials')).toBe('采集素材')
+    expect(store.jobLabel('generate_article')).toBe('生成文章')
+    expect(store.statusLabel('failed')).toBe('失败')
+    expect(store.statusLabel('running')).toBe('执行中')
+  })
+
+  it('没见过的机器名原样返回而不是空串', () => {
+    const store = useTaskStore()
+
+    expect(store.jobLabel('some_new_job')).toBe('some_new_job')
+    expect(store.statusLabel('weird_status')).toBe('weird_status')
+  })
+
+  it('拉失败时保留旧列表', async () => {
+    api.listTaskRuns.mockResolvedValue([aTask()])
+    const store = useTaskStore()
+    await store.loadTasks()
+
+    api.listTaskRuns.mockRejectedValue(new Error('boom'))
+    await store.loadTasks()
+
+    expect(store.tasks).toHaveLength(1)
+    expect(store.loading).toBe(false)
+  })
+})
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+```bash
+pnpm test -- src/stores/__tests__/task.test.ts
+```
+
+Expected: FAIL（`src/stores/task.ts` 不存在）。
+
+- [ ] **Step 3: 写实现**
+
+创建 `src/stores/task.ts`：
+
+```ts
+import { defineStore } from 'pinia'
+import { computed, ref } from 'vue'
+import { listTaskRuns } from '../api/material'
+import { withToast } from '../api/client'
+import type { TaskRun } from '../types/models'
+
+/** 任务列表最多拉多少条。 */
+const TASK_LIMIT = 100
+
+/**
+ * 任务类型的中文名。
+ *
+ * **后端存的是机器名**（`collect_materials` / `generate_article`），
+ * 界面上要给人看——这里做一次映射。
+ */
+export const JOB_LABELS: Record<string, string> = {
+  collect_materials: '采集素材',
+  generate_article: '生成文章',
+}
+
+/** 任务状态的中文名。 */
+export const STATUS_LABELS: Record<string, string> = {
+  queued: '排队中',
+  running: '执行中',
+  success: '成功',
+  failed: '失败',
+}
+
+export const useTaskStore = defineStore('task', () => {
+  /** 任务记录。 */
+  const tasks = ref<TaskRun[]>([])
+  /** 正在拉列表。 */
+  const loading = ref(false)
+  /** 只看失败的任务。 */
+  const onlyFailed = ref(false)
+
+  /** 界面上要显示的任务。 */
+  const visibleTasks = computed(() =>
+    onlyFailed.value ? tasks.value.filter((t) => t.status === 'failed') : tasks.value,
+  )
+
+  /**
+   * 拉任务列表。
+   *
+   * **拉失败时保留旧列表**：清空的话，用户会以为「任务都没了」，
+   * 而真相只是这一次刷新失败。
+   */
+  async function loadTasks(): Promise<void> {
+    loading.value = true
+    try {
+      const list = await withToast(listTaskRuns(TASK_LIMIT), '读取任务记录')
+      if (list) tasks.value = list
+    } finally {
+      loading.value = false
+    }
+  }
+
+  /** 任务类型的中文名。 */
+  function jobLabel(job: string): string {
+    return JOB_LABELS[job] ?? job
+  }
+
+  /** 任务状态的中文名。 */
+  function statusLabel(status: string): string {
+    return STATUS_LABELS[status] ?? status
+  }
+
+  return {
+    tasks,
+    loading,
+    onlyFailed,
+    visibleTasks,
+    loadTasks,
+    jobLabel,
+    statusLabel,
+  }
+})
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+```bash
+pnpm test -- src/stores/__tests__/task.test.ts
+```
+
+Expected: PASS（5 条）。
+
+- [ ] **Step 5: 写任务中心页面**
+
+创建 `src/pages/Tasks.vue`：
+
+```vue
+<script setup lang="ts">
+import { onMounted } from 'vue'
+import { NButton, NCard, NEmpty, NSpace, NSwitch, NTag, NText } from 'naive-ui'
+import { useTaskStore } from '../stores/task'
+
+const tasks = useTaskStore()
+
+/** 状态标签的颜色。 */
+function statusTagType(status: string): 'default' | 'info' | 'success' | 'error' {
+  if (status === 'success') return 'success'
+  if (status === 'failed') return 'error'
+  if (status === 'running') return 'info'
+  return 'default'
+}
+
+onMounted(() => {
+  void tasks.loadTasks()
+})
+</script>
+
+<template>
+  <n-card title="任务中心" :bordered="false">
+    <template #header-extra>
+      <n-space align="center">
+        <n-switch v-model:value="tasks.onlyFailed" size="small">
+          <template #checked>只看失败</template>
+          <template #unchecked>全部</template>
+        </n-switch>
+        <n-button size="small" :loading="tasks.loading" @click="tasks.loadTasks()">刷新</n-button>
+      </n-space>
+    </template>
+
+    <n-space vertical size="small">
+      <n-card
+        v-for="t in tasks.visibleTasks"
+        :key="t.id"
+        size="small"
+        :title="`#${t.id} ${tasks.jobLabel(t.job)}`"
+      >
+        <template #header-extra>
+          <n-tag :type="statusTagType(t.status)" size="small">
+            {{ tasks.statusLabel(t.status) }}
+          </n-tag>
+        </template>
+        <n-space vertical size="small">
+          <n-text v-if="t.message" style="white-space: pre-wrap">{{ t.message }}</n-text>
+          <n-text v-else depth="3">没有说明</n-text>
+          <n-text depth="3" style="font-size: 12px">
+            开始 {{ t.startedAt ?? '—' }}　结束 {{ t.endedAt ?? '—' }}
+          </n-text>
+        </n-space>
+      </n-card>
+    </n-space>
+    <!--
+      **空状态放在 `n-space` 外面**：naive-ui 的 `n-space` 给每个子元素包一层
+      `<div key="1">`，条件渲染的子元素会让 Vue 的 keyed diff 报
+      「Duplicate keys found during update」。
+    -->
+    <n-empty v-if="tasks.visibleTasks.length === 0" description="还没有任务记录" />
+  </n-card>
+</template>
+```
+
+- [ ] **Step 6: 加路由**
+
+`src/router/index.ts` 里，在 `{ path: '/studio', ... }` 那一行**下面**插入：
+
+```ts
+    { path: '/tasks', name: 'tasks', component: () => import('../pages/Tasks.vue'), meta: { title: '任务中心' } },
+```
+
+- [ ] **Step 7: 加导航**
+
+`src/layouts/AppShell.vue` 里，把 `menuOptions` 改成：
+
+```ts
+const menuOptions: MenuOption[] = [
+  { label: '人设配置', key: '/ip' },
+  { label: '素材库', key: '/materials' },
+  { label: '创作台', key: '/studio' },
+  { label: '任务中心', key: '/tasks' },
+  { label: '发布管理', key: '/publish' },
+  { label: '数据看板', key: '/dashboard' },
+  { label: '设置', key: '/settings' },
+]
+```
+
+- [ ] **Step 8: 类型检查与构建**
+
+```bash
+pnpm exec vue-tsc --noEmit
+pnpm build
+```
+
+Expected: 都成功。
+
+- [ ] **Step 9: 提交**
+
+```bash
+git add src/stores/task.ts src/stores/__tests__/task.test.ts src/pages/Tasks.vue src/router/index.ts src/layouts/AppShell.vue
+git commit -m "feat(web): 任务中心——任务记录列表与失败筛选"
+```
+
+---
+
+## Task 16：回退严格冒号口径（进度文案不再嵌错误文案）
+
+**Files:**
+- Modify: `src-tauri/src/commands/material.rs`
+- Modify: `src-tauri/src/domain/collector.rs`
+
+> **Task 6 的那张「保留」表里提到 `to_progress_punctuation`**——它在本任务里被删掉。
+> 那是计划演进，不是矛盾：Task 6 负责搬家，Task 16 负责口径。
+
+- [ ] **Step 1: 换掉四个文案函数**
+
+`src-tauri/src/commands/material.rs` 里，把 `fn summarize` 及其后面的
+`fn summarize_progress` / `fn to_progress_punctuation` / `fn summarize_with`
+**整段**（从 `/// 把采集报告压成一句话（**任务行**文案）。` 那行注释开始，
+到 `summarize_with` 函数的收尾 `}` 为止）替换成：
+
+```rust
+/// 汇总文案的**计数骨架**。任务行与进度行共用这一段。
+///
+/// **计数部分（几个源、几条、跳过几个、超限几条、出错几个源）
+/// 两种口径完全一致**——用户看到的数字不该因为文案落在哪一行而变。
+///
+/// **错误详情不在这一层**：任务行要、进度行不要，各自由各自那层决定。
+fn summarize_counts(report: &CollectReport) -> String {
+    let mut s = format!(
+        "处理 {} 个源，抓到 {} 条，新增 {} 条，更新 {} 条",
+        report.sources, report.fetched, report.inserted, report.updated
+    );
+    if report.skipped > 0 {
+        s.push_str(&format!("，跳过 {} 个停用的源", report.skipped));
+    }
+    if report.truncated > 0 {
+        s.push_str(&format!("，{} 条超出单源上限未入库", report.truncated));
+    }
+    if !report.errors.is_empty() {
+        // **口径必须与采集器的收尾文案一致**：那边数的是「出错的源」，
+        // 这边也数「出错的源」——两边都拿 `failed_sources`，
+        // 否则用户会看到「有 2 个源出错」紧跟着「3 处出错」两个对不上的数字。
+        if report.failed_sources > 0 {
+            s.push_str(&format!("，{} 个源出错", report.failed_sources));
+        }
+        let system_errors = report.errors.len() as i64 - report.failed_sources;
+        if system_errors > 0 {
+            s.push_str(&format!("，另有 {system_errors} 处系统级问题"));
+        }
+    }
+    s
+}
+
+/// 把采集报告压成一句话（**任务行**文案）。
+///
+/// **口径**：**错误文案**——分句冒号是**半角**「: 」。
+/// 任务行记的是「哪里失败了、为什么」，与后端所有错误文案同一口径。
+///
+/// **「出错」的口径**：命令层与采集器的收尾文案**必须同源同口径**——
+/// 采集器数的是「出错的**源**」（`report.failed_sources`），
+/// 这里也用同一个数；剩下的才算系统级问题（读源列表失败、撞总时长上限）。
+/// 两边口径不一致的话，用户会在同一次会话里先看到「有 2 个源出错」、
+/// 紧接着看到「3 处出错」两个对不上的数字。
+///
+/// **被上限砍掉的条数也要报**：否则用户看到「抓到 300 条，新增 50 条」，
+/// 会以为另外 250 条丢了。条数取 `report.truncated`（真的被砍掉的），
+/// **不能**用 `fetched - inserted`——那会把「已存在而被更新」的条目也算成被砍掉的。
+///
+/// **错误详情在这里拼**：前 3 条逐条列出，其余用「其余 N 条错误未列出」概括。
+/// **原样保留错误原文**——半角冒号不动、URL 里的冒号也不动。
+fn summarize_task(report: &CollectReport) -> String {
+    let mut s = summarize_counts(report);
+    for msg in report.errors.iter().take(3) {
+        s.push_str(&format!("；{}", msg));
+    }
+    if report.errors.len() > 3 {
+        s.push_str(&format!("；其余 {} 条错误未列出", report.errors.len() - 3));
+    }
+    s
+}
+
+/// 把采集报告压成一句话（**进度文案**）。
+///
+/// **不嵌错误详情**：S3 起任务中心落地，**任务行**才是诊断入口
+/// （那里有完整的错误原文、半角冒号）。进度行只回答「这一轮干完了没有」。
+///
+/// **为什么要回退**：S2 里终态进度是用户**唯一的**诊断入口，
+/// 所以那时进度行也带着错误详情（只是把分句冒号换成全角）。
+/// 代价是**一条消息里两种冒号并存**——
+/// 「正在采集：源A」（全角）…… 最后一条「…；源A: 采集源返回状态码 404」（半角）。
+/// 任务中心落地之后，这个代价不用付了。
+///
+/// **出错的源数仍然报**：「N 个源出错」是**计数**不是错误详情，
+/// 进度行留着它，用户才知道「这一轮有问题，去任务中心看」。
+fn summarize_progress(report: &CollectReport) -> String {
+    summarize_counts(report)
+}
+```
+
+- [ ] **Step 2: 改 `finish_collect_job_with` 的两处调用与注释**
+
+`src-tauri/src/commands/material.rs` 里，把
+
+```rust
+    // **任务行文案**：错误语境 → 错误文案的标点口径（分句冒号**半角**）。
+    let message = summarize(report);
+    // **进度文案**：进度语境 → 进度文案的标点口径（分句冒号**全角**）。
+    //
+    // **两种口径故意不同**：任务行记的是「哪里失败了、为什么」（错误文案），
+    // 进度行说的是「这一轮干完了没有」（进度文案）——语境不同，标点口径就不同。
+    // 采集器自己发的每一条进度（「正在采集：源A」）都是全角，
+    // 终态进度**必须**跟它们同口径，否则用户看到的是「前面全角、最后一条半角」。
+    let progress_message = summarize_progress(report);
+```
+
+换成
+
+```rust
+    // **任务行文案**：错误语境 → **错误文案**口径（分句冒号**半角**），
+    // **带完整的错误详情**——它是诊断入口。
+    let message = summarize_task(report);
+    // **进度文案**：进度语境 → **进度文案**口径，**不嵌错误详情**。
+    //
+    // **两种口径故意不同**：任务行记的是「哪里失败了、为什么」（错误文案），
+    // 进度行说的是「这一轮干完了没有」（进度文案）。
+    // 诊断入口是**任务行**（任务中心渲染它），所以进度行不必也不该
+    // 再背一份错误详情——带着它就会出现「前面全角、最后一条半角」的混排。
+    let progress_message = summarize_progress(report);
+```
+
+再把写库失败那段的注释
+
+```rust
+            // **原因写进任务行**：任务行是**错误文案**（半角冒号），
+            // 原因本身也是错误文案（半角冒号）——同一条里口径一致。
+            // 进度文案那边**不嵌**原因：进度文案该用全角冒号，
+            // 两者混在一条消息里会看到一半一半的冒号。
+```
+
+换成
+
+```rust
+            // **原因写进任务行**：任务行是**错误文案**（半角冒号），
+            // 原因本身也是错误文案（半角冒号）——同一条里口径一致。
+            // 进度文案那边**不嵌**原因：进度文案**不嵌**错误文案，
+            // 两者混在一条消息里会看到一半一半的冒号。
+```
+
+再把
+
+```rust
+            // 至少要让用户从文案里知道「结果没记上」，不能还报喜。
+            // **不把 `{msg}` 拼进来**：它是**错误文案**（半角冒号），
+            // 拼进**进度文案**（全角冒号）会让同一条消息里两种冒号混用。
+```
+
+换成
+
+```rust
+            // 至少要让用户从文案里知道「结果没记上」，不能还报喜。
+            // **不把 `{msg}` 拼进来**：它是**错误文案**（半角冒号），
+            // 进度文案**不嵌**错误文案——拼进来会让同一条消息里两种冒号混用。
+```
+
+- [ ] **Step 3: 改文件头的注释**
+
+`src-tauri/src/commands/material.rs` 里，把
+
+```rust
+// （`summarize` 与 `summarize_progress`），
+```
+
+换成
+
+```rust
+// （`summarize_task` 与 `summarize_progress`），
+```
+
+- [ ] **Step 4: 改测试里的调用名**
+
+`src-tauri/src/commands/material.rs` 的测试模块里，把这九处
+
+```rust
+let s = summarize(&r);
+let s0 = summarize(&r0);
+```
+
+里的 `summarize(` 全改成 `summarize_task(`。
+
+（`summarize_reports_the_four_counters`、
+`summarize_mentions_skipped_only_when_there_are_skipped_sources`、
+`summarize_mentions_truncated_only_when_entries_were_cut`、
+`summarize_counts_failed_sources_and_system_errors_separately`、
+`summarize_lists_first_three_errors_and_counts_the_rest`、
+`summarize_does_not_add_a_tail_note_for_exactly_three_errors`、
+`summarize_stays_quiet_when_there_are_no_errors` 这七条测试。）
+
+**这些测试断言的仍然是任务行的行为**，所以换成 `summarize_task` 之后
+**一条断言都不用改**。
+
+- [ ] **Step 5: 改写两条口径测试**
+
+`src-tauri/src/commands/material.rs` 里，把整条测试
+`the_task_row_keeps_half_width_colons_and_the_progress_text_does_not`
+（连它的文档注释）替换成：
+
+```rust
+    /// **任务行留详情，进度行不留**——S3 起的严格口径。
+    ///
+    /// **为什么要回退**：S2 里终态进度是用户**唯一的**诊断入口，
+    /// 所以那时进度行也带着错误详情（只是把分句冒号换成全角）。
+    /// S3 任务中心落地后，**任务行**才是诊断入口，
+    /// 进度行就只回答「这一轮干完了没有」。
+    ///
+    /// **回退之后得到什么**：
+    /// - 任务行：完整的错误原文，半角冒号（**错误文案**口径）；
+    /// - 进度行：只有计数，**一个字错误详情都没有**。
+    ///
+    /// 这条测试钉的就是这个分工：两边各写各的，不许互相渗。
+    #[test]
+    fn the_task_row_keeps_the_error_details_and_the_progress_text_does_not() {
+        let mut r = report();
+        r.failed_sources = 1;
+        r.errors = vec!["源A: 采集源返回状态码 404: https://example.com/feed.xml".to_string()];
+
+        // 任务行：错误详情原文保留，分句冒号半角。
+        let task_text = summarize_task(&r);
+        assert!(
+            task_text.contains("源A: 采集源返回状态码 404"),
+            "任务行应保留错误详情原文，实际: {task_text}"
+        );
+        assert!(
+            task_text.contains("https://example.com/feed.xml"),
+            "任务行应保留 URL 原文，实际: {task_text}"
+        );
+        assert!(
+            task_text.contains("1 个源出错"),
+            "应报出出错的源数，实际: {task_text}"
+        );
+
+        // 进度行：只有计数，**不许出现错误详情**。
+        let progress_text = summarize_progress(&r);
+        assert!(
+            !progress_text.contains("源A"),
+            "进度文案不嵌错误详情，实际: {progress_text}"
+        );
+        assert!(
+            !progress_text.contains("404"),
+            "进度文案不嵌错误详情，实际: {progress_text}"
+        );
+        assert!(
+            !progress_text.contains(": "),
+            "进度文案里不该有半角冒号，实际: {progress_text}"
+        );
+        assert!(
+            progress_text.contains("1 个源出错"),
+            "出错源数是计数不是错误详情，进度行要留着，实际: {progress_text}"
+        );
+    }
+```
+
+再把整条测试 `the_terminal_progress_message_uses_progress_punctuation`
+（连它的文档注释）替换成：
+
+```rust
+    /// **终态进度文案**（用户屏幕上最后那一行）**不许嵌错误详情**。
+    ///
+    /// S2 时这一行带着错误详情（半角冒号），于是用户看到的是
+    /// 「正在采集：源A」（全角）…… 最后一条「…；源A: 采集源返回状态码 404」（半角），
+    /// **一条消息里两种冒号并存**。
+    ///
+    /// S3 任务中心落地后，**任务行**才是诊断入口，
+    /// 所以终态进度退回成纯进度文案：只有计数，没有错误详情。
+    ///
+    /// 这里钉的是**整条**终态进度文案：不含半角「: 」，
+    /// 也不含错误详情里的关键字。
+    #[tokio::test]
+    async fn the_terminal_progress_message_does_not_embed_the_error_details() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let t = task_run::start(&c, JOB_COLLECT).expect("创建任务");
+        let (seen, sink) = progress_sink();
+
+        let r = CollectReport {
+            sources: 1,
+            failed_sources: 1,
+            errors: vec!["源A: 采集源返回状态码 404: https://example.com/feed.xml".to_string()],
+            ..Default::default()
+        };
+        finish_collect_job(pool.clone(), t.id, &r, sink).await;
+
+        let seen = seen.lock().expect("锁进度");
+        let last = seen.last().expect("应至少发一条进度");
+        assert!(last.done, "最后一条进度必须是终态（done = true）");
+        let msg = &last.msg;
+        assert!(
+            !msg.contains(": "),
+            "终态进度文案里不该有半角冒号，实际: {msg}"
+        );
+        assert!(
+            !msg.contains("源A") && !msg.contains("404"),
+            "终态进度文案不嵌错误详情（详情在任务行里），实际: {msg}"
+        );
+        assert!(msg.contains("1 个源出错"), "应报出出错源数，实际: {msg}");
+
+        // **任务行是诊断入口**：错误详情原文与半角冒号都在那里。
+        let row = task_row(&pool, t.id);
+        assert_eq!(row.status, task_run::STATUS_FAILED, "有错误应记失败");
+        let row_msg = row.message.as_deref().expect("失败任务应有说明");
+        assert!(
+            row_msg.contains("源A: 采集源返回状态码 404: https://example.com/feed.xml"),
+            "任务行应保留错误详情原文，实际: {row_msg}"
+        );
+    }
+```
+
+- [ ] **Step 6: 改剩下两条测试的注释**
+
+`src-tauri/src/commands/material.rs` 里，
+`finish_collect_job_reports_a_failed_write_in_chinese` 的那段注释
+
+```rust
+        // **进度文案的后缀里不许嵌错误详情**——
+        // 错误文案用半角冒号、进度文案用全角，
+        // 两者混在同一条消息里会看到一半一半的冒号。
+        //
+        // **现在可以钉整条消息了**：终态进度文案走的是**进度口径**的渲染
+        // （`summarize_progress`），错误详情里的分句冒号**已经**被换成全角，
+        // 所以整条消息里**不该再有半角「: 」**。
+        // 以前钉不了整条，是因为错误详情原样进进度（半角）——
+        // 那时只能退而求其次钉后缀；口径统一之后就不必了。
+        //
+        // 这条报告**没有错误**，所以整条消息里连一个分句冒号都没有——
+        // 真正带错误详情的那条由
+        // `the_terminal_progress_message_uses_progress_punctuation` 钉。
+```
+
+换成
+
+```rust
+        // **进度文案的后缀里不许嵌错误详情**——
+        // 错误文案用半角冒号、进度文案不嵌错误文案，
+        // 两者混在同一条消息里会看到一半一半的冒号。
+        //
+        // **现在可以钉整条消息了**：终态进度文案走的是**进度口径**的渲染
+        // （`summarize_progress`），它**只有计数、没有错误详情**，
+        // 所以整条消息里**不该再有半角「: 」**。
+        //
+        // 这条报告**没有错误**，所以整条消息里连一个分句冒号都没有——
+        // 真正带错误详情的那条由
+        // `the_terminal_progress_message_does_not_embed_the_error_details` 钉。
+```
+
+再把 `the_terminal_progress_message_has_no_stray_separator_without_errors`
+的文档注释
+
+```rust
+    /// **没有错误时，终态进度文案里不该有多余的分号。**
+    ///
+    /// 错误详情是用「；」串进汇总的——一条错误都没有时，
+    /// 那个「；」不该出现（否则末尾挂着一个孤零零的分号）。
+```
+
+换成
+
+```rust
+    /// **终态进度文案里一个分号都不该有。**
+    ///
+    /// 错误详情是用「；」串进**任务行**的；进度行只有计数，
+    /// 计数之间用的是「，」。于是进度行里一个「；」都不该有——
+    /// 有的话就是错误详情漏进来了。
+```
+
+- [ ] **Step 7: 改 `domain/collector.rs` 的一句注释**
+
+`src-tauri/src/domain/collector.rs` 里，把
+
+```rust
+                // 它会被 `summarize` 串成一整句给用户看。原始信息只进日志。
+```
+
+换成
+
+```rust
+                // 它会被 `summarize_task` 串成一整句给用户看。原始信息只进日志。
+```
+
+- [ ] **Step 8: 跑测试**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
+```
+
+Expected: 全绿。**特别确认**这三条还在（名字变了）：
+
+- `the_task_row_keeps_the_error_details_and_the_progress_text_does_not`
+- `the_terminal_progress_message_does_not_embed_the_error_details`
+- `the_terminal_progress_message_has_no_stray_separator_without_errors`
+
+- [ ] **Step 9: 提交**
+
+```bash
+git add src-tauri/src/commands/material.rs src-tauri/src/domain/collector.rs
+git commit -m "fix(domain): 回退严格口径——终态进度不再嵌错误文案，详情只留在任务行"
+```
+
+- [ ] **Step 10: 变异测试——把回退撤掉，测试必须红**
+
+**先提交再变异**：`git checkout --` 会把整个文件的改动全还原掉，
+不先提交的话前面 8 步的工作会一起丢。
+
+把 `summarize_progress` 改回带错误详情：
+
+```rust
+fn summarize_progress(report: &CollectReport) -> String {
+    summarize_task(report)
+}
+```
+
+再跑：
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -j 1 commands::material
+```
+
+Expected: FAIL——`the_task_row_keeps_the_error_details_and_the_progress_text_does_not`
+与 `the_terminal_progress_message_does_not_embed_the_error_details` 两条都红。
+
+**然后还原**：
+
+```bash
+git checkout -- src-tauri/src/commands/material.rs
+```
+
+再跑一次 `cargo test --manifest-path src-tauri/Cargo.toml -j 1` 确认回到全绿。
+
+---
+
+## Task 17：处置两条推迟项（塌缩显式计数 + 修 n-space 重复键）
+
+**Files:**
+- Modify: `src-tauri/src/models.rs`
+- Modify: `src-tauri/src/domain/collector.rs`
+- Modify: `src-tauri/src/commands/material.rs`
+- Modify: `src/types/models.ts`
+- Modify: `src/pages/Materials.vue`
+
+### 17.1 指纹塌缩——显式计数，不改指纹公式
+
+- [ ] **Step 1: 写失败测试**
+
+`src-tauri/src/domain/collector.rs` 的测试模块里追加：
+
+```rust
+    /// 「既无标题又无链接」的条目会**塌缩成一行**。
+    ///
+    /// 指纹是 `sha256(source_id || SEP || url || SEP || title)`，
+    /// 这类条目的指纹完全相同，于是 upsert 把它们**互相覆盖**——
+    /// 同一个源里有几条就只剩一条，其余**静默**消失。
+    ///
+    /// **不改指纹公式**（改了会让所有现存素材的指纹全变，
+    /// 下次采集把每一行都重插一遍），改为**显式计数**：至少不静默。
+    #[test]
+    fn collapsed_entries_are_counted() {
+        let entries = [
+            FeedEntry {
+                title: "有标题".to_string(),
+                url: Some("https://example.com/a".to_string()),
+                summary: None,
+                content: None,
+                published_at: None,
+            },
+            FeedEntry {
+                title: NO_TITLE.to_string(),
+                url: None,
+                summary: None,
+                content: None,
+                published_at: None,
+            },
+            FeedEntry {
+                title: NO_TITLE.to_string(),
+                url: None,
+                summary: None,
+                content: None,
+                published_at: None,
+            },
+        ];
+        assert_eq!(
+            collapsed_count(&entries),
+            2,
+            "两条既无标题又无链接的条目应被计数"
+        );
+    }
+
+    /// **有链接的条目不算塌缩**——指纹里有 url，不会撞。
+    #[test]
+    fn entries_with_a_link_are_not_counted_as_collapsed() {
+        let entries = [FeedEntry {
+            title: NO_TITLE.to_string(),
+            url: Some("https://example.com/a".to_string()),
+            summary: None,
+            content: None,
+            published_at: None,
+        }];
+        assert_eq!(collapsed_count(&entries), 0, "有链接的条目不该被算成塌缩");
+    }
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -j 1 domain::collector
+```
+
+Expected: FAIL（`collapsed_count` 与 `NO_TITLE` 不存在）。
+
+- [ ] **Step 3: `models.rs` 加 `collapsed` 字段**
+
+`src-tauri/src/models.rs` 里，在 `CollectReport` 的 `truncated` 字段**下面**、
+`failed_sources` 字段**上面**插入：
+
+```rust
+    /// **被合并成一条的条目数**。
+    ///
+    /// 「既无标题又无链接」的条目指纹完全相同
+    /// （`sha256(source_id || SEP || url || SEP || title)`），
+    /// 于是 `ON CONFLICT(ip_id, fingerprint) DO UPDATE` 把它们**互相覆盖**——
+    /// 同一个源里有几条就只剩一条，其余静默消失。
+    ///
+    /// **不改指纹公式**（改了会让所有现存素材的指纹全变，
+    /// 下次采集把每一行都重插一遍），改为**显式计数**：至少不静默。
+    pub collapsed: i64,
+```
+
+- [ ] **Step 4: `collector.rs` 统计塌缩条数**
+
+`src-tauri/src/domain/collector.rs` 里：
+
+第一，把 `parse_feed` 里的兜底标题
+
+```rust
+            .unwrap_or_else(|| "(无标题)".to_string());
+```
+
+改成
+
+```rust
+            .unwrap_or_else(|| NO_TITLE.to_string());
+```
+
+第二，在 `FeedEntry` 结构体定义的**上面**插入常量：
+
+```rust
+/// 标题缺失时的兜底文案。
+///
+/// **它同时是「这条本来就没有标题」的标记**——
+/// `collapsed_count` 靠它把「解析器补的标题」与「真标题」分开。
+const NO_TITLE: &str = "(无标题)";
+```
+
+第三，在 `fn truncated_count` **上面**插入：
+
+```rust
+/// 数一数这个源里有几条「既无标题又无链接」的条目。
+///
+/// **它们会塌缩成一行**：指纹是 `sha256(source_id || SEP || url || SEP || title)`，
+/// 既无标题又无链接的条目指纹完全相同，于是
+/// `ON CONFLICT(ip_id, fingerprint) DO UPDATE` 把它们**互相覆盖**——
+/// 同一个源里有几条就只剩一条，其余静默消失。
+///
+/// **不改指纹公式**（改了会让所有现存素材的指纹全变，
+/// 下次采集把每一行都重插一遍），改为**显式计数**：至少不静默。
+///
+/// **标题是解析器兜底出来的也算**：那是「本来就没有标题」的痕迹。
+fn collapsed_count(entries: &[FeedEntry]) -> usize {
+    entries
+        .iter()
+        .filter(|e| {
+            let no_url = e.url.as_deref().map(str::trim).unwrap_or("").is_empty();
+            let no_title = e.title.trim().is_empty() || e.title.trim() == NO_TITLE;
+            no_url && no_title
+        })
+        .count()
+}
+```
+
+第四，在采集循环里，把
+
+```rust
+                let materials = build_materials(ip_id, &source, &entries, now);
+                // 单源条数上限砍掉的部分必须**报出来**：
+                // 否则报告会写「抓到 300 条，新增 50 条」，用户以为丢了 250 条。
+                report.truncated += truncated_count(entries.len(), materials.len());
+```
+
+改成
+
+```rust
+                let materials = build_materials(ip_id, &source, &entries, now);
+                // 单源条数上限砍掉的部分必须**报出来**：
+                // 否则报告会写「抓到 300 条，新增 50 条」，用户以为丢了 250 条。
+                report.truncated += truncated_count(entries.len(), materials.len());
+                // **塌缩的条目也要报出来**：它们会互相覆盖、只剩一条，
+                // 不报的话就是**静默丢数据**。
+                report.collapsed += collapsed_count(&entries) as i64;
+```
+
+- [ ] **Step 5: 汇总文案里报出塌缩条数**
+
+`src-tauri/src/commands/material.rs` 里，在 `summarize_counts` 的
+`if report.truncated > 0 { … }` 那一段**下面**插入：
+
+```rust
+    if report.collapsed > 0 {
+        s.push_str(&format!(
+            "，{} 条条目既无标题又无链接，已合并",
+            report.collapsed
+        ));
+    }
+```
+
+**这一句放在计数骨架里**，于是任务行与进度行都会报它——
+它是**计数**，不是错误详情。
+
+- [ ] **Step 6: 给汇总文案补一条测试**
+
+`src-tauri/src/commands/material.rs` 的测试模块里追加：
+
+```rust
+    /// **塌缩的条目数要报出来**——至少不静默。
+    ///
+    /// 这是**计数**不是错误详情，所以任务行与进度行都报。
+    #[test]
+    fn summarize_reports_the_collapsed_count() {
+        let mut r = report();
+        r.collapsed = 2;
+        let s = summarize_task(&r);
+        assert!(
+            s.contains("2 条条目既无标题又无链接"),
+            "应报出被合并的条目数，实际: {s}"
+        );
+        let p = summarize_progress(&r);
+        assert!(
+            p.contains("2 条条目既无标题又无链接"),
+            "进度行也要报出被合并的条目数，实际: {p}"
+        );
+    }
+```
+
+- [ ] **Step 7: 前端镜像加字段**
+
+`src/types/models.ts` 的 `CollectReport` 接口里，在 `truncated` 字段**下面**插入：
+
+```ts
+  /**
+   * **被合并成一条的条目数**。
+   *
+   * 「既无标题又无链接」的条目指纹相同，upsert 会把它们互相覆盖——
+   * 同一个源里有几条就只剩一条。这是**计数**，会出现在采集的汇总文案里。
+   */
+  collapsed: number
+```
+
+- [ ] **Step 8: 跑测试**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
+```
+
+Expected: 全绿。
+
+### 17.2 修 `n-space` 的重复键警告
+
+- [ ] **Step 9: 改 `Materials.vue`**
+
+**根因**（naive-ui 2.45.3 的 `es/space/src/Space.mjs`）：
+`Space` 把**每个**子元素包进一个 `<div key="1">`——**每个子元素的 key 都写死是 1**。
+而 `v-if` 为假时，Vue 给的是**注释节点**（`Comment`），naive-ui **不包它**，
+于是子元素数组变成 `[Comment(key=null), div(key=1), div(key=1), …]`。
+
+Vue 的 `patchKeyedChildren` 先做「从开头同步」：第 0 个位置上
+`div` 与 `Comment` **类型不同** → 同步中断 → 走 keyed diff 分支 →
+**扫描新数组的 key，发现两个 `1`** → 报
+`[Vue warn]: Duplicate keys found during update: 1`。
+
+**改成 `v-show`** 之后，`v-if` 那个位置**永远是一个 div**，
+同步中断不了，keyed diff 那条分支根本走不到 → 警告消失。
+
+`src/pages/Materials.vue` 里，把
+
+```vue
+        <n-space v-if="mat.sources.length === 0" align="center">
+          <n-text depth="3">还没有采集源</n-text>
+        </n-space>
+```
+
+改成
+
+```vue
+        <!--
+          **用 `v-show` 而不是 `v-if`**：naive-ui 的 `n-space` 给每个子元素
+          写死 `key="1"`，而 `v-if` 为假时留下的是一个**注释节点**——
+          它会让 Vue 的 keyed diff 扫出一堆重复的 key，
+          报 `[Vue warn]: Duplicate keys found during update: 1`。
+          `v-show` 让这个位置永远是一个真实元素，子元素类型恒定，
+          那条警告就不会再出现。
+        -->
+        <n-space v-show="mat.sources.length === 0" align="center">
+          <n-text depth="3">还没有采集源</n-text>
+        </n-space>
+```
+
+- [ ] **Step 10: 类型检查与构建**
+
+```bash
+pnpm exec vue-tsc --noEmit
+pnpm build
+```
+
+Expected: 都成功。
+
+- [ ] **Step 11: 手工验证警告确实没了**
+
+起开发服务器：
+
+```bash
+pnpm dev
+```
+
+在「素材库」页里加**两个**采集源（**两个**才够——一个源时数组里只有一个
+key 为 1 的元素，扫不出重复），观察浏览器控制台：
+
+- **改之前**：出现 `[Vue warn]: Duplicate keys found during update: 1`；
+- **改之后**：不再出现。
+
+（改之前这条警告只在「源从 0 个变成 2 个及以上」时出现——
+源一直是 1 个时数组里只有一个 `key="1"`，扫不出重复。）
+
+- [ ] **Step 12: 提交**
+
+```bash
+git add src-tauri/src/models.rs src-tauri/src/domain/collector.rs src-tauri/src/commands/material.rs src/types/models.ts src/pages/Materials.vue
+git commit -m "fix: 塌缩条目显式计数；修 n-space 的重复键警告"
+```
+
+---
+
+## Task 18：端到端测试——生成 → 质检 → 落库 → 保存
+
+**Files:**
+- Create: `src-tauri/tests/generate_pipeline.rs`
+
+- [ ] **Step 1: 创建文件**
+
+创建 `src-tauri/tests/generate_pipeline.rs`：
+
+```rust
+//! 生成流水线的端到端测试：生成 → 质检 → 落库 → 保存。
+//!
+//! 这一份文件钉的是**整条链路连起来对不对**：
+//! 模型的输出被拆成标题与正文 → 质检 → 落库 → 界面保存 → 落库更新。
+//!
+//! **为什么不用真的模型**：生成要发 HTTP 请求，慢且不稳。
+//! 这里驱动的是**模型吐完字之后的那一半**（`domain::generate`）。
+//! 发请求那一半由 `infra::llm` 的流式解析测试与前端 API 测试守着。
+//!
+//! **`generate_article` / `regenerate_section` 不在这里**：
+//! 它们带 `tauri::AppHandle` 参数，而 `AppHandle<Wry>` 没有实现
+//! `CommandArg<'_, MockRuntime>`——注册进 mock 的 `generate_handler!`
+//! 会**编译报错**。命令层能被 mock 测的那部分（列表 / 详情 / 保存 / 取消）
+//! 在本文件与 `tests/article_commands.rs` 里。
+
+use ip_desk_lib::commands::article;
+use ip_desk_lib::domain::{article as article_store, generate, ip_profile, task_run};
+use ip_desk_lib::infra::config::SettingsStore;
+use ip_desk_lib::infra::db;
+use ip_desk_lib::models::IpProfile;
+use ip_desk_lib::state::AppState;
+use serde_json::{Value, json};
+use std::path::Path;
+use tauri::ipc::{CallbackFn, InvokeBody};
+use tauri::test::{
+    INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context, noop_assets,
+};
+use tauri::webview::InvokeRequest;
+use tauri::{Manager, WebviewWindowBuilder};
+
+/// 造一个带真实 SQLite 的 mock 应用。
+fn mock_app(dir: &Path) -> tauri::App<MockRuntime> {
+    let pool = db::open(&dir.join("ip.db")).expect("打开数据库");
+    let store = SettingsStore::new(dir.join("settings.json"));
+    let app = mock_builder()
+        .manage(AppState::new(pool, store))
+        .invoke_handler(tauri::generate_handler![
+            article::list_articles,
+            article::get_article,
+            article::save_draft,
+            article::cancel_generate,
+        ])
+        .build(mock_context(noop_assets()))
+        .expect("构建 mock 应用");
+    WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("创建主窗口");
+    app
+}
+
+/// 发一条 invoke，返回 JSON 结果（成功是 Ok，失败是 Err）。
+fn invoke(app: &tauri::App<MockRuntime>, cmd: &str, body: Value) -> Result<Value, Value> {
+    let webview = app.get_webview_window("main").expect("取主窗口");
+    get_ipc_response(
+        &webview,
+        InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "http://tauri.localhost".parse().unwrap(),
+            body: InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        },
+    )
+    .map(|body| body.deserialize::<Value>().expect("响应应是合法 JSON"))
+}
+
+/// 建人设（走 domain 层，不直接写 SQL）。
+fn seed_profile(app: &tauri::App<MockRuntime>) -> IpProfile {
+    let pool = app.state::<AppState>().db().clone();
+    ip_profile::save(
+        &pool,
+        &IpProfile {
+            name: "测试".into(),
+            domain: "技术".into(),
+            persona: "写技术长文的人".into(),
+            catchphrases: Some("一起交流".into()),
+            banned_words: Some("最好".into()),
+            ..Default::default()
+        },
+    )
+    .expect("建人设")
+}
+
+/// 一篇**能过质检**的正文：有标题、三个小节、结尾互动段、命中人设口头禅。
+fn good_content() -> String {
+    "小步快跑，才是稳稳的进步。\n### 一、先想清楚问题\n### 二、再动手实现\n### 三、回头复盘\n欢迎在评论区留言，一起交流、共同成长！\n"
+        .to_string()
+}
+
+/// **整条链路**：模型输出 → 拆标题正文 → 质检 → 落库 → 界面保存。
+///
+/// 这是本切片**最核心的一条**：前面每个零件都单测过，
+/// 这里证明它们**接在一起**时也对。
+#[test]
+fn the_pipeline_generates_checks_stores_and_saves() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+    let profile = seed_profile(&app);
+    let pool = app.state::<AppState>().db().clone();
+    let c = db::conn(&pool).expect("取连接");
+
+    // 模型输出：「标题 + 空行 + 正文」。
+    let raw = format!("幂等设计三问\n\n{}", good_content());
+    let (title, content) = generate::split_title_content(&raw);
+    assert_eq!(title, "幂等设计三问", "第一行是标题");
+
+    // 质检 + 落库。
+    let (stored, report) =
+        generate::store_generated(&c, &profile, None, &title, &content, &[]).expect("落库");
+    assert_eq!(stored.status, "draft", "生成出来就是草稿");
+    assert!(!report.blocked, "这篇不该命中禁用词，实际: {:?}", report.notes);
+    assert!(report.structure_ok, "结构应完整，实际: {:?}", report.notes);
+    assert_eq!(stored.content_words, report.words, "字数应与质检报告一致");
+
+    // **质检报告落在 `quality_note` 里，是一份 JSON**。
+    let note: Value =
+        serde_json::from_str(stored.quality_note.as_deref().expect("应有质检报告"))
+            .expect("质检报告应是合法 JSON");
+    assert_eq!(note["words"], report.words, "报告里的字数应与库里对得上");
+    assert_eq!(note["blocked"], false, "报告里应标出「没命中禁用词」");
+    assert_eq!(note["structureOk"], true);
+
+    // 界面上的列表能看见它。
+    let list = invoke(&app, "list_articles", json!({ "ipId": profile.id }))
+        .expect("list_articles 应成功");
+    let arr = list.as_array().expect("应返回数组");
+    assert_eq!(arr.len(), 1, "刚生成的那篇该在列表里");
+    assert_eq!(arr[0]["id"], stored.id, "列表里就该是刚生成的那篇");
+    assert_eq!(arr[0]["contentMd"], content, "列表里的正文应是正文");
+    assert_eq!(arr[0]["status"], "draft");
+
+    // 保存草稿：改标题与正文。
+    let new_body = format!("{}\n补充一句。\n", good_content());
+    let saved = invoke(
+        &app,
+        "save_draft",
+        json!({ "id": stored.id, "title": "幂等设计三问（改）", "contentMd": new_body }),
+    )
+    .expect("保存应成功");
+    assert_eq!(saved["title"], "幂等设计三问（改）");
+    assert_eq!(saved["contentMd"], new_body);
+    assert_eq!(saved["status"], "draft", "保存草稿不改状态");
+    assert!(
+        saved["qualityNote"].as_str().is_some_and(|s| !s.is_empty()),
+        "保存后应重新写了一份质检报告"
+    );
+
+    // **重新质检**：字数跟着新正文走。
+    let new_words = saved["contentWords"].as_i64().expect("字数应是数字");
+    assert!(
+        new_words > report.words,
+        "补了一句之后字数应变多，实际 {new_words}，原来 {}",
+        report.words
+    );
+}
+
+/// **命中禁用词**：照样落库，但**保存被拒**。
+///
+/// 这是本切片的**验收标准第 2 条**：拦截必须看得见，
+/// 不能是「生成不出来」，也不能是「静默放过」。
+#[test]
+fn a_banned_word_is_stored_but_refuses_to_be_saved() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+    let profile = seed_profile(&app);
+    let pool = app.state::<AppState>().db().clone();
+    let c = db::conn(&pool).expect("取连接");
+
+    // 正文里塞了禁用词「最好」。
+    let raw = format!("标题\n\n这里写了最好两个字\n{}", good_content());
+    let (title, content) = generate::split_title_content(&raw);
+    let (stored, report) =
+        generate::store_generated(&c, &profile, None, &title, &content, &[]).expect("命中禁用词也要落库");
+    assert!(report.blocked, "应命中禁用词");
+    assert_eq!(report.banned_hits, vec!["最好".to_string()]);
+    assert_eq!(stored.status, "draft", "命中禁用词也还是草稿");
+
+    // 界面保存 → **拒绝**。
+    let err = invoke(
+        &app,
+        "save_draft",
+        json!({ "id": stored.id, "title": title, "contentMd": content }),
+    )
+    .expect_err("命中禁用词不该保存成功");
+    let msg = err.to_string();
+    assert!(msg.contains("禁用词"), "错误文案应说清是禁用词，实际: {msg}");
+    assert!(msg.contains("最好"), "错误文案应点名命中的词，实际: {msg}");
+    assert!(!msg.contains("："), "错误文案不该用全角冒号，实际: {msg}");
+
+    // **拒绝时正文一个字都不许动**——否则用户改了一半就丢了。
+    let again = article_store::get(&c, stored.id).expect("读取");
+    assert_eq!(again.content_md, stored.content_md, "拒绝保存时正文不该被改");
+    assert_eq!(again.title, stored.title, "拒绝保存时标题不该被改");
+
+    // 改干净了就能存。
+    let clean = good_content();
+    let saved = invoke(
+        &app,
+        "save_draft",
+        json!({ "id": stored.id, "title": title, "contentMd": clean }),
+    )
+    .expect("改干净后应能保存");
+    assert_eq!(saved["contentMd"], clean);
+}
+
+/// **第二篇要跟第一篇比相似度**——雷同要报出来。
+///
+/// 相似度是**拿库里已有的文章**比的，
+/// 所以这里必须先落一篇，再让第二篇对着它算。
+#[test]
+fn a_second_article_is_scored_against_the_first_one() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+    let profile = seed_profile(&app);
+    let pool = app.state::<AppState>().db().clone();
+    let c = db::conn(&pool).expect("取连接");
+
+    let raw = format!("第一篇\n\n{}", good_content());
+    let (title, content) = generate::split_title_content(&raw);
+    let (first, _) =
+        generate::store_generated(&c, &profile, None, &title, &content, &[]).expect("落库");
+
+    // 历史正文来自**库里**（排除正在比的这篇）。
+    let history = article_store::history_contents(&c, profile.id, 999, 20).expect("取历史");
+    assert_eq!(history.len(), 1, "历史里该有第一篇");
+    assert_eq!(history[0], content);
+
+    // 第二篇正文与第一篇几乎一样。
+    let raw2 = format!("第二篇\n\n{}", good_content());
+    let (title2, content2) = generate::split_title_content(&raw2);
+    let (second, report) =
+        generate::store_generated(&c, &profile, None, &title2, &content2, &history).expect("落库");
+
+    let s = report.sim_score.expect("有历史文章就该有相似度");
+    assert!(s > 0.9, "两篇几乎一样，相似度该很高，实际: {s}");
+    assert_eq!(second.sim_score, Some(s), "相似度要落库");
+    assert!(
+        report.notes.iter().any(|n| n.contains("偏高")),
+        "应提示相似度偏高，实际: {:?}",
+        report.notes
+    );
+
+    // 历史正文**排除自己**：比第一篇时不该把它自己算进去。
+    let hist_excluding_first = article_store::history_contents(&c, profile.id, first.id, 20)
+        .expect("取历史");
+    assert_eq!(
+        hist_excluding_first.len(),
+        1,
+        "排除第一篇之后应剩下第二篇"
+    );
+    assert_eq!(hist_excluding_first[0], content2);
+}
+
+/// **单日闸门在第 N+1 次拦住**，且**不留任务记录**。
+///
+/// 「一个请求都不发」是命令层的事，这里守的是**它能守的那一半**：
+/// 闸门答「不能」时**连任务记录都不该建**——建了的话界面上会多出
+/// 一条「没跑成」的任务，用户以为模型被叫了、其实没有，白白心疼一次配额。
+#[test]
+fn the_daily_budget_stops_the_next_generation_and_leaves_no_task_row() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+    let pool = app.state::<AppState>().db().clone();
+    let c = db::conn(&pool).expect("取连接");
+
+    // 配额 1 次，已经用掉一次。
+    let t = task_run::start(&c, "generate_article").expect("创建任务");
+    task_run::mark_running(&c, t.id).expect("标记运行");
+
+    let err = task_run::ensure_daily_budget(&c, "generate_article", "生成", 1)
+        .expect_err("超限应被拦住");
+    assert!(
+        err.contains("今日生成次数已达上限"),
+        "错误文案应说清是今日次数超限，实际: {err}"
+    );
+    assert!(err.contains("1 次"), "错误文案应带上限值，实际: {err}");
+
+    // **拦住时不该多出任务记录**：表里还是那一条。
+    let runs = task_run::list(&c, None).expect("列任务");
+    assert_eq!(runs.len(), 1, "超限的那次不该留下任务记录");
+    assert_eq!(
+        task_run::count_started_today(&c, "generate_article").expect("计数"),
+        1,
+        "今天开始执行的生成任务还是 1 条"
+    );
+
+    // **文章表也是空的**：闸门拦住时一个字都还没生成。
+    let list = invoke(&app, "list_articles", json!({ "ipId": 1 })).expect("list_articles 应成功");
+    assert!(
+        list.as_array().expect("应返回数组").is_empty(),
+        "闸门拦住时不该有文章"
+    );
+}
+```
+
+- [ ] **Step 2: 运行测试确认通过**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml --test generate_pipeline -- -j 1
+```
+
+Expected: PASS（4 条：`the_pipeline_generates_checks_stores_and_saves`、
+`a_banned_word_is_stored_but_refuses_to_be_saved`、
+`a_second_article_is_scored_against_the_first_one`、
+`the_daily_budget_stops_the_next_generation_and_leaves_no_task_row`）。
+
+- [ ] **Step 3: 提交**
+
+```bash
+git add src-tauri/tests/generate_pipeline.rs
+git commit -m "test: 生成流水线的端到端测试"
+```
+
+---
+## Task 19：IPC 契约测试——参数名必须是 camelCase
+
+**Files:**
+- Create: `src-tauri/tests/article_commands.rs`
+
+- [ ] **Step 1: 创建文件**
+
+创建 `src-tauri/tests/article_commands.rs`：
+
+```rust
+//! 文章命令的 IPC 契约测试（走 Tauri 的 mock runtime）。
+//!
+//! 参照 `tests/material_commands.rs`：这里证明「从 webview 发出的 invoke
+//! 能真的跑通」——命令名、参数键（`{ ipId }` / `{ contentMd }`）、
+//! serde 的 camelCase 命名、返回结构。
+//!
+//! **注意**：`generate_article` / `regenerate_section` 不在这里。
+//! 它们带 `tauri::AppHandle` 参数，而 `AppHandle<Wry>` 没有实现
+//! `CommandArg<'_, MockRuntime>`——注册进 mock 的 `generate_handler!`
+//! 会**编译报错**。
+
+use ip_desk_lib::commands::article;
+use ip_desk_lib::domain::{generate, ip_profile};
+use ip_desk_lib::infra::config::SettingsStore;
+use ip_desk_lib::infra::db;
+use ip_desk_lib::models::{Article, IpProfile};
+use ip_desk_lib::state::AppState;
+use serde_json::{Value, json};
+use std::path::Path;
+use tauri::ipc::{CallbackFn, InvokeBody};
+use tauri::test::{
+    INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context, noop_assets,
+};
+use tauri::webview::InvokeRequest;
+use tauri::{Manager, WebviewWindowBuilder};
+
+/// 造一个带真实 SQLite 的 mock 应用。
+fn mock_app(dir: &Path) -> tauri::App<MockRuntime> {
+    let pool = db::open(&dir.join("ip.db")).expect("打开数据库");
+    let store = SettingsStore::new(dir.join("settings.json"));
+    let app = mock_builder()
+        .manage(AppState::new(pool, store))
+        .invoke_handler(tauri::generate_handler![
+            article::list_articles,
+            article::get_article,
+            article::save_draft,
+            article::cancel_generate,
+        ])
+        .build(mock_context(noop_assets()))
+        .expect("构建 mock 应用");
+    WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("创建主窗口");
+    app
+}
+
+/// 发一条 invoke，返回 JSON 结果（成功是 Ok，失败是 Err）。
+fn invoke(app: &tauri::App<MockRuntime>, cmd: &str, body: Value) -> Result<Value, Value> {
+    let webview = app.get_webview_window("main").expect("取主窗口");
+    get_ipc_response(
+        &webview,
+        InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "http://tauri.localhost".parse().unwrap(),
+            body: InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        },
+    )
+    .map(|body| body.deserialize::<Value>().expect("响应应是合法 JSON"))
+}
+
+/// 建人设并落一篇草稿，返回（人设、文章）。
+///
+/// **走 domain 层建数据**：不直接写 SQL——SQL 只该出现在 `domain/<entity>.rs`。
+fn seed_article(app: &tauri::App<MockRuntime>) -> (IpProfile, Article) {
+    let pool = app.state::<AppState>().db().clone();
+    let profile = ip_profile::save(
+        &pool,
+        &IpProfile {
+            name: "测试".into(),
+            domain: "技术".into(),
+            persona: "写技术长文的人".into(),
+            catchphrases: Some("一起交流".into()),
+            ..Default::default()
+        },
+    )
+    .expect("建人设");
+    let content = "小步快跑。\n### 一、甲\n### 二、乙\n### 三、丙\n欢迎留言，一起交流！\n";
+    let c = db::conn(&pool).expect("取连接");
+    let (article, _report) =
+        generate::store_generated(&c, &profile, None, "幂等设计三问", content, &[]).expect("落库");
+    (profile, article)
+}
+
+/// **参数名必须是 camelCase**：传 `ip_id` 必须失败。
+///
+/// 这条测试钉的是「tauri-macros 的 `argument_case = ArgumentCase::Camel`」
+/// 这条约定。哪天有人改了 `argument_case`，或者前端把 `ipId` 写成 `ip_id`，
+/// 这条会红——而没有它，两边会各自绿到真机才炸。
+#[test]
+fn list_articles_over_ipc_reads_the_camel_case_ip_id() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+    let (profile, article) = seed_article(&app);
+
+    let ok = invoke(&app, "list_articles", json!({ "ipId": profile.id }))
+        .expect("camelCase 应成功");
+    let arr = ok.as_array().expect("应返回数组");
+    assert_eq!(arr.len(), 1, "刚落的文章该在列表里");
+    assert_eq!(arr[0]["id"], article.id);
+
+    let err = invoke(&app, "list_articles", json!({ "ip_id": profile.id }))
+        .expect_err("snake_case 的 ip_id 必须被拒绝");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ipId"),
+        "错误信息应点名期望的键名 ipId，实际: {msg}"
+    );
+}
+
+/// **`save_draft` 的正文参数名是 `contentMd`**。
+///
+/// Rust 侧是 `content_md`，前端发的是 `contentMd`——
+/// 中间少一次转换就意味着前端永远存不进去正文。
+#[test]
+fn save_draft_over_ipc_uses_the_camel_case_content_md() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+    let (_profile, article) = seed_article(&app);
+
+    let body = "小步快跑。\n### 一、甲\n### 二、乙\n### 三、丙\n欢迎留言，一起交流！\n";
+    let saved = invoke(
+        &app,
+        "save_draft",
+        json!({ "id": article.id, "title": "新标题", "contentMd": body }),
+    )
+    .expect("camelCase 应成功");
+    assert_eq!(saved["title"], "新标题");
+    assert_eq!(saved["contentMd"], body);
+
+    let err = invoke(
+        &app,
+        "save_draft",
+        json!({ "id": article.id, "title": "新标题", "content_md": body }),
+    )
+    .expect_err("snake_case 的 content_md 必须被拒绝");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("contentMd"),
+        "错误信息应点名期望的键名 contentMd，实际: {msg}"
+    );
+}
+
+/// **返回体的字段名也必须是 camelCase**。
+///
+/// 前端 `types/models.ts` 与后端**一一对应**：
+/// `contentMd` / `qualityNote` / `contentWords` / `simScore`。
+/// 后端一旦改成 snake_case，前端的字段就全是 `undefined`——
+/// 而且界面**不会报错**，只是内容悄悄变空。
+#[test]
+fn get_article_over_ipc_returns_camel_case_fields() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+    let (_profile, article) = seed_article(&app);
+
+    let got = invoke(&app, "get_article", json!({ "id": article.id })).expect("get_article 应成功");
+    assert_eq!(got["id"], article.id);
+    assert_eq!(got["ipId"], article.ip_id);
+    assert!(got["contentMd"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(got["qualityNote"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(got["contentWords"].as_i64().is_some());
+    // 没比过时是 **null**，不是 0——「没比过」与「打了 0 分」要分得开。
+    assert!(
+        got["simScore"].is_null(),
+        "没比过的相似度应是 null，实际: {}",
+        got["simScore"]
+    );
+}
+
+/// **取消任务的参数名是 `taskId`**。
+#[test]
+fn cancel_generate_over_ipc_uses_the_camel_case_task_id() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+
+    invoke(&app, "cancel_generate", json!({ "taskId": 7 })).expect("camelCase 应成功");
+
+    let err = invoke(&app, "cancel_generate", json!({ "task_id": 7 }))
+        .expect_err("snake_case 的 task_id 必须被拒绝");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("taskId"),
+        "错误信息应点名期望的键名 taskId，实际: {msg}"
+    );
+}
+```
+
+- [ ] **Step 2: 运行测试确认通过**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml --test article_commands -- -j 1
+```
+
+Expected: PASS（4 条）。
+
+- [ ] **Step 3: 提交**
+
+```bash
+git add src-tauri/tests/article_commands.rs
+git commit -m "test: 文章命令的 IPC 契约"
+```
+
+---
+## Task 20：验收
+
+**Files:**
+- Modify: `docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md`
+
+- [ ] **Step 1: 跑全量 Rust 测试**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -- -j 1
+```
+
+Expected: 全绿，退出码 0。
+
+- [ ] **Step 2: 跑 Rust 门禁**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
+
+Expected: 退出码 0（**一条 warning 都不许有**）。
+
+- [ ] **Step 3: 跑前端测试与类型检查**
+
+```bash
+pnpm test
+pnpm exec vue-tsc --noEmit
+pnpm build
+```
+
+Expected: 三条命令全部退出码 0。
+
+> **不要写组件测试**——本机 jsdom 31 是坏的。前端测试只覆盖 store 与 API 封装。
+
+- [ ] **Step 4: 更新总览计划的 S3 行**
+
+`docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md` 的切片表里，
+把 S3 那一行的状态改成「📝 计划已就绪」：
+
+```
+| S3 | `2026-12-10-s3-generate-qc.md` | 生成 + 流式 + 质检五项 | 产出达标文并保存；禁用词拦截生效 | 📝 计划已就绪 |
+```
+
+> **实现完并验收通过**之后，把状态改成「✅ 已验收（NN Rust + NN 前端测试）」，
+> NN 填 Step 1 与 Step 3 的**实际**数字，不要抄计划里的预估。
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md
+git commit -m "docs: S3 切片计划就绪"
+```
