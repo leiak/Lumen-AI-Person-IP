@@ -1655,10 +1655,7 @@ impl OpenAiCompatClient {
         while let Some(chunk) = resp.chunk().await.map_err(|e| brief_http_error(&e))? {
             buf.push_str(&String::from_utf8_lossy(&chunk));
             // **按行切**：SSE 的事件以换行分隔，一行可能同时带来半块正文。
-            loop {
-                let Some(pos) = buf.find('\n') else {
-                    break;
-                };
+            while let Some(pos) = buf.find('\n') {
                 let line: String = buf.drain(..pos + 1).collect();
                 if handle_sse_line(&line, &mut text, &on_chunk) {
                     return Ok(text);
@@ -7554,14 +7551,15 @@ Expected: 三条命令全部退出码 0。
 - [ ] **Step 4: 更新总览计划的 S3 行**
 
 `docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md` 的切片表里，
-把 S3 那一行的状态改成「📝 计划已就绪」：
+把 S3 那一行的状态从「📝 计划已就绪」改成「✅ 已验收（NN Rust + NN 前端测试）」：
 
 ```
-| S3 | `2026-12-10-s3-generate-qc.md` | 生成 + 流式 + 质检五项 | 产出达标文并保存；禁用词拦截生效 | 📝 计划已就绪 |
+| S3 | `2026-12-10-s3-generate-qc.md` | 生成 + 流式 + 质检五项 | 产出达标文并保存；禁用词拦截生效 | ✅ 已验收（NN Rust + NN 前端测试） |
 ```
 
-> **实现完并验收通过**之后，把状态改成「✅ 已验收（NN Rust + NN 前端测试）」，
 > NN 填 Step 1 与 Step 3 的**实际**数字，不要抄计划里的预估。
+> （写计划时这一行的状态已经是「📝 计划已就绪」了，所以本步是**改**它，
+> 不是把它设成「计划已就绪」。）
 
 - [ ] **Step 5: 提交**
 
