@@ -1,0 +1,403 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::infra::http::{brief_http_error, USER_AGENT};
+
+/// 连接超时（比整体超时短，避免连不上时干等）。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 一次生成请求。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmRequest {
+    /// 系统段。
+    pub system: String,
+    /// 用户段：四段提示词拼成的完整提示词。
+    pub user: String,
+    /// 模型名。
+    pub model: String,
+    /// 采样温度。
+    pub temperature: f64,
+    /// 单次生成的最大 token 数（成本闸门的第一道）。
+    pub max_tokens: i64,
+}
+
+/// 增量回调：每收到一块正文就被调一次。
+///
+/// **用 `Arc` 而不是裸闭包引用**：回调要跨 `await` 存活，
+/// 而 `Send + Sync` 的要求也让 `Arc<dyn Fn(&str) + Send + Sync>` 最省事。
+pub type ChunkSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// 文本生成器。
+///
+/// **做成 trait 而不是直接调 HTTP**：领域层与命令层要能在单测里塞一个
+/// 假的生成器（不联网、不依赖真实模型），整条链路照样跑通。
+///
+/// **不用 `async_trait`**：那要加一个依赖。返回 `Pin<Box<dyn Future>>`
+/// 就能保持 dyn-safe，且不引入新依赖。
+pub trait TextGenerator: Send + Sync {
+    /// 生成正文。`on_chunk` 每收到一块正文就被调一次（用于流式展示）。
+    fn generate(
+        &self,
+        req: LlmRequest,
+        on_chunk: ChunkSink,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>>;
+}
+
+/// OpenAI 兼容端点的流式客户端。
+///
+/// **只支持 `/v1/chat/completions` 这一种形态**：本项目用的是本地
+/// Ollama 的 OpenAI 兼容层，别的形态（SSE 的 `event:` 行、
+/// 非流式的 `choices[0].message`）一律不认——认了也用不上。
+pub struct OpenAiCompatClient {
+    /// 基地址，形如 `http://192.168.18.14:11434/v1`。
+    base_url: String,
+    /// API Key。**`None` 表示不带头**（本地模型通常不需要）。
+    api_key: Option<String>,
+    /// HTTP 客户端。
+    client: reqwest::Client,
+}
+
+impl OpenAiCompatClient {
+    /// 建一个客户端。
+    ///
+    /// `timeout_secs` 是**整篇生成**的超时，不是单次请求的超时：
+    /// 一篇 1200-2000 字的长文实测要 125 秒，默认给 300 秒（约 2.4 倍余量）。
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        timeout_secs: u64,
+    ) -> Result<Self, String> {
+        let client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(timeout_secs))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .map_err(|e| {
+                // 英文原文只进日志，不进用户可见文案。
+                tracing::debug!(error = %e, "创建模型客户端失败");
+                "创建模型客户端失败: 无法初始化网络组件".to_string()
+            })?;
+        Ok(Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key,
+            client,
+        })
+    }
+
+    /// 拼请求体。
+    ///
+    /// `suppress_reasoning` 为真时带 `"reasoning_effort": "none"`——
+    /// 这是**唯一实测有效**的关推理开关：`think: false` 与
+    /// `reasoning_format: "none"` 都被服务端**静默忽略**
+    /// （实测见计划开头「开工前必须知道的十条」第 1 条）。
+    pub fn request_body(&self, req: &LlmRequest, suppress_reasoning: bool) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "model": req.model,
+            "messages": [
+                {"role": "system", "content": req.system},
+                {"role": "user", "content": req.user},
+            ],
+            "temperature": req.temperature,
+            "max_tokens": req.max_tokens,
+            "stream": true,
+        });
+        if suppress_reasoning {
+            body["reasoning_effort"] = serde_json::json!("none");
+        }
+        body
+    }
+
+    /// 发一次请求。**不检查状态码**——状态码由调用方判断。
+    async fn post(&self, body: &serde_json::Value) -> Result<reqwest::Response, String> {
+        let mut req = self
+            .client
+            .post(format!("{}/chat/completions", self.base_url))
+            .json(body);
+        if let Some(key) = &self.api_key {
+            let key = key.trim();
+            if !key.is_empty() {
+                req = req.bearer_auth(key);
+            }
+        }
+        req.send().await.map_err(|e| brief_http_error(&e))
+    }
+
+    /// 发起一次流式生成，返回**拼好的完整正文**。
+    ///
+    /// **每收到一块正文就调一次 `on_chunk`**——创作台靠它边生成边显示。
+    pub async fn stream(&self, req: &LlmRequest, on_chunk: ChunkSink) -> Result<String, String> {
+        let body = self.request_body(req, true);
+        let first = self.post(&body).await?;
+        let resp = if first.status().as_u16() == 400 {
+            // **服务端不认 `reasoning_effort` 这个字段**：去掉它再试一次。
+            // 不重试的话整个生成直接失败，而用户什么都没配错——
+            // 换一家 OpenAI 兼容服务就彻底用不了。
+            //
+            // **注意代价**：去掉之后推理会回来（实测慢 23 倍），
+            // 所以这里必须留一条日志，别让它变成「悄悄变慢」。
+            tracing::warn!("模型服务不接受 reasoning_effort，去掉后重试一次");
+            let body = self.request_body(req, false);
+            self.post(&body).await?
+        } else {
+            first
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            // 原始响应体**只进日志**：它是服务端自己的英文报错，
+            // 漏给用户既看不懂也不是我们的问题。
+            let detail = resp.text().await.unwrap_or_default();
+            tracing::warn!(status = status.as_u16(), body = %detail, "模型服务返回错误");
+            return Err(format!("模型服务返回状态码 {}", status.as_u16()));
+        }
+
+        let mut resp = resp;
+        let mut text = String::new();
+        let mut buf = String::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| brief_http_error(&e))? {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            // **按行切**：SSE 的事件以换行分隔，一行可能同时带来半块正文。
+            while let Some(pos) = buf.find('\n') {
+                let line: String = buf.drain(..pos + 1).collect();
+                if handle_sse_line(&line, &mut text, &on_chunk) {
+                    return Ok(text);
+                }
+            }
+        }
+        // 最后一行可能没有换行符（服务端直接断流）。
+        if !buf.trim().is_empty() {
+            handle_sse_line(&buf, &mut text, &on_chunk);
+        }
+        Ok(text)
+    }
+}
+
+impl TextGenerator for OpenAiCompatClient {
+    fn generate(
+        &self,
+        req: LlmRequest,
+        on_chunk: ChunkSink,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+        Box::pin(async move { self.stream(&req, on_chunk).await })
+    }
+}
+
+/// 处理一行 SSE 数据。
+///
+/// 返回 `true` 表示流已结束（收到 `[DONE]`）。
+///
+/// **只取 `delta.content`**：`delta.reasoning` 是推理增量，
+/// **一个字都不许进正文**，也不许显示给用户
+/// （见「提示词铁律 #4」，实测见计划开头第 2 条）。
+///
+/// **一行解析不了就跳过这一行**，不该中断整条流：
+/// 服务端偶尔会发心跳行、注释行、非 JSON 的事件行。
+pub fn handle_sse_line(line: &str, text: &mut String, on_chunk: &ChunkSink) -> bool {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with(':') {
+        return false;
+    }
+    let Some(payload) = line.strip_prefix("data:") else {
+        // 不是 `data:` 行（事件名、注释等）——不认，跳过。
+        return false;
+    };
+    let payload = payload.trim();
+    if payload == "[DONE]" {
+        return true;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        tracing::debug!(payload, "跳过无法解析的 SSE 分片");
+        return false;
+    };
+    let Some(choices) = value.get("choices").and_then(|c| c.as_array()) else {
+        return false;
+    };
+    for choice in choices {
+        let Some(delta) = choice.get("delta") else {
+            continue;
+        };
+        // **只读 `content`**。`delta.reasoning`（推理增量）在这里被**完全忽略**——
+        // 读了它就等于把推理混进正文。
+        let Some(content) = delta.get("content").and_then(|c| c.as_str()) else {
+            continue;
+        };
+        if content.is_empty() {
+            continue;
+        }
+        text.push_str(content);
+        on_chunk(content);
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::Mutex;
+
+    fn request() -> LlmRequest {
+        LlmRequest {
+            system: "系统段".into(),
+            user: "用户段".into(),
+            model: "qwen3:14b".into(),
+            temperature: 0.7,
+            max_tokens: 4096,
+        }
+    }
+
+    fn client() -> OpenAiCompatClient {
+        OpenAiCompatClient::new("http://127.0.0.1:1/v1", None, 5).expect("建客户端")
+    }
+
+    /// 收增量回调的收集器。
+    fn sink() -> (Arc<Mutex<Vec<String>>>, ChunkSink) {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s = seen.clone();
+        let cb: ChunkSink = Arc::new(move |part: &str| {
+            s.lock().expect("锁增量").push(part.to_string());
+        });
+        (seen, cb)
+    }
+
+    /// 关推理的开关必须是 `reasoning_effort: "none"`。
+    #[test]
+    fn the_request_body_carries_reasoning_effort_none() {
+        let body = client().request_body(&request(), true);
+        assert_eq!(body["reasoning_effort"], serde_json::json!("none"));
+    }
+
+    /// **`think` 字段不许出现**。
+    ///
+    /// 实测 `think: false` 被服务端**静默忽略**（推理字数不降、耗时不变）。
+    /// 谁「顺手」把 `think` 加回来，谁就把生成速度打回 1/23。
+    /// 这条断言把那个开关钉死在 `reasoning_effort` 上。
+    #[test]
+    fn the_request_body_never_carries_a_think_field() {
+        let body = client().request_body(&request(), true);
+        assert!(
+            body.get("think").is_none(),
+            "think 字段实测无效，不许出现在请求体里，实际: {body}"
+        );
+    }
+
+    #[test]
+    fn the_request_body_is_a_streaming_chat_completion() {
+        let body = client().request_body(&request(), true);
+        assert_eq!(body["model"], serde_json::json!("qwen3:14b"));
+        assert_eq!(body["stream"], serde_json::json!(true));
+        assert_eq!(body["max_tokens"], serde_json::json!(4096));
+        assert_eq!(body["temperature"], serde_json::json!(0.7));
+        let messages = body["messages"].as_array().expect("messages 应是数组");
+        assert_eq!(messages.len(), 2, "应有一段系统、一段用户，实际: {messages:?}");
+        assert_eq!(messages[0]["role"], serde_json::json!("system"));
+        assert_eq!(messages[0]["content"], serde_json::json!("系统段"));
+        assert_eq!(messages[1]["role"], serde_json::json!("user"));
+        assert_eq!(messages[1]["content"], serde_json::json!("用户段"));
+    }
+
+    /// 不抑制推理时**不该**带这个字段（400 重试走这条路）。
+    #[test]
+    fn the_request_body_can_omit_reasoning_effort() {
+        let body = client().request_body(&request(), false);
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "不抑制推理时不该带该字段，实际: {body}"
+        );
+    }
+
+    /// **推理增量一个字都不许进正文**。
+    ///
+    /// 这是「提示词铁律 #4」：SSE 分片里 `delta.reasoning` 与
+    /// `delta.content` 是**两个并列字段**，前者是推理、后者才是正文。
+    /// 把它当正文拼进去，用户看到的就是一堆自言自语。
+    #[test]
+    fn reasoning_chunks_never_reach_the_text() {
+        let (seen, cb) = sink();
+        let mut text = String::new();
+        let line = r#"data: {"choices":[{"delta":{"reasoning":"让我想想，幂等是指"}}]}"#;
+        assert!(!handle_sse_line(line, &mut text, &cb));
+        assert_eq!(text, "", "推理增量不许进正文，实际: {text}");
+        assert!(
+            seen.lock().expect("锁增量").is_empty(),
+            "推理增量不许回调给界面"
+        );
+    }
+
+    /// 正文增量既进正文，也回调给界面。
+    #[test]
+    fn content_chunks_reach_both_the_text_and_the_callback() {
+        let (seen, cb) = sink();
+        let mut text = String::new();
+        let line = r#"data: {"choices":[{"delta":{"content":"幂等是指"}}]}"#;
+        assert!(!handle_sse_line(line, &mut text, &cb));
+        assert_eq!(text, "幂等是指");
+        assert_eq!(seen.lock().expect("锁增量").clone(), vec!["幂等是指".to_string()]);
+    }
+
+    /// 同一块里既有推理又有正文时，**只取正文**。
+    #[test]
+    fn a_chunk_with_both_reasoning_and_content_keeps_only_the_content() {
+        let (_seen, cb) = sink();
+        let mut text = String::new();
+        let line = r#"data: {"choices":[{"delta":{"reasoning":"思考中","content":"答案"}}]}"#;
+        handle_sse_line(line, &mut text, &cb);
+        assert_eq!(text, "答案", "实际: {text}");
+    }
+
+    /// `[DONE]` 表示流结束。
+    #[test]
+    fn the_done_marker_ends_the_stream() {
+        let (_seen, cb) = sink();
+        let mut text = String::new();
+        assert!(handle_sse_line("data: [DONE]", &mut text, &cb));
+    }
+
+    /// 空行、注释行、非 `data:` 行都**不该**报错，也**不该**产出内容。
+    #[test]
+    fn non_data_lines_are_ignored() {
+        let (seen, cb) = sink();
+        let mut text = String::new();
+        for line in ["", "   ", ": ping", "event: message", "id: 42"] {
+            assert!(!handle_sse_line(line, &mut text, &cb));
+        }
+        assert_eq!(text, "");
+        assert!(seen.lock().expect("锁增量").is_empty());
+    }
+
+    /// 坏 JSON **跳过这一行**就完了，不该把整条流打断。
+    #[test]
+    fn a_malformed_chunk_is_skipped() {
+        let (_seen, cb) = sink();
+        let mut text = String::new();
+        assert!(!handle_sse_line("data: {不是 JSON", &mut text, &cb));
+        assert!(!handle_sse_line("data: {}", &mut text, &cb));
+        assert_eq!(text, "");
+    }
+
+    /// 一行里多个 choice 时**都要取**。
+    #[test]
+    fn every_choice_in_a_chunk_is_read() {
+        let (_seen, cb) = sink();
+        let mut text = String::new();
+        let line = r#"data: {"choices":[{"delta":{"content":"甲"}},{"delta":{"content":"乙"}}]}"#;
+        handle_sse_line(line, &mut text, &cb);
+        assert_eq!(text, "甲乙");
+    }
+
+    /// 空正文分片不产出内容（只推一个空串会让界面闪一下）。
+    #[test]
+    fn an_empty_content_chunk_produces_nothing() {
+        let (seen, cb) = sink();
+        let mut text = String::new();
+        let line = r#"data: {"choices":[{"delta":{"content":""}}]}"#;
+        handle_sse_line(line, &mut text, &cb);
+        assert_eq!(text, "");
+        assert!(seen.lock().expect("锁增量").is_empty());
+    }
+}
