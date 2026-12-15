@@ -425,6 +425,9 @@ pub struct ArticleReady {
     ///
     /// 指纹公式已被 `001_init.sql` 冻结，改公式会让所有现存素材的指纹全变，
     /// 所以本轮**不改公式**，改为**显式计数**：至少**不静默**。
+    ///
+    /// **目前恒为 0**：采集器侧的统计还没做（那是 S3 后段的活儿），
+    /// 这里先把字段占住，省得到时再改模型与前端类型。
     pub collapsed: i64,
 ```
 
@@ -6730,8 +6733,12 @@ Expected: FAIL（`collapsed_count` 与 `NO_TITLE` 不存在）。
 
 - [ ] **Step 3: `models.rs` 加 `collapsed` 字段**
 
-`src-tauri/src/models.rs` 里，在 `CollectReport` 的 `truncated` 字段**下面**、
-`failed_sources` 字段**上面**插入：
+> **注意**：这一字段在 **Task 1** 里已经加好了（位置就是下面说的
+> `truncated` 下面、`failed_sources` 上面），只是当时**恒为 0**（占位）。
+> 本步要做的是**把它的注释换成下面这段更完整的**，**不要重复插入字段**——
+> 插两次会编译不过。
+
+`src-tauri/src/models.rs` 里，把 `CollectReport` 的 `collapsed` 字段的注释换成：
 
 ```rust
     /// **被合并成一条的条目数**。

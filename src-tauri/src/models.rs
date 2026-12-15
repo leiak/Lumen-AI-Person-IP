@@ -98,6 +98,15 @@ pub struct CollectReport {
     /// 报告会写成「抓到 300 条，新增 50 条」——用户以为丢了 250 条，
     /// 其实是单源上限正常截断。
     pub truncated: i64,
+    /// **塌缩掉的条目数**：同一条源里「既无标题又无链接」的条目指纹相同，
+    /// 会被 `ON CONFLICT` 静默合并成一行——等于丢了数据。
+    ///
+    /// 指纹公式已被 `001_init.sql` 冻结，改公式会让所有现存素材的指纹全变，
+    /// 所以本轮**不改公式**，改为**显式计数**：至少**不静默**。
+    ///
+    /// **目前恒为 0**：采集器侧的统计还没做（那是 S3 后段的活儿），
+    /// 这里先把字段占住，省得到时再改模型与前端类型。
+    pub collapsed: i64,
     /// **出错的源**数量（不含系统级错误）。
     ///
     /// `errors` 里混着源级错误（某个源抓不到）与系统级错误
@@ -169,7 +178,15 @@ pub struct Article {
     pub status: String,
     pub quality_note: Option<String>,
     pub content_words: i64,
-    pub sim_score: f64,
+    /// 与历史文章的最高相似度。`None` = **没比过**。
+    ///
+    /// 与 `Some(0.0)` 语义不同：0 是「比过且相似度为 0」，`None` 是「没比过」。
+    ///
+    /// **写入时必须显式列出这一列**：省略它会命中 `001_init.sql` 里的
+    /// `DEFAULT 0`，存成 `0.0`——读回来就成了「比过且完全不相似」，
+    /// 与「没比过」混为一谈，而且没有任何测试会红。
+    /// 护栏见 `domain::article` 的 `insert_writes_sim_score_explicitly`。
+    pub sim_score: Option<f64>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
     /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
@@ -202,11 +219,69 @@ impl Default for Article {
             status: "draft".to_string(),
             quality_note: None,
             content_words: 0,
-            sim_score: 0.0,
+            sim_score: None,
             created_at: None,
             updated_at: None,
         }
     }
+}
+
+/// 一次质检的结果。
+///
+/// **整份报告以 JSON 原文存进 `article.quality_note`**——
+/// 不新增列、不改 `001_init.sql`（它已定稿）。
+///
+/// 字段名全部 camelCase 出参，前端 `src/types/models.ts` 与之一一对应。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QualityReport {
+    /// 正文字数（不含空白）。
+    pub words: i64,
+    /// **是否命中禁用词**。
+    ///
+    /// 命中时文章**照常落库**（状态 `draft`），创作台标红；
+    /// 但 `save_draft` 会二次校验并**拒绝保存**。
+    pub blocked: bool,
+    /// 命中的禁用词（去重、保持词表顺序）。
+    pub banned_hits: Vec<String>,
+    /// 结构是否完整：有标题、至少三个小节、结尾有互动段。
+    pub structure_ok: bool,
+    /// 与历史文章的最高相似度。`None` = 没有可比的历史文章。
+    pub sim_score: Option<f64>,
+    /// 人设一致性：是否命中固定观点或口头禅。
+    pub persona_ok: bool,
+    /// 每一项的人话提示。
+    ///
+    /// **冒号用半角「: 」**：质检报告是「检查结果 / 问题清单」，
+    /// 与 `save_draft` 的错误文案同一口径。**一条笔记里不许两种冒号并存**。
+    pub notes: Vec<String>,
+}
+
+/// 流式生成的一个文本增量（事件 `task://stream`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamChunk {
+    /// 任务记录 id（`task_run.id`）。
+    pub task_id: i64,
+    /// 文章 id。生成过程中还没落库，所以是 `None`；
+    /// 终态那一块（`done = true`）才有值。
+    pub article_id: Option<i64>,
+    /// 本次新增的正文片段。
+    pub delta: String,
+    /// 最后一块。`done = false` 的后面可能还有。
+    pub done: bool,
+}
+
+/// 生成结束时的完整回执。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ArticleReady {
+    /// 任务记录 id。
+    pub task_id: i64,
+    /// 落库后的文章。
+    pub article: Article,
+    /// 质检报告。
+    pub report: QualityReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -634,5 +709,69 @@ mod tests {
         assert!(SourceConfig::default().created_at.is_none());
         assert!(TaskRun::default().started_at.is_none());
         assert!(TaskRun::default().ended_at.is_none());
+    }
+
+    /// 「没比过」与「比过且相似度为 0」必须分得开。
+    ///
+    /// 这与 `Material::hot_score` 是同一个坑：`article.sim_score` 的列默认值
+    /// 也是 `0`，省略该列的 INSERT 会存成 `0.0`。用 `f64` 的话，
+    /// 「没比过」与「打了 0 分」在序列化之后长得一模一样。
+    #[test]
+    fn article_sim_score_is_optional() {
+        let a = Article::default();
+        assert!(a.sim_score.is_none(), "默认应是「没比过」");
+        let v = serde_json::to_value(&a).expect("序列化");
+        assert_eq!(
+            v.as_object().expect("应是对象").get("simScore"),
+            Some(&serde_json::Value::Null),
+            "没比过应序列化为显式的 null（键必须存在），实际: {v}"
+        );
+        let zero = Article { sim_score: Some(0.0), ..Default::default() };
+        let zv = serde_json::to_value(&zero).expect("序列化");
+        assert_eq!(zv["simScore"], serde_json::json!(0.0), "0 分应序列化为 0");
+    }
+
+    /// 质检报告必须整体以 camelCase 出参——前端 `types/models.ts` 靠这个对应。
+    #[test]
+    fn quality_report_serializes_camel_case() {
+        let r = QualityReport {
+            words: 1234,
+            blocked: true,
+            banned_hits: vec!["最".to_string()],
+            structure_ok: false,
+            sim_score: Some(0.42),
+            persona_ok: false,
+            notes: vec!["命中禁用词: 最".to_string()],
+        };
+        let text = serde_json::to_string(&r).expect("序列化");
+        assert!(text.contains("\"bannedHits\""), "实际: {text}");
+        assert!(text.contains("\"structureOk\""), "实际: {text}");
+        assert!(text.contains("\"simScore\""), "实际: {text}");
+        assert!(text.contains("\"personaOk\""), "实际: {text}");
+    }
+
+    /// 流式分片与回执也要 camelCase。
+    #[test]
+    fn stream_chunk_and_article_ready_serialize_camel_case() {
+        let c = StreamChunk {
+            task_id: 3,
+            article_id: Some(9),
+            delta: "正文".into(),
+            done: true,
+        };
+        let text = serde_json::to_string(&c).expect("序列化");
+        assert!(text.contains("\"taskId\""), "实际: {text}");
+        assert!(text.contains("\"articleId\""), "实际: {text}");
+        assert!(text.contains("\"done\":true"), "实际: {text}");
+
+        let ready = ArticleReady {
+            task_id: 3,
+            article: Article::default(),
+            report: QualityReport::default(),
+        };
+        let text = serde_json::to_string(&ready).expect("序列化");
+        assert!(text.contains("\"taskId\""), "实际: {text}");
+        assert!(text.contains("\"article\""), "实际: {text}");
+        assert!(text.contains("\"report\""), "实际: {text}");
     }
 }
