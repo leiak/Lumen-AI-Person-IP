@@ -178,6 +178,11 @@ S2 放宽过这条（终态进度里保留错误详情，因为当时没有任�
 | Rust 门禁 | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`，**退出码必须 0** |
 | `cargo fmt` | **不是门禁**，不必跑 |
 | 并行度 | cargo 命令一律加 `-j 1`（并行构建会撞 `os error 1455` 页面文件不足） |
+
+> **`-j 1` 必须写在 `--` 的前面**：`cargo test … --lib models:: -j 1` 是对的，
+> `cargo test … --lib models:: -- -j 1` 会把 `-j` 交给**测试二进制**，
+> 它会报 `Unrecognized option: 'j'` 直接失败。
+> `--` 之后是**传给被测程序**的参数，`-j` 是 cargo 自己的开关。
 | 链接器 | Git Bash 里跑任何 cargo 命令前先 `export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"` |
 
 **Git Bash 里跑 cargo 前必须先导出 MSVC 链接器的 PATH**，否则报
@@ -338,7 +343,7 @@ src/layouts/AppShell.vue   ← 改：导航加「任务中心」
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
-cargo test --manifest-path src-tauri/Cargo.toml --lib models:: -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml --lib models:: -j 1
 ```
 
 Expected: 编译失败——`QualityReport` / `StreamChunk` / `ArticleReady` 未定义，`sim_score` 类型不匹配。
@@ -434,7 +439,7 @@ pub struct ArticleReady {
 - [ ] **Step 4: 运行测试确认通过**
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml --lib models:: -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml --lib models:: -j 1
 ```
 
 Expected: PASS（`article_sim_score_is_optional`、`quality_report_serializes_camel_case`、`stream_chunk_and_article_ready_serialize_camel_case` 全绿）。
@@ -476,7 +481,7 @@ fn article_sim_score_column_defaults_to_zero() {
 - [ ] **Step 6: 跑全量 Rust 测试并提交**
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
 git add src-tauri/src/models.rs src-tauri/tests/model_defaults.rs
 git commit -m "feat(models): 文章相似度可空化并新增质检报告与流式分片"
 ```
@@ -652,7 +657,7 @@ pub mod task_run;
 - [ ] **Step 2: 运行测试确认通过**
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml --lib similarity:: -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml --lib similarity:: -j 1
 ```
 
 Expected: PASS（7 条）。
@@ -1082,7 +1087,7 @@ pub mod task_run;
 - [ ] **Step 2: 运行测试确认通过**
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml --lib qc:: -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml --lib qc:: -j 1
 ```
 
 Expected: PASS（13 条）。
@@ -1462,7 +1467,7 @@ pub mod task_run;
 - [ ] **Step 2: 运行测试确认通过**
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml --lib domain::article:: -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml --lib domain::article:: -j 1
 ```
 
 Expected: PASS（8 条）。
@@ -1909,7 +1914,7 @@ pub mod robots;
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
-cargo test --manifest-path src-tauri/Cargo.toml --lib infra::llm:: -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml --lib infra::llm:: -j 1
 ```
 
 Expected: PASS（11 条）。
@@ -2317,7 +2322,7 @@ mod tests {
 - [ ] **Step 2: 运行测试确认通过**
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml --lib commands::job:: -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml --lib commands::job:: -j 1
 ```
 
 Expected: PASS（5 条）。
@@ -2502,7 +2507,7 @@ pub mod task;
 - [ ] **Step 7: 跑全量 Rust 测试确认没有回归**
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
 ```
 
 Expected: PASS，测试条数与改动前**持平**（搬走的 3 条在 `job` 模块里重新出现，
@@ -2871,7 +2876,7 @@ pub mod task_run;
 - [ ] **Step 2: 运行测试确认通过**
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml --lib domain::generate:: -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml --lib domain::generate:: -j 1
 ```
 
 Expected: PASS（12 条）。
@@ -3113,7 +3118,7 @@ pub fn bump_used_count(conn: &rusqlite::Connection, id: i64) -> Result<(), Strin
 - [ ] **Step 5: 运行测试确认通过**
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml --lib domain:: -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml --lib domain:: -j 1
 ```
 
 Expected: PASS。
@@ -4219,7 +4224,7 @@ mod tests {
 - [ ] **Step 4: 运行测试确认通过**
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml --lib commands::article:: -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml --lib commands::article:: -j 1
 ```
 
 Expected: PASS（5 条）。
@@ -4490,8 +4495,8 @@ mod tests {
 - [ ] **Step 5: 运行测试确认通过**
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml --lib keyring -- -j 1
-cargo test --manifest-path src-tauri/Cargo.toml --lib commands::settings -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml --lib keyring -j 1
+cargo test --manifest-path src-tauri/Cargo.toml --lib commands::settings -j 1
 ```
 
 Expected: PASS（钥匙串 4 条 + 密钥命令 4 条）。
@@ -7278,7 +7283,7 @@ fn the_daily_budget_stops_the_next_generation_and_leaves_no_task_row() {
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
-cargo test --manifest-path src-tauri/Cargo.toml --test generate_pipeline -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml --test generate_pipeline -j 1
 ```
 
 Expected: PASS（4 条：`the_pipeline_generates_checks_stores_and_saves`、
@@ -7498,7 +7503,7 @@ fn cancel_generate_over_ipc_uses_the_camel_case_task_id() {
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
-cargo test --manifest-path src-tauri/Cargo.toml --test article_commands -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml --test article_commands -j 1
 ```
 
 Expected: PASS（4 条）。
@@ -7520,7 +7525,7 @@ git commit -m "test: 文章命令的 IPC 契约"
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
-cargo test --manifest-path src-tauri/Cargo.toml -- -j 1
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
 ```
 
 Expected: 全绿，退出码 0。
