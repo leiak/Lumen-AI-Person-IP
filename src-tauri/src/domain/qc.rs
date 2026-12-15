@@ -1,0 +1,384 @@
+use crate::domain::prompt;
+use crate::domain::similarity;
+use crate::models::{IpProfile, QualityReport};
+
+/// 质检需要的输入。
+pub struct QcInput<'a> {
+    /// 人设（禁用词、固定观点、口头禅都从这里来）。
+    pub profile: &'a IpProfile,
+    /// 文章标题。
+    pub title: &'a str,
+    /// 正文（Markdown）。
+    pub content: &'a str,
+    /// 历史正文，用来比相似度。
+    pub history: &'a [String],
+}
+
+/// 最少几个小节才算「结构完整」。
+pub const MIN_SECTIONS: usize = 3;
+
+/// 结尾互动段的标志词。
+///
+/// **为什么用标志词而不是「必须以问号结尾」**：实测模型的结尾互动段是
+/// 「欢迎在评论区留言，一起交流、共同成长！」——以感叹号收尾。
+/// 只认问号会把正常的稿子全判成结构残缺。
+pub const ENDING_MARKERS: [&str; 6] = ["欢迎", "留言", "评论", "一起交流", "你怎么看", "求评论"];
+
+/// 按换行与逗号切词表（禁用词）。
+pub fn split_terms(raw: &str) -> Vec<String> {
+    raw.split(['\n', '\r', ',', '，', '、', ';', '；'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 只按换行切（口头禅与固定观点是**短语**，不能按顿号切碎）。
+pub fn split_lines(raw: &str) -> Vec<String> {
+    raw.split(['\n', '\r'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 正文字数（不含空白）。
+pub fn count_words(content: &str) -> i64 {
+    content.chars().filter(|c| !c.is_whitespace()).count() as i64
+}
+
+/// 从 `1200-2000 字` 里解析出 (下限, 上限)。
+///
+/// **解析不出来返回 (0, 0)**，由调用方当作「区间未知」处理——
+/// 宁可不做字数检查，也不要用一个猜出来的区间把好稿子判成残缺。
+pub fn parse_word_range(spec: &str) -> (i64, i64) {
+    let nums = digit_runs(spec);
+    match nums.len() {
+        0 => (0, 0),
+        1 => (nums[0], nums[0]),
+        _ => (nums[0], nums[1]),
+    }
+}
+
+/// 取文本里所有**连续的数字**。
+fn digit_runs(spec: &str) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let mut cur = String::new();
+    for ch in spec.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            out.push(cur.parse::<i64>().unwrap_or(0));
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur.parse::<i64>().unwrap_or(0));
+    }
+    out
+}
+
+/// 正文里命中的禁用词（去重、保持词表顺序）。
+pub fn banned_hits(profile: &IpProfile, content: &str) -> Vec<String> {
+    let words = split_terms(profile.banned_words.as_deref().unwrap_or(""));
+    let mut hits = Vec::new();
+    for w in words {
+        if content.contains(&w) && !hits.contains(&w) {
+            hits.push(w);
+        }
+    }
+    hits
+}
+
+/// 小节数：正文里以 `###` 开头的行数。
+pub fn section_count(content: &str) -> usize {
+    content
+        .lines()
+        .filter(|l| l.trim_start().starts_with("###"))
+        .count()
+}
+
+/// 结尾有没有互动段（只看最后 120 个字符）。
+pub fn has_ending_interaction(content: &str) -> bool {
+    let chars: Vec<char> = content.chars().collect();
+    let start = chars.len().saturating_sub(120);
+    let tail: String = chars[start..].iter().collect();
+    ENDING_MARKERS.iter().any(|m| tail.contains(m))
+}
+
+/// 人设一致性：正文里命中的固定观点 / 口头禅。
+pub fn persona_hits(profile: &IpProfile, content: &str) -> Vec<String> {
+    let mut terms = split_lines(profile.catchphrases.as_deref().unwrap_or(""));
+    terms.extend(split_lines(profile.fixed_views.as_deref().unwrap_or("")));
+    let mut hits = Vec::new();
+    for term in terms {
+        if !term.is_empty() && content.contains(&term) && !hits.contains(&term) {
+            hits.push(term);
+        }
+    }
+    hits
+}
+
+/// 跑完质检五项：禁用词、字数区间、结构完整性、相似度、人设一致性。
+///
+/// **纯函数**：不碰数据库、不碰网络——同样的入参永远得到同样的报告。
+/// 落库由 `domain::generate` 负责。
+///
+/// **报告里的文案用半角「: 」**：质检报告是「检查结果 / 问题清单」，
+/// 与 `save_draft` 的错误文案同一口径；**一条笔记里不许两种冒号并存**。
+pub fn check(input: &QcInput<'_>) -> QualityReport {
+    let words = count_words(input.content);
+    let hits = banned_hits(input.profile, input.content);
+    let blocked = !hits.is_empty();
+    let mut notes: Vec<String> = Vec::new();
+
+    // 1) 禁用词
+    if blocked {
+        notes.push(format!("命中禁用词: {}", hits.join("、")));
+    } else {
+        notes.push("未命中禁用词".to_string());
+    }
+
+    // 2) 字数区间
+    let (min, max) = parse_word_range(prompt::DEFAULT_WORD_RANGE);
+    let words_ok = if min <= 0 || max <= 0 {
+        true
+    } else {
+        (min..=max).contains(&words)
+    };
+    if !words_ok {
+        let side = if words < min { "低于下限" } else { "高于上限" };
+        notes.push(format!("字数 {words} {side}，区间是 {min}-{max} 字"));
+    } else {
+        notes.push(format!("字数 {words}，在区间 {min}-{max} 字内"));
+    }
+
+    // 3) 结构完整性
+    let sections = section_count(input.content);
+    let title_ok = !input.title.trim().is_empty();
+    let ending_ok = has_ending_interaction(input.content);
+    let structure_ok = title_ok && sections >= MIN_SECTIONS && ending_ok;
+    if structure_ok {
+        notes.push(format!("结构完整: {sections} 个小节，结尾有互动段"));
+    } else {
+        let mut missing: Vec<&str> = Vec::new();
+        if !title_ok {
+            missing.push("标题");
+        }
+        if sections < MIN_SECTIONS {
+            missing.push("小节");
+        }
+        if !ending_ok {
+            missing.push("结尾互动段");
+        }
+        notes.push(format!("结构不完整: 缺少{}", missing.join("、")));
+    }
+
+    // 4) 与历史文章的相似度
+    let sim_score = similarity::max_similarity(input.content, input.history);
+    match sim_score {
+        None => notes.push("没有可比的历史文章，未做相似度检查".to_string()),
+        Some(s) if s >= similarity::SIMILARITY_THRESHOLD => {
+            notes.push(format!("与历史文章相似度 {:.0}%，偏高", s * 100.0));
+        }
+        Some(s) => notes.push(format!("与历史文章相似度 {:.0}%", s * 100.0)),
+    }
+
+    // 5) 人设一致性
+    let has_persona_terms = !split_lines(input.profile.catchphrases.as_deref().unwrap_or("")).is_empty()
+        || !split_lines(input.profile.fixed_views.as_deref().unwrap_or("")).is_empty();
+    let hits_of_persona = persona_hits(input.profile, input.content);
+    let persona_ok = if !has_persona_terms {
+        notes.push("人设未设置固定观点与口头禅，未做人设一致性检查".to_string());
+        true
+    } else if hits_of_persona.is_empty() {
+        notes.push("正文未命中人设的固定观点或口头禅".to_string());
+        false
+    } else {
+        notes.push(format!("人设一致性命中: {}", hits_of_persona.join("、")));
+        true
+    };
+
+    QualityReport {
+        words,
+        blocked,
+        banned_hits: hits,
+        structure_ok,
+        sim_score,
+        persona_ok,
+        notes,
+    }
+}
+
+/// 禁用词拦截的**错误文案**（`save_draft` 用）。
+///
+/// **半角「: 」**：这是错误文案，与后端所有错误文案同一口径。
+pub fn blocked_message(hits: &[String]) -> String {
+    format!("正文包含禁用词: {}", hits.join("、"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::IpProfile;
+
+    fn profile() -> IpProfile {
+        IpProfile {
+            name: "测试".into(),
+            domain: "技术".into(),
+            persona: "写技术长文的人".into(),
+            catchphrases: Some("一起交流".into()),
+            fixed_views: Some("小步快跑".into()),
+            banned_words: Some("最好\n第一".into()),
+            ..Default::default()
+        }
+    }
+
+    fn good_content() -> String {
+        let mut s = String::new();
+        s.push_str("小步快跑，才是稳稳的进步。\n");
+        s.push_str("### 一、先想清楚问题\n");
+        s.push_str("### 二、再动手实现\n");
+        s.push_str("### 三、回头复盘\n");
+        s.push_str("欢迎在评论区留言，一起交流、共同成长！\n");
+        s
+    }
+
+    fn input<'a>(p: &'a IpProfile, content: &'a str, history: &'a [String]) -> QcInput<'a> {
+        QcInput {
+            profile: p,
+            title: "标题",
+            content,
+            history,
+        }
+    }
+
+    #[test]
+    fn word_range_is_parsed_from_the_prompt_spec() {
+        assert_eq!(parse_word_range("1200-2000 字"), (1200, 2000));
+        assert_eq!(parse_word_range("800 字"), (800, 800));
+        assert_eq!(parse_word_range("没有数字"), (0, 0));
+    }
+
+    #[test]
+    fn words_exclude_whitespace() {
+        assert_eq!(count_words("一 二\n三\t四"), 4);
+    }
+
+    #[test]
+    fn a_clean_article_passes_every_check() {
+        let p = profile();
+        let c = good_content();
+        let r = check(&input(&p, &c, &[]));
+        assert!(!r.blocked, "不该命中禁用词");
+        assert!(r.structure_ok, "结构应完整，实际: {:?}", r.notes);
+        assert!(r.persona_ok, "应命中人设口头禅");
+        assert_eq!(r.sim_score, None, "没有历史文章时是「没比过」");
+    }
+
+    /// 禁用词命中 → `blocked = true`。
+    #[test]
+    fn a_banned_word_blocks_the_article() {
+        let p = profile();
+        let c = format!("{}这里写了最好两个字", good_content());
+        let r = check(&input(&p, &c, &[]));
+        assert!(r.blocked, "应命中禁用词");
+        assert_eq!(r.banned_hits, vec!["最好".to_string()]);
+        assert!(
+            r.notes.iter().any(|n| n.contains("命中禁用词")),
+            "提示里要说清命中了什么，实际: {:?}",
+            r.notes
+        );
+    }
+
+    /// 禁用词表里的多个词命中时，**全部**报出来（用户要一次改干净）。
+    #[test]
+    fn every_hit_banned_word_is_reported() {
+        let p = profile();
+        let c = format!("{}最好第一", good_content());
+        let r = check(&input(&p, &c, &[]));
+        assert_eq!(r.banned_hits, vec!["最好".to_string(), "第一".to_string()]);
+    }
+
+    /// 结构残缺要**说清缺什么**，不能只说「结构不完整」。
+    #[test]
+    fn structure_report_names_the_missing_parts() {
+        let p = profile();
+        let c = "小步快跑\n### 一、只有一个小节\n";
+        let r = check(&input(&p, c, &[]));
+        assert!(!r.structure_ok);
+        let note = r.notes.iter().find(|n| n.contains("结构不完整")).expect("应有结构提示");
+        assert!(note.contains("小节"), "应指出缺小节，实际: {note}");
+        assert!(note.contains("结尾互动段"), "应指出缺结尾互动段，实际: {note}");
+    }
+
+    /// 结尾以**感叹号**收尾的互动段要被认出来。
+    ///
+    /// 这是实测踩过的坑：只认问号会把正常稿子全判成结构残缺。
+    #[test]
+    fn ending_with_an_exclamation_mark_still_counts_as_interaction() {
+        let p = profile();
+        let mut c = good_content();
+        c.push_str("欢迎在评论区留言，一起交流、共同成长！");
+        let r = check(&input(&p, &c, &[]));
+        assert!(r.structure_ok, "感叹号结尾的互动段应被认出来，实际: {:?}", r.notes);
+    }
+
+    /// 与历史文章高度雷同时要报出来，且 `sim_score` 要有值。
+    #[test]
+    fn a_near_duplicate_is_flagged() {
+        let p = profile();
+        let c = good_content();
+        let history = [c.clone()];
+        let r = check(&input(&p, &c, &history));
+        let s = r.sim_score.expect("有历史文章就该有相似度");
+        assert!(s > 0.9, "应判定为高度雷同，实际: {s}");
+        assert!(
+            r.notes.iter().any(|n| n.contains("偏高")),
+            "应提示相似度偏高，实际: {:?}",
+            r.notes
+        );
+    }
+
+    /// 人设的固定观点一个都没命中 → 人设一致性不通过。
+    #[test]
+    fn missing_every_persona_marker_fails_the_persona_check() {
+        let p = profile();
+        let c = "### 一、换个说法\n### 二、再换个说法\n### 三、还是换个说法\n欢迎留言交流\n";
+        let r = check(&input(&p, c, &[]));
+        assert!(!r.persona_ok, "没命中人设标记应不通过");
+    }
+
+    /// 人设什么都没设 → **不做检查**（判过），而不是判不过。
+    #[test]
+    fn no_persona_markers_means_no_persona_check() {
+        let mut p = profile();
+        p.catchphrases = None;
+        p.fixed_views = None;
+        let c = good_content();
+        let r = check(&input(&p, &c, &[]));
+        assert!(r.persona_ok, "没设标记时不该判不过");
+        assert!(
+            r.notes.iter().any(|n| n.contains("未做人设一致性检查")),
+            "应说明没做这项检查，实际: {:?}",
+            r.notes
+        );
+    }
+
+    /// 拦截文案用**半角冒号**，与后端所有错误文案同口径。
+    #[test]
+    fn blocked_message_uses_a_half_width_colon() {
+        let msg = blocked_message(&["最".to_string()]);
+        assert_eq!(msg, "正文包含禁用词: 最");
+        assert!(!msg.contains("："), "不该用全角冒号，实际: {msg}");
+    }
+
+    /// 一条笔记里不许两种冒号并存。
+    #[test]
+    fn no_note_mixes_half_width_and_full_width_colons() {
+        let p = profile();
+        let c = format!("{}最好第一", good_content());
+        let r = check(&input(&p, &c, &[]));
+        for n in &r.notes {
+            assert!(!n.contains("："), "笔记里不该出现全角冒号，实际: {n}");
+        }
+    }
+}

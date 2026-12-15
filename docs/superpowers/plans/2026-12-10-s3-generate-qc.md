@@ -987,7 +987,7 @@ mod tests {
     fn structure_report_names_the_missing_parts() {
         let p = profile();
         let c = "小步快跑\n### 一、只有一个小节\n";
-        let r = check(&input(&p, &c, &[]));
+        let r = check(&input(&p, c, &[]));
         assert!(!r.structure_ok);
         let note = r.notes.iter().find(|n| n.contains("结构不完整")).expect("应有结构提示");
         assert!(note.contains("小节"), "应指出缺小节，实际: {note}");
@@ -1027,7 +1027,7 @@ mod tests {
     fn missing_every_persona_marker_fails_the_persona_check() {
         let p = profile();
         let c = "### 一、换个说法\n### 二、再换个说法\n### 三、还是换个说法\n欢迎留言交流\n";
-        let r = check(&input(&p, &c, &[]));
+        let r = check(&input(&p, c, &[]));
         assert!(!r.persona_ok, "没命中人设标记应不通过");
     }
 
