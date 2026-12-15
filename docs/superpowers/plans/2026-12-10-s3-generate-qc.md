@@ -299,6 +299,7 @@ src/layouts/AppShell.vue   ← 改：导航加「任务中心」
     fn quality_report_serializes_camel_case() {
         let r = QualityReport {
             words: 1234,
+            words_ok: true,
             blocked: true,
             banned_hits: vec!["最".to_string()],
             structure_ok: false,
@@ -307,6 +308,7 @@ src/layouts/AppShell.vue   ← 改：导航加「任务中心」
             notes: vec!["命中禁用词: 最".to_string()],
         };
         let text = serde_json::to_string(&r).expect("序列化");
+        assert!(text.contains("\"wordsOk\""), "实际: {text}");
         assert!(text.contains("\"bannedHits\""), "实际: {text}");
         assert!(text.contains("\"structureOk\""), "实际: {text}");
         assert!(text.contains("\"simScore\""), "实际: {text}");
@@ -369,11 +371,17 @@ Expected: 编译失败——`QualityReport` / `StreamChunk` / `ArticleReady` 未
 /// 不新增列、不改 `001_init.sql`（它已定稿）。
 ///
 /// 字段名全部 camelCase 出参，前端 `src/types/models.ts` 与之一一对应。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct QualityReport {
     /// 正文字数（不含空白）。
     pub words: i64,
+    /// **字数是否落在提示词要求的区间内**。
+    ///
+    /// `words_ok` 曾经只存在于 `notes` 字符串里，前端拿不到可编程判定的结论，
+    /// 于是质检面板把字数那一行写死成「合格」——超区间时界面也在说绿话。
+    /// 现在它是一个真字段，前端直接读它判状态。
+    pub words_ok: bool,
     /// **是否命中禁用词**。
     ///
     /// 命中时文章**照常落库**（状态 `draft`），创作台标红；
@@ -394,6 +402,26 @@ pub struct QualityReport {
     pub notes: Vec<String>,
 }
 
+/// 质检报告的默认态：**一份干净的报告**。
+///
+/// **手写而不是 derive**：派生出来的默认值是
+/// `blocked: false`（干净）却 `structure_ok: false` / `persona_ok: false`（不合格），
+/// 一半干净一半脏——拿它当「没检查过」的样子会误导。
+impl Default for QualityReport {
+    fn default() -> Self {
+        Self {
+            words: 0,
+            words_ok: true,
+            blocked: false,
+            banned_hits: Vec::new(),
+            structure_ok: true,
+            sim_score: None,
+            persona_ok: true,
+            notes: Vec::new(),
+        }
+    }
+}
+
 /// 流式生成的一个文本增量（事件 `task://stream`）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -406,6 +434,9 @@ pub struct StreamChunk {
     /// 本次新增的正文片段。
     pub delta: String,
     /// 最后一块。`done = false` 的后面可能还有。
+    ///
+    /// **失败路径不发 `done = true`**：生成失败时前端永远收不到这一块，
+    /// 只能靠终态进度事件（`task://progress`）判断失败。
     pub done: bool,
 }
 
@@ -733,13 +764,20 @@ pub fn count_words(content: &str) -> i64 {
 ///
 /// **解析不出来返回 (0, 0)**，由调用方当作「区间未知」处理——
 /// 宁可不做字数检查，也不要用一个猜出来的区间把好稿子判成残缺。
+///
+/// **区间反了也返回 (0, 0)**：`(min..=max)` 是空区间时 `contains` 恒为 false，
+/// 于是每一篇文章都会被判成「低于下限」。
 pub fn parse_word_range(spec: &str) -> (i64, i64) {
     let nums = digit_runs(spec);
-    match nums.len() {
+    let (min, max) = match nums.len() {
         0 => (0, 0),
         1 => (nums[0], nums[0]),
         _ => (nums[0], nums[1]),
+    };
+    if min > max {
+        return (0, 0);
     }
+    (min, max)
 }
 
 /// 取文本里所有**连续的数字**。
@@ -828,7 +866,10 @@ pub fn check(input: &QcInput<'_>) -> QualityReport {
     } else {
         (min..=max).contains(&words)
     };
-    if !words_ok {
+    if min <= 0 || max <= 0 {
+        // **区间未设定就说未设定**：不写「在区间 0-0 字内」这种自相矛盾的话。
+        notes.push(format!("字数 {words}，字数区间未设定，未做字数检查"));
+    } else if !words_ok {
         let side = if words < min { "低于下限" } else { "高于上限" };
         notes.push(format!("字数 {words} {side}，区间是 {min}-{max} 字"));
     } else {
@@ -883,6 +924,7 @@ pub fn check(input: &QcInput<'_>) -> QualityReport {
 
     QualityReport {
         words,
+        words_ok,
         blocked,
         banned_hits: hits,
         structure_ok,
@@ -940,6 +982,22 @@ mod tests {
         assert_eq!(parse_word_range("1200-2000 字"), (1200, 2000));
         assert_eq!(parse_word_range("800 字"), (800, 800));
         assert_eq!(parse_word_range("没有数字"), (0, 0));
+        // **区间反了当作「未设定」**：空区间会让 contains 恒为 false，
+        // 于是每一篇文章都被判成「低于下限」。
+        assert_eq!(parse_word_range("2000-1200 字"), (0, 0));
+    }
+
+    /// **提示词里的字数区间必须可解析**。
+    ///
+    /// `DEFAULT_WORD_RANGE` 被改坏（比如写成 `"1200~2000"`）时，
+    /// 质检第 2 项会静默地变成「区间未设定」——不报错，只是不再检查字数。
+    #[test]
+    fn the_default_word_range_is_parseable() {
+        assert_eq!(
+            parse_word_range(prompt::DEFAULT_WORD_RANGE),
+            (1200, 2000),
+            "提示词里的字数区间必须能解析出上下限"
+        );
     }
 
     #[test]
@@ -1247,6 +1305,7 @@ pub fn history_contents(
     exclude_id: i64,
     limit: i64,
 ) -> Result<Vec<String>, String> {
+    let limit = effective_limit(Some(limit));
     let sql = "SELECT content_md FROM article WHERE ip_id = ?1 AND id <> ?2 \
                ORDER BY id DESC LIMIT ?3";
     let mut stmt = conn
@@ -1383,11 +1442,25 @@ mod tests {
         let ip_id = seed_ip(&conn);
         let a = insert(&conn, &draft(ip_id, "标题")).expect("写入");
 
+        // **先把修改时间钉成一个旧值**：INSERT 时这两列由数据库默认值填，
+        // 直接断言 `updated_at.is_some()` 证明不了 UPDATE 真的 bump 了它——
+        // 把 UPDATE 里那一列整列删掉，断言照样会绿。
+        conn.execute(
+            "UPDATE article SET updated_at = '2000-01-01 00:00:00' WHERE id = ?1",
+            params![a.id],
+        )
+        .expect("钉住修改时间");
+
         let updated = update_draft(&conn, a.id, "新标题", "新正文", 3, Some("{}"))
             .expect("更新");
         assert_eq!(updated.title, "新标题");
         assert_eq!(updated.content_md, "新正文");
         assert_eq!(updated.status, "draft", "保存草稿不该改状态");
+        assert_ne!(
+            updated.updated_at.as_deref(),
+            Some("2000-01-01 00:00:00"),
+            "更新后修改时间应被刷新"
+        );
         assert!(updated.updated_at.is_some(), "更新后应有修改时间");
     }
 
@@ -1428,6 +1501,31 @@ mod tests {
         insert(&conn, &draft(ip_id, "乙")).expect("写入");
         assert_eq!(list(&conn, ip_id, None, Some(0)).expect("列出").len(), 1);
         assert_eq!(list(&conn, ip_id, None, Some(9999)).expect("列出").len(), 2);
+    }
+
+    /// **`effective_limit` 的夹取逻辑要直接测**。
+    ///
+    /// `list_clamps_limit` 靠「返回了几行」间接判断，造 2 行数据时
+    /// 「夹到 1000」和「完全不夹」都满足 `len == 2`——上限根本测不出来。
+    /// `domain::material.rs` 当初把这个函数抽成纯函数，正是为了这个。
+    #[test]
+    fn effective_limit_clamps_into_the_allowed_range() {
+        assert_eq!(effective_limit(None), DEFAULT_LIMIT, "没给就用默认条数");
+        assert_eq!(effective_limit(Some(0)), 1, "0 要夹到下限 1");
+        assert_eq!(effective_limit(Some(-5)), 1, "负数要夹到下限 1");
+        assert_eq!(effective_limit(Some(50)), 50, "区间内原样");
+        assert_eq!(effective_limit(Some(MAX_LIMIT)), MAX_LIMIT);
+        assert_eq!(effective_limit(Some(9999)), MAX_LIMIT, "超上限要夹到上限");
+    }
+
+    /// 写入前标题会被裁掉首尾空白，读回来是裁过的。
+    #[test]
+    fn insert_trims_the_title() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let stored = insert(&conn, &draft(ip_id, "  甲  ")).expect("写入");
+        assert_eq!(stored.title, "甲", "标题应被裁掉首尾空白");
     }
 
     /// 历史正文要**排除自己**——局部重写时正在改的这一篇不该跟它自己比。
@@ -2509,8 +2607,11 @@ pub mod task;
 cargo test --manifest-path src-tauri/Cargo.toml -j 1
 ```
 
-Expected: PASS，测试条数与改动前**持平**（搬走的 3 条在 `job` 模块里重新出现，
-不是新增也不是丢失）。
+Expected: PASS。搬走的 3 条在 `job` 模块里重新出现（不是丢失），
+但 `job.rs` 的代码块里**另有 2 条是全新测试**——
+`a_new_task_starts_queued_without_a_start_time` 与
+`the_terminal_progress_carries_the_given_job_name`——
+所以全量条数应当比改动前**多 2 条**，不是持平。
 
 - [ ] **Step 8: 提交**
 
@@ -4597,6 +4698,8 @@ git commit -m "feat(lib): 注册生成与密钥命令"
 export interface QualityReport {
   /** 正文字数（不含空白）。 */
   words: number
+  /** 字数是否落在提示词要求的区间内。 */
+  wordsOk: boolean
   /**
    * 是否命中禁用词。
    *
@@ -5495,12 +5598,15 @@ type QcState = 'ok' | 'warn' | 'info'
  * **相似度一行不判对错**：阈值是后端的 `similarity::SIMILARITY_THRESHOLD`，
  * 前端再抄一份就会漂移——抄的值一旦过期，界面显示「合格」而实际偏高，
  * 是比不显示更糟的错。判定结论由后端写在 `notes` 里，前端原样显示。
+ *
+ * **字数一行判对错**：结论由后端算好放在 `wordsOk` 里，
+ * 前端不自己比区间（比了也会漂移）。
  */
 const qcRows = computed<{ label: string; state: QcState; detail: string }[]>(() => {
   const r = art.report
   if (!r) return []
   return [
-    { label: '字数', state: 'ok', detail: `${r.words} 字` },
+    { label: '字数', state: r.wordsOk ? 'ok' : 'warn', detail: `${r.words} 字` },
     {
       label: '禁用词',
       state: r.blocked ? 'warn' : 'ok',

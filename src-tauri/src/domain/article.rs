@@ -133,6 +133,7 @@ pub fn history_contents(
     exclude_id: i64,
     limit: i64,
 ) -> Result<Vec<String>, String> {
+    let limit = effective_limit(Some(limit));
     let sql = "SELECT content_md FROM article WHERE ip_id = ?1 AND id <> ?2 \
                ORDER BY id DESC LIMIT ?3";
     let mut stmt = conn
@@ -269,11 +270,25 @@ mod tests {
         let ip_id = seed_ip(&conn);
         let a = insert(&conn, &draft(ip_id, "标题")).expect("写入");
 
+        // **先把修改时间钉成一个旧值**：INSERT 时这两列由数据库默认值填，
+        // 直接断言 `updated_at.is_some()` 证明不了 UPDATE 真的 bump 了它——
+        // 把 UPDATE 里那一列整列删掉，断言照样会绿。
+        conn.execute(
+            "UPDATE article SET updated_at = '2000-01-01 00:00:00' WHERE id = ?1",
+            params![a.id],
+        )
+        .expect("钉住修改时间");
+
         let updated = update_draft(&conn, a.id, "新标题", "新正文", 3, Some("{}"))
             .expect("更新");
         assert_eq!(updated.title, "新标题");
         assert_eq!(updated.content_md, "新正文");
         assert_eq!(updated.status, "draft", "保存草稿不该改状态");
+        assert_ne!(
+            updated.updated_at.as_deref(),
+            Some("2000-01-01 00:00:00"),
+            "更新后修改时间应被刷新"
+        );
         assert!(updated.updated_at.is_some(), "更新后应有修改时间");
     }
 
@@ -314,6 +329,31 @@ mod tests {
         insert(&conn, &draft(ip_id, "乙")).expect("写入");
         assert_eq!(list(&conn, ip_id, None, Some(0)).expect("列出").len(), 1);
         assert_eq!(list(&conn, ip_id, None, Some(9999)).expect("列出").len(), 2);
+    }
+
+    /// **`effective_limit` 的夹取逻辑要直接测**。
+    ///
+    /// `list_clamps_limit` 靠「返回了几行」间接判断，造 2 行数据时
+    /// 「夹到 1000」和「完全不夹」都满足 `len == 2`——上限根本测不出来。
+    /// `domain::material.rs` 当初把这个函数抽成纯函数，正是为了这个。
+    #[test]
+    fn effective_limit_clamps_into_the_allowed_range() {
+        assert_eq!(effective_limit(None), DEFAULT_LIMIT, "没给就用默认条数");
+        assert_eq!(effective_limit(Some(0)), 1, "0 要夹到下限 1");
+        assert_eq!(effective_limit(Some(-5)), 1, "负数要夹到下限 1");
+        assert_eq!(effective_limit(Some(50)), 50, "区间内原样");
+        assert_eq!(effective_limit(Some(MAX_LIMIT)), MAX_LIMIT);
+        assert_eq!(effective_limit(Some(9999)), MAX_LIMIT, "超上限要夹到上限");
+    }
+
+    /// 写入前标题会被裁掉首尾空白，读回来是裁过的。
+    #[test]
+    fn insert_trims_the_title() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let stored = insert(&conn, &draft(ip_id, "  甲  ")).expect("写入");
+        assert_eq!(stored.title, "甲", "标题应被裁掉首尾空白");
     }
 
     /// 历史正文要**排除自己**——局部重写时正在改的这一篇不该跟它自己比。

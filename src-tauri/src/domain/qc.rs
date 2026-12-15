@@ -49,13 +49,20 @@ pub fn count_words(content: &str) -> i64 {
 ///
 /// **解析不出来返回 (0, 0)**，由调用方当作「区间未知」处理——
 /// 宁可不做字数检查，也不要用一个猜出来的区间把好稿子判成残缺。
+///
+/// **区间反了也返回 (0, 0)**：`(min..=max)` 是空区间时 `contains` 恒为 false，
+/// 于是每一篇文章都会被判成「低于下限」。
 pub fn parse_word_range(spec: &str) -> (i64, i64) {
     let nums = digit_runs(spec);
-    match nums.len() {
+    let (min, max) = match nums.len() {
         0 => (0, 0),
         1 => (nums[0], nums[0]),
         _ => (nums[0], nums[1]),
+    };
+    if min > max {
+        return (0, 0);
     }
+    (min, max)
 }
 
 /// 取文本里所有**连续的数字**。
@@ -144,7 +151,10 @@ pub fn check(input: &QcInput<'_>) -> QualityReport {
     } else {
         (min..=max).contains(&words)
     };
-    if !words_ok {
+    if min <= 0 || max <= 0 {
+        // **区间未设定就说未设定**：不写「在区间 0-0 字内」这种自相矛盾的话。
+        notes.push(format!("字数 {words}，字数区间未设定，未做字数检查"));
+    } else if !words_ok {
         let side = if words < min { "低于下限" } else { "高于上限" };
         notes.push(format!("字数 {words} {side}，区间是 {min}-{max} 字"));
     } else {
@@ -199,6 +209,7 @@ pub fn check(input: &QcInput<'_>) -> QualityReport {
 
     QualityReport {
         words,
+        words_ok,
         blocked,
         banned_hits: hits,
         structure_ok,
@@ -256,6 +267,22 @@ mod tests {
         assert_eq!(parse_word_range("1200-2000 字"), (1200, 2000));
         assert_eq!(parse_word_range("800 字"), (800, 800));
         assert_eq!(parse_word_range("没有数字"), (0, 0));
+        // **区间反了当作「未设定」**：空区间会让 contains 恒为 false，
+        // 于是每一篇文章都被判成「低于下限」。
+        assert_eq!(parse_word_range("2000-1200 字"), (0, 0));
+    }
+
+    /// **提示词里的字数区间必须可解析**。
+    ///
+    /// `DEFAULT_WORD_RANGE` 被改坏（比如写成 `"1200~2000"`）时，
+    /// 质检第 2 项会静默地变成「区间未设定」——不报错，只是不再检查字数。
+    #[test]
+    fn the_default_word_range_is_parseable() {
+        assert_eq!(
+            parse_word_range(prompt::DEFAULT_WORD_RANGE),
+            (1200, 2000),
+            "提示词里的字数区间必须能解析出上下限"
+        );
     }
 
     #[test]

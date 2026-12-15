@@ -232,11 +232,17 @@ impl Default for Article {
 /// 不新增列、不改 `001_init.sql`（它已定稿）。
 ///
 /// 字段名全部 camelCase 出参，前端 `src/types/models.ts` 与之一一对应。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct QualityReport {
     /// 正文字数（不含空白）。
     pub words: i64,
+    /// **字数是否落在提示词要求的区间内**。
+    ///
+    /// `words_ok` 曾经只存在于 `notes` 字符串里，前端拿不到可编程判定的结论，
+    /// 于是质检面板把字数那一行写死成「合格」——超区间时界面也在说绿话。
+    /// 现在它是一个真字段，前端直接读它判状态。
+    pub words_ok: bool,
     /// **是否命中禁用词**。
     ///
     /// 命中时文章**照常落库**（状态 `draft`），创作台标红；
@@ -257,6 +263,26 @@ pub struct QualityReport {
     pub notes: Vec<String>,
 }
 
+/// 质检报告的默认态：**一份干净的报告**。
+///
+/// **手写而不是 derive**：派生出来的默认值是
+/// `blocked: false`（干净）却 `structure_ok: false` / `persona_ok: false`（不合格），
+/// 一半干净一半脏——拿它当「没检查过」的样子会误导。
+impl Default for QualityReport {
+    fn default() -> Self {
+        Self {
+            words: 0,
+            words_ok: true,
+            blocked: false,
+            banned_hits: Vec::new(),
+            structure_ok: true,
+            sim_score: None,
+            persona_ok: true,
+            notes: Vec::new(),
+        }
+    }
+}
+
 /// 流式生成的一个文本增量（事件 `task://stream`）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -269,6 +295,9 @@ pub struct StreamChunk {
     /// 本次新增的正文片段。
     pub delta: String,
     /// 最后一块。`done = false` 的后面可能还有。
+    ///
+    /// **失败路径不发 `done = true`**：生成失败时前端永远收不到这一块，
+    /// 只能靠终态进度事件（`task://progress`）判断失败。
     pub done: bool,
 }
 
@@ -736,6 +765,7 @@ mod tests {
     fn quality_report_serializes_camel_case() {
         let r = QualityReport {
             words: 1234,
+            words_ok: true,
             blocked: true,
             banned_hits: vec!["最".to_string()],
             structure_ok: false,
@@ -744,6 +774,7 @@ mod tests {
             notes: vec!["命中禁用词: 最".to_string()],
         };
         let text = serde_json::to_string(&r).expect("序列化");
+        assert!(text.contains("\"wordsOk\""), "实际: {text}");
         assert!(text.contains("\"bannedHits\""), "实际: {text}");
         assert!(text.contains("\"structureOk\""), "实际: {text}");
         assert!(text.contains("\"simScore\""), "实际: {text}");
