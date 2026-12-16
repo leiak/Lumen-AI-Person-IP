@@ -8049,8 +8049,11 @@ describe('创作台 store', () => {
    * 所以**本页面一次只支持一个生成**，第二个在**入口**就被拒绝：
    * **连请求都不发**（`generateArticle` 只被调一次）。
    *
-   * 这条也钉住了「事件只订一遍」：重复订阅会让同一条分片被处理两遍
-   * （正文变成双份），而这里只订了三个事件。
+   * 这条同时钉住两件事：
+   * - **入口守卫还在**：去掉它 → 两个 invoke 都发出去 → `generateArticle` 变两次；
+   * - **在途订阅的去重还在**：两个并发调用 await 的是**同一个**订阅 promise，
+   *   去掉 `listening` 那个在途缓存 → 两个调用各订一遍 → `onEvent` 变六次 →
+   *   重复订阅会把同一条分片处理两遍（正文变成双份）。
    */
   it('并发发起第二次生成时：它被入口守卫拒绝，第一个生成不受影响', async () => {
     let resolveGen: (t: unknown) => void = () => {}
@@ -8059,21 +8062,21 @@ describe('创作台 store', () => {
       () => new Promise((r) => { resolveGen = r }),
     )
     const store = useArticleStore()
-    const p = store.generate(7, null)
     // **同一个 tick 里的第二次点击**（不等第一个发起完）：
-    // 「正在等任务 id」那个窗口里 `generating` 也必须是 true，
-    // 否则双击就能从这道缝里钻进来。
+    // 两个调用会 await **同一个**在途订阅 promise（`listening` 缓存保证的），
+    // 续体按注册顺序跑 → 第一个先过守卫，第二个看到 `generating` 已被顶高 → 被拒。
+    const p = store.generate(7, null)
     const p2 = store.generate(7, null)
-    await p2
     await flush()
 
-    expect(api.generateArticle, '第二个生成不许发 invoke').toHaveBeenCalledTimes(1)
-    expect(toast, '要告诉用户为什么没反应').toHaveBeenCalledWith('已有生成在进行，请等它结束')
     expect(vi.mocked(onEvent), '三个事件只订阅一次').toHaveBeenCalledTimes(3)
+    expect(api.generateArticle, '第二个生成不许发 invoke').toHaveBeenCalledTimes(1)
+    expect(store.generating, '第一个生成还在进行').toBe(true)
+    expect(toast, '要告诉用户为什么没反应').toHaveBeenCalledWith('已有生成在进行，请等它结束')
 
     // 第一个生成照常收尾
     resolveGen(aTask(42))
-    await p
+    await Promise.all([p, p2])
 
     // **同一条分片只处理一遍**：重复订阅会让正文变成双份。
     emit('task://stream', { taskId: 42, articleId: null, delta: '第一段', done: false })
@@ -8720,8 +8723,8 @@ export const useArticleStore = defineStore('article', () => {
   /**
    * 发起生成。**立刻返回**，正文在后台流式产出。
    *
-   * **本页面一次只支持一个生成**：入口处就有**同步**守卫——
-   * 已经有生成在进行时，第二次调用**直接拒绝**（连请求都不发）。
+   * **本页面一次只支持一个生成**：已经有生成在进行时，
+   * 第二次调用**直接拒绝**（连请求都不发）。
    *
    * **为什么不做成真并发**：`streamingTaskId` 只有一个槽，
    * 第二个任务回来时会把第一个的任务 id 顶掉 → 第一个的回执
@@ -8736,31 +8739,46 @@ export const useArticleStore = defineStore('article', () => {
    * @param ipId 人设 id（**不是文章 id**）。
    */
   async function generate(ipId: number, materialId: number | null): Promise<void> {
-    // **入口守卫**：已有生成在进行 → 拒绝这次。
-    // **同步判断**（在任何 await 之前）：双击「生成」时，
-    // 第二个进来时第一个已经把 `pendingGenerates` 加上了 → 这里直接拒绝。
+    // 记下发起时的订阅代：退订发生在下面 await 的期间时，
+    // 终态事件永远收不到，那时不能再把它算成「正在生成」。
+    const gen = listenGeneration
+    const subscribed = await withToast(ensureListening(), '订阅生成事件')
+    if (!subscribed) {
+      // **订阅作废 ≠ 订阅失败**：
+      // - 订阅失败是真正的故障，`withToast` 已经弹过一句中文；
+      // - 订阅作废是「页面在订阅 resolve 之前就离开了」。
+      // 两者都用 `false` 表示，调用方分不清，所以这里补一句中文。
+      if (gen !== listenGeneration) toastError('本次生成已取消: 页面已离开')
+      return
+    }
+    // **入口守卫在订阅之后**：已有生成在进行 → 拒绝这次（连请求都不发）。
+    //
+    // **为什么非得排在订阅后面**：守卫要在**订阅成功之后**才判断，
+    // 这样两个并发的调用会**先共用同一次订阅**（这正是 `listening`
+    // 那个在途缓存要干的活），订阅完成后两个调用才逐个跑下面的守卫。
+    //
+    // **并发时只有一个能过，靠的是 promise 续体的执行顺序**：
+    // 两个调用 await 的是**同一个** promise（`listening` 缓存保证的），
+    // 续体按**注册顺序**执行 → 第一个续体先跑 → 它在下一个 await 之前
+    // **同步**把 `pendingGenerates` 加上去 → 第二个续体跑到守卫时
+    // `generating` 已经是 true → 被拒绝 → **只有一个 invoke 发得出去**。
+    //
+    // **守卫放在订阅之前**的话，第二个调用在到达 `ensureListening()`
+    // 之前就被挡掉了 → 「两个 `ensureListening()` 并发」这个状态
+    // 从公开 API **造不出来** → 订阅去重的效果就**测不到**。
     if (generating.value) {
       toastError('已有生成在进行，请等它结束')
       return
     }
+    // **错误文案在守卫之后才清**：被拒绝的那次调用**不该**把
+    // 第一次的错误文案清掉。
     lastError.value = null
-    // **`pendingGenerates` 在最前面加**：点了按钮那一刻 `generating` 就该是 true。
-    // 早先它是 `ensureListening()` 之后才加的，于是「正在等任务 id」这个窗口里
-    // `generating` 还是 false——双击就能从这道缝里钻进来。
+    // **`pendingGenerates` 的语义是「已发起但还没拿到任务记录」**：
+    // 它同时也是早到事件缓冲的判据（`pendingGenerates > 0` = 正在等任务 id）。
+    // 守卫之后、invoke 之前加：这时请求还没发出去，
+    // 本次任务的任何事件都还不可能到 → 语义是准的。
     pendingGenerates.value += 1
     try {
-      // 记下发起时的订阅代：退订发生在下面 await 的期间时，
-      // 终态事件永远收不到，那时不能再把它算成「正在生成」。
-      const gen = listenGeneration
-      const subscribed = await withToast(ensureListening(), '订阅生成事件')
-      if (!subscribed) {
-        // **订阅作废 ≠ 订阅失败**：
-        // - 订阅失败是真正的故障，`withToast` 已经弹过一句中文；
-        // - 订阅作废是「页面在订阅 resolve 之前就离开了」。
-        // 两者都用 `false` 表示，调用方分不清，所以这里补一句中文。
-        if (gen !== listenGeneration) toastError('本次生成已取消: 页面已离开')
-        return
-      }
       const task = await withToast(generateArticle(ipId, materialId), '发起生成')
       if (!task) return
       // **终态可能比 invoke 返回先到**（后端先起后台任务、再返回任务记录）。
@@ -8833,23 +8851,27 @@ export const useArticleStore = defineStore('article', () => {
   async function rewriteSection(start: number, end: number): Promise<void> {
     const a = current.value
     if (!a) return
-    // **入口守卫**：与 `generate()` 同一条规矩——**一次只支持一个生成**。
+    // 记下发起时的订阅代：理由与 `generate()` 一样。
+    const gen = listenGeneration
+    const subscribed = await withToast(ensureListening(), '订阅生成事件')
+    if (!subscribed) {
+      // **订阅作废 ≠ 订阅失败**：理由与 `generate()` 一样。
+      if (gen !== listenGeneration) toastError('本次重写已取消: 页面已离开')
+      return
+    }
+    // **入口守卫在订阅之后**：与 `generate()` 同一条规矩——**一次只支持一个生成**。
+    // 排在订阅之后的理由（并发的续体顺序、`listening` 缓存的可测性）
+    // 见 `generate()` 里的说明。
     if (generating.value) {
       toastError('已有生成在进行，请等它结束')
       return
     }
+    // **错误文案在守卫之后才清**：被拒绝的那次不该把上次的错误文案清掉。
     lastError.value = null
-    // **`pendingGenerates` 在最前面加**：理由与 `generate()` 一样
-    // （点击那一刻 `generating` 就得是 true，窗口才关得住）。
+    // **`pendingGenerates` 在守卫之后、invoke 之前加**：理由与 `generate()` 一样
+    // （语义是「已发起但还没拿到任务记录」）。
     pendingGenerates.value += 1
     try {
-      const gen = listenGeneration
-      const subscribed = await withToast(ensureListening(), '订阅生成事件')
-      if (!subscribed) {
-        // **订阅作废 ≠ 订阅失败**：理由与 `generate()` 一样。
-        if (gen !== listenGeneration) toastError('本次重写已取消: 页面已离开')
-        return
-      }
       const task = await withToast(regenerateSection(a.id, start, end), '发起局部重写')
       if (!task) return
       // 早到的终态（回执或失败）同样要认领——理由与 `generate()` 一样。

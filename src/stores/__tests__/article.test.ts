@@ -445,8 +445,11 @@ describe('创作台 store', () => {
    * 所以**本页面一次只支持一个生成**，第二个在**入口**就被拒绝：
    * **连请求都不发**（`generateArticle` 只被调一次）。
    *
-   * 这条也钉住了「事件只订一遍」：重复订阅会让同一条分片被处理两遍
-   * （正文变成双份），而这里只订了三个事件。
+   * 这条同时钉住两件事：
+   * - **入口守卫还在**：去掉它 → 两个 invoke 都发出去 → `generateArticle` 变两次；
+   * - **在途订阅的去重还在**：两个并发调用 await 的是**同一个**订阅 promise，
+   *   去掉 `listening` 那个在途缓存 → 两个调用各订一遍 → `onEvent` 变六次 →
+   *   重复订阅会把同一条分片处理两遍（正文变成双份）。
    */
   it('并发发起第二次生成时：它被入口守卫拒绝，第一个生成不受影响', async () => {
     let resolveGen: (t: unknown) => void = () => {}
@@ -455,21 +458,21 @@ describe('创作台 store', () => {
       () => new Promise((r) => { resolveGen = r }),
     )
     const store = useArticleStore()
-    const p = store.generate(7, null)
     // **同一个 tick 里的第二次点击**（不等第一个发起完）：
-    // 「正在等任务 id」那个窗口里 `generating` 也必须是 true，
-    // 否则双击就能从这道缝里钻进来。
+    // 两个调用会 await **同一个**在途订阅 promise（`listening` 缓存保证的），
+    // 续体按注册顺序跑 → 第一个先过守卫，第二个看到 `generating` 已被顶高 → 被拒。
+    const p = store.generate(7, null)
     const p2 = store.generate(7, null)
-    await p2
     await flush()
 
-    expect(api.generateArticle, '第二个生成不许发 invoke').toHaveBeenCalledTimes(1)
-    expect(toast, '要告诉用户为什么没反应').toHaveBeenCalledWith('已有生成在进行，请等它结束')
     expect(vi.mocked(onEvent), '三个事件只订阅一次').toHaveBeenCalledTimes(3)
+    expect(api.generateArticle, '第二个生成不许发 invoke').toHaveBeenCalledTimes(1)
+    expect(store.generating, '第一个生成还在进行').toBe(true)
+    expect(toast, '要告诉用户为什么没反应').toHaveBeenCalledWith('已有生成在进行，请等它结束')
 
     // 第一个生成照常收尾
     resolveGen(aTask(42))
-    await p
+    await Promise.all([p, p2])
 
     // **同一条分片只处理一遍**：重复订阅会让正文变成双份。
     emit('task://stream', { taskId: 42, articleId: null, delta: '第一段', done: false })
