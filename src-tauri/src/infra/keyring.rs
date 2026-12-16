@@ -53,6 +53,44 @@ pub fn delete_secret(service: &str, user: &str) -> Result<(), String> {
         .map_err(|e| keyring_error("删除钥匙串条目失败", &e))
 }
 
+/// 删掉一条记录。**记录不存在时返回 `Ok`**。
+///
+/// 「清除密钥」按钮点两遍不该报错——第一次删成功，第二次是空操作。
+///
+/// **为什么不在 `delete_secret` 里直接这么干**：那个函数是通用出口，
+/// 「删一个确实存在的东西」失败了要报错；本函数专供「清除密钥」这类
+/// **幂等删除**的场景用。
+pub fn delete_secret_if_exists(service: &str, user: &str) -> Result<(), String> {
+    let entry =
+        Entry::new(service, user).map_err(|e| keyring_error("打开钥匙串条目失败", &e))?;
+    match entry.delete_credential() {
+        Ok(()) => Ok(()),
+        // **只放过「没有这条记录」**：其它错误（钥匙串打不开、内容坏了）
+        // 照样要报出来——静默吞掉它们会让用户以为密钥删掉了，其实还在。
+        Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(keyring_error("删除钥匙串条目失败", &e)),
+    }
+}
+
+/// 测试专用的**全局锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
+///
+/// 多个测试线程同时动它会**偶发丢条目**——`CredWriteW` 返回成功，
+/// 紧接着的 `CredReadW` 却报「没有这条记录」。
+/// 凭据集在并发改动时会重载，落盘慢的那次写入就凭空消失了。
+/// （实测：钥匙串测试并行跑 200 次，失败 3～5 次。）
+///
+/// **所有碰钥匙串的测试都要先拿这把锁**，测试之间才不会互相踩。
+#[cfg(test)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 拿测试锁。
+///
+/// **锁被毒化也要拿**：前一个测试 panic 不该让后面的测试全挂。
+#[cfg(test)]
+pub(crate) fn lock_for_test() -> std::sync::MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,6 +99,7 @@ mod tests {
     /// 故只做不依赖系统能力的健全性检查，实际读写在应用内手工验证。
     #[test]
     fn error_messages_are_human_readable() {
+        let _guard = lock_for_test();
         let err = get_secret("com.lumen.personip.test", "nonexistent-entry-xyz")
             .unwrap_err();
         assert!(err.contains("钥匙串"), "错误文案须含「钥匙串」，实际: {err}");
@@ -106,6 +145,7 @@ mod tests {
     /// 用专用测试条目名，不碰任何真实凭据。
     #[test]
     fn set_get_delete_round_trip() {
+        let _guard = lock_for_test();
         let service = "com.lumen.personip.test";
         let user = "round-trip-test";
         let secret = "test-secret-value";
@@ -115,5 +155,15 @@ mod tests {
         assert_eq!(got, secret, "读出的密钥应与写入一致");
         delete_secret(service, user).expect("删除钥匙串");
         assert!(get_secret(service, user).is_err(), "删除后应读不到");
+    }
+
+    /// 幂等删除：删一条不存在的记录**不算错**。
+    #[test]
+    fn deleting_a_missing_entry_is_not_an_error() {
+        let _guard = lock_for_test();
+        let service = "com.lumen.personip.test";
+        let user = "delete-missing-test";
+        let _ = delete_secret_if_exists(service, user);
+        delete_secret_if_exists(service, user).expect("删不存在的记录不该报错");
     }
 }

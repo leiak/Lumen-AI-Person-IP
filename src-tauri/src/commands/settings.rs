@@ -1,4 +1,5 @@
-use crate::infra::config::Settings;
+use crate::infra::config::{Settings, DEFAULT_KEYRING_SERVICE};
+use crate::infra::keyring;
 use crate::state::AppState;
 
 /// 读取应用设置。API Key 不在此返回——它只在系统钥匙串里。
@@ -54,4 +55,173 @@ pub async fn ping(state: tauri::State<'_, AppState>) -> Result<String, String> {
     })
     .await
     .map_err(|e| crate::error::blocked_task_failed("健康检查", &e))?
+}
+
+/// 写入模型密钥。
+///
+/// **明文只进系统钥匙串**：不落配置文件、不进日志、**不回前端**。
+/// 命令返回 `()`——没有任何明文会穿过这条边界。
+#[tauri::command]
+pub async fn set_api_key(
+    state: tauri::State<'_, AppState>,
+    api_key: String,
+) -> Result<(), String> {
+    let settings = state.settings()?;
+    tauri::async_runtime::spawn_blocking(move || store_api_key(&settings, &api_key))
+        .await
+        .map_err(|e| crate::error::blocked_task_failed("保存模型密钥", &e))?
+}
+
+/// 查有没有配模型密钥。**只回有没有，绝不回明文**。
+///
+/// 钥匙串读不出来（没这条记录 / 钥匙串打不开）都算「没有」——
+/// 这里问的是「配没配」，不是「钥匙串健康吗」。
+///
+/// **读钥匙串是阻塞 IO**（它要去问操作系统的凭据管理器），
+/// 在 `async` 命令里直接调会占住 tokio 的工作线程——
+/// 同文件的另两个命令都走了 `spawn_blocking`，这个也得走。
+#[tauri::command]
+pub async fn has_api_key(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    let settings = state.settings()?;
+    tauri::async_runtime::spawn_blocking(move || api_key_present(&settings))
+        .await
+        .map_err(|e| crate::error::blocked_task_failed("读取模型密钥状态", &e))
+}
+
+/// 删掉模型密钥。**删不存在的记录不算错**。
+#[tauri::command]
+pub async fn delete_api_key(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let settings = state.settings()?;
+    tauri::async_runtime::spawn_blocking(move || clear_api_key(&settings))
+        .await
+        .map_err(|e| crate::error::blocked_task_failed("删除模型密钥", &e))?
+}
+
+/// 把密钥写进钥匙串。
+///
+/// **服务名用 Rust 侧的常量** `DEFAULT_KEYRING_SERVICE`，
+/// **不用** `settings.llm.keyring_service`：后者前端可写，
+/// 照它取就等于允许 webview 把密钥写进任意凭据条目。
+/// 前端能配的只有**条目名**（`keyring_user`）。
+pub fn store_api_key(settings: &Settings, api_key: &str) -> Result<(), String> {
+    let secret = api_key.trim();
+    if secret.is_empty() {
+        return Err("模型密钥不能为空".to_string());
+    }
+    keyring::set_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user, secret)
+}
+
+/// 有没有配密钥。**只回有没有**。
+pub fn api_key_present(settings: &Settings) -> bool {
+    match keyring::get_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user) {
+        Ok(k) => !k.trim().is_empty(),
+        Err(e) => {
+            tracing::debug!(error = %e, "读取模型密钥失败，按「没配」处理");
+            false
+        }
+    }
+}
+
+/// 删掉密钥。**没有这条记录也算成功**。
+pub fn clear_api_key(settings: &Settings) -> Result<(), String> {
+    keyring::delete_secret_if_exists(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 造一份**只用于测试**的设置：钥匙串条目名带测试前缀，
+    /// 不碰用户真实的那条。
+    fn test_settings(user: &str) -> Settings {
+        let mut s = Settings::default();
+        s.llm.keyring_user = user.to_string();
+        s
+    }
+
+    /// 写入 → 有 → 删除 → 没有。
+    ///
+    /// **全程不把明文回前端**：`api_key_present` 的返回类型是 `bool`，
+    /// 结构上就带不出明文——这是「明文永不回前端」这条硬约束的落点。
+    #[test]
+    fn api_key_round_trip_never_exposes_the_plaintext() {
+        let _guard = crate::infra::keyring::lock_for_test();
+        let settings = test_settings("test-api-key-round-trip");
+        let secret = "sk-test-1234567890";
+        // 清掉可能的残留
+        let _ = clear_api_key(&settings);
+
+        store_api_key(&settings, secret).expect("写入密钥");
+        assert!(api_key_present(&settings), "写入后应查得到");
+
+        clear_api_key(&settings).expect("删除密钥");
+        assert!(!api_key_present(&settings), "删除后应查不到");
+    }
+
+    /// 空密钥是**配置错误**，不该写进钥匙串。
+    #[test]
+    fn an_empty_api_key_is_rejected() {
+        let _guard = crate::infra::keyring::lock_for_test();
+        let settings = test_settings("test-api-key-empty");
+        let err = store_api_key(&settings, "   ").expect_err("空密钥应报错");
+        assert!(err.contains("不能为空"), "实际: {err}");
+        assert!(!api_key_present(&settings), "空密钥不该写进去");
+    }
+
+    /// 钥匙串里存着**空白**密钥时，也算「没配」。
+    ///
+    /// `store_api_key` 拒收空密钥，但钥匙串里的内容不由本进程独占——
+    /// 别的写入方（轻量模型那条条目、手工写进凭据管理器）都可能留下空白值。
+    ///
+    /// 这一条钉住 `api_key_present` 里「空白 == 没有」那半截判断：
+    /// **少了它，把 `!k.trim().is_empty()` 换成 `true` 也能全绿**——
+    /// 删掉条目后走的是 `Err` 分支，`Ok` 分支的空白值从来没被触达过。
+    #[test]
+    fn a_blank_secret_in_the_keyring_counts_as_absent() {
+        let _guard = crate::infra::keyring::lock_for_test();
+        let settings = test_settings("test-api-key-blank");
+        let _ = clear_api_key(&settings);
+        // **绕开 `store_api_key`**：它本来就拒收空白密钥。
+        // 这里要造的是「钥匙串里已经躺着空白值」这个状态。
+        keyring::set_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user, "   ")
+            .expect("写入空白密钥");
+        assert!(!api_key_present(&settings), "空白密钥不该算「已配置」");
+
+        let _ = clear_api_key(&settings);
+    }
+
+    /// 删一条不存在的记录**不算错**——「清除密钥」按钮点两遍不该报错。
+    #[test]
+    fn deleting_a_missing_api_key_is_not_an_error() {
+        let _guard = crate::infra::keyring::lock_for_test();
+        let settings = test_settings("test-api-key-missing");
+        let _ = clear_api_key(&settings);
+        clear_api_key(&settings).expect("删不存在的记录不该报错");
+    }
+
+    /// **服务名必须是 Rust 侧的常量**：前端能改的只有条目名。
+    ///
+    /// 守的是头号硬约束的前半截——若有人改成读 `settings.llm.keyring_service`
+    /// （那个字段前端可写），webview 就能把密钥写进任意凭据条目。
+    #[test]
+    fn the_keyring_service_name_is_not_user_configurable() {
+        let _guard = crate::infra::keyring::lock_for_test();
+        let mut settings = test_settings("test-api-key-service-name");
+        // 前端把服务名改成了别的。
+        settings.llm.keyring_service = "evil-service".to_string();
+
+        let _ = clear_api_key(&settings);
+        store_api_key(&settings, "sk-test-9999").expect("写入密钥");
+
+        // 密钥必须落在**常量**那个服务名下：改后的 `keyring_service` 被无视。
+        let under_constant =
+            keyring::get_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user)
+                .expect("常量服务名下应能读到");
+        assert_eq!(under_constant, "sk-test-9999");
+        // 前端指定的那个服务名下**不该有**这条记录。
+        let under_evil = keyring::get_secret("evil-service", &settings.llm.keyring_user);
+        assert!(under_evil.is_err(), "前端指定的服务名必须被无视");
+
+        let _ = clear_api_key(&settings);
+    }
 }

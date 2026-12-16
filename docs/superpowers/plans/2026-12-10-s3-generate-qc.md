@@ -6010,16 +6010,56 @@ pub fn delete_secret_if_exists(service: &str, user: &str) -> Result<(), String> 
         Err(e) => Err(keyring_error("删除钥匙串条目失败", &e)),
     }
 }
+
+/// 测试专用的**全局锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
+///
+/// 多个测试线程同时动它会**偶发丢条目**——`CredWriteW` 返回成功，
+/// 紧接着的 `CredReadW` 却报「没有这条记录」。
+/// 凭据集在并发改动时会重载，落盘慢的那次写入就凭空消失了。
+/// （实测：钥匙串测试并行跑 200 次，失败 3～5 次。）
+///
+/// **所有碰钥匙串的测试都要先拿这把锁**，测试之间才不会互相踩。
 ```
+
+再追加一把**测试专用的全局锁**——钥匙串是**进程外**的共享资源，
+多个测试线程同时动它会**偶发丢条目**（`CredWriteW` 返回成功，
+紧接着的 `CredReadW` 却报「没有这条记录」）。
+**所有碰钥匙串的测试都要先拿这把锁**：
+
+```rust
+/// 测试专用的**全局锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
+///
+/// 多个测试线程同时动它会**偶发丢条目**——`CredWriteW` 返回成功，
+/// 紧接着的 `CredReadW` 却报「没有这条记录」。
+/// 凭据集在并发改动时会重载，落盘慢的那次写入就凭空消失了。
+/// （实测：钥匙串测试并行跑 200 次，失败 3～5 次。）
+///
+/// **所有碰钥匙串的测试都要先拿这把锁**，测试之间才不会互相踩。
+#[cfg(test)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 拿测试锁。
+///
+/// **锁被毒化也要拿**：前一个测试 panic 不该让后面的测试全挂。
+#[cfg(test)]
+pub(crate) fn lock_for_test() -> std::sync::MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+```
+
+> **本文件里原有的三条测试也要各加一行 `let _guard = lock_for_test();`**——
+> 它们同样会读写真实钥匙串，不加锁就跟新测试互相踩。
 
 - [ ] **Step 2: 给钥匙串补一条测试**
 
-在 `src-tauri/src/infra/keyring.rs` 的 `mod tests` 里追加：
+在 `src-tauri/src/infra/keyring.rs` 的 `mod tests` 里追加
+（**先拿 Step 1 那把测试锁**——这条测试会动真实钥匙串）：
 
 ```rust
     /// 幂等删除：删一条不存在的记录**不算错**。
     #[test]
     fn deleting_a_missing_entry_is_not_an_error() {
+        let _guard = lock_for_test();
         let service = "com.lumen.personip.test";
         let user = "delete-missing-test";
         let _ = delete_secret_if_exists(service, user);
@@ -6164,7 +6204,10 @@ pub fn clear_api_key(settings: &Settings) -> Result<(), String> {
 
 - [ ] **Step 4: 给密钥命令补测试**
 
-在 `src-tauri/src/commands/settings.rs` 的末尾追加：
+在 `src-tauri/src/commands/settings.rs` 的末尾追加
+（**每条测试都先拿 Step 1 那把测试锁**——它们会动真实钥匙串，
+不拿锁就跟 `infra/keyring.rs` 的测试互相踩，
+`CredWriteW` 说成功、紧接着的 `CredReadW` 却报「没有这条记录」）：
 
 ```rust
 #[cfg(test)]
@@ -6185,6 +6228,7 @@ mod tests {
     /// 结构上就带不出明文——这是「明文永不回前端」这条硬约束的落点。
     #[test]
     fn api_key_round_trip_never_exposes_the_plaintext() {
+        let _guard = crate::infra::keyring::lock_for_test();
         let settings = test_settings("test-api-key-round-trip");
         let secret = "sk-test-1234567890";
         // 清掉可能的残留
@@ -6200,15 +6244,39 @@ mod tests {
     /// 空密钥是**配置错误**，不该写进钥匙串。
     #[test]
     fn an_empty_api_key_is_rejected() {
+        let _guard = crate::infra::keyring::lock_for_test();
         let settings = test_settings("test-api-key-empty");
         let err = store_api_key(&settings, "   ").expect_err("空密钥应报错");
         assert!(err.contains("不能为空"), "实际: {err}");
         assert!(!api_key_present(&settings), "空密钥不该写进去");
     }
 
+    /// 钥匙串里存着**空白**密钥时，也算「没配」。
+    ///
+    /// `store_api_key` 拒收空密钥，但钥匙串里的内容不由本进程独占——
+    /// 别的写入方（轻量模型那条条目、手工写进凭据管理器）都可能留下空白值。
+    ///
+    /// 这一条钉住 `api_key_present` 里「空白 == 没有」那半截判断：
+    /// **少了它，把 `!k.trim().is_empty()` 换成 `true` 也能全绿**——
+    /// 删掉条目后走的是 `Err` 分支，`Ok` 分支的空白值从来没被触达过。
+    #[test]
+    fn a_blank_secret_in_the_keyring_counts_as_absent() {
+        let _guard = crate::infra::keyring::lock_for_test();
+        let settings = test_settings("test-api-key-blank");
+        let _ = clear_api_key(&settings);
+        // **绕开 `store_api_key`**：它本来就拒收空白密钥。
+        // 这里要造的是「钥匙串里已经躺着空白值」这个状态。
+        keyring::set_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user, "   ")
+            .expect("写入空白密钥");
+        assert!(!api_key_present(&settings), "空白密钥不该算「已配置」");
+
+        let _ = clear_api_key(&settings);
+    }
+
     /// 删一条不存在的记录**不算错**——「清除密钥」按钮点两遍不该报错。
     #[test]
     fn deleting_a_missing_api_key_is_not_an_error() {
+        let _guard = crate::infra::keyring::lock_for_test();
         let settings = test_settings("test-api-key-missing");
         let _ = clear_api_key(&settings);
         clear_api_key(&settings).expect("删不存在的记录不该报错");
@@ -6220,6 +6288,7 @@ mod tests {
     /// （那个字段前端可写），webview 就能把密钥写进任意凭据条目。
     #[test]
     fn the_keyring_service_name_is_not_user_configurable() {
+        let _guard = crate::infra::keyring::lock_for_test();
         let mut settings = test_settings("test-api-key-service-name");
         // 前端把服务名改成了别的。
         settings.llm.keyring_service = "evil-service".to_string();
@@ -6248,7 +6317,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib keyring -j 1
 cargo test --manifest-path src-tauri/Cargo.toml --lib commands::settings -j 1
 ```
 
-Expected: PASS（钥匙串 4 条 + 密钥命令 4 条）。
+Expected: PASS（钥匙串 4 条 + 密钥命令 5 条）。
 
 - [ ] **Step 6: 提交**
 
