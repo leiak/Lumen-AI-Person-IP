@@ -136,10 +136,30 @@ describe('api/article 质检报告解析', () => {
     expect(parseQualityReport(JSON.stringify(aReport))).toEqual(aReport)
   })
 
+  /**
+   * **`simScore` 的 `null` 是合法值**，不是「字段缺失」。
+   *
+   * `null` 表示「没有可比的历史文章」（这个人设下的第一篇）——
+   * 后端 `models::QualityReport` 的 `sim_score` 是 `Option<f64>`，
+   * 没有 `#[serde(default)]` 也没有 `skip_serializing_if`，
+   * 所以 `None` **一定**序列化成 `null`。
+   */
+  it('simScore 为 null 时也能解析出来', () => {
+    const raw = { ...aReport, simScore: null }
+    expect(parseQualityReport(JSON.stringify(raw))).toEqual(raw)
+  })
+
   it('空内容与空白都算「没有报告」', () => {
     expect(parseQualityReport(null)).toBeNull()
     expect(parseQualityReport('')).toBeNull()
     expect(parseQualityReport('   ')).toBeNull()
+  })
+
+  it('undefined 也算「没有报告」，且不抛错', () => {
+    // **只挡 `null` 的话，`undefined` 会走到 `.trim()` 上抛 TypeError**——
+    // 那与「解析失败返回 null，不抛错」的承诺相悖。
+    expect(() => parseQualityReport(undefined)).not.toThrow()
+    expect(parseQualityReport(undefined)).toBeNull()
   })
 
   it('不是 JSON 的文本解析不出报告，且不抛错', () => {
@@ -160,5 +180,31 @@ describe('api/article 质检报告解析', () => {
     // 数组不是报告
     expect(parseQualityReport('[]')).toBeNull()
     expect(parseQualityReport('null')).toBeNull()
+  })
+
+  /**
+   * **八个字段每一个都要验。**
+   *
+   * 少验一个，那一个字段就是 `undefined`——类型上却会被当成
+   * `boolean` / `number | null`，那是**类型撒谎**：
+   * 质检面板会把「字数合格」显示成不合格、「人设一致」显示成不一致、
+   * `simScore` 渲染出「最高 undefined%」。
+   * **那比没有报告更糟**：用户会以为质检真的判了不合格。
+   *
+   * 所以缺任何一个字段都必须**整个当「没有报告」**。
+   */
+  it('八个字段缺任何一个都解析不出报告', () => {
+    // 少一个布尔字段
+    expect(parseQualityReport(JSON.stringify({ ...aReport, wordsOk: undefined }))).toBeNull()
+    expect(parseQualityReport(JSON.stringify({ ...aReport, structureOk: undefined }))).toBeNull()
+    expect(parseQualityReport(JSON.stringify({ ...aReport, personaOk: undefined }))).toBeNull()
+    // **`simScore` 的键整个缺失** ≠ `simScore: null`：
+    // 前者是「字段没有」，后者是「没有可比的历史文章」。
+    expect(parseQualityReport(JSON.stringify({ ...aReport, simScore: undefined }))).toBeNull()
+    // 类型不对
+    expect(parseQualityReport(JSON.stringify({ ...aReport, simScore: '0.5' }))).toBeNull()
+    expect(parseQualityReport(JSON.stringify({ ...aReport, wordsOk: 'yes' }))).toBeNull()
+    expect(parseQualityReport(JSON.stringify({ ...aReport, structureOk: 1 }))).toBeNull()
+    expect(parseQualityReport(JSON.stringify({ ...aReport, personaOk: 'yes' }))).toBeNull()
   })
 })

@@ -32,7 +32,14 @@ import type { Article, ArticleReady, QualityReport, StreamChunk } from '../types
 const EARLY_EVENTS_MAX = 64
 
 /**
- * 终态进度只说「生成失败」，**不带详情**——失败详情在**任务行**里。
+ * 终态进度的文案**不止一种**：有「生成失败」「生成已取消」「任务异常中断」
+ * 「生成完成」（后端 `commands/article.rs` 的 `finish_task` 与 `run_generate_job`，
+ * 以及 `commands/job.rs` 的 panic 分支）。
+ *
+ * **「生成失败」只是其中一种**，不是唯一的一种。
+ *
+ * **失败详情在任务行里**（任务中心看），**进度文案本身不带错误详情**——
+ * 「生成失败」只有四个字，不带原因。
  *
  * 这里是**错误文案**（不是进度文案）：冒号用半角「: 」，
  * 与 `save_draft` 的错误文案同一口径；一条消息里不许两种冒号并存。
@@ -42,9 +49,10 @@ const GENERATE_FAILED = '生成失败，详情见任务中心'
 /**
  * 把终态进度里的文案变成创作台的错误文案。
  *
- * **后端给的中文优先**：终态进度的文案是「生成失败」，
- * 任务体崩了时是「任务异常中断」——都比笼统的兜底文案具体。
- * 万一后端哪天给了英文，就退回兜底文案（界面只说中文）。
+ * **后端给的中文优先**：用户自己点的取消，后端给的是「生成已取消」——
+ * 那就显示「生成已取消」，**不要**改写成「生成失败」（那是倒退：
+ * 用户会以为出错了，而他刚刚点的就是取消）。
+ * 万一后端哪天给了英文，才退回兜底文案（界面只说中文）。
  */
 function failureText(msg: string): string {
   if (msg.includes('生成失败')) return GENERATE_FAILED
@@ -200,16 +208,23 @@ export const useArticleStore = defineStore('article', () => {
    * 处理生成任务的进度事件。
    *
    * **只用它收尾**：失败的详情在**任务行**里（任务中心看），
-   * 进度文案只有「生成失败」四个字——这是 S3 起的严格口径。
+   * 进度文案**本身不带错误详情**（「生成失败」只有四个字）。
    *
    * **成功时这条事件会被忽略**：后端**先发完成回执、再发终态进度**，
    * 回执已经把 `streamingTaskId` 清成 `null`了。
-   * 于是「终态进度到达时任务 id 还在」= **这次失败了**。
+   * 于是「终态进度到达时任务 id 还在」= **这次没成**
+   * （终态进度的文案有四种：生成失败 / 生成已取消 / 任务异常中断 / 生成完成）。
    */
   function onProgress(p: { job: string; taskId: number; done: boolean; msg: string }): void {
     if (p.job !== 'generate_article') return
     if (!p.done) return
     if (p.taskId !== streamingTaskId.value) {
+      // **成功那次的尾巴**：后端保证**先发完成回执、再发终态进度**，
+      // 所以回执已经进了缓冲时，这条进度就是成功那次的尾巴——**直接忽略**。
+      //
+      // **不看文案**（不去匹配「生成完成」四个字）：那是把后端的措辞抄进前端，
+      // 措辞一改就失效。判据是**同一个 task id 的回执已经到过**。
+      if (earlyReady.has(p.taskId)) return
       // **早到**：invoke 还没回来，终态进度就到了。
       // 同上：只在「正在等任务 id」时才存着。
       if (pendingGenerates.value > 0) {
@@ -328,6 +343,8 @@ export const useArticleStore = defineStore('article', () => {
         return
       }
       streamingTaskId.value = task.id
+      // **这里清空是对的**：生成的是一篇**新文章**，旧正文本来就不该留着。
+      // （局部重写正相反——它改的是同一篇，`rewriteSection()` 里**不能**清空。）
       streaming.value = ''
     } finally {
       pendingGenerates.value -= 1
@@ -365,6 +382,15 @@ export const useArticleStore = defineStore('article', () => {
    *
    * **区间是 UTF-16 下标**（`textarea.selectionStart` / `selectionEnd`），
    * 原样传给后端——前端**不换算**。
+   *
+   * **不清空 `streaming`**：局部重写是**改同一篇文章**
+   * （后端 `regenerate_section` 是「回填原文章」），
+   * 而且它**不是流式**的——新正文到达之前，编辑框里保持原来那段。
+   *
+   * 清空的话：界面上正文在**点下按钮那一刻**就没了，
+   * 失败时更是**永久停在空白**——用户刚才那段正文在界面上消失了，
+   * 他会以为改坏了（其实后端根本没改，原文还在库里）。
+   * 新正文到了之后 `applyReady` 会整体换掉它。
    */
   async function rewriteSection(start: number, end: number): Promise<void> {
     const a = current.value
@@ -381,7 +407,6 @@ export const useArticleStore = defineStore('article', () => {
       if (consumeEarly(task.id)) return
       if (gen !== listenGeneration) return
       streamingTaskId.value = task.id
-      streaming.value = ''
     } finally {
       pendingGenerates.value -= 1
     }

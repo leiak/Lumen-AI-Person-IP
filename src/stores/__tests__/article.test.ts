@@ -212,6 +212,52 @@ describe('创作台 store', () => {
     expect(store.lastError).toContain('生成失败')
   })
 
+  /**
+   * **终态进度的文案有四种**，不是一种。
+   *
+   * 后端给的是「生成已取消」时，界面就要说「生成已取消」——
+   * **不能**改写成「生成失败」：用户自己点的取消，
+   * 显示「失败」是倒退（他会以为出错了）。
+   */
+  it('终态进度是「生成已取消」时就说取消，不说失败', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    handlers['task://progress']?.({
+      job: 'generate_article',
+      taskId: 42,
+      pct: 100,
+      msg: '生成已取消',
+      done: true,
+    })
+
+    expect(store.lastError).toBe('生成已取消')
+    expect(store.lastError, '取消不是失败').not.toContain('生成失败')
+    expect(store.generating).toBe(false)
+  })
+
+  /**
+   * 任务体崩了时后端给的是「任务异常中断」——
+   * 那句话比笼统的「生成失败」具体，**照原样留着**。
+   */
+  it('终态进度是「任务异常中断」时保留后端原话', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    handlers['task://progress']?.({
+      job: 'generate_article',
+      taskId: 42,
+      pct: 100,
+      msg: '任务异常中断',
+      done: true,
+    })
+
+    expect(store.lastError).toBe('任务异常中断')
+    expect(store.generating).toBe(false)
+  })
+
   it('采集任务的进度不影响创作台', async () => {
     const store = useArticleStore()
     await store.generate(7, null)
@@ -227,6 +273,89 @@ describe('创作台 store', () => {
 
     expect(store.generating).toBe(true)
     expect(store.lastError).toBeNull()
+  })
+
+  /**
+   * **局部重写不许清空 `streaming`。**
+   *
+   * 创作台的编辑框是 `watch(() => art.streaming, v => { draftBody.value = v })`
+   * 喂的：`streaming` 一清空，编辑框**立刻**就没了——
+   * 不是「等重写完了才换」，是**点下按钮那一刻就空了**。
+   *
+   * 而局部重写要走一次模型调用，可能要几十秒。
+   */
+  it('局部重写发起后不会清空编辑框里的正文', async () => {
+    const store = useArticleStore()
+    await store.selectArticle(1)
+    expect(store.streaming).toBe('正文')
+
+    await store.rewriteSection(0, 2)
+
+    expect(store.streaming, '局部重写不是流式的，正文要保持原样').toBe('正文')
+    expect(store.generating).toBe(true)
+  })
+
+  /**
+   * **重写失败时，正文更不能消失。**
+   *
+   * 早先 `rewriteSection` 里那句 `streaming.value = ''` 会让失败路径
+   * 把编辑框**永久停在空白**——用户刚才那段正文在界面上消失了，
+   * 他会以为改坏了（其实后端根本没改，原文还在库里）。
+   */
+  it('局部重写失败时不会把用户的正文清空', async () => {
+    const store = useArticleStore()
+    await store.selectArticle(1)
+    await store.rewriteSection(0, 2)
+
+    handlers['task://progress']?.({
+      job: 'generate_article',
+      taskId: 43,
+      pct: 100,
+      msg: '生成失败',
+      done: true,
+    })
+
+    expect(store.streaming, '失败时也不能把正文清空').toBe('正文')
+    expect(store.lastError).toContain('生成失败')
+    expect(store.generating).toBe(false)
+  })
+
+  /**
+   * **成功那次的终态进度不许被当成失败。**
+   *
+   * 后端保证**先发完成回执、再发终态进度**，所以回执已经进了缓冲时，
+   * 同 task id 的终态进度就是成功那次的**尾巴**——
+   * 它要是被当成失败记下来，这次生成就会被判成「失败」。
+   *
+   * **判据是「同一个 task id 的回执已经到过」，不是文案**
+   * （不看「生成完成」四个字——那是把后端的措辞抄进前端）。
+   */
+  it('回执先到之后同 task id 的终态进度不会把这次判成失败', async () => {
+    let resolveGen: (t: unknown) => void = () => {}
+    api.generateArticle.mockReset()
+    api.generateArticle.mockImplementationOnce(
+      () => new Promise((r) => { resolveGen = r }),
+    )
+    const store = useArticleStore()
+    const p = store.generate(7, null)
+    await flush()
+
+    // 回执先到（进缓冲）
+    handlers['task://ready']?.({ taskId: 42, article: anArticle(5), report: aReport() })
+    // 成功那次的尾巴：同 task id 的终态进度
+    handlers['task://progress']?.({
+      job: 'generate_article',
+      taskId: 42,
+      pct: 100,
+      msg: '生成完成',
+      done: true,
+    })
+    resolveGen(aTask(42))
+    await p
+
+    expect(store.current?.id, '这次是成功的').toBe(5)
+    expect(store.lastError, '成功就不该有失败文案').toBeNull()
+    expect(store.generating).toBe(false)
   })
 
   /**

@@ -83,13 +83,28 @@ export const cancelGenerate = async (taskId: number): Promise<boolean> => {
  * 旧行里可能躺着别的内容——解析不出来就当「没有报告」，
  * 不该让打开文章这件事整个失败。
  *
- * **形状也要验**：光「是个对象」还不够，得是**报告的形状**。
- * 至少验 `words` 是数字、`blocked` 是布尔、`bannedHits` 与 `notes` 是数组——
- * 创作台的质检面板会直接 `bannedHits.join('、')` 并遍历 `notes`，
- * 形状不对的话前端会崩。
+ * **八个字段每一个都要验**：报告的类型有八个必填字段
+ * （`words` / `wordsOk` / `blocked` / `bannedHits` / `structureOk` /
+ * `simScore` / `personaOk` / `notes`）。**少验一个，那一个字段就是
+ * `undefined`**——类型上却会被当成 `boolean` / `number | null`，
+ * 那是**类型撒谎**。创作台的质检面板会照样渲染它：
+ * 「字数合格」显示成不合格、「人设一致」显示成不一致、
+ * `simScore` 渲染出「最高 undefined%」。**那比没有报告更糟**——
+ * 用户会以为质检真的判了不合格。
+ *
+ * **所以少一个字段就返回 `null`**（当「没有报告」），
+ * 而不是塞一个半份的报告进去。
+ *
+ * **`simScore` 的 `null` 是合法值**：它表示「没有可比的历史文章」
+ * （这个人设下的第一篇），**不是**「字段缺失」——两者要分清。
  */
-export const parseQualityReport = (note: string | null): QualityReport | null => {
-  if (note === null || note.trim() === '') return null
+export const parseQualityReport = (
+  note: string | null | undefined,
+): QualityReport | null => {
+  // **`note == null` 同时挡 `null` 与 `undefined`**：
+  // 只挡 `null` 的话，`undefined` 会走到 `.trim()` 上抛 TypeError——
+  // 那与「解析失败返回 null，不抛错」的承诺相悖。
+  if (note == null || note.trim() === '') return null
   let parsed: unknown
   try {
     parsed = JSON.parse(note)
@@ -98,11 +113,30 @@ export const parseQualityReport = (note: string | null): QualityReport | null =>
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
   const v = parsed as Record<string, unknown>
-  if (typeof v.words !== 'number') return null
-  if (typeof v.blocked !== 'boolean') return null
-  if (!Array.isArray(v.bannedHits)) return null
-  if (!Array.isArray(v.notes)) return null
-  return parsed as QualityReport
+  const { words, wordsOk, blocked, bannedHits, structureOk, simScore, personaOk, notes } = v
+  if (typeof words !== 'number') return null
+  if (typeof wordsOk !== 'boolean') return null
+  if (typeof blocked !== 'boolean') return null
+  if (!Array.isArray(bannedHits)) return null
+  if (typeof structureOk !== 'boolean') return null
+  // **`null` 合法**（没有可比的历史文章）；**键整个缺失不合法**。
+  if (typeof simScore !== 'number' && simScore !== null) return null
+  if (typeof personaOk !== 'boolean') return null
+  if (!Array.isArray(notes)) return null
+  // **数组的元素也必须是字符串**：报告里这两个数组都是字符串列表
+  // （`Vec<String>`），混进别的类型时面板会渲染出乱七八糟的内容。
+  if (!bannedHits.every((x) => typeof x === 'string')) return null
+  if (!notes.every((x) => typeof x === 'string')) return null
+  return {
+    words,
+    wordsOk,
+    blocked,
+    bannedHits: bannedHits as string[],
+    structureOk,
+    simScore,
+    personaOk,
+    notes: notes as string[],
+  }
 }
 
 /**
