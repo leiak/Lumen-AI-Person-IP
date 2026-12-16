@@ -2,6 +2,7 @@ pub mod article;
 pub mod classify;
 pub mod collector;
 pub mod fingerprint;
+pub mod generate;
 pub mod ip_profile;
 pub mod material;
 pub mod prompt;

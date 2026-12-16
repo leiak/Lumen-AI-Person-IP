@@ -2902,7 +2902,11 @@ pub fn replace_utf16_range(
 /// 猜一个「第一段非空行」当标题，常常把正文第一句当成了标题。
 /// 标题为空时由调用方报错，让用户重试。
 pub fn split_title_content(raw: &str) -> (String, String) {
-    let cleaned = raw.trim().trim_start_matches('\u{feff}');
+    // **只去尾不去头**：`trim()` 会把开头的空行也吃掉，于是「第一行是空行」
+    // 这件事根本不会发生——第一行变成了后面那行非空内容，标题就被「猜」出来了，
+    // 正是这段注释说不许做的事。这里只去掉尾部空白（模型输出末尾常带换行），
+    // 开头的空行原样留着，让「标题留空」这条规则真的能生效。
+    let cleaned = raw.trim_end().trim_start_matches('\u{feff}');
     let mut title = String::new();
     let mut body: Vec<&str> = Vec::new();
     for (idx, line) in cleaned.lines().enumerate() {
@@ -2951,6 +2955,7 @@ pub fn store_generated(
         "序列化质检报告失败".to_string()
     })?;
     let draft = Article {
+        id: 0,
         ip_id: profile.id,
         material_id,
         prompt_id: None,
