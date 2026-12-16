@@ -55,6 +55,9 @@ pub fn run() {
             commands::settings::get_settings,
             commands::settings::save_settings,
             commands::settings::ping,
+            commands::settings::set_api_key,
+            commands::settings::has_api_key,
+            commands::settings::delete_api_key,
             commands::ip::list_ips,
             commands::ip::get_ip_profile,
             commands::ip::save_ip_profile,
@@ -66,6 +69,12 @@ pub fn run() {
             commands::material::save_source,
             commands::material::delete_source,
             commands::task::list_task_runs,
+            commands::article::generate_article,
+            commands::article::regenerate_section,
+            commands::article::cancel_generate,
+            commands::article::list_articles,
+            commands::article::get_article,
+            commands::article::save_draft,
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");
