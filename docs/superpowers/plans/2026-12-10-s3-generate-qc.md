@@ -3537,6 +3537,27 @@ enum Target {
     },
 }
 
+/// 一次生成要用的东西。
+///
+/// **打包成结构体**：仓库里已有同样的做法（`domain::qc::QcInput`）——
+/// 参数一多，签名就变成一长串位置参数，调用处谁也分不清
+/// 哪个是「模型」哪个是「出口」。打包之后每个字段自带名字，
+/// 函数签名也短到门禁（clippy 的参数个数上限）过得去。
+struct GenerateInput {
+    /// 连接池。
+    pool: DbPool,
+    /// 文本生成器（生产是模型客户端，单测是假生成器）。
+    generator: Arc<dyn TextGenerator>,
+    /// 人设。
+    profile: IpProfile,
+    /// 提示词请求。
+    req: LlmRequest,
+    /// 这次要产出什么。
+    target: Target,
+    /// 任务记录 id。
+    task_id: i64,
+}
+
 /// 取模型密钥。**取不到不算错**——本地模型往往不需要密钥。
 ///
 /// **服务名用 Rust 侧的常量**，不用 `settings.llm.keyring_service`：
@@ -3680,12 +3701,14 @@ pub async fn generate_article(
             task_id,
             async move {
                 let outcome = run_generate_job(
-                    body_pool.clone(),
-                    generator,
-                    profile,
-                    req,
-                    Target::NewArticle { material_id },
-                    task_id,
+                    GenerateInput {
+                        pool: body_pool.clone(),
+                        generator,
+                        profile,
+                        req,
+                        target: Target::NewArticle { material_id },
+                        task_id,
+                    },
                     body_sink,
                     chunk_sink,
                     ready_sink,
@@ -3779,16 +3802,18 @@ pub async fn regenerate_section(
             task_id,
             async move {
                 let outcome = run_generate_job(
-                    body_pool.clone(),
-                    generator,
-                    profile,
-                    req,
-                    Target::Section {
-                        article_id: id,
-                        start,
-                        end,
+                    GenerateInput {
+                        pool: body_pool.clone(),
+                        generator,
+                        profile,
+                        req,
+                        target: Target::Section {
+                            article_id: id,
+                            start,
+                            end,
+                        },
+                        task_id,
                     },
-                    task_id,
                     body_sink,
                     Arc::new(|_: &str| {}),
                     ready_sink,
@@ -3925,16 +3950,19 @@ fn build_rewrite_request(
 /// **因此这里不许出现 `tauri::` 符号**：需要挪到别的线程上跑就用
 /// `tokio::task::spawn_blocking`（`commands::job` 里也是这么约定的）。
 async fn run_generate_job(
-    pool: DbPool,
-    generator: Arc<dyn TextGenerator>,
-    profile: IpProfile,
-    req: LlmRequest,
-    target: Target,
-    task_id: i64,
+    input: GenerateInput,
     sink: ProgressSink,
     chunk_sink: ChunkSink,
     on_ready: ReadySink,
 ) -> Result<ArticleReady, String> {
+    let GenerateInput {
+        pool,
+        generator,
+        profile,
+        req,
+        target,
+        task_id,
+    } = input;
     // 标记开始执行。**写失败不能吞**：吞了这条任务会一直停在「排队中」。
     if let Err(e) = job::mark_task_running(pool.clone(), task_id).await {
         tracing::error!(error = %e, "标记生成任务开始执行失败");
@@ -4169,31 +4197,7 @@ fn emit_terminal_progress(sink: &ProgressSink, task_id: i64, progress_message: &
         done: true,
     });
 }
-```
 
-- [ ] **Step 2: 注册模块**
-
-`src-tauri/src/commands/mod.rs` 改成：
-
-```rust
-/// 命令层：**只做参数校验与事务编排**，不写业务规则。
-///
-/// **SQL 只允许出现在 `domain/<实体>.rs`**；
-/// `infra/db.rs` 只留连接池与迁移，不放一行业务查询。
-/// 这样切 S1–S9 时分层不会腐化：查询语句有了唯一的落点。
-pub mod article;
-pub mod ip;
-pub mod job;
-pub mod material;
-pub mod settings;
-pub mod task;
-```
-
-- [ ] **Step 3: 写命令层的测试**
-
-在 `src-tauri/src/commands/article.rs` 的末尾追加测试模块：
-
-```rust
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4302,8 +4306,7 @@ mod tests {
             let entries = self.entries.lock().expect("锁日志");
             let last = entries
                 .iter()
-                .filter(|t| t.starts_with("progress-done:"))
-                .next_back()
+                .rfind(|t| t.starts_with("progress-done:"))
                 .expect("应有终态进度")
                 .clone();
             last.trim_start_matches("progress-done:").to_string()
@@ -4352,12 +4355,14 @@ mod tests {
             4096,
         );
         let ready = run_generate_job(
-            pool.clone(),
-            generator,
-            p,
-            req,
-            Target::NewArticle { material_id: None },
-            task_id,
+            GenerateInput {
+                pool: pool.clone(),
+                generator,
+                profile: p,
+                req,
+                target: Target::NewArticle { material_id: None },
+                task_id,
+            },
             sink,
             Arc::new(|_: &str| {}),
             ready_sink,
@@ -4402,12 +4407,14 @@ mod tests {
             4096,
         );
         run_generate_job(
-            pool.clone(),
-            generator,
-            p,
-            req,
-            Target::NewArticle { material_id: None },
-            task_id,
+            GenerateInput {
+                pool: pool.clone(),
+                generator,
+                profile: p,
+                req,
+                target: Target::NewArticle { material_id: None },
+                task_id,
+            },
             sink,
             Arc::new(|_: &str| {}),
             ready_sink,
@@ -4446,12 +4453,14 @@ mod tests {
             4096,
         );
         let err = run_generate_job(
-            pool.clone(),
-            generator,
-            p,
-            req,
-            Target::NewArticle { material_id: None },
-            task_id,
+            GenerateInput {
+                pool: pool.clone(),
+                generator,
+                profile: p,
+                req,
+                target: Target::NewArticle { material_id: None },
+                task_id,
+            },
             sink,
             Arc::new(|_: &str| {}),
             ready_sink,
@@ -4505,12 +4514,14 @@ mod tests {
             4096,
         );
         let ready = run_generate_job(
-            pool.clone(),
-            generator,
-            p,
-            req,
-            Target::NewArticle { material_id: None },
-            task_id,
+            GenerateInput {
+                pool: pool.clone(),
+                generator,
+                profile: p,
+                req,
+                target: Target::NewArticle { material_id: None },
+                task_id,
+            },
             sink,
             Arc::new(|_: &str| {}),
             ready_sink,
@@ -4523,6 +4534,40 @@ mod tests {
     }
 }
 ```
+
+> **实现时对计划代码做的两处订正**（都已落在下面的代码块里）：
+>
+> 1. `run_generate_job` 的参数打包成 `GenerateInput` 结构体。
+>    原写法是 9 个位置参数，**过不了 clippy 门禁**
+>    （`too_many_arguments`，上限 7 个）。
+>    打包的做法是仓库里的既有惯例（见 `domain::qc::QcInput`），
+>    函数体一行没改，调用处按字段名填。
+> 2. 测试辅助函数 `last_terminal_progress` 用 `.iter().rfind(..)`，
+>    不用 `.filter(..).next_back()`——后者触发 clippy 的 `filter_next`。
+
+- [ ] **Step 2: 注册模块**
+
+`src-tauri/src/commands/mod.rs` 改成：
+
+```rust
+/// 命令层：**只做参数校验与事务编排**，不写业务规则。
+///
+/// **SQL 只允许出现在 `domain/<实体>.rs`**；
+/// `infra/db.rs` 只留连接池与迁移，不放一行业务查询。
+/// 这样切 S1–S9 时分层不会腐化：查询语句有了唯一的落点。
+pub mod article;
+pub mod ip;
+pub mod job;
+pub mod material;
+pub mod settings;
+pub mod task;
+```
+
+- [ ] **Step 3: 写命令层的测试**
+
+测试模块已并入 Step 1 的代码块——`tools/sync_plan_code.py` 只同步 `Create:` 标记的文件，
+测试模块单独成块会被跳过（它的首行 `#[cfg(test)]` 与文件首行 `use tauri::Emitter;` 对不上，
+同步脚本的首行一致性检查对不上就整块跳过，不做替换）。
 
 - [ ] **Step 4: 运行测试确认通过**
 
