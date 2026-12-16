@@ -3207,9 +3207,15 @@ git commit -m "feat(domain): 生成编排与 UTF-16 选区换算"
 /// `started_at` 由 `mark_running` 写入，正是任务真正开始的那一刻；
 /// 排队中的任务（`started_at` 是 NULL）**不计入**——它还没消耗任何一次调用。
 ///
-/// **按本地日期算**：`started_at` 存的是 `datetime('now','localtime')`，
-/// 格式 `YYYY-MM-DD HH:MM:SS`；与 `date('now','localtime')`（`YYYY-MM-DD`）
-/// 做字符串比较，昨天的行自然小于今天的起点。
+/// **「今天」是本地日历日，不是滚动 24 小时**：`date('now','localtime')`
+/// 取的是**当天零点**（`YYYY-MM-DD`），`started_at` 存的是
+/// `datetime('now','localtime')`（`YYYY-MM-DD HH:MM:SS`）——
+/// 两者做**字符串比较**，昨天的行自然小于今天的起点。
+/// 副作用是：跨过本地午夜的那一刻，「今天」会从 23:59 的那批切到 00:00 的那批。
+///
+/// **日期比较同时是索引条件**：`started_at >= date('now','localtime')`
+/// 能走 `idx_taskrun_started` 的范围扫描；把日期**拿回来**再跟列比
+/// （例如 `WHERE date(started_at) = date('now')`）就把索引废掉了，退化成全表扫描。
 pub fn count_started_today(conn: &DbConn, job: &str) -> Result<i64, String> {
     let sql = "SELECT COUNT(*) FROM task_run WHERE job = ?1 \
                AND started_at IS NOT NULL AND started_at >= date('now','localtime')";
@@ -3228,6 +3234,15 @@ pub fn count_started_today(conn: &DbConn, job: &str) -> Result<i64, String> {
 /// 调用方必须**在创建任务记录之前**问它——
 /// 闸门放在创建任务之后的话，界面上会多出一条「没跑成」的任务记录，
 /// 用户以为模型被叫了但其实没有，白白心疼一次配额。
+///
+/// **`max_per_day <= 0` 是一律拦掉**（fail-closed），**不是「不限次数」**：
+/// 判断是 `today >= max_per_day`，额度为 0 时 `0 >= 0` 为真，
+/// 于是今天一次都不许。宁可拦住，也不要在配置出错（额度读成了 0）时
+/// 把成本闸门放开。
+///
+/// **闸门是尽力而为，不是原子预留**：数今天几次与创建任务记录**不是原子的**，
+/// 两个并发触发可能都过闸——它是个**省钱闸门**，不是并发锁。
+/// 想要严格的上限得靠别的手段（串行化、唯一约束之类），这里不提供。
 ///
 /// `label` 是给人看的用途名（「生成」），拼进错误文案里。
 pub fn ensure_daily_budget(
@@ -3297,6 +3312,10 @@ pub fn ensure_daily_budget(
     /// 闸门问的是「今天还能不能叫模型」，答「不能」时**连任务记录都不该建**——
     /// 建了的话界面上会多出一条「没跑成」的任务，
     /// 用户以为模型被叫了、其实没有，白白心疼一次配额。
+    ///
+    /// **闸门与创建是「一问一答」**：每次问过闸门放行之后，调用方就会
+    /// 建任务、跑起来（计数 +1）。所以配额 2 次时，问两次、放行两次、
+    /// 第三次就该被拦住。
     #[test]
     fn the_daily_budget_stops_the_next_call() {
         let (_dir, pool) = temp_pool();
@@ -3304,11 +3323,13 @@ pub fn ensure_daily_budget(
 
         // 配额 2 次。
         ensure_daily_budget(&c, "generate_article", "生成", 2).expect("第一次应放行");
-        let t = start(&c, "generate_article").expect("创建任务");
-        mark_running(&c, t.id).expect("标记运行");
+        let t1 = start(&c, "generate_article").expect("创建任务");
+        mark_running(&c, t1.id).expect("标记运行");
         ensure_daily_budget(&c, "generate_article", "生成", 2).expect("第二次应放行");
+        let t2 = start(&c, "generate_article").expect("创建任务");
+        mark_running(&c, t2.id).expect("标记运行");
 
-        // 第三次：超限。
+        // 第三次：配额已用完。
         let err = ensure_daily_budget(&c, "generate_article", "生成", 2)
             .expect_err("超限应被拦住");
         assert!(
@@ -3320,12 +3341,71 @@ pub fn ensure_daily_budget(
             "错误文案应带上限值，实际: {err}"
         );
 
-        // **拦住时不该新建任务记录**：任务表里还是那两条（一条 running、
-        // 一条连创建都没有——上面只创建了一条）。
+        // **拦住时不该新建任务记录**：任务表里还是那两条（都是 running），
+        // 被拦住的那一次**连创建都没有**。
         assert_eq!(
             count_started_today(&c, "generate_article").expect("计数"),
-            1,
+            2,
             "超限的那次不该留下开始执行的任务记录"
+        );
+        assert_eq!(
+            list(&c, Some(100)).expect("列出").len(),
+            2,
+            "被拦住的那次不该在任务表里留下任何记录"
+        );
+    }
+
+    /// **昨天开始的任务不算今天的**。
+    ///
+    /// 「今天」是**本地日历日**（`date('now','localtime')`），不是滚动 24 小时。
+    /// 现有几条测试全都在「此刻」造任务，所以把日期比较改成滚动窗口也照样绿——
+    /// 这条测试把「本地日历日」钉死。
+    ///
+    /// **为什么把开始时间定在「昨天的 23:59:59」**：那一刻是**昨天**，
+    /// 但离现在**不到 24 小时**——按滚动 24 小时窗口算它算「今天」，
+    /// 按日历日算它算「昨天」。这一行正好卡在两种口径的分界上，
+    /// 日期比较一改，**一定**看得出差别。
+    #[test]
+    fn a_task_started_yesterday_does_not_count_towards_todays_total() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let t = start(&c, "generate_article").expect("创建任务");
+        mark_running(&c, t.id).expect("标记运行");
+        c.execute(
+            "UPDATE task_run SET started_at = datetime(date('now','localtime','-1 day'), '23:59:59')
+             WHERE id = ?1",
+            params![t.id],
+        )
+        .expect("把开始时间挪到昨天");
+        assert_eq!(
+            count_started_today(&c, "generate_article").expect("计数"),
+            0,
+            "昨天开始的任务不该算进今天"
+        );
+    }
+
+    /// **额度是 0（或负数）时一律拦掉**，不是「不限次数」。
+    ///
+    /// `0 >= 0` 为真，所以额度为 0 时**今天一次都不许**——
+    /// 这是 fail-closed：宁可拦住，也不要在配置出错时放开成本闸门。
+    #[test]
+    fn a_zero_budget_blocks_every_call() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+
+        let err = ensure_daily_budget(&c, "generate_article", "生成", 0)
+            .expect_err("额度为 0 时应一律拦掉");
+        assert!(err.contains("上限"), "错误文案应说明是超上限，实际: {err}");
+
+        let err = ensure_daily_budget(&c, "generate_article", "生成", -1)
+            .expect_err("负额度应一律拦掉");
+        assert!(err.contains("上限"), "错误文案应说明是超上限，实际: {err}");
+
+        // 被拦下来的时候**一条任务记录都不该留下**。
+        assert_eq!(
+            list(&c, Some(10)).expect("列出").len(),
+            0,
+            "被拦住的调用不该留下任务记录"
         );
     }
 ```
@@ -3334,15 +3414,20 @@ pub fn ensure_daily_budget(
 > （`use super::*` 已经把它们引进来了）。写成 `task_run::start` 会编译不过
 > ——本模块里没有名为 `task_run` 的东西。
 
-- [ ] **Step 3: 给 `material` 加 `get` 与 `bump_used_count`**
+- [ ] **Step 3: 给 `material` 加 `get` 与 `bump_used_count`，并让读侧对 NULL 耐受**
 
-`src-tauri/src/domain/material.rs` 改成：
+`src-tauri/src/domain/material.rs` 改成（`get` / `bump_used_count` / 行映射 `row_to_material`）：
 
 ```rust
 /// 读一条素材（按 id）。
 ///
-/// **连接必须来自连接池**：`foreign_keys` 与 `busy_timeout` 都是连接级设置，
-/// 裸 `rusqlite::Connection` 默认**不开外键**。
+/// **连接级的要紧设置是 `busy_timeout`**：连接被别的写占用时，
+/// 它决定「等一等」还是「立刻报 `database is locked`」。
+/// 连接池给每条连接都显式设了 5 秒超时。
+///
+/// **外键在这里无关**：`get` 是**纯 SELECT**，不插入也不更新任何行，
+/// `material.ip_id → ip_profile(id)` 这条外键约束在这条路径上根本不会被触发——
+/// 所以「这里没开外键」不是隐患，别照着 `upsert` 的要求去改这个签名。
 pub fn get(conn: &rusqlite::Connection, id: i64) -> Result<Material, String> {
     let sql = format!("SELECT {COLUMNS} FROM material WHERE id = ?1");
     let mut stmt = conn
@@ -3363,6 +3448,11 @@ pub fn get(conn: &rusqlite::Connection, id: i64) -> Result<Material, String> {
 /// 用户要能从「用过几次」看出哪条是主力素材。
 ///
 /// **`COALESCE(used_count, 0)`**：该列可空，NULL 直接加一会得到 NULL。
+///
+/// **外键在这里也无关**：这条 UPDATE 只改 `used_count` 一列，不碰 `ip_id`，
+/// `material.ip_id → ip_profile(id)` 的外键约束不参与。
+/// 连接级真正要紧的是 `busy_timeout`（连接被占用时等一等，
+/// 而不是立刻报 `database is locked`）。
 pub fn bump_used_count(conn: &rusqlite::Connection, id: i64) -> Result<(), String> {
     let n = conn
         .execute(
@@ -3375,9 +3465,38 @@ pub fn bump_used_count(conn: &rusqlite::Connection, id: i64) -> Result<(), Strin
     }
     Ok(())
 }
+
+/// 行 → 实体。
+///
+/// **按列名取值**而不是按下标：列序一变就全错位，而错位读出来的
+/// 是另一个同类型字段的值，不报错、测试也可能照样绿。
+///
+/// **`used_count` 要显式兜 NULL**：该列可空（`used_count INTEGER DEFAULT 0`，
+/// 没写 `NOT NULL`），而实体字段是**整数** `i64`。
+/// 直读整数遇 NULL 会让**整行**映射失败——`get` 读不出这一条，
+/// `list` 整张表都读不出来，**一行脏数据毁掉整个列表**。
+/// 写侧用 `COALESCE` 兜，读侧用 `unwrap_or(0)` 兜，两侧口径一致。
+fn row_to_material(row: &rusqlite::Row<'_>) -> rusqlite::Result<Material> {
+    Ok(Material {
+        id: row.get("id")?,
+        ip_id: row.get("ip_id")?,
+        source: row.get("source")?,
+        source_id: row.get("source_id")?,
+        url: row.get("url")?,
+        title: row.get("title")?,
+        summary: row.get("summary")?,
+        content: row.get("content")?,
+        category: row.get("category")?,
+        hot_score: row.get("hot_score")?,
+        used_count: row.get::<_, Option<i64>>("used_count")?.unwrap_or(0),
+        fingerprint: row.get("fingerprint")?,
+        published_at: row.get("published_at")?,
+        created_at: row.get("created_at")?,
+    })
+}
 ```
 
-- [ ] **Step 4: 写这两条的测试**
+- [ ] **Step 4: 写这几条的测试**
 
 在 `src-tauri/src/domain/material.rs` 的 `mod tests` 里追加：
 
@@ -3409,6 +3528,69 @@ pub fn bump_used_count(conn: &rusqlite::Connection, id: i64) -> Result<(), Strin
 
         let err = bump_used_count(&conn, 9999).expect_err("不存在的素材应报错");
         assert!(err.contains("不存在"), "实际: {err}");
+
+        // **计数列为空时也要能加一**：该列可空（schema 是
+        // `used_count INTEGER DEFAULT 0`，没写 `NOT NULL`），库里可能有 NULL 的行。
+        // `NULL + 1` 还是 NULL——计数会永远停在「空」，
+        // 用户看到的「用过几次」永远是空的，而不是 1。
+        //
+        // 这里必须**先把那一行置空**才能暴露差别：默认插出来的行是 0，
+        // 0 与 NULL 在 `+ 1` 之后都是 1，光用默认行测不出 `COALESCE` 在不在。
+        let blank = add_manual(&pool, ip_id, "标题二", Some("正文"), None, None).expect("录入");
+        conn.execute(
+            "UPDATE material SET used_count = NULL WHERE id = ?1",
+            params![blank.id],
+        )
+        .expect("把用过次数置空");
+        bump_used_count(&conn, blank.id).expect("对空计数加一");
+        assert_eq!(
+            get(&conn, blank.id).expect("读取").used_count,
+            1,
+            "空计数应按 0 次起算，加一后是 1"
+        );
+    }
+
+    /// **`used_count` 为 NULL 的行照样读得出来**。
+    ///
+    /// 该列可空（`used_count INTEGER DEFAULT 0`，没写 `NOT NULL`），
+    /// 库里可能有 NULL 的行。读侧直读整数的话，一行 NULL 就让
+    /// `get` 失败、`list` 整张表失败——一行脏数据毁掉整个列表。
+    ///
+    /// 写侧已经用 `COALESCE` 兜住了，读侧也得兜：两侧口径必须一致。
+    #[test]
+    fn a_material_with_a_null_used_count_can_still_be_read() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let (stored, _) = upsert(&conn, &rss_material(ip_id, "标题", 1.0)).expect("写入");
+
+        // **先把那一行置空**：默认插出来的行是 0，
+        // 0 与 NULL 在读侧的行为完全不同（一个读得出，一个整行报错）。
+        conn.execute(
+            "UPDATE material SET used_count = NULL WHERE id = ?1",
+            params![stored.id],
+        )
+        .expect("把用过次数置空");
+
+        // 前提：库里确实是 NULL。
+        let raw: Option<i64> = conn
+            .query_row(
+                "SELECT used_count FROM material WHERE id = ?1",
+                params![stored.id],
+                |r| r.get(0),
+            )
+            .expect("读库里的值");
+        assert!(raw.is_none(), "库里必须存成 NULL，实际: {raw:?}");
+
+        // `get` 要读得出来，且 NULL 回落成 0。
+        let got = get(&conn, stored.id).expect("读取");
+        assert_eq!(got.id, stored.id);
+        assert_eq!(got.used_count, 0, "NULL 应回落到 0 次");
+
+        // `list` 也要读得出来——**整张表**不能被这一行脏数据毁掉。
+        let rows = list(&pool, ip_id, None, None).expect("列出");
+        assert_eq!(rows.len(), 1, "列表不该被这一行脏数据毁掉");
+        assert_eq!(rows[0].used_count, 0, "列表里的 NULL 也应回落到 0 次");
     }
 ```
 
@@ -3429,6 +3611,36 @@ Expected: PASS。
 git add src-tauri/src/domain/task_run.rs src-tauri/src/domain/material.rs
 git commit -m "feat(domain): 今日任务计数与素材使用次数"
 ```
+
+
+- [ ] **Step 7: 审查补丁 D-1（代码质量审查后的修订）**
+
+Task 8 的实现被审查后改了四处，**都在本节里**，别再改回去：
+
+1. **`used_count` 的读侧对 NULL 耐受**：`material.used_count` 是
+   `INTEGER DEFAULT 0`（**没有** `NOT NULL`），写侧已经用
+   `COALESCE(used_count, 0) + 1` 兜住了 NULL，读侧原来却是直读整数——
+   **一行 NULL 就让整行映射失败**，`get` 读不出、`list` 整张表读不出。
+   现在读侧也兜：`row.get::<_, Option<i64>>("used_count")?.unwrap_or(0)`，
+   两侧口径一致。
+2. **`get` / `bump_used_count` 的连接级说明订正**：这两条路径上**外键无关**
+   （`get` 是纯 SELECT；`bump_used_count` 只改不带外键的列），
+   真正要紧的是 `busy_timeout`。签名**不动**（继续 `&rusqlite::Connection`，
+   与同模块的 `upsert` / `count` / `count_by_source` 一致）。
+3. **两个闸门函数的注释订正**：「今天」= **本地日历日**
+   （`date('now','localtime')`，不是滚动 24 小时），且这个日期比较
+   **同时是索引条件**（走 `idx_taskrun_started` 的范围扫描）；
+   `ensure_daily_budget` 是**尽力而为**（数次数与建任务记录不是原子的），
+   且 `max_per_day <= 0` 是一律拦掉（fail-closed），不是「不限次数」。
+4. **配套测试**：新增
+   `a_material_with_a_null_used_count_can_still_be_read`、
+   `a_task_started_yesterday_does_not_count_towards_todays_total`、
+   `a_zero_budget_blocks_every_call`。
+
+> **签名暂时不动**：`ensure_daily_budget(conn, job, label, max_per_day)`
+> 会在补丁包 D-2 里改成 `(conn, job, max_per_day, label)`——
+> D-2 要等 Task 9 的审查结束再动。
+
 
 ---
 

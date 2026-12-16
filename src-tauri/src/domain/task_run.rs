@@ -138,9 +138,15 @@ pub fn list(conn: &DbConn, limit: Option<i64>) -> Result<Vec<TaskRun>, String> {
 /// `started_at` 由 `mark_running` 写入，正是任务真正开始的那一刻；
 /// 排队中的任务（`started_at` 是 NULL）**不计入**——它还没消耗任何一次调用。
 ///
-/// **按本地日期算**：`started_at` 存的是 `datetime('now','localtime')`，
-/// 格式 `YYYY-MM-DD HH:MM:SS`；与 `date('now','localtime')`（`YYYY-MM-DD`）
-/// 做字符串比较，昨天的行自然小于今天的起点。
+/// **「今天」是本地日历日，不是滚动 24 小时**：`date('now','localtime')`
+/// 取的是**当天零点**（`YYYY-MM-DD`），`started_at` 存的是
+/// `datetime('now','localtime')`（`YYYY-MM-DD HH:MM:SS`）——
+/// 两者做**字符串比较**，昨天的行自然小于今天的起点。
+/// 副作用是：跨过本地午夜的那一刻，「今天」会从 23:59 的那批切到 00:00 的那批。
+///
+/// **日期比较同时是索引条件**：`started_at >= date('now','localtime')`
+/// 能走 `idx_taskrun_started` 的范围扫描；把日期**拿回来**再跟列比
+/// （例如 `WHERE date(started_at) = date('now')`）就把索引废掉了，退化成全表扫描。
 pub fn count_started_today(conn: &DbConn, job: &str) -> Result<i64, String> {
     let sql = "SELECT COUNT(*) FROM task_run WHERE job = ?1 \
                AND started_at IS NOT NULL AND started_at >= date('now','localtime')";
@@ -159,6 +165,15 @@ pub fn count_started_today(conn: &DbConn, job: &str) -> Result<i64, String> {
 /// 调用方必须**在创建任务记录之前**问它——
 /// 闸门放在创建任务之后的话，界面上会多出一条「没跑成」的任务记录，
 /// 用户以为模型被叫了但其实没有，白白心疼一次配额。
+///
+/// **`max_per_day <= 0` 是一律拦掉**（fail-closed），**不是「不限次数」**：
+/// 判断是 `today >= max_per_day`，额度为 0 时 `0 >= 0` 为真，
+/// 于是今天一次都不许。宁可拦住，也不要在配置出错（额度读成了 0）时
+/// 把成本闸门放开。
+///
+/// **闸门是尽力而为，不是原子预留**：数今天几次与创建任务记录**不是原子的**，
+/// 两个并发触发可能都过闸——它是个**省钱闸门**，不是并发锁。
+/// 想要严格的上限得靠别的手段（串行化、唯一约束之类），这里不提供。
 ///
 /// `label` 是给人看的用途名（「生成」），拼进错误文案里。
 pub fn ensure_daily_budget(
@@ -605,6 +620,60 @@ mod tests {
             list(&c, Some(100)).expect("列出").len(),
             2,
             "被拦住的那次不该在任务表里留下任何记录"
+        );
+    }
+
+    /// **昨天开始的任务不算今天的**。
+    ///
+    /// 「今天」是**本地日历日**（`date('now','localtime')`），不是滚动 24 小时。
+    /// 现有几条测试全都在「此刻」造任务，所以把日期比较改成滚动窗口也照样绿——
+    /// 这条测试把「本地日历日」钉死。
+    ///
+    /// **为什么把开始时间定在「昨天的 23:59:59」**：那一刻是**昨天**，
+    /// 但离现在**不到 24 小时**——按滚动 24 小时窗口算它算「今天」，
+    /// 按日历日算它算「昨天」。这一行正好卡在两种口径的分界上，
+    /// 日期比较一改，**一定**看得出差别。
+    #[test]
+    fn a_task_started_yesterday_does_not_count_towards_todays_total() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let t = start(&c, "generate_article").expect("创建任务");
+        mark_running(&c, t.id).expect("标记运行");
+        c.execute(
+            "UPDATE task_run SET started_at = datetime(date('now','localtime','-1 day'), '23:59:59')
+             WHERE id = ?1",
+            params![t.id],
+        )
+        .expect("把开始时间挪到昨天");
+        assert_eq!(
+            count_started_today(&c, "generate_article").expect("计数"),
+            0,
+            "昨天开始的任务不该算进今天"
+        );
+    }
+
+    /// **额度是 0（或负数）时一律拦掉**，不是「不限次数」。
+    ///
+    /// `0 >= 0` 为真，所以额度为 0 时**今天一次都不许**——
+    /// 这是 fail-closed：宁可拦住，也不要在配置出错时放开成本闸门。
+    #[test]
+    fn a_zero_budget_blocks_every_call() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+
+        let err = ensure_daily_budget(&c, "generate_article", "生成", 0)
+            .expect_err("额度为 0 时应一律拦掉");
+        assert!(err.contains("上限"), "错误文案应说明是超上限，实际: {err}");
+
+        let err = ensure_daily_budget(&c, "generate_article", "生成", -1)
+            .expect_err("负额度应一律拦掉");
+        assert!(err.contains("上限"), "错误文案应说明是超上限，实际: {err}");
+
+        // 被拦下来的时候**一条任务记录都不该留下**。
+        assert_eq!(
+            list(&c, Some(10)).expect("列出").len(),
+            0,
+            "被拦住的调用不该留下任务记录"
         );
     }
 }

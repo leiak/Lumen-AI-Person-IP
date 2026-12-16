@@ -260,8 +260,13 @@ pub fn add_manual(
 
 /// 读一条素材（按 id）。
 ///
-/// **连接必须来自连接池**：`foreign_keys` 与 `busy_timeout` 都是连接级设置，
-/// 裸 `rusqlite::Connection` 默认**不开外键**。
+/// **连接级的要紧设置是 `busy_timeout`**：连接被别的写占用时，
+/// 它决定「等一等」还是「立刻报 `database is locked`」。
+/// 连接池给每条连接都显式设了 5 秒超时。
+///
+/// **外键在这里无关**：`get` 是**纯 SELECT**，不插入也不更新任何行，
+/// `material.ip_id → ip_profile(id)` 这条外键约束在这条路径上根本不会被触发——
+/// 所以「这里没开外键」不是隐患，别照着 `upsert` 的要求去改这个签名。
 pub fn get(conn: &rusqlite::Connection, id: i64) -> Result<Material, String> {
     let sql = format!("SELECT {COLUMNS} FROM material WHERE id = ?1");
     let mut stmt = conn
@@ -282,6 +287,11 @@ pub fn get(conn: &rusqlite::Connection, id: i64) -> Result<Material, String> {
 /// 用户要能从「用过几次」看出哪条是主力素材。
 ///
 /// **`COALESCE(used_count, 0)`**：该列可空，NULL 直接加一会得到 NULL。
+///
+/// **外键在这里也无关**：这条 UPDATE 只改 `used_count` 一列，不碰 `ip_id`，
+/// `material.ip_id → ip_profile(id)` 的外键约束不参与。
+/// 连接级真正要紧的是 `busy_timeout`（连接被占用时等一等，
+/// 而不是立刻报 `database is locked`）。
 pub fn bump_used_count(conn: &rusqlite::Connection, id: i64) -> Result<(), String> {
     let n = conn
         .execute(
@@ -299,6 +309,12 @@ pub fn bump_used_count(conn: &rusqlite::Connection, id: i64) -> Result<(), Strin
 ///
 /// **按列名取值**而不是按下标：列序一变就全错位，而错位读出来的
 /// 是另一个同类型字段的值，不报错、测试也可能照样绿。
+///
+/// **`used_count` 要显式兜 NULL**：该列可空（`used_count INTEGER DEFAULT 0`，
+/// 没写 `NOT NULL`），而实体字段是**整数** `i64`。
+/// 直读整数遇 NULL 会让**整行**映射失败——`get` 读不出这一条，
+/// `list` 整张表都读不出来，**一行脏数据毁掉整个列表**。
+/// 写侧用 `COALESCE` 兜，读侧用 `unwrap_or(0)` 兜，两侧口径一致。
 fn row_to_material(row: &rusqlite::Row<'_>) -> rusqlite::Result<Material> {
     Ok(Material {
         id: row.get("id")?,
@@ -311,7 +327,7 @@ fn row_to_material(row: &rusqlite::Row<'_>) -> rusqlite::Result<Material> {
         content: row.get("content")?,
         category: row.get("category")?,
         hot_score: row.get("hot_score")?,
-        used_count: row.get("used_count")?,
+        used_count: row.get::<_, Option<i64>>("used_count")?.unwrap_or(0),
         fingerprint: row.get("fingerprint")?,
         published_at: row.get("published_at")?,
         created_at: row.get("created_at")?,
@@ -930,5 +946,48 @@ mod tests {
             1,
             "空计数应按 0 次起算，加一后是 1"
         );
+    }
+
+    /// **`used_count` 为 NULL 的行照样读得出来**。
+    ///
+    /// 该列可空（`used_count INTEGER DEFAULT 0`，没写 `NOT NULL`），
+    /// 库里可能有 NULL 的行。读侧直读整数的话，一行 NULL 就让
+    /// `get` 失败、`list` 整张表失败——一行脏数据毁掉整个列表。
+    ///
+    /// 写侧已经用 `COALESCE` 兜住了，读侧也得兜：两侧口径必须一致。
+    #[test]
+    fn a_material_with_a_null_used_count_can_still_be_read() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let (stored, _) = upsert(&conn, &rss_material(ip_id, "标题", 1.0)).expect("写入");
+
+        // **先把那一行置空**：默认插出来的行是 0，
+        // 0 与 NULL 在读侧的行为完全不同（一个读得出，一个整行报错）。
+        conn.execute(
+            "UPDATE material SET used_count = NULL WHERE id = ?1",
+            params![stored.id],
+        )
+        .expect("把用过次数置空");
+
+        // 前提：库里确实是 NULL。
+        let raw: Option<i64> = conn
+            .query_row(
+                "SELECT used_count FROM material WHERE id = ?1",
+                params![stored.id],
+                |r| r.get(0),
+            )
+            .expect("读库里的值");
+        assert!(raw.is_none(), "库里必须存成 NULL，实际: {raw:?}");
+
+        // `get` 要读得出来，且 NULL 回落成 0。
+        let got = get(&conn, stored.id).expect("读取");
+        assert_eq!(got.id, stored.id);
+        assert_eq!(got.used_count, 0, "NULL 应回落到 0 次");
+
+        // `list` 也要读得出来——**整张表**不能被这一行脏数据毁掉。
+        let rows = list(&pool, ip_id, None, None).expect("列出");
+        assert_eq!(rows.len(), 1, "列表不该被这一行脏数据毁掉");
+        assert_eq!(rows[0].used_count, 0, "列表里的 NULL 也应回落到 0 次");
     }
 }
