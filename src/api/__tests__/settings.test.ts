@@ -9,7 +9,7 @@ vi.mock('naive-ui', () => ({
 }))
 
 import { invoke } from '@tauri-apps/api/core'
-import { getSettings, saveSettings, ping } from '../settings'
+import { deleteApiKey, getSettings, hasApiKey, saveSettings, ping, setApiKey } from '../settings'
 
 /**
  * IPC 契约护栏：命令名与参数键不得漂移。
@@ -34,5 +34,36 @@ describe('api/settings 命令契约', () => {
     expect(vi.mocked(invoke).mock.calls[0][1]).toBeUndefined()
     expect(vi.mocked(invoke).mock.calls[1][1]).toBeUndefined()
     expect(vi.mocked(invoke).mock.calls[2][1]).toEqual({ settings: {} })
+  })
+})
+
+/**
+ * 密钥三命令的契约。
+ *
+ * **明文只进系统钥匙串**：后端不回显，前端也拿不到。
+ */
+describe('api/settings 密钥命令契约', () => {
+  it('命令名与参数键不得漂移', async () => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue(null as never)
+
+    await setApiKey('sk-test')
+    await hasApiKey()
+    await deleteApiKey()
+
+    const calls = vi.mocked(invoke).mock.calls
+    expect(calls.map((c) => c[0])).toEqual(['set_api_key', 'has_api_key', 'delete_api_key'])
+    expect(calls[0][1]).toEqual({ apiKey: 'sk-test' })
+    // **没有参数**：少传一个键后端会当成缺参数。
+    expect(calls[1][1]).toBeUndefined()
+    expect(calls[2][1]).toBeUndefined()
+  })
+
+  it('写入与删除成功时回 true 而不是 null', async () => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue(null as never)
+
+    await expect(setApiKey('sk-test')).resolves.toBe(true)
+    await expect(deleteApiKey()).resolves.toBe(true)
   })
 })

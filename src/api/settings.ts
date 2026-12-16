@@ -26,6 +26,9 @@ export const setApiKey = async (apiKey: string): Promise<boolean> => {
 
 /**
  * 有没有配模型密钥。**只回有没有，绝不回明文**。
+ *
+ * **钥匙串读不出来也按「没有」算**：没这条记录、钥匙串打不开，
+ * 都回「没有」——这里问的是「配没配」，不是「钥匙串健康吗」。
  */
 export const hasApiKey = () => invokeApi<boolean>('has_api_key')
 

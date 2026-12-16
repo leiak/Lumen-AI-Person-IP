@@ -7069,9 +7069,20 @@ export interface QualityReport {
   structureOk: boolean
   /** 与历史文章的最高相似度。`null` = 没有可比的历史文章。 */
   simScore: number | null
-  /** 人设一致性：是否命中固定观点或口头禅。 */
+  /**
+   * **人设一致性：正文里命中了人设的固定观点或口头禅。**
+   *
+   * **命中才算一致**：一个都没命中，说明正文里没有人设的标志性表达。
+   * 但人设**什么都没设**时**不做这项检查**（判过，不是判不过）——
+   * 那时它表达的是「没检查」，不是「一致」。这两种「过」不是一回事。
+   */
   personaOk: boolean
-  /** 每一项的人话提示。 */
+  /**
+   * 每一项的人话提示。
+   *
+   * **冒号用半角「: 」**：质检报告是「检查结果 / 问题清单」，
+   * 与 `save_draft` 的错误文案同一口径。**一条笔记里不许两种冒号并存**。
+   */
   notes: string[]
 }
 
@@ -7109,7 +7120,13 @@ export interface ArticleReady {
 
 ```ts
 import { invokeApi } from './client'
-import type { Article, TaskRun } from '../types/models'
+import type {
+  Article,
+  ArticleReady,
+  QualityReport,
+  StreamChunk,
+  TaskRun,
+} from '../types/models'
 
 /** 流式正文事件名。与后端 `commands::article::STREAM_EVENT` 一致。 */
 export const STREAM_EVENT = 'task://stream'
@@ -7123,8 +7140,17 @@ export const READY_EVENT = 'task://ready'
  * **参数名是 camelCase**：后端 Rust 侧写的是 `ip_id`，
  * 但 tauri-macros 默认 `argument_case = ArgumentCase::Camel`，
  * 所以这里必须传 `ipId`——传 `ip_id` 会得到 "missing required key"。
+ *
+ * **`status` 收窄成 `Article['status']`**：后端的列表查询是**参数化查询**，
+ * 状态值对不上时它**静默返回空列表、不报错**——
+ * 用户看到的只是「没有文章」，一句诊断都没有。
+ * 取值范围在前端这一层就钉死，别放出去。
  */
-export const listArticles = (ipId: number, status?: string | null, limit?: number | null) =>
+export const listArticles = (
+  ipId: number,
+  status?: Article['status'] | null,
+  limit?: number | null,
+) =>
   invokeApi<Article[]>('list_articles', {
     ipId,
     status: status ?? null,
@@ -7170,6 +7196,17 @@ export const cancelGenerate = async (taskId: number): Promise<boolean> => {
   await invokeApi<null>('cancel_generate', { taskId })
   return true
 }
+
+/**
+ * **重导出三个事件载荷类型**。
+ *
+ * 生成界面要订阅那两个事件，拿到载荷得先有类型——
+ * 所以这三个类型在这一层就拿得到：
+ * - `StreamChunk` 是流式正文事件的载荷；
+ * - `ArticleReady` 是生成完成事件的载荷；
+ * - `QualityReport` 是 `ArticleReady.report` 的类型。
+ */
+export type { ArticleReady, QualityReport, StreamChunk }
 ```
 
 - [ ] **Step 3: 给设置 API 加三个密钥命令**
@@ -7191,6 +7228,9 @@ export const setApiKey = async (apiKey: string): Promise<boolean> => {
 
 /**
  * 有没有配模型密钥。**只回有没有，绝不回明文**。
+ *
+ * **钥匙串读不出来也按「没有」算**：没这条记录、钥匙串打不开，
+ * 都回「没有」——这里问的是「配没配」，不是「钥匙串健康吗」。
  */
 export const hasApiKey = () => invokeApi<boolean>('has_api_key')
 
@@ -7222,10 +7262,11 @@ import {
   generateArticle,
   getArticle,
   listArticles,
+  READY_EVENT,
   regenerateSection,
   saveDraft,
+  STREAM_EVENT,
 } from '../article'
-import { deleteApiKey, hasApiKey, setApiKey } from '../settings'
 
 /**
  * IPC 契约护栏：命令名与参数键不得漂移。
@@ -7274,6 +7315,21 @@ describe('api/article 命令契约', () => {
     expect(calls[5][1]).toEqual({ taskId: 9 })
   })
 
+  it('可选参数的非 null 值必须原样传给后端', async () => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue([] as never)
+
+    await listArticles(7, 'draft', 20)
+    await generateArticle(7, 42)
+
+    // **为什么单独钉这一档**：上面那条只验了「不传」的那一档（全是 null）。
+    // 把 `materialId: materialId ?? null` 改成写死的 `materialId: null`，
+    // 「用素材生成」这条路就被悄悄掐掉了，而上面那条**照样全绿**。
+    const calls = vi.mocked(invoke).mock.calls
+    expect(calls[0][1]).toEqual({ ipId: 7, status: 'draft', limit: 20 })
+    expect(calls[1][1]).toEqual({ ipId: 7, materialId: 42 })
+  })
+
   it('取消命令成功时回 true 而不是 null', async () => {
     vi.mocked(invoke).mockReset()
     vi.mocked(invoke).mockResolvedValue(null as never)
@@ -7283,33 +7339,19 @@ describe('api/article 命令契约', () => {
 })
 
 /**
- * 密钥三命令的契约。
+ * 事件名不许漂移。
  *
- * **明文只进系统钥匙串**：后端不回显，前端也拿不到。
+ * 前端这两个常量是后端 `commands::article` 里那两个常量的**手工抄写**副本，
+ * 两侧之前都没有断言这个字面量。任一侧漂移，前端就会去订阅
+ * **后端永远不发**的事件——生成界面一直转圈，而所有测试全绿。
+ *
+ * **Rust 侧也有一条断言同名常量的测试**：两边各钉一半，
+ * 合起来才抓得住单侧漂移（只钉一边的话，另一边改了照样全绿）。
  */
-describe('api/settings 密钥命令契约', () => {
-  it('命令名与参数键不得漂移', async () => {
-    vi.mocked(invoke).mockReset()
-    vi.mocked(invoke).mockResolvedValue(null as never)
-
-    await setApiKey('sk-test')
-    await hasApiKey()
-    await deleteApiKey()
-
-    const calls = vi.mocked(invoke).mock.calls
-    expect(calls.map((c) => c[0])).toEqual(['set_api_key', 'has_api_key', 'delete_api_key'])
-    expect(calls[0][1]).toEqual({ apiKey: 'sk-test' })
-    // **没有参数**：少传一个键后端会当成缺参数。
-    expect(calls[1][1]).toBeUndefined()
-    expect(calls[2][1]).toBeUndefined()
-  })
-
-  it('写入与删除成功时回 true 而不是 null', async () => {
-    vi.mocked(invoke).mockReset()
-    vi.mocked(invoke).mockResolvedValue(null as never)
-
-    await expect(setApiKey('sk-test')).resolves.toBe(true)
-    await expect(deleteApiKey()).resolves.toBe(true)
+describe('api/article 事件名', () => {
+  it('流式正文与生成完成的事件名不得漂移', () => {
+    expect(STREAM_EVENT).toBe('task://stream')
+    expect(READY_EVENT).toBe('task://ready')
   })
 })
 ```

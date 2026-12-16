@@ -1,5 +1,11 @@
 import { invokeApi } from './client'
-import type { Article, TaskRun } from '../types/models'
+import type {
+  Article,
+  ArticleReady,
+  QualityReport,
+  StreamChunk,
+  TaskRun,
+} from '../types/models'
 
 /** 流式正文事件名。与后端 `commands::article::STREAM_EVENT` 一致。 */
 export const STREAM_EVENT = 'task://stream'
@@ -13,8 +19,17 @@ export const READY_EVENT = 'task://ready'
  * **参数名是 camelCase**：后端 Rust 侧写的是 `ip_id`，
  * 但 tauri-macros 默认 `argument_case = ArgumentCase::Camel`，
  * 所以这里必须传 `ipId`——传 `ip_id` 会得到 "missing required key"。
+ *
+ * **`status` 收窄成 `Article['status']`**：后端的列表查询是**参数化查询**，
+ * 状态值对不上时它**静默返回空列表、不报错**——
+ * 用户看到的只是「没有文章」，一句诊断都没有。
+ * 取值范围在前端这一层就钉死，别放出去。
  */
-export const listArticles = (ipId: number, status?: string | null, limit?: number | null) =>
+export const listArticles = (
+  ipId: number,
+  status?: Article['status'] | null,
+  limit?: number | null,
+) =>
   invokeApi<Article[]>('list_articles', {
     ipId,
     status: status ?? null,
@@ -60,3 +75,14 @@ export const cancelGenerate = async (taskId: number): Promise<boolean> => {
   await invokeApi<null>('cancel_generate', { taskId })
   return true
 }
+
+/**
+ * **重导出三个事件载荷类型**。
+ *
+ * 生成界面要订阅那两个事件，拿到载荷得先有类型——
+ * 所以这三个类型在这一层就拿得到：
+ * - `StreamChunk` 是流式正文事件的载荷；
+ * - `ArticleReady` 是生成完成事件的载荷；
+ * - `QualityReport` 是 `ArticleReady.report` 的类型。
+ */
+export type { ArticleReady, QualityReport, StreamChunk }

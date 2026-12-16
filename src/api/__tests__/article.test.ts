@@ -14,10 +14,11 @@ import {
   generateArticle,
   getArticle,
   listArticles,
+  READY_EVENT,
   regenerateSection,
   saveDraft,
+  STREAM_EVENT,
 } from '../article'
-import { deleteApiKey, hasApiKey, setApiKey } from '../settings'
 
 /**
  * IPC 契约护栏：命令名与参数键不得漂移。
@@ -66,6 +67,21 @@ describe('api/article 命令契约', () => {
     expect(calls[5][1]).toEqual({ taskId: 9 })
   })
 
+  it('可选参数的非 null 值必须原样传给后端', async () => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue([] as never)
+
+    await listArticles(7, 'draft', 20)
+    await generateArticle(7, 42)
+
+    // **为什么单独钉这一档**：上面那条只验了「不传」的那一档（全是 null）。
+    // 把 `materialId: materialId ?? null` 改成写死的 `materialId: null`，
+    // 「用素材生成」这条路就被悄悄掐掉了，而上面那条**照样全绿**。
+    const calls = vi.mocked(invoke).mock.calls
+    expect(calls[0][1]).toEqual({ ipId: 7, status: 'draft', limit: 20 })
+    expect(calls[1][1]).toEqual({ ipId: 7, materialId: 42 })
+  })
+
   it('取消命令成功时回 true 而不是 null', async () => {
     vi.mocked(invoke).mockReset()
     vi.mocked(invoke).mockResolvedValue(null as never)
@@ -75,32 +91,18 @@ describe('api/article 命令契约', () => {
 })
 
 /**
- * 密钥三命令的契约。
+ * 事件名不许漂移。
  *
- * **明文只进系统钥匙串**：后端不回显，前端也拿不到。
+ * 前端这两个常量是后端 `commands::article` 里那两个常量的**手工抄写**副本，
+ * 两侧之前都没有断言这个字面量。任一侧漂移，前端就会去订阅
+ * **后端永远不发**的事件——生成界面一直转圈，而所有测试全绿。
+ *
+ * **Rust 侧也有一条断言同名常量的测试**：两边各钉一半，
+ * 合起来才抓得住单侧漂移（只钉一边的话，另一边改了照样全绿）。
  */
-describe('api/settings 密钥命令契约', () => {
-  it('命令名与参数键不得漂移', async () => {
-    vi.mocked(invoke).mockReset()
-    vi.mocked(invoke).mockResolvedValue(null as never)
-
-    await setApiKey('sk-test')
-    await hasApiKey()
-    await deleteApiKey()
-
-    const calls = vi.mocked(invoke).mock.calls
-    expect(calls.map((c) => c[0])).toEqual(['set_api_key', 'has_api_key', 'delete_api_key'])
-    expect(calls[0][1]).toEqual({ apiKey: 'sk-test' })
-    // **没有参数**：少传一个键后端会当成缺参数。
-    expect(calls[1][1]).toBeUndefined()
-    expect(calls[2][1]).toBeUndefined()
-  })
-
-  it('写入与删除成功时回 true 而不是 null', async () => {
-    vi.mocked(invoke).mockReset()
-    vi.mocked(invoke).mockResolvedValue(null as never)
-
-    await expect(setApiKey('sk-test')).resolves.toBe(true)
-    await expect(deleteApiKey()).resolves.toBe(true)
+describe('api/article 事件名', () => {
+  it('流式正文与生成完成的事件名不得漂移', () => {
+    expect(STREAM_EVENT).toBe('task://stream')
+    expect(READY_EVENT).toBe('task://ready')
   })
 })
