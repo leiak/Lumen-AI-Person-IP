@@ -1110,21 +1110,6 @@ fn emit_terminal_progress(sink: &ProgressSink, task_id: i64, progress_message: &
 
 #[cfg(test)]
 mod tests {
-    // **本模块的用例会拿着钥匙串的测试锁跨 `await`**（见 `lock_for_test`）。
-    //
-    // **为什么必须允许**：钥匙串是**进程外**的共享资源（Windows 凭据管理器），
-    // 多个测试线程同时动它会**偶发丢条目**——`CredWriteW` 返回成功，
-    // 紧接着的 `CredReadW` 却报「没有这条记录」。
-    // 那把锁是 `std::sync::Mutex`，而这些用例是 `async` 的——
-    // clippy 的 `await_holding_lock` 默认会拦下「锁跨 await」。
-    //
-    // **为什么这里安全**：
-    // - 每个 `#[tokio::test]` 都在**自己的线程**上跑（测试框架一用例一线程），
-    //   别的用例在这把锁上等着只是**阻塞它自己那个线程**，不会占住别人的运行时；
-    // - 这把锁**没有嵌套**（不会在持锁时去拿别的锁）；
-    // - 锁中毒时 `lock_for_test` 会 `into_inner()` 拿回来继续用。
-    #![allow(clippy::await_holding_lock)]
-
     use super::*;
 
     use crate::infra::llm::TextGenerator;
@@ -1287,9 +1272,6 @@ mod tests {
     #[tokio::test]
     async fn a_successful_generation_stores_the_article_and_the_report() {
         let (_dir, pool) = temp_pool();
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
         let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
@@ -1342,9 +1324,6 @@ mod tests {
     #[tokio::test]
     async fn the_ready_receipt_precedes_the_terminal_progress() {
         let (_dir, pool) = temp_pool();
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
         let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
@@ -1393,9 +1372,6 @@ mod tests {
     #[tokio::test]
     async fn a_failed_generation_keeps_the_reason_in_the_task_row_only() {
         let (_dir, pool) = temp_pool();
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
         let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
@@ -1455,9 +1431,6 @@ mod tests {
     #[tokio::test]
     async fn a_blocked_article_is_stored_and_flagged() {
         let (_dir, pool) = temp_pool();
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
         let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
@@ -1898,9 +1871,6 @@ mod tests {
     #[tokio::test]
     async fn a_material_of_another_persona_is_refused() {
         let (_dir, pool) = temp_pool();
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let a = seed_profile(&pool);
         let b = seed_profile(&pool);
         let material = material_store::add_manual(
@@ -1973,9 +1943,6 @@ mod tests {
     #[tokio::test]
     async fn a_rewrite_is_refused_when_the_article_changed_in_the_meantime() {
         let (_dir, pool) = temp_pool();
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
         let c = conn(&pool).expect("取连接");
         let article = article_store::insert(
@@ -2048,9 +2015,6 @@ mod tests {
     #[tokio::test]
     async fn a_rewrite_does_not_put_a_title_into_the_article_body() {
         let (_dir, pool) = temp_pool();
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
         let c = conn(&pool).expect("取连接");
         let article = article_store::insert(
@@ -2134,9 +2098,6 @@ mod tests {
     /// 于是报「生成已取消」——而守卫随即把标记清掉（集合不能只进不出）。
     #[tokio::test]
     async fn the_production_path_clears_the_cancel_mark_when_the_job_finishes() {
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let (_dir, pool) = temp_pool();
         let p = seed_profile(&pool);
         let task_id = seed_task(&pool, next_test_task_id());

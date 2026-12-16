@@ -2899,14 +2899,18 @@ pub const REWRITE_SYSTEM: &str = "你正在改写一篇文章里的一段。只�
 ///
 /// **空结果**由调用方报错（「模型没有输出改写内容，请重试」）。
 pub fn extract_rewrite_body(raw: &str) -> String {
-    let text = raw.trim();
-    match delimited_body(text) {
+    match delimited_body(raw.trim()) {
         Delimited::Body(body) => body,
         // **分隔符里是空的** → **没有内容**。
         // 返回空串，调用方那句「模型没有输出改写内容，请重试」才生效。
         Delimited::Empty => String::new(),
         // **没找到分隔符** → 走保守的兜底（整段当正文）。
-        Delimited::Absent => strip_leading_headings(text),
+        //
+        // **这里传的是 `raw` 而不是 `raw.trim()`**：`trim()` 会把**第一行的缩进**
+        // 也掐掉，于是「4 空格缩进的代码块」的第一行变成 `# 不是标题`——
+        // 那行**看起来**就是标题，于是被当成标题剥掉，
+        // 用户的代码就**被静默删掉了一行**。
+        Delimited::Absent => strip_leading_headings(raw),
     }
 }
 
@@ -2965,7 +2969,16 @@ fn delimited_body(text: &str) -> Delimited {
 /// 局部重写的结果第一行经常就是 `#今日话题` 这种行内 hashtag。
 ///
 /// **七个井号也不是标题**：ATX 标题最多 6 个 `#`，再多就只是正文。
+///
+/// **缩进 4 列及以上也不是标题**：按 CommonMark，那是**缩进代码块**
+/// （代码块里的 `#` 是**代码的一部分**，不是标题）。
+/// 把它当标题剥掉 = **静默删掉了用户的一段代码**。
 fn is_atx_heading(line: &str) -> bool {
+    // **先判缩进**：`trim_start()` 会把缩进**全去掉**，
+    // 不先拦一道的话，`    # 不是标题`（4 空格 = 代码块）会被当成标题。
+    if indent_columns(line) >= 4 {
+        return false;
+    }
     let t = line.trim_start();
     // `#` 是 ASCII 单字节，所以**字符数 == 字节下标**，`&t[hashes..]` 安全。
     let hashes = t.chars().take_while(|c| *c == '#').count();
@@ -2974,6 +2987,27 @@ fn is_atx_heading(line: &str) -> bool {
     }
     let rest = &t[hashes..];
     rest.is_empty() || rest.starts_with([' ', '\t'])
+}
+
+/// 算一行的**缩进列数**（CommonMark 的列宽算法）。
+///
+/// **空格**算 1 列；**制表符**跳到下一个 4 的倍数（`4 - (cols % 4)`）——
+/// 所以行首那个制表符是 4 列（正好够格进缩进代码块），
+/// 而已经缩了 1 列的制表符只占 3 列。
+///
+/// **为什么按「列」不按「字符数」**：制表符的宽度**取决于它落在哪一列**，
+/// 按字符数算会把 `\t# 标题` 误判成 1 列缩进（= 标题），
+/// 而它其实是 4 列缩进（= 代码块）。
+fn indent_columns(line: &str) -> usize {
+    let mut cols = 0usize;
+    for c in line.chars() {
+        match c {
+            ' ' => cols += 1,
+            '\t' => cols += 4 - (cols % 4),
+            _ => break,
+        }
+    }
+    cols
 }
 
 /// 剥掉开头**连续的 markdown 标题行**（**真正的 ATX 标题**），其余一字不动。
@@ -2986,13 +3020,22 @@ fn strip_leading_headings(text: &str) -> String {
     let mut kept: Vec<&str> = Vec::new();
     let mut seen_body = false;
     for line in text.lines() {
+        // **开头的空行不算正文**：它们只是把标题往后推了几行。
+        // 跳过它们，标题区才继续往后延——
+        // 否则模型在标题前面多吐一个空行，那行标题就剥不掉了。
+        if !seen_body && line.trim().is_empty() {
+            continue;
+        }
         if !seen_body && is_atx_heading(line) {
             continue;
         }
         seen_body = true;
         kept.push(line);
     }
-    kept.join("\n").trim().to_string()
+    // **只掐尾部**：两头都掐会把**第一行的缩进**也掐掉，
+    // 而那正是「这一行是代码块里的代码」的信号——
+    // 掐掉等于**改了正文**（代码块的第一行会被提成标题）。
+    kept.join("\n").trim_end().to_string()
 }
 
 /// 拼一次生成请求。
@@ -3392,6 +3435,48 @@ mod tests {
         assert_eq!(
             body, "####### 七个井号\n正文",
             "七个井号不是 ATX 标题，不该被剥掉"
+        );
+    }
+
+    /// **缩进 4 列的行是「缩进代码块」，不是标题**——必须**原样保留**。
+    ///
+    /// 按 CommonMark，4 空格（或一个制表符）缩进的块是**代码**，
+    /// 代码里的 `#` 是**代码的一部分**。把它当标题剥掉 =
+    /// **静默删掉了用户的一段代码**。
+    ///
+    /// **这是 `a_real_atx_heading_on_the_first_line_is_stripped` 的反向对照**：
+    /// 缩进 3 列是标题（要剥），缩进 4 列是代码（要留）——
+    /// 差一列，方向完全相反。
+    #[test]
+    fn an_indented_code_block_is_not_stripped() {
+        let body = extract_rewrite_body("    # 不是标题\n正文");
+        assert_eq!(
+            body, "    # 不是标题\n正文",
+            "4 空格缩进的是代码块，不该被剥掉，实际: {body}"
+        );
+    }
+
+    /// **缩进 3 列仍然是标题**——要剥掉。
+    ///
+    /// CommonMark 允许标题**最多缩进 3 列**；4 列才变成代码块。
+    /// 少了这条，`an_indented_code_block_is_not_stripped` 那种
+    /// 「一律按缩进拒掉」的写法也能全绿——那会把 3 缩进的真标题留在正文里。
+    #[test]
+    fn a_three_space_indented_heading_is_stripped() {
+        assert_eq!(extract_rewrite_body("   # 是标题\n正文"), "正文");
+    }
+
+    /// **行首一个制表符 = 4 列缩进 = 代码块**——保留。
+    ///
+    /// **为什么单独一条**：制表符的宽度**取决于它落在哪一列**。
+    /// 按「字符数」算缩进的话，`\t# x` 会被当成 1 列缩进（= 标题）而剥掉，
+    /// 那就**删掉了用户的一段代码**。
+    #[test]
+    fn a_tab_indented_line_is_not_stripped() {
+        let body = extract_rewrite_body("\t# 不是标题\n正文");
+        assert_eq!(
+            body, "\t# 不是标题\n正文",
+            "制表符缩进 4 列，是代码块，不该被剥掉，实际: {body}"
         );
     }
 
@@ -5244,21 +5329,6 @@ fn emit_terminal_progress(sink: &ProgressSink, task_id: i64, progress_message: &
 
 #[cfg(test)]
 mod tests {
-    // **本模块的用例会拿着钥匙串的测试锁跨 `await`**（见 `lock_for_test`）。
-    //
-    // **为什么必须允许**：钥匙串是**进程外**的共享资源（Windows 凭据管理器），
-    // 多个测试线程同时动它会**偶发丢条目**——`CredWriteW` 返回成功，
-    // 紧接着的 `CredReadW` 却报「没有这条记录」。
-    // 那把锁是 `std::sync::Mutex`，而这些用例是 `async` 的——
-    // clippy 的 `await_holding_lock` 默认会拦下「锁跨 await」。
-    //
-    // **为什么这里安全**：
-    // - 每个 `#[tokio::test]` 都在**自己的线程**上跑（测试框架一用例一线程），
-    //   别的用例在这把锁上等着只是**阻塞它自己那个线程**，不会占住别人的运行时；
-    // - 这把锁**没有嵌套**（不会在持锁时去拿别的锁）；
-    // - 锁中毒时 `lock_for_test` 会 `into_inner()` 拿回来继续用。
-    #![allow(clippy::await_holding_lock)]
-
     use super::*;
 
     use crate::infra::llm::TextGenerator;
@@ -5421,9 +5491,6 @@ mod tests {
     #[tokio::test]
     async fn a_successful_generation_stores_the_article_and_the_report() {
         let (_dir, pool) = temp_pool();
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
         let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
@@ -5476,9 +5543,6 @@ mod tests {
     #[tokio::test]
     async fn the_ready_receipt_precedes_the_terminal_progress() {
         let (_dir, pool) = temp_pool();
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
         let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
@@ -5527,9 +5591,6 @@ mod tests {
     #[tokio::test]
     async fn a_failed_generation_keeps_the_reason_in_the_task_row_only() {
         let (_dir, pool) = temp_pool();
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
         let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
@@ -5589,9 +5650,6 @@ mod tests {
     #[tokio::test]
     async fn a_blocked_article_is_stored_and_flagged() {
         let (_dir, pool) = temp_pool();
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
         let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
@@ -6032,9 +6090,6 @@ mod tests {
     #[tokio::test]
     async fn a_material_of_another_persona_is_refused() {
         let (_dir, pool) = temp_pool();
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let a = seed_profile(&pool);
         let b = seed_profile(&pool);
         let material = material_store::add_manual(
@@ -6107,9 +6162,6 @@ mod tests {
     #[tokio::test]
     async fn a_rewrite_is_refused_when_the_article_changed_in_the_meantime() {
         let (_dir, pool) = temp_pool();
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
         let c = conn(&pool).expect("取连接");
         let article = article_store::insert(
@@ -6182,9 +6234,6 @@ mod tests {
     #[tokio::test]
     async fn a_rewrite_does_not_put_a_title_into_the_article_body() {
         let (_dir, pool) = temp_pool();
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
         let c = conn(&pool).expect("取连接");
         let article = article_store::insert(
@@ -6268,9 +6317,6 @@ mod tests {
     /// 于是报「生成已取消」——而守卫随即把标记清掉（集合不能只进不出）。
     #[tokio::test]
     async fn the_production_path_clears_the_cancel_mark_when_the_job_finishes() {
-        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
-        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
-        let _guard = crate::infra::keyring::lock_for_test();
         let (_dir, pool) = temp_pool();
         let p = seed_profile(&pool);
         let task_id = seed_task(&pool, next_test_task_id());
