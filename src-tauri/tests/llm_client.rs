@@ -204,17 +204,33 @@ fn plain_response(status: u16, reason: &str, body: &str) -> Response {
 ///
 /// chunked 的帧格式：`<十六进制长度>\r\n<数据>\r\n`，结束是 `0\r\n\r\n`。
 fn sse_response(parts: &[(&str, Duration)]) -> Response {
-    let mut out = vec![(
-        b"HTTP/1.1 200 OK\r\n\
-          Content-Type: text/event-stream\r\n\
-          Transfer-Encoding: chunked\r\n\
-          Connection: close\r\n\r\n"
-            .to_vec(),
-        Duration::ZERO,
-    )];
+    let mut out = vec![(SSE_HEAD.to_vec(), Duration::ZERO)];
     for (text, gap) in parts {
         let mut frame = format!("{:x}\r\n", text.len()).into_bytes();
         frame.extend_from_slice(text.as_bytes());
+        frame.extend_from_slice(b"\r\n");
+        out.push((frame, *gap));
+    }
+    out.push((b"0\r\n\r\n".to_vec(), Duration::ZERO));
+    out
+}
+
+/// chunked SSE 响应的**响应头**。
+const SSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\n\
+    Content-Type: text/event-stream\r\n\
+    Transfer-Encoding: chunked\r\n\
+    Connection: close\r\n\r\n";
+
+/// 构造一个 **chunked 的 SSE 响应**（按**字节**）。
+///
+/// 与 `sse_response` 同构，只是数据是字节而不是字符串——
+/// 「把一个汉字的 UTF-8 字节从中间切开」那条测试要用它：
+/// 切开后的两半**都不是合法 UTF-8**，没法用 `&str` 表达。
+fn sse_response_raw(parts: &[(&[u8], Duration)]) -> Response {
+    let mut out = vec![(SSE_HEAD.to_vec(), Duration::ZERO)];
+    for (bytes, gap) in parts {
+        let mut frame = format!("{:x}\r\n", bytes.len()).into_bytes();
+        frame.extend_from_slice(bytes);
         frame.extend_from_slice(b"\r\n");
         out.push((frame, *gap));
     }
@@ -454,5 +470,53 @@ async fn the_content_after_the_done_marker_is_not_taken() {
         parts,
         vec!["正文".to_string()],
         "[DONE] 之后不该再回调，实际: {parts:?}"
+    );
+}
+
+/// **一个汉字被分片边界切成两半时，正文里不许出现替换字符。**
+///
+/// 这是 `stream()` 里的真 bug：分片各自做一次 UTF-8 容错解码，
+/// 半个汉字解码出来是替换字符（U+FFFD），而它会永久留在正文里。
+/// 一篇 1200 字的汉字文章必然踩到。
+///
+/// 守的法子是**按字节累积、切行后再解码**：
+/// UTF-8 的多字节序列里不会出现 `0x0A`，所以按换行切出来的每一行
+/// 一定落在字符边界上。
+///
+/// 服务器把一个汉字的 3 个 UTF-8 字节**从中间切开**（前 1 字节、后 2 字节）
+/// 分两次写出去，中间歇 80ms——这两半单独看**都不是合法 UTF-8**。
+#[tokio::test]
+async fn a_character_split_across_two_chunks_is_not_corrupted() {
+    let word = "字";
+    let bytes = word.as_bytes();
+    assert_eq!(bytes.len(), 3, "这个测试要的就是 3 字节的汉字");
+
+    // 一条 SSE 正文行，中间夹着那个被切开的汉字。
+    let prefix = b"data: {\"choices\":[{\"delta\":{\"content\":\"";
+    let suffix = b"\"}}]}\n";
+    let mut head = prefix.to_vec();
+    head.extend_from_slice(&bytes[..1]);
+    let mut tail = bytes[1..].to_vec();
+    tail.extend_from_slice(suffix);
+
+    let server = start_server(
+        Arc::new(move |_| {
+            sse_response_raw(&[
+                (head.as_slice(), Duration::ZERO),
+                (tail.as_slice(), Duration::from_millis(80)),
+            ])
+        }),
+        1,
+    );
+    let client = OpenAiCompatClient::new(server.base_url(), None, TIMEOUT_SECS).expect("建客户端");
+
+    let (_seen, cb) = sink();
+    let text = client.stream(&request(), cb).await.expect("流式生成应成功");
+    server.join();
+
+    assert_eq!(text, "字", "被切开的一个汉字应拼完整，实际: {text}");
+    assert!(
+        !text.contains('\u{FFFD}'),
+        "正文里不许出现替换字符，实际: {text}"
     );
 }

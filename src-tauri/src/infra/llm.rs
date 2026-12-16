@@ -158,20 +158,30 @@ impl OpenAiCompatClient {
 
         let mut resp = resp;
         let mut text = String::new();
-        let mut buf = String::new();
+        // **按字节累积，不按字符累积**：一个汉字是 3 个 UTF-8 字节，
+        // 被分片边界切成两半时，半个汉字单独解码会变成 U+FFFD 这个替换字符，
+        // 而那个替换字符会永久留在正文里。
+        //
+        // UTF-8 的多字节序列里不会出现 `0x0A`，所以按 `b'\n'` 切出来的
+        // 每一行一定落在字符边界上——切完再解码就是安全的。
+        let mut buf: Vec<u8> = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| brief_http_error(&e))? {
-            buf.push_str(&String::from_utf8_lossy(&chunk));
+            buf.extend_from_slice(&chunk);
             // **按行切**：SSE 的事件以换行分隔，一行可能同时带来半块正文。
-            while let Some(pos) = buf.find('\n') {
-                let line: String = buf.drain(..pos + 1).collect();
+            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..pos + 1).collect();
+                let line = String::from_utf8_lossy(&line);
                 if handle_sse_line(&line, &mut text, &on_chunk) {
                     return Ok(text);
                 }
             }
         }
         // 最后一行可能没有换行符（服务端直接断流）。
-        if !buf.trim().is_empty() {
-            handle_sse_line(&buf, &mut text, &on_chunk);
+        if !buf.is_empty() {
+            let line = String::from_utf8_lossy(&buf);
+            if !line.trim().is_empty() {
+                handle_sse_line(&line, &mut text, &on_chunk);
+            }
         }
         Ok(text)
     }

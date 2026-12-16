@@ -393,7 +393,11 @@ pub struct QualityReport {
     pub structure_ok: bool,
     /// 与历史文章的最高相似度。`None` = 没有可比的历史文章。
     pub sim_score: Option<f64>,
-    /// 人设一致性：是否命中固定观点或口头禅。
+    /// **人设一致性：正文里命中了人设的固定观点或口头禅。**
+    ///
+    /// **命中才算一致**：一个都没命中，说明正文里没有人设的标志性表达。
+    /// 但人设**什么都没设**时**不做这项检查**（判过，不是判不过）——
+    /// 那时它表达的是「没检查」，不是「一致」。这两种「过」不是一回事。
     pub persona_ok: bool,
     /// 每一项的人话提示。
     ///
@@ -755,9 +759,39 @@ pub fn split_lines(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// 正文字数（不含空白）。
+/// 正文字数。
+///
+/// **跟中文「字数」的习惯对齐**，不是「非空白字符数」：
+/// - 一个**连续的英文/数字串**算 **1** 个字（`Hello` 算 1，不是 5）；
+/// - **汉字**、**中文标点**各算 1 个；
+/// - **ASCII 标点与符号不算字**——Markdown 标记（`###`、`**`、`-`）
+///   全是 ASCII 符号，把它们算进字数，界面上显示的字数就是虚的。
+///
+/// 这条数字要跟提示词里的「1200-2000 字」对齐，所以口径必须先定死。
 pub fn count_words(content: &str) -> i64 {
-    content.chars().filter(|c| !c.is_whitespace()).count() as i64
+    let mut n: i64 = 0;
+    let mut in_ascii_word = false;
+    for c in content.chars() {
+        if c.is_whitespace() {
+            in_ascii_word = false;
+            continue;
+        }
+        if c.is_ascii_alphanumeric() {
+            // **连续的英文/数字串算 1 个字**。
+            if !in_ascii_word {
+                n += 1;
+                in_ascii_word = true;
+            }
+            continue;
+        }
+        in_ascii_word = false;
+        if c.is_ascii_punctuation() {
+            // Markdown 标记等，不算字。
+            continue;
+        }
+        n += 1;
+    }
+    n
 }
 
 /// 从 `1200-2000 字` 里解析出 (下限, 上限)。
@@ -818,11 +852,44 @@ pub fn section_count(content: &str) -> usize {
         .count()
 }
 
-/// 结尾有没有互动段（只看最后 120 个字符）。
-pub fn has_ending_interaction(content: &str) -> bool {
-    let chars: Vec<char> = content.chars().collect();
-    let start = chars.len().saturating_sub(120);
-    let tail: String = chars[start..].iter().collect();
+/// 取文本末尾最多 `n` 个字符。
+///
+/// **从尾部往回数，不整体 collect**：
+/// 之前为了看最后 120 个字把整篇正文收成 `Vec<char>`——
+/// 一篇 2000 字的文章就是几千个 `char` 的堆分配加一次全量拷贝。
+fn tail_chars(content: &str, n: usize) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    match content.char_indices().rev().nth(n - 1) {
+        // 从尾数第 n 个字的位置开始的那一段，就是末尾 n 个字。
+        Some((i, _)) => content[i..].to_string(),
+        // 不足 n 个字：整篇都是「末尾」。
+        None => content.to_string(),
+    }
+}
+
+/// 结尾有没有互动段。
+///
+/// **用户自定义了结尾模板时，模板本身就算互动段**。
+///
+/// 提示词里会把 `ending_tpl` 告诉模型，模型照着写结尾——
+/// 那质检就该认这个结尾。只认硬编码标志词的话，
+/// 用了自定义模板的用户**每一篇稿子**都会被误判成「结构不完整」。
+///
+/// **模板命中按整篇正文找**（不是只找末尾 120 字）：
+/// 模板可能比 120 字长，也可能模型把它放在了稍微靠前一点的位置。
+pub fn has_ending_interaction(content: &str, profile: &IpProfile) -> bool {
+    if let Some(tpl) = profile
+        .ending_tpl
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        && content.contains(tpl)
+    {
+        return true;
+    }
+    let tail = tail_chars(content, 120);
     ENDING_MARKERS.iter().any(|m| tail.contains(m))
 }
 
@@ -879,7 +946,7 @@ pub fn check(input: &QcInput<'_>) -> QualityReport {
     // 3) 结构完整性
     let sections = section_count(input.content);
     let title_ok = !input.title.trim().is_empty();
-    let ending_ok = has_ending_interaction(input.content);
+    let ending_ok = has_ending_interaction(input.content, input.profile);
     let structure_ok = title_ok && sections >= MIN_SECTIONS && ending_ok;
     if structure_ok {
         notes.push(format!("结构完整: {sections} 个小节，结尾有互动段"));
@@ -1000,9 +1067,19 @@ mod tests {
         );
     }
 
+    /// **字数口径**：汉字与中文标点各算 1，连续英文/数字串算 1，
+    /// ASCII 标点与符号（Markdown 标记）不算。
     #[test]
-    fn words_exclude_whitespace() {
-        assert_eq!(count_words("一 二\n三\t四"), 4);
+    fn words_count_text_and_not_markdown_marks() {
+        assert_eq!(count_words("一 二\n三\t四"), 4, "空白不算字");
+        assert_eq!(
+            count_words("### 一、开始"),
+            4,
+            "Markdown 标记不算字，实际: {}",
+            count_words("### 一、开始")
+        );
+        assert_eq!(count_words("**加粗**"), 2, "强调标记不算字");
+        assert_eq!(count_words("Hello 世界"), 3, "英文串算 1 个字");
     }
 
     #[test]
@@ -1062,6 +1139,80 @@ mod tests {
         c.push_str("欢迎在评论区留言，一起交流、共同成长！");
         let r = check(&input(&p, &c, &[]));
         assert!(r.structure_ok, "感叹号结尾的互动段应被认出来，实际: {:?}", r.notes);
+    }
+
+    /// **自定义结尾模板也算结尾互动段**。
+    ///
+    /// 用户在创作台填了「结尾模板」，提示词会把模板告诉模型，模型照着写结尾——
+    /// 质检却只认 6 个硬编码标志词，于是**每一篇稿子**都被判成「结构不完整」。
+    ///
+    /// 模板**前后带空格**也要认：模板先 `trim` 过再比。
+    #[test]
+    fn a_custom_ending_template_counts_as_the_ending_interaction() {
+        let mut p = profile();
+        p.ending_tpl = Some("  说说你的看法  ".into());
+        let c = "小步快跑\n### 一、先想清楚问题\n### 二、再动手实现\n### 三、回头复盘\n说说你的看法\n";
+        let r = check(&input(&p, c, &[]));
+        assert!(
+            r.structure_ok,
+            "自定义模板应算结尾互动段，实际: {:?}",
+            r.notes
+        );
+    }
+
+    /// **自定义模板没出现在正文里** → 仍按硬编码标志词判。
+    ///
+    /// 模板命中是「多认一条路」，不是「顶替标志词」：
+    /// 模型没照模板写时，标志词那条路还得留着。
+    #[test]
+    fn a_missing_custom_ending_template_falls_back_to_the_markers() {
+        let mut p = profile();
+        p.ending_tpl = Some("说说你的看法".into());
+        let c = "小步快跑\n### 一、只有一个小节\n";
+        let r = check(&input(&p, c, &[]));
+        assert!(!r.structure_ok, "正文里没有模板时应判结构不完整");
+        let note = r
+            .notes
+            .iter()
+            .find(|n| n.contains("结构不完整"))
+            .expect("应有结构提示");
+        assert!(note.contains("结尾互动段"), "应指出缺结尾互动段，实际: {note}");
+    }
+
+    /// **空白模板等同没设**。
+    ///
+    /// `ending_tpl` 是 `Some("")` 或全是空白时，不该拿它当模板去正文里找。
+    #[test]
+    fn a_blank_ending_template_is_treated_as_unset() {
+        for tpl in ["", "   ", "\n\t"] {
+            let mut p = profile();
+            p.ending_tpl = Some(tpl.into());
+            let c = "小步快跑\n### 一、换个说法\n### 二、再换个说法\n### 三、还是换个说法\n说说你的看法\n";
+            let r = check(&input(&p, c, &[]));
+            assert!(
+                !r.structure_ok,
+                "空白模板应等同没设，实际: {:?}",
+                r.notes
+            );
+            let note = r
+                .notes
+                .iter()
+                .find(|n| n.contains("结构不完整"))
+                .expect("应有结构提示");
+            assert!(note.contains("结尾互动段"), "应指出缺结尾互动段，实际: {note}");
+        }
+    }
+
+    /// **取末尾 n 个字符**的三种边界都要钉住。
+    ///
+    /// 不足 n 个字返回整篇、正好 n 个字返回全部、超过 n 个字只返回最后 n 个。
+    #[test]
+    fn tail_chars_takes_the_last_n_characters() {
+        assert_eq!(tail_chars("一二三", 5), "一二三", "不足 n 个字应返回整篇");
+        assert_eq!(tail_chars("一二三", 3), "一二三", "正好 n 个字应返回全部");
+        assert_eq!(tail_chars("一二三四五", 3), "三四五", "超过 n 个字只取末尾");
+        assert_eq!(tail_chars("中文abc", 4), "文abc", "多字节字符不能切坏");
+        assert_eq!(tail_chars("", 3), "", "空串返回空串");
     }
 
     /// 与历史文章高度雷同时要报出来，且 `sim_score` 要有值。
@@ -1749,20 +1900,30 @@ impl OpenAiCompatClient {
 
         let mut resp = resp;
         let mut text = String::new();
-        let mut buf = String::new();
+        // **按字节累积，不按字符累积**：一个汉字是 3 个 UTF-8 字节，
+        // 被分片边界切成两半时，半个汉字单独解码会变成 U+FFFD 这个替换字符，
+        // 而那个替换字符会永久留在正文里。
+        //
+        // UTF-8 的多字节序列里不会出现 `0x0A`，所以按 `b'\n'` 切出来的
+        // 每一行一定落在字符边界上——切完再解码就是安全的。
+        let mut buf: Vec<u8> = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| brief_http_error(&e))? {
-            buf.push_str(&String::from_utf8_lossy(&chunk));
+            buf.extend_from_slice(&chunk);
             // **按行切**：SSE 的事件以换行分隔，一行可能同时带来半块正文。
-            while let Some(pos) = buf.find('\n') {
-                let line: String = buf.drain(..pos + 1).collect();
+            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..pos + 1).collect();
+                let line = String::from_utf8_lossy(&line);
                 if handle_sse_line(&line, &mut text, &on_chunk) {
                     return Ok(text);
                 }
             }
         }
         // 最后一行可能没有换行符（服务端直接断流）。
-        if !buf.trim().is_empty() {
-            handle_sse_line(&buf, &mut text, &on_chunk);
+        if !buf.is_empty() {
+            let line = String::from_utf8_lossy(&buf);
+            if !line.trim().is_empty() {
+                handle_sse_line(&line, &mut text, &on_chunk);
+            }
         }
         Ok(text)
     }
