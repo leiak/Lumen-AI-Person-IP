@@ -11,3 +11,26 @@ export const saveSettings = (settings: Settings) =>
   invokeApi<Settings>('save_settings', { settings })
 
 export const ping = () => invokeApi<string>('ping')
+
+/**
+ * 写入模型密钥。
+ *
+ * **明文只进系统钥匙串**：不落配置文件、不进日志、**后端不回显**。
+ * 后端返回 `null`（Rust 侧的 `()`），所以这里包一层，
+ * 让调用方拿到的是「成功 / 失败」而不是 `null`。
+ */
+export const setApiKey = async (apiKey: string): Promise<boolean> => {
+  await invokeApi<null>('set_api_key', { apiKey })
+  return true
+}
+
+/**
+ * 有没有配模型密钥。**只回有没有，绝不回明文**。
+ */
+export const hasApiKey = () => invokeApi<boolean>('has_api_key')
+
+/** 删掉密钥。**删不存在的记录也算成功**（后端是幂等删除）。 */
+export const deleteApiKey = async (): Promise<boolean> => {
+  await invokeApi<null>('delete_api_key')
+  return true
+}

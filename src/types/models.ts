@@ -86,7 +86,13 @@ export interface Article {
   status: 'draft' | 'approved' | 'published' | 'archived'
   qualityNote: string | null
   contentWords: number
-  simScore: number
+  /**
+   * 与历史文章的最高相似度。
+   *
+   * `null` = **没有可比的历史文章**（这个人设下的第一篇）。
+   * 与 `0` 语义不同：0 是「比过了，最高相似度是 0」。
+   */
+  simScore: number | null
   createdAt: string | null
   updatedAt: string | null
 }
@@ -255,4 +261,61 @@ export interface SourceConfigInput {
   category?: string | null
   weight?: number
   enabled?: boolean
+}
+
+/**
+ * 一次质检的结果（后端 `models::QualityReport`）。
+ *
+ * 整份报告以 JSON 原文存进 `article.qualityNote`——
+ * 后端不新增列，`001_init.sql` 已定稿。
+ */
+export interface QualityReport {
+  /** 正文字数（不含空白）。 */
+  words: number
+  /** 字数是否落在提示词要求的区间内。 */
+  wordsOk: boolean
+  /**
+   * 是否命中禁用词。
+   *
+   * 命中时文章**照常落库**（状态 `draft`），创作台标红；
+   * 但 `save_draft` 会二次校验并**拒绝保存**。
+   */
+  blocked: boolean
+  /** 命中的禁用词（去重、保持词表顺序）。 */
+  bannedHits: string[]
+  /** 结构是否完整：有标题、至少三个小节、结尾有互动段。 */
+  structureOk: boolean
+  /** 与历史文章的最高相似度。`null` = 没有可比的历史文章。 */
+  simScore: number | null
+  /** 人设一致性：是否命中固定观点或口头禅。 */
+  personaOk: boolean
+  /** 每一项的人话提示。 */
+  notes: string[]
+}
+
+/**
+ * 流式生成的一个文本增量（事件 `task://stream`）。
+ *
+ * **只带增量不带全量**：正文是拼出来的，
+ * 前端必须自己按到达顺序拼接。
+ */
+export interface StreamChunk {
+  /** 任务记录 id（`task_run.id`）。 */
+  taskId: number
+  /** 文章 id。生成过程中还没落库，所以是 `null`；终态那一块才有值。 */
+  articleId: number | null
+  /** 本次新增的正文片段。 */
+  delta: string
+  /** 最后一块。`done = false` 的后面可能还有。 */
+  done: boolean
+}
+
+/** 生成结束时的完整回执（事件 `task://ready`）。 */
+export interface ArticleReady {
+  /** 任务记录 id。 */
+  taskId: number
+  /** 落库后的文章。 */
+  article: Article
+  /** 质检报告。 */
+  report: QualityReport
 }
