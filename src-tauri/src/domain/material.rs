@@ -258,6 +258,43 @@ pub fn add_manual(
     Ok(stored)
 }
 
+/// 读一条素材（按 id）。
+///
+/// **连接必须来自连接池**：`foreign_keys` 与 `busy_timeout` 都是连接级设置，
+/// 裸 `rusqlite::Connection` 默认**不开外键**。
+pub fn get(conn: &rusqlite::Connection, id: i64) -> Result<Material, String> {
+    let sql = format!("SELECT {COLUMNS} FROM material WHERE id = ?1");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备素材查询失败: {}", brief_db_error(&e)))?;
+    let row = stmt
+        .query_row(params![id], row_to_material)
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => "素材不存在，可能已被删除".to_string(),
+            other => format!("读取素材失败: {}", brief_db_error(&other)),
+        })?;
+    Ok(row)
+}
+
+/// 把素材的「被用过次数」加一。
+///
+/// **选题消费时累加**：同一条素材被反复用来生成文章，
+/// 用户要能从「用过几次」看出哪条是主力素材。
+///
+/// **`COALESCE(used_count, 0)`**：该列可空，NULL 直接加一会得到 NULL。
+pub fn bump_used_count(conn: &rusqlite::Connection, id: i64) -> Result<(), String> {
+    let n = conn
+        .execute(
+            "UPDATE material SET used_count = COALESCE(used_count, 0) + 1 WHERE id = ?1",
+            params![id],
+        )
+        .map_err(|e| format!("更新素材使用次数失败: {}", brief_db_error(&e)))?;
+    if n == 0 {
+        return Err("素材不存在，可能已被删除".to_string());
+    }
+    Ok(())
+}
+
 /// 行 → 实体。
 ///
 /// **按列名取值**而不是按下标：列序一变就全错位，而错位读出来的
@@ -843,6 +880,55 @@ mod tests {
             count(&c, ip_id).unwrap(),
             1,
             "并发写同一条素材，库里只能有 1 行"
+        );
+    }
+
+    /// 读回一条素材，`used_count` 从 0 起。
+    #[test]
+    fn a_material_can_be_read_back_by_id() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let m = add_manual(&pool, ip_id, "标题", Some("正文"), None, None).expect("录入");
+        let got = get(&conn, m.id).expect("读取");
+        assert_eq!(got.id, m.id);
+        assert_eq!(got.title, "标题");
+        assert_eq!(got.used_count, 0, "新素材的用过次数是 0");
+    }
+
+    /// **用过次数要真的加一**，且素材不存在时要报错。
+    #[test]
+    fn bumping_the_used_count_adds_one_and_fails_for_a_missing_row() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let m = add_manual(&pool, ip_id, "标题", Some("正文"), None, None).expect("录入");
+
+        bump_used_count(&conn, m.id).expect("第一次加一");
+        bump_used_count(&conn, m.id).expect("第二次加一");
+        assert_eq!(get(&conn, m.id).expect("读取").used_count, 2);
+
+        let err = bump_used_count(&conn, 9999).expect_err("不存在的素材应报错");
+        assert!(err.contains("不存在"), "实际: {err}");
+
+        // **计数列为空时也要能加一**：该列可空（schema 是
+        // `used_count INTEGER DEFAULT 0`，没写 `NOT NULL`），库里可能有 NULL 的行。
+        // `NULL + 1` 还是 NULL——计数会永远停在「空」，
+        // 用户看到的「用过几次」永远是空的，而不是 1。
+        //
+        // 这里必须**先把那一行置空**才能暴露差别：默认插出来的行是 0，
+        // 0 与 NULL 在 `+ 1` 之后都是 1，光用默认行测不出 `COALESCE` 在不在。
+        let blank = add_manual(&pool, ip_id, "标题二", Some("正文"), None, None).expect("录入");
+        conn.execute(
+            "UPDATE material SET used_count = NULL WHERE id = ?1",
+            params![blank.id],
+        )
+        .expect("把用过次数置空");
+        bump_used_count(&conn, blank.id).expect("对空计数加一");
+        assert_eq!(
+            get(&conn, blank.id).expect("读取").used_count,
+            1,
+            "空计数应按 0 次起算，加一后是 1"
         );
     }
 }

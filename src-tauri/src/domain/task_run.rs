@@ -132,6 +132,50 @@ pub fn list(conn: &DbConn, limit: Option<i64>) -> Result<Vec<TaskRun>, String> {
     Ok(out)
 }
 
+/// 数**今天已经开始执行过**的某类任务有多少个。
+///
+/// **为什么按 `started_at` 算**：成本闸门要数的是「今天真的发出去几次请求」。
+/// `started_at` 由 `mark_running` 写入，正是任务真正开始的那一刻；
+/// 排队中的任务（`started_at` 是 NULL）**不计入**——它还没消耗任何一次调用。
+///
+/// **按本地日期算**：`started_at` 存的是 `datetime('now','localtime')`，
+/// 格式 `YYYY-MM-DD HH:MM:SS`；与 `date('now','localtime')`（`YYYY-MM-DD`）
+/// 做字符串比较，昨天的行自然小于今天的起点。
+pub fn count_started_today(conn: &DbConn, job: &str) -> Result<i64, String> {
+    let sql = "SELECT COUNT(*) FROM task_run WHERE job = ?1 \
+               AND started_at IS NOT NULL AND started_at >= date('now','localtime')";
+    let n: i64 = conn
+        .query_row(sql, params![job], |r| r.get(0))
+        .map_err(|e| format!("统计今日任务数失败: {}", brief_db_error(&e)))?;
+    Ok(n)
+}
+
+/// **单日调用闸门**。
+///
+/// 数今天已经开始了多少次 `job`——**排队中的不算**
+/// （它还没消耗任何一次调用）。
+///
+/// 超限直接返回中文错误，**一个模型请求都不发**：
+/// 调用方必须**在创建任务记录之前**问它——
+/// 闸门放在创建任务之后的话，界面上会多出一条「没跑成」的任务记录，
+/// 用户以为模型被叫了但其实没有，白白心疼一次配额。
+///
+/// `label` 是给人看的用途名（「生成」），拼进错误文案里。
+pub fn ensure_daily_budget(
+    conn: &DbConn,
+    job: &str,
+    label: &str,
+    max_per_day: i64,
+) -> Result<(), String> {
+    let today = count_started_today(conn, job)?;
+    if today >= max_per_day {
+        return Err(format!(
+            "今日{label}次数已达上限（{max_per_day} 次），请明天再试"
+        ));
+    }
+    Ok(())
+}
+
 /// 把传入的 limit 夹到 `[1, MAX_LIMIT]`；`None` 用默认条数。
 ///
 /// 抽成纯函数是为了能**直接测这张表**——在 SQL 层只看得到「返回了几行」，
@@ -473,5 +517,94 @@ mod tests {
         mark_running(&conn, t.id).expect("标记运行");
         let rows = list(&conn, Some(10)).expect("列出");
         assert_eq!(rows[0].attempt, 1, "NULL 应按 0 次起算，自增后是 1");
+    }
+
+    /// **排队中的任务不计入**——它还没消耗任何一次调用。
+    ///
+    /// 「今天已经用了几次」是成本闸门的依据，
+    /// 把还没开始的排队任务算进去等于凭空少叫一次模型。
+    #[test]
+    fn queued_tasks_do_not_count_towards_todays_total() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let queued = start(&c, "generate_article").expect("创建任务");
+        assert_eq!(
+            count_started_today(&c, "generate_article").expect("计数"),
+            0,
+            "排队中的任务不该计数"
+        );
+        mark_running(&c, queued.id).expect("标记运行");
+        assert_eq!(
+            count_started_today(&c, "generate_article").expect("计数"),
+            1,
+            "开始执行后才计数"
+        );
+    }
+
+    /// **只数同一个任务名**：采集任务不该占掉生成任务的配额。
+    #[test]
+    fn only_the_given_job_is_counted() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let t = start(&c, "collect_materials").expect("创建任务");
+        mark_running(&c, t.id).expect("标记运行");
+        assert_eq!(
+            count_started_today(&c, "generate_article").expect("计数"),
+            0,
+            "采集任务不该计入生成配额"
+        );
+        assert_eq!(
+            count_started_today(&c, "collect_materials").expect("计数"),
+            1
+        );
+    }
+
+    /// **闸门在第 N+1 次拦住**，且**拦住时不留下任何任务记录**。
+    ///
+    /// 「一个请求都不发」是命令层的事，这里守的是**它能守的那一半**：
+    /// 闸门问的是「今天还能不能叫模型」，答「不能」时**连任务记录都不该建**——
+    /// 建了的话界面上会多出一条「没跑成」的任务，
+    /// 用户以为模型被叫了、其实没有，白白心疼一次配额。
+    ///
+    /// **闸门与创建是「一问一答」**：每次问过闸门放行之后，调用方就会
+    /// 建任务、跑起来（计数 +1）。所以配额 2 次时，问两次、放行两次、
+    /// 第三次就该被拦住。
+    #[test]
+    fn the_daily_budget_stops_the_next_call() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+
+        // 配额 2 次。
+        ensure_daily_budget(&c, "generate_article", "生成", 2).expect("第一次应放行");
+        let t1 = start(&c, "generate_article").expect("创建任务");
+        mark_running(&c, t1.id).expect("标记运行");
+        ensure_daily_budget(&c, "generate_article", "生成", 2).expect("第二次应放行");
+        let t2 = start(&c, "generate_article").expect("创建任务");
+        mark_running(&c, t2.id).expect("标记运行");
+
+        // 第三次：配额已用完。
+        let err = ensure_daily_budget(&c, "generate_article", "生成", 2)
+            .expect_err("超限应被拦住");
+        assert!(
+            err.contains("今日生成次数已达上限"),
+            "错误文案应说清是今日次数超限，实际: {err}"
+        );
+        assert!(
+            err.contains("2 次"),
+            "错误文案应带上限值，实际: {err}"
+        );
+
+        // **拦住时不该新建任务记录**：任务表里还是那两条（都是 running），
+        // 被拦住的那一次**连创建都没有**。
+        assert_eq!(
+            count_started_today(&c, "generate_article").expect("计数"),
+            2,
+            "超限的那次不该留下开始执行的任务记录"
+        );
+        assert_eq!(
+            list(&c, Some(100)).expect("列出").len(),
+            2,
+            "被拦住的那次不该在任务表里留下任何记录"
+        );
     }
 }
