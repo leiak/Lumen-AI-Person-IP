@@ -13,6 +13,13 @@ pub const STATUS_SUCCESS: &str = "success";
 /// 任务状态：失败。
 pub const STATUS_FAILED: &str = "failed";
 
+/// 「这条任务不存在」的错误文案。
+///
+/// **为什么要它是一个常量**：命令层要区分「任务不存在」（用户取消了一个
+/// 已经没掉的任务）与「数据库正忙」（数据库的问题）——两者混成一句话，
+/// 用户会去查错方向。错误的类型是 `String`，**比对文案是唯一的办法**。
+pub const ERR_NOT_FOUND: &str = "任务不存在";
+
 /// 列表默认条数。
 pub const DEFAULT_LIMIT: i64 = 200;
 
@@ -176,11 +183,18 @@ pub fn count_started_today(conn: &DbConn, job: &str) -> Result<i64, String> {
 /// 想要严格的上限得靠别的手段（串行化、唯一约束之类），这里不提供。
 ///
 /// `label` 是给人看的用途名（「生成」），拼进错误文案里。
+///
+/// **参数顺序：`job` → `max_per_day` → `label`**。
+/// `label` 排在最后**不是随手排的**：`job` 与 `label` **都是 `&str`**，
+/// 两个挨在一起时**传反了编译也过**——而传反的后果是
+/// 「今日生成次数已达上限」变成「今日generate_article次数已达上限」
+/// （任务名被当成用途名拼进了文案）。
+/// 把 `max_per_day`（`i64`）插在中间，两种类型不同，**传反就是编译错误**。
 pub fn ensure_daily_budget(
     conn: &DbConn,
     job: &str,
-    label: &str,
     max_per_day: i64,
+    label: &str,
 ) -> Result<(), String> {
     let today = count_started_today(conn, job)?;
     if today >= max_per_day {
@@ -199,6 +213,18 @@ fn effective_limit(limit: Option<i64>) -> i64 {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
 
+/// 读一条任务（按 id）。
+///
+/// **为什么要有它**：命令层要判断「这条任务是不是已经结束了」
+/// （取消一个已经跑完的任务是没意义的），而 SQL 只许出现在
+/// `domain/<实体>.rs`——命令层拿不到单条任务，只能拿到整个列表。
+///
+/// **不存在时返回 `Err(ERR_NOT_FOUND)`**：调用方要把它与「数据库正忙」分开，
+/// 前者是「用户点错了一个任务」，后者是「数据库的问题」。
+pub fn get(conn: &DbConn, id: i64) -> Result<TaskRun, String> {
+    get_with(conn, id)
+}
+
 /// 读取单条任务（复用传入的连接）。
 fn get_with(conn: &DbConn, id: i64) -> Result<TaskRun, String> {
     let sql = format!("SELECT {COLUMNS} FROM task_run WHERE id = ?1");
@@ -208,7 +234,7 @@ fn get_with(conn: &DbConn, id: i64) -> Result<TaskRun, String> {
     let row = stmt
         .query_row(params![id], row_to_task)
         .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => "任务不存在".to_string(),
+            rusqlite::Error::QueryReturnedNoRows => ERR_NOT_FOUND.to_string(),
             other => format!("读取任务失败: {}", brief_db_error(&other)),
         })?;
     Ok(row)
@@ -590,15 +616,15 @@ mod tests {
         let c = conn(&pool).expect("取连接");
 
         // 配额 2 次。
-        ensure_daily_budget(&c, "generate_article", "生成", 2).expect("第一次应放行");
+        ensure_daily_budget(&c, "generate_article", 2, "生成").expect("第一次应放行");
         let t1 = start(&c, "generate_article").expect("创建任务");
         mark_running(&c, t1.id).expect("标记运行");
-        ensure_daily_budget(&c, "generate_article", "生成", 2).expect("第二次应放行");
+        ensure_daily_budget(&c, "generate_article", 2, "生成").expect("第二次应放行");
         let t2 = start(&c, "generate_article").expect("创建任务");
         mark_running(&c, t2.id).expect("标记运行");
 
         // 第三次：配额已用完。
-        let err = ensure_daily_budget(&c, "generate_article", "生成", 2)
+        let err = ensure_daily_budget(&c, "generate_article", 2, "生成")
             .expect_err("超限应被拦住");
         assert!(
             err.contains("今日生成次数已达上限"),
@@ -661,11 +687,11 @@ mod tests {
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
 
-        let err = ensure_daily_budget(&c, "generate_article", "生成", 0)
+        let err = ensure_daily_budget(&c, "generate_article", 0, "生成")
             .expect_err("额度为 0 时应一律拦掉");
         assert!(err.contains("上限"), "错误文案应说明是超上限，实际: {err}");
 
-        let err = ensure_daily_budget(&c, "generate_article", "生成", -1)
+        let err = ensure_daily_budget(&c, "generate_article", -1, "生成")
             .expect_err("负额度应一律拦掉");
         assert!(err.contains("上限"), "错误文案应说明是超上限，实际: {err}");
 
@@ -674,6 +700,65 @@ mod tests {
             list(&c, Some(10)).expect("列出").len(),
             0,
             "被拦住的调用不该留下任务记录"
+        );
+    }
+
+    /// **`get` 要能按 id 读回一条任务**。
+    ///
+    /// 命令层判断「这条任务是不是已经结束了」靠它——
+    /// 没有它，命令层只能拉整个列表去猜。
+    #[test]
+    fn get_reads_a_task_back_by_id() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let t = start(&c, "generate_article").expect("创建任务");
+        mark_running(&c, t.id).expect("标记运行");
+
+        let got = get(&c, t.id).expect("读取");
+        assert_eq!(got.id, t.id, "读回的应该是同一条任务");
+        assert_eq!(got.job, "generate_article");
+        assert_eq!(got.status, STATUS_RUNNING, "状态要如实读回");
+    }
+
+    /// **读不存在的任务时，报的是 `ERR_NOT_FOUND`**——
+    /// 命令层靠它把「用户点错了一个任务」与「数据库正忙」分开。
+    #[test]
+    fn get_of_a_missing_task_reports_not_found() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let err = get(&c, 999).expect_err("不存在的任务应报错");
+        assert_eq!(
+            err, ERR_NOT_FOUND,
+            "不存在时必须报「任务不存在」，实际: {err}"
+        );
+    }
+
+    /// **「不存在」与「数据库故障」必须分开**。
+    ///
+    /// 用一个**没迁移过**的库 → 查询直接失败（不是「查无此行」）。
+    /// 这时**不能**报 `ERR_NOT_FOUND`——那会把用户带偏
+    /// （用户会去检查任务列表，而真正的原因是数据库坏了）。
+    ///
+    /// **不在这里写 `DROP TABLE`**：命令层与 domain 层都不写裸 SQL，
+    /// 空库是靠「不迁移」得到的。
+    #[test]
+    fn get_does_not_report_not_found_when_the_database_is_broken() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let manager = r2d2_sqlite::SqliteConnectionManager::file(dir.path().join("empty.db"));
+        let pool = r2d2::Pool::builder()
+            .max_size(4)
+            .build(manager)
+            .expect("建连接池");
+        let c = conn(&pool).expect("取连接");
+
+        let err = get(&c, 1).expect_err("表没了，查询应该失败");
+        assert_ne!(
+            err, ERR_NOT_FOUND,
+            "数据库故障不该报成「任务不存在」，实际: {err}"
+        );
+        assert!(
+            !err.contains("no such table") && !err.contains("SQL"),
+            "不该漏出 SQLite 英文原文，实际: {err}"
         );
     }
 }

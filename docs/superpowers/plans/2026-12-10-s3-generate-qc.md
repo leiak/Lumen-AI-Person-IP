@@ -231,6 +231,23 @@ Task 3 的代码审查提了 10 条。4 条是无歧义的缺陷，已经在补�
 而创作台的质检红标是**照着质检报告的字段直接渲染**的。
 中途改语义，前端与测试都要跟着改一遍，本切片的验收就失去了意义。
 
+### Task 9 审查里剩下的推迟项（本切片**只登记，不改**）
+
+Task 9 的代码审查提了 12 条。8 条是无歧义的缺陷，已经在补丁包 E 里修掉
+（闸门与建任务记录分居两处、写任务结果时吞掉错误、改写复用生成用的系统提示词、
+取消标记靠手动清理且会漏、取消不校验任务状态、素材归属没查、
+重写前不比对选区、`run_generate_job` 的注释与代码说的不是一回事）。
+剩下 2 条**不是缺陷，是结构上的欠账**——本切片不动：
+
+| 推迟项 | 为什么本切片不改 | 什么时候处置 |
+|---|---|---|
+| 两条命令里那段「起后台任务」的脚手架几乎逐字重复（各约 45 行）：造 `GenerateInput`、起 `spawn`、装 `Arc<dyn TextGenerator>`、接进度回调 | 这段脚手架**现在**还带着补丁包 E 的两处修正（闸门在建记录之前、写失败要落终态）。抽成一个共用的 `spawn_generate_job(...)` 看着干净，但会把 `Target` / `SectionEdit` 这些**只在生成路径上有意义**的类型提到公共位置，公共位置的参数表反而更长。重复 45 行比「一个签名背 8 个参数」好维护 | S5：生成命令再加第三、第四条时（批量生成、定时生成）再抽——那时能看清公共部分到底有多宽 |
+| 「连点两次生成」**没有并发闸门**：采集有 `acquire_collect_slot` 拦着，生成一条都没有 | 采集的并发闸门是因为**采集会写库、会占住 scraper**；生成要花钱、要调模型，并发闸门的语义是「第二次点生成要不要拦住用户」——这是**产品决策**（拦了用户会以为按钮坏了，不拦就是两份钱）。本切片把它登记下来，不替用户定这个语义 | S5：做「生成历史 / 任务列表页」时一并定——那时用户能看见排队情况，闸门可以改成「排队而不是拒绝」 |
+
+**别在本切片里「顺手」抽这段脚手架**：它现在是补丁包 E 的修正落点，
+抽走的时候容易只抽走「重复的那部分」，把「闸门在建记录之前」、
+「写失败要落终态」这两条**漏在原地**。
+
 ---
 
 ## 文件结构
@@ -2843,6 +2860,83 @@ pub const STATUS_DRAFT: &str = "draft";
 pub const GENERATE_SYSTEM: &str =
     "你是一名中文长文作者。严格按用户给出的四段提示词写作，只输出标题与正文，不要解释。";
 
+/// **局部重写**用的系统段。
+///
+/// **为什么要自己的**：整篇生成的系统段说的是「只输出标题与正文」，
+/// 而局部重写的用户段说的是「只重写这一段……不要加标题」。
+/// 两段指令**打架**时，模型有一半的可能会听系统段的话——多吐一行标题。
+/// 而那一行标题会被原样插进文章正文里（用户看到的是段落里凭空多出一个标题）。
+///
+/// **所以这里另起一套**：局部重写要的输出形状**根本不同**
+/// （一段正文，没有标题），系统段必须跟着变。
+///
+/// **分隔符协议**：用 `<<<` 开头、`>>>` 结尾把结果包起来。
+/// 它给解析留了**唯一的确定性抓手**——见 [`extract_rewrite_body`]。
+pub const REWRITE_SYSTEM: &str = "你正在改写一篇文章里的一段。只输出改写后的这一段正文本身，不要标题、不要解释、不要 markdown 标题标记。用 <<< 开头、>>> 结尾把结果包起来。";
+
+/// 从模型输出里取出**改写后的正文**。
+///
+/// **返回的是「正文本身」**，不是「标题 + 正文」——
+/// 局部重写要回填的是一段正文，多一行标题就会在正文里凭空多出一个标题。
+///
+/// **两条路**：
+/// 1. **有分隔符**（`<<<` … `>>>`，取**第一个** `<<<` 与**最后一个** `>>>` 之间）：
+///    这是提示词里明说的协议，是**确定性的**那一半。
+/// 2. **没有分隔符**：模型没听话。这时**不能**猜「第一行是不是标题」——
+///    改写结果本来就常是一两行短句，猜错就等于**吃掉正文的第一行**，
+///    那比标题混进正文更糟（见下面的说明）。
+///    这时只做一件**保守**的事：剥掉开头**连续的 markdown 标题行**
+///    （以 `#` 开头的行），其余**一个字都不动**。
+///
+/// **为什么绝不「丢掉第一行」**：改写结果常常就是一两行，
+/// 第一行是**内容**而不是标题。丢掉它 = 静默吞掉用户选中段落的一部分，
+/// 而用户完全看不出来（正文里就是少了一句话）。
+/// 同样**不能**复用 [`split_title_content`]——它**永远**把第 0 行当标题，
+/// 于是照样会吃掉第一行。
+///
+/// **宁可少修，不误伤正文**：这里的所有取舍都服从这一条。
+///
+/// **空结果**由调用方报错（「模型没有输出改写内容，请重试」）。
+pub fn extract_rewrite_body(raw: &str) -> String {
+    let text = raw.trim();
+    if let Some(body) = delimited_body(text) {
+        return body;
+    }
+    strip_leading_headings(text)
+}
+
+/// 取 `<<<` 与 `>>>` 之间的内容。**没有成对的分隔符时返回 `None`**。
+fn delimited_body(text: &str) -> Option<String> {
+    let open = text.find("<<<")?;
+    let close = text.rfind(">>>")?;
+    // 分隔符必须**前后各留出内容**：开头的 `<<<` 在 `>>>` 之后就不算了。
+    if open + 3 > close {
+        return None;
+    }
+    let body = text[open + 3..close].trim().to_string();
+    // 分隔符里是空的 → 当作「模型没按协议来」，走兜底那条路。
+    if body.is_empty() {
+        return None;
+    }
+    Some(body)
+}
+
+/// 剥掉开头**连续的 markdown 标题行**（以 `#` 开头的行），其余一字不动。
+///
+/// **只剥开头**：正文中间出现的 `#`（比如话题标签）不是标题。
+fn strip_leading_headings(text: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut seen_body = false;
+    for line in text.lines() {
+        if !seen_body && line.trim_start().starts_with('#') {
+            continue;
+        }
+        seen_body = true;
+        kept.push(line);
+    }
+    kept.join("\n").trim().to_string()
+}
+
 /// 拼一次生成请求。
 ///
 /// **用户段就是四段提示词拼出来的完整提示词**（`prompt::build` 的 `full`），
@@ -3152,6 +3246,78 @@ mod tests {
         assert!(report.blocked, "应命中禁用词");
         assert_eq!(stored.status, STATUS_DRAFT, "仍是草稿");
     }
+
+    /// **没有分隔符时，正文的第一行不许被吃掉**。
+    ///
+    /// 改写结果本来就常是一两行短句——第一行是**内容**，不是标题。
+    /// 「丢掉第一行」这种做法会静默吞掉用户选中段落的一部分，
+    /// 而用户完全看不出来（正文里就是少了一句话）。
+    #[test]
+    fn a_rewrite_without_delimiters_keeps_every_line() {
+        let body = extract_rewrite_body("改写后的第一行\n改写后的第二行");
+        assert!(
+            body.contains("改写后的第一行"),
+            "第一行是正文，不许被当成标题丢掉，实际: {body}"
+        );
+        assert!(
+            body.contains("改写后的第二行"),
+            "第二行也不许丢，实际: {body}"
+        );
+        assert_eq!(body, "改写后的第一行\n改写后的第二行");
+    }
+
+    /// **模型多吐了一行 markdown 标题时，那行标题不许进正文**。
+    ///
+    /// 标题混进正文里，用户看到的是段落里凭空多出一个标题。
+    #[test]
+    fn a_leading_markdown_heading_is_stripped_from_the_rewrite_body() {
+        let body = extract_rewrite_body("## 标题\n\n正文");
+        assert!(
+            !body.contains("## 标题"),
+            "标题行不该混进正文，实际: {body}"
+        );
+        assert!(
+            !body.contains("标题"),
+            "标题一个字都不该进正文，实际: {body}"
+        );
+        assert_eq!(body, "正文");
+    }
+
+    /// **按分隔符协议取正文**。
+    #[test]
+    fn a_delimited_rewrite_yields_the_wrapped_body() {
+        assert_eq!(extract_rewrite_body("<<<正文内容>>>"), "正文内容");
+        // 分隔符里有多余的空白，要去掉。
+        assert_eq!(extract_rewrite_body("<<<  正文内容  >>>"), "正文内容");
+    }
+
+    /// **分隔符里是空的** → 当作「模型没按协议来」，走兜底那条路。
+    ///
+    /// 这时**不能**返回空串（那会让调用方报「模型没有输出改写内容」），
+    /// 也不能把 `<<<` 与 `>>>` 本身当成正文。
+    #[test]
+    fn an_empty_delimited_rewrite_falls_back_to_the_plain_text() {
+        assert_eq!(extract_rewrite_body("<<<>>>"), "<<<>>>");
+    }
+
+    /// **正文中间出现的 `#` 不是标题**，不许被剥掉。
+    ///
+    /// 只剥**开头连续**的标题行——中间的 `#` 是内容的一部分。
+    #[test]
+    fn a_hash_inside_the_body_is_not_stripped() {
+        let body = extract_rewrite_body("正文第一行\n# 中间的话题标签\n正文第二行");
+        assert!(
+            body.contains("# 中间的话题标签"),
+            "正文中间的 # 行不该被剥掉，实际: {body}"
+        );
+    }
+
+    /// **空输出** → 空串（由调用方报「模型没有输出改写内容，请重试」）。
+    #[test]
+    fn an_empty_rewrite_yields_an_empty_body() {
+        assert_eq!(extract_rewrite_body(""), "");
+        assert_eq!(extract_rewrite_body("   \n  "), "");
+    }
 }
 ```
 
@@ -3179,7 +3345,7 @@ pub mod task_run;
 cargo test --manifest-path src-tauri/Cargo.toml --lib domain::generate:: -j 1
 ```
 
-Expected: PASS（12 条）。
+Expected: PASS（18 条）。
 
 - [ ] **Step 3: 提交**
 
@@ -3245,11 +3411,18 @@ pub fn count_started_today(conn: &DbConn, job: &str) -> Result<i64, String> {
 /// 想要严格的上限得靠别的手段（串行化、唯一约束之类），这里不提供。
 ///
 /// `label` 是给人看的用途名（「生成」），拼进错误文案里。
+///
+/// **参数顺序：`job` → `max_per_day` → `label`**。
+/// `label` 排在最后**不是随手排的**：`job` 与 `label` **都是 `&str`**，
+/// 两个挨在一起时**传反了编译也过**——而传反的后果是
+/// 「今日生成次数已达上限」变成「今日generate_article次数已达上限」
+/// （任务名被当成用途名拼进了文案）。
+/// 把 `max_per_day`（`i64`）插在中间，两种类型不同，**传反就是编译错误**。
 pub fn ensure_daily_budget(
     conn: &DbConn,
     job: &str,
-    label: &str,
     max_per_day: i64,
+    label: &str,
 ) -> Result<(), String> {
     let today = count_started_today(conn, job)?;
     if today >= max_per_day {
@@ -3322,15 +3495,15 @@ pub fn ensure_daily_budget(
         let c = conn(&pool).expect("取连接");
 
         // 配额 2 次。
-        ensure_daily_budget(&c, "generate_article", "生成", 2).expect("第一次应放行");
+        ensure_daily_budget(&c, "generate_article", 2, "生成").expect("第一次应放行");
         let t1 = start(&c, "generate_article").expect("创建任务");
         mark_running(&c, t1.id).expect("标记运行");
-        ensure_daily_budget(&c, "generate_article", "生成", 2).expect("第二次应放行");
+        ensure_daily_budget(&c, "generate_article", 2, "生成").expect("第二次应放行");
         let t2 = start(&c, "generate_article").expect("创建任务");
         mark_running(&c, t2.id).expect("标记运行");
 
         // 第三次：配额已用完。
-        let err = ensure_daily_budget(&c, "generate_article", "生成", 2)
+        let err = ensure_daily_budget(&c, "generate_article", 2, "生成")
             .expect_err("超限应被拦住");
         assert!(
             err.contains("今日生成次数已达上限"),
@@ -3393,11 +3566,11 @@ pub fn ensure_daily_budget(
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
 
-        let err = ensure_daily_budget(&c, "generate_article", "生成", 0)
+        let err = ensure_daily_budget(&c, "generate_article", 0, "生成")
             .expect_err("额度为 0 时应一律拦掉");
         assert!(err.contains("上限"), "错误文案应说明是超上限，实际: {err}");
 
-        let err = ensure_daily_budget(&c, "generate_article", "生成", -1)
+        let err = ensure_daily_budget(&c, "generate_article", -1, "生成")
             .expect_err("负额度应一律拦掉");
         assert!(err.contains("上限"), "错误文案应说明是超上限，实际: {err}");
 
@@ -3637,9 +3810,129 @@ Task 8 的实现被审查后改了四处，**都在本节里**，别再改回去
    `a_task_started_yesterday_does_not_count_towards_todays_total`、
    `a_zero_budget_blocks_every_call`。
 
-> **签名暂时不动**：`ensure_daily_budget(conn, job, label, max_per_day)`
-> 会在补丁包 D-2 里改成 `(conn, job, max_per_day, label)`——
-> D-2 要等 Task 9 的审查结束再动。
+> **签名已经改过**：`ensure_daily_budget(conn, job, label, max_per_day)`
+> 在补丁包 D-2 里改成了 `(conn, job, max_per_day, label)`——见下面的 Step 8。
+
+- [ ] **Step 8: 审查补丁 D-2 与 E（签名重排 + 读单条任务）**
+
+Task 8 的实现被审查后改了四处，**都在本节里**，别再改回去：
+
+1. **`ensure_daily_budget` 的参数顺序**：`label` 原本排在 `max_per_day`
+   前面，而 `job` 与 `label` **都是 `&str`**——两个挨在一起时
+   **传反了编译也过**，而传反的后果是错误文案里的
+   「今日**任务名**次数已达上限」。把 `max_per_day`（`i64`）插在中间，
+   **传反就是编译错误**。改后的签名是
+   `(conn, job, max_per_day, label)`。
+2. **新增 `ERR_NOT_FOUND` 常量**：「任务不存在」要与「数据库正忙」分开——
+   错误的类型是 `String`，**比对文案是唯一的办法**，
+   所以文案必须是**常量**而不是散落的字面量。
+3. **新增 `pub fn get(conn, id)`**：命令层要判断「这条任务是不是已经结束了」
+   （取消一个已经跑完的任务是没意义的），而 SQL 只许出现在
+   `domain/<实体>.rs`——命令层拿不到单条任务，只能拿到整个列表。
+4. **配套测试**：新增 `get_reads_a_task_back_by_id`、
+   `get_of_a_missing_task_reports_not_found`、
+   `get_does_not_report_not_found_when_the_database_is_broken`。
+
+在 `src-tauri/src/domain/task_run.rs` 的常量区追加：
+
+```rust
+/// 「这条任务不存在」的错误文案。
+///
+/// **为什么要它是一个常量**：命令层要区分「任务不存在」（用户取消了一个
+/// 已经没掉的任务）与「数据库正忙」（数据库的问题）——两者混成一句话，
+/// 用户会去查错方向。错误的类型是 `String`，**比对文案是唯一的办法**。
+pub const ERR_NOT_FOUND: &str = "任务不存在";
+```
+
+在 `src-tauri/src/domain/task_run.rs` 的 `effective_limit` 后面追加：
+
+```rust
+/// 读一条任务（按 id）。
+///
+/// **为什么要有它**：命令层要判断「这条任务是不是已经结束了」
+/// （取消一个已经跑完的任务是没意义的），而 SQL 只许出现在
+/// `domain/<实体>.rs`——命令层拿不到单条任务，只能拿到整个列表。
+///
+/// **不存在时返回 `Err(ERR_NOT_FOUND)`**：调用方要把它与「数据库正忙」分开，
+/// 前者是「用户点错了一个任务」，后者是「数据库的问题」。
+pub fn get(conn: &DbConn, id: i64) -> Result<TaskRun, String> {
+    get_with(conn, id)
+}
+```
+
+`get_with` 的「查无此行」分支要改成回 `ERR_NOT_FOUND.to_string()`：
+
+```rust
+    let row = stmt
+        .query_row(params![id], row_to_task)
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => ERR_NOT_FOUND.to_string(),
+            other => format!("读取任务失败: {}", brief_db_error(&other)),
+        })?;
+```
+
+在 `src-tauri/src/domain/task_run.rs` 的 `mod tests` 里追加：
+
+```rust
+    /// **`get` 要能按 id 读回一条任务**。
+    ///
+    /// 命令层判断「这条任务是不是已经结束了」靠它——
+    /// 没有它，命令层只能拉整个列表去猜。
+    #[test]
+    fn get_reads_a_task_back_by_id() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let t = start(&c, "generate_article").expect("创建任务");
+        mark_running(&c, t.id).expect("标记运行");
+
+        let got = get(&c, t.id).expect("读取");
+        assert_eq!(got.id, t.id, "读回的应该是同一条任务");
+        assert_eq!(got.job, "generate_article");
+        assert_eq!(got.status, STATUS_RUNNING, "状态要如实读回");
+    }
+
+    /// **读不存在的任务时，报的是 `ERR_NOT_FOUND`**——
+    /// 命令层靠它把「用户点错了一个任务」与「数据库正忙」分开。
+    #[test]
+    fn get_of_a_missing_task_reports_not_found() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let err = get(&c, 999).expect_err("不存在的任务应报错");
+        assert_eq!(
+            err, ERR_NOT_FOUND,
+            "不存在时必须报「任务不存在」，实际: {err}"
+        );
+    }
+
+    /// **「不存在」与「数据库故障」必须分开**。
+    ///
+    /// 用一个**没迁移过**的库 → 查询直接失败（不是「查无此行」）。
+    /// 这时**不能**报 `ERR_NOT_FOUND`——那会把用户带偏
+    /// （用户会去检查任务列表，而真正的原因是数据库坏了）。
+    ///
+    /// **不在这里写 `DROP TABLE`**：命令层与 domain 层都不写裸 SQL，
+    /// 空库是靠「不迁移」得到的。
+    #[test]
+    fn get_does_not_report_not_found_when_the_database_is_broken() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let manager = r2d2_sqlite::SqliteConnectionManager::file(dir.path().join("empty.db"));
+        let pool = r2d2::Pool::builder()
+            .max_size(4)
+            .build(manager)
+            .expect("建连接池");
+        let c = conn(&pool).expect("取连接");
+
+        let err = get(&c, 1).expect_err("表没了，查询应该失败");
+        assert_ne!(
+            err, ERR_NOT_FOUND,
+            "数据库故障不该报成「任务不存在」，实际: {err}"
+        );
+        assert!(
+            !err.contains("no such table") && !err.contains("SQL"),
+            "不该漏出 SQLite 英文原文，实际: {err}"
+        );
+    }
+```
 
 
 ---
@@ -3660,7 +3953,7 @@ use tauri::Emitter;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::commands::job::{self, ProgressSink};
+use crate::commands::job::{self, ProgressSink, TaskResultWriter};
 use crate::domain::{
     article as article_store, generate, ip_profile, material as material_store, prompt, qc,
     task_run,
@@ -3669,7 +3962,9 @@ use crate::infra::config::{Settings, DEFAULT_KEYRING_SERVICE};
 use crate::infra::db::{conn, DbConn, DbPool};
 use crate::infra::keyring;
 use crate::infra::llm::{ChunkSink, LlmRequest, OpenAiCompatClient, TextGenerator};
-use crate::models::{Article, ArticleReady, IpProfile, Progress, StreamChunk, TaskRun};
+use crate::models::{
+    Article, ArticleReady, IpProfile, Material, Progress, StreamChunk, TaskRun,
+};
 use crate::state::AppState;
 
 /// 生成任务名。**局部重写也用这个任务名**——
@@ -3709,14 +4004,43 @@ fn is_cancelled(task_id: i64) -> bool {
     }
 }
 
-/// 任务结束时把取消标记清掉——**集合不能只进不出**，
-/// 否则跑久了它会一直涨。
+/// **取消标记的清理守卫**。`Drop` 时把那个 id 从集合里拿掉。
+///
+/// **为什么要有它**：取消标记是**别的命令**（`cancel_generate`）插进去的，
+/// 而任务体**不知道**自己什么时候被取消。于是标记有两种泄漏方式：
+/// - 任务体**正常跑完**（原先靠一句手写的 `clear_cancelled`）；
+/// - 任务体 **panic**（栈展开时那句手写的清理**根本跑不到**）。
+///
+/// 改成守卫之后，任务体只要**持有**它，标记就在任务体结束时（含 panic 展开）
+/// 自动清掉——**不靠任务体记得清理**。
+///
+/// **锁中毒也要把锁拿回来**（照 `commands::material` 的 `CollectSlot`）：
+/// 临界区里只有 `HashSet::remove`，不会 panic、也不会把集合弄坏。
+#[derive(Debug)]
+struct CancelMark(i64);
+
+impl Drop for CancelMark {
+    fn drop(&mut self) {
+        // **毒化也要把锁拿回来**：否则这个任务的取消标记**永久泄漏**。
+        let mut set = match cancelled_tasks().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                // 锁中毒：把锁拿回来继续用（临界区里只做集合增删，不会写坏），
+                // 但**要留痕**——否则将来真出事时，这里是零痕迹的。
+                tracing::warn!("取消状态锁中毒，已取回锁继续使用");
+                poisoned.into_inner()
+            }
+        };
+        set.remove(&self.0);
+    }
+}
+
+/// 清掉一个取消标记（**只用于「刚插进去就要拿掉」的场景**）。
+///
+/// 任务体那边的清理由 [`CancelMark`] 负责（那是主路径）；
+/// 这里留着是因为「取消一个刚刚跑完的任务」时，标记刚插进去就要拿掉。
 fn clear_cancelled(task_id: i64) {
-    let mut set = match cancelled_tasks().lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    set.remove(&task_id);
+    drop(CancelMark(task_id));
 }
 
 /// 完成回执的出口：把「生成完了，文章在这儿」交给调用方。
@@ -3739,14 +4063,28 @@ enum Target {
         material_id: Option<i64>,
     },
     /// 局部重写：把现有文章的某个区间改写掉，**回填**原文章。
-    Section {
-        /// 被改写的文章 id。
-        article_id: i64,
-        /// UTF-16 起点（含）。
-        start: usize,
-        /// UTF-16 终点（不含）。
-        end: usize,
-    },
+    Section(SectionEdit),
+}
+
+/// 局部重写要改的那一段。
+///
+/// **打包成结构体**：参数一多，函数签名就变成一长串位置参数——
+/// 仓库里已有同样的做法（`GenerateInput` / `domain::qc::QcInput`）。
+struct SectionEdit {
+    /// 被改写的文章 id。
+    article_id: i64,
+    /// UTF-16 起点（含）。
+    start: usize,
+    /// UTF-16 终点（不含）。
+    end: usize,
+    /// **命令阶段算出来的选区原文**。
+    ///
+    /// **为什么带着它**：命令阶段用**当时**的正文把 UTF-16 下标换算成字节偏移，
+    /// 任务阶段却**重读文章**、再用同一组下标换算。这十几秒里用户若又保存了草稿，
+    /// 被替换的就是**另一段文字**，而提示词里给的还是旧选区。
+    ///
+    /// 任务阶段拿**新选区文本**与它比对，不一致就拒绝重写（见 `rewrite_section`）。
+    selected: String,
 }
 
 /// 一次生成要用的东西。
@@ -3786,6 +4124,77 @@ fn api_key(settings: &Settings) -> Option<String> {
     }
 }
 
+/// 问单日闸门 + 落一条 queued 任务记录。
+///
+/// **顺序是这条函数存在的全部理由**：闸门在**创建任务记录之前**——
+/// 超限时连一条任务记录都不留，界面上的任务列表不会多出一条「没跑成」，
+/// 用户也不会以为模型被叫过了。
+///
+/// **为什么不分开放回两个命令里**：分开放的话，下次改代码就可能把顺序颠倒，
+/// 而那样的 bug 只有真超了配额才看得见。
+///
+/// **`label` 是给人看的用途名**（「生成」/「重写」），拼进错误文案里；
+/// `job_name` 是**计数的口径**（两种都是 `generate_article`——成本闸门数的是
+/// 「今天发出去几次模型请求」，整篇生成与局部重写都得算）。
+///
+/// **抽成独立函数是为了能单测**：命令要 `AppHandle`，单测驱动不了；
+/// 而「超限时不留任务记录」这条**零覆盖**的话，把闸门挪到建任务之后
+/// 不会有任何测试变红。
+async fn create_generate_task(
+    pool: &DbPool,
+    job_name: &'static str,
+    ctx: &'static str,
+    max_per_day: i64,
+    label: &str,
+) -> Result<TaskRun, String> {
+    // **闸门先问**：超限直接拒绝，**一个模型请求都不发**。
+    //
+    // 计数用的是 `started_at`——排队中的任务不计入（它还没消耗调用）。
+    let p = pool.clone();
+    let job_owned = job_name.to_string();
+    let label_owned = label.to_string();
+    tokio::task::spawn_blocking(move || {
+        let c = conn(&p)?;
+        task_run::ensure_daily_budget(&c, &job_owned, max_per_day, &label_owned)
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("统计今日生成次数", &e))??;
+
+    // **闸门放行之后**才建任务记录——前端马上就能看到「任务已创建」。
+    job::start_task(pool, job_name, ctx).await
+}
+
+/// 读素材（可选）并**校验归属**。
+///
+/// **为什么校验归属**：不校验的话，用户可以拿 B 人设的素材去生成 A 人设的文章——
+/// 落库的 `article.ip_id` 是 A、`material_id` 却指向 B，
+/// 素材的「被用过次数」也算到 B 头上。
+///
+/// **为什么在这里（而不是落库时）校验**：在这里报错**一个模型请求都不发**。
+/// 放到落库那一步的话，用户已经等了一百多秒，最后只换来一句「素材不属于该人设」。
+///
+/// **抽成独立函数是为了能单测**（命令要 `AppHandle`）。
+async fn load_material_for(
+    pool: &DbPool,
+    ip_id: i64,
+    material_id: Option<i64>,
+) -> Result<Option<Material>, String> {
+    let Some(id) = material_id else {
+        return Ok(None);
+    };
+    let p = pool.clone();
+    let material = tokio::task::spawn_blocking(move || {
+        let c = conn(&p)?;
+        material_store::get(&c, id)
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("读取素材", &e))??;
+    if material.ip_id != ip_id {
+        return Err("素材不属于该人设".to_string());
+    }
+    Ok(Some(material))
+}
+
 /// 发起一次生成。**立刻返回**任务记录，实际生成在后台跑。
 ///
 /// **单日调用闸门在这里**：超限直接拒绝，**一个请求都不发**。
@@ -3807,38 +4216,8 @@ pub async fn generate_article(
     .await
     .map_err(|e| crate::error::blocked_task_failed("读取人设", &e))??;
 
-    // **单日调用闸门**：数今天已经跑了多少次生成。
-    // 计数用的是 `started_at`——排队中的任务不计入（它还没消耗调用）。
-    //
-    // **闸门在创建任务记录之前**：超限时连一条任务记录都不留，
-    // 界面上的任务列表不会多出一条「没跑成」，
-    // 用户也不会以为模型被叫过了。
-    let max_calls_per_day = settings.max_calls_per_day as i64;
-    tauri::async_runtime::spawn_blocking({
-        let p = pool.clone();
-        move || {
-            let c = conn(&p)?;
-            task_run::ensure_daily_budget(&c, JOB_GENERATE, "生成", max_calls_per_day)
-        }
-    })
-    .await
-    .map_err(|e| crate::error::blocked_task_failed("统计今日生成次数", &e))??;
-
-    // 素材（可选）。
-    let material = match material_id {
-        Some(id) => Some(
-            tauri::async_runtime::spawn_blocking({
-                let p = pool.clone();
-                move || {
-                    let c = conn(&p)?;
-                    material_store::get(&c, id)
-                }
-            })
-            .await
-            .map_err(|e| crate::error::blocked_task_failed("读取素材", &e))??,
-        ),
-        None => None,
-    };
+    // 素材（可选）——**顺带校验归属**（不是这个人设的素材直接拒绝）。
+    let material = load_material_for(&pool, ip_id, material_id).await?;
 
     let options = prompt::PromptOptions {
         directives: None,
@@ -3861,8 +4240,15 @@ pub async fn generate_article(
         settings.llm.timeout_secs,
     )?);
 
-    // 落一条 queued 任务记录——前端马上就能看到「任务已创建」。
-    let task = job::start_task(&pool, JOB_GENERATE, "创建生成任务").await?;
+    // **闸门 + 建任务记录**（顺序由这个函数保证）。
+    let task = create_generate_task(
+        &pool,
+        JOB_GENERATE,
+        "创建生成任务",
+        settings.max_calls_per_day as i64,
+        "生成",
+    )
+    .await?;
 
     let work_pool = pool.clone();
     let task_id = task.id;
@@ -3912,6 +4298,8 @@ pub async fn generate_article(
             JOB_GENERATE,
             task_id,
             async move {
+                // **取消标记的清理守卫**：任务体结束（**含 panic 展开**）时自动清掉。
+                let _cancel_mark = CancelMark(task_id);
                 let outcome = run_generate_job(
                     GenerateInput {
                         pool: body_pool.clone(),
@@ -3929,7 +4317,6 @@ pub async fn generate_article(
                 if let Err(e) = outcome {
                     tracing::error!(error = %e, "生成失败");
                 }
-                clear_cancelled(task_id);
             },
             panic_sink,
         )
@@ -3989,7 +4376,19 @@ pub async fn regenerate_section(
         settings.llm.timeout_secs,
     )?);
 
-    let task = job::start_task(&pool, JOB_GENERATE, "创建重写任务").await?;
+    // **闸门 + 建任务记录**（顺序由这个函数保证）。
+    //
+    // **局部重写也要问闸门**：它同样是一次真实的上百秒模型请求。
+    // 不问的话，用户可以无限次点「重写这一段」，而闸门一次都不拦；
+    // 每点一次反而把「今日生成次数」推高，把**后续的整篇生成**挡在门外。
+    let task = create_generate_task(
+        &pool,
+        JOB_GENERATE,
+        "创建重写任务",
+        settings.max_calls_per_day as i64,
+        "重写",
+    )
+    .await?;
 
     let work_pool = pool.clone();
     let task_id = task.id;
@@ -4013,17 +4412,20 @@ pub async fn regenerate_section(
             JOB_GENERATE,
             task_id,
             async move {
+                // **取消标记的清理守卫**：任务体结束（**含 panic 展开**）时自动清掉。
+                let _cancel_mark = CancelMark(task_id);
                 let outcome = run_generate_job(
                     GenerateInput {
                         pool: body_pool.clone(),
                         generator,
                         profile,
                         req,
-                        target: Target::Section {
+                        target: Target::Section(SectionEdit {
                             article_id: id,
                             start,
                             end,
-                        },
+                            selected,
+                        }),
                         task_id,
                     },
                     body_sink,
@@ -4034,7 +4436,6 @@ pub async fn regenerate_section(
                 if let Err(e) = outcome {
                     tracing::error!(error = %e, "局部重写失败");
                 }
-                clear_cancelled(task_id);
             },
             panic_sink,
         )
@@ -4049,10 +4450,66 @@ pub async fn regenerate_section(
 /// **只是打标记**：真正停下来要等模型吐完当前这一块——
 /// 一次 `await` 中途强行砍掉 SSE 流会漏掉半个响应，
 /// 那种「取消」反而更容易留下半截文章。
+///
+/// **要校验**：取消一个**不存在**的任务、或一个**已经结束**的任务，
+/// 都是没意义的操作——而且若照单全收地打上标记，那个标记会**永远留在集合里**
+/// （没有任务体会来清它）。
+///
+/// **前端参数不变**：只传 `{ taskId }`；`state` 由 Tauri 注入。
 #[tauri::command]
-pub async fn cancel_generate(task_id: i64) -> Result<(), String> {
+pub async fn cancel_generate(
+    state: tauri::State<'_, AppState>,
+    task_id: i64,
+) -> Result<(), String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || cancel_task(&pool, task_id))
+        .await
+        .map_err(|e| crate::error::blocked_task_failed("取消任务", &e))?
+}
+
+/// 校验并打上取消标记。**收 `DbPool`**（不是 `AppState`）是为了能单测。
+///
+/// **三步，顺序有讲究**：
+/// 1. 读任务行。不存在 → 拒绝（用户点错了一个任务）。
+/// 2. 状态已是终态（`success` / `failed`）→ 拒绝（它已经跑完了，取消没有意义）。
+/// 3. 打上取消标记；**再读一次**任务行——任务可能刚好在这两步之间跑完了。
+///    这时把标记**拿掉**并拒绝：标记留着的话，没有任务体会来清它。
+fn cancel_task(pool: &DbPool, task_id: i64) -> Result<(), String> {
+    let c = conn(pool)?;
+    let row = task_run::get(&c, task_id).map_err(|e| {
+        // 「不存在」与「数据库正忙」必须分开：前者是用户点错了，
+        // 后者是数据库的问题——混成一句话会让用户去查错方向。
+        if e == task_run::ERR_NOT_FOUND {
+            "任务不存在或已被清理".to_string()
+        } else {
+            e
+        }
+    })?;
+    if is_terminal_status(&row.status) {
+        return Err("任务已经结束，无需取消".to_string());
+    }
+
     mark_cancelled(task_id);
+
+    // **再读一次**：任务可能刚好在这两步之间跑完了。
+    let again = task_run::get(&c, task_id).map_err(|e| {
+        if e == task_run::ERR_NOT_FOUND {
+            "任务不存在或已被清理".to_string()
+        } else {
+            e
+        }
+    })?;
+    if is_terminal_status(&again.status) {
+        // 标记刚插进去就要拿掉——留着的话没有任务体会来清它。
+        clear_cancelled(task_id);
+        return Err("任务已经结束，无需取消".to_string());
+    }
     Ok(())
+}
+
+/// 这个状态是不是**终态**（跑完了，再取消没有意义）。
+fn is_terminal_status(status: &str) -> bool {
+    status == task_run::STATUS_SUCCESS || status == task_run::STATUS_FAILED
 }
 
 /// 列出某人设的文章。
@@ -4135,6 +4592,11 @@ pub async fn save_draft(
 ///
 /// **只把选中那一段给模型**：整篇给过去，模型会把没选中的地方也重写一遍——
 /// 用户选三句话，结果整段被推翻。
+///
+/// **系统段用的是 `REWRITE_SYSTEM` 而不是 `GENERATE_SYSTEM`**：
+/// 后者说的是「只输出标题与正文」，与这里要的「只输出这一段正文」**打架**——
+/// 模型有一半的可能会听系统段的话多吐一行标题，
+/// 而那一行标题会被原样插进文章正文里。
 fn build_rewrite_request(
     profile: &IpProfile,
     article: &Article,
@@ -4146,7 +4608,7 @@ fn build_rewrite_request(
         article.title, profile.persona
     );
     LlmRequest {
-        system: generate::GENERATE_SYSTEM.to_string(),
+        system: generate::REWRITE_SYSTEM.to_string(),
         user,
         model: settings.llm.model.clone(),
         temperature: settings.llm.temperature as f64,
@@ -4176,6 +4638,7 @@ async fn run_generate_job(
         task_id,
     } = input;
     // 标记开始执行。**写失败不能吞**：吞了这条任务会一直停在「排队中」。
+    // 但它**不致命**——后面的 `write_task_result` 会把终态写进去。
     if let Err(e) = job::mark_task_running(pool.clone(), task_id).await {
         tracing::error!(error = %e, "标记生成任务开始执行失败");
     }
@@ -4269,9 +4732,16 @@ async fn run_generate_job(
     };
     // **先写任务行，再发回执，最后发终态进度**——
     // 顺序是有讲究的，见下面 `on_ready` 的说明。
-    write_task_result(&pool, task_id, task_run::STATUS_SUCCESS, &task_message).await;
+    let written = write_task_result(&pool, task_id, task_run::STATUS_SUCCESS, &task_message).await;
     on_ready(&ready);
-    emit_terminal_progress(&sink, task_id, "生成完成");
+    // **写库失败时进度文案要带上「结果没记上」**——
+    // 不能还报喜（用户会以为一切正常，而任务行其实停在 failed）。
+    let progress_message = if written {
+        "生成完成".to_string()
+    } else {
+        "生成完成（任务结果未能写入数据库）".to_string()
+    };
+    emit_terminal_progress(&sink, task_id, &progress_message);
 
     Ok(ready)
 }
@@ -4288,15 +4758,15 @@ async fn store_result(
         Target::NewArticle { material_id } => {
             store_new_article(pool, profile, *material_id, raw, task_id).await
         }
-        Target::Section {
-            article_id,
-            start,
-            end,
-        } => rewrite_section(pool, profile, *article_id, *start, *end, raw, task_id).await,
+        Target::Section(edit) => rewrite_section(pool, profile, edit, raw, task_id).await,
     }
 }
 
 /// 把整篇生成的结果落成一篇新文章。
+///
+/// **同步的数据库调用整体搬进 `spawn_blocking`**：
+/// 库被写锁占住时（`busy_timeout` 是 5 秒），直接跑在 tokio worker 线程上
+/// 会**阻塞一个 worker 最长 5 秒**——那一段时间里这个 worker 什么也干不了。
 async fn store_new_article(
     pool: &DbPool,
     profile: &IpProfile,
@@ -4311,11 +4781,26 @@ async fn store_new_article(
     if content.is_empty() {
         return Err("模型没有输出正文，请重试".to_string());
     }
-    let c = conn(pool)?;
-    // **历史正文**用来比相似度：新文章不能跟旧文章长得一模一样。
-    let history = article_store::history_contents(&c, profile.id, 0, 20)?;
-    let (article, report) =
-        generate::store_generated(&c, profile, material_id, &title, &content, &history)?;
+    let p = pool.clone();
+    let profile = profile.clone();
+    let title = title.clone();
+    let content = content.clone();
+    let (article, report) = tokio::task::spawn_blocking(move || {
+        let c = conn(&p)?;
+        // **素材归属再校验一次**（命令层已经校验过一遍）：
+        // 这一层是**兜底**——将来别的入口调到这里时，不会把别人的素材挂到别人的人设上。
+        if let Some(mid) = material_id {
+            let m = material_store::get(&c, mid)?;
+            if m.ip_id != profile.id {
+                return Err("素材不属于该人设".to_string());
+            }
+        }
+        // **历史正文**用来比相似度：新文章不能跟旧文章长得一模一样。
+        let history = article_store::history_contents(&c, profile.id, 0, 20)?;
+        generate::store_generated(&c, &profile, material_id, &title, &content, &history)
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("落库生成的文章", &e))??;
     Ok(ArticleReady {
         task_id,
         article,
@@ -4324,43 +4809,74 @@ async fn store_new_article(
 }
 
 /// 把局部重写的结果回填到原文章。
+///
+/// **同步的数据库调用整体搬进 `spawn_blocking`**（理由同 `store_new_article`）。
+///
+/// **重读文章 → 重新换算偏移 → 比对选区原文**：
+/// 命令阶段用的是**当时**的正文，这十几秒里用户若又保存了草稿，
+/// 被替换的就是**另一段文字**，而提示词里给的还是旧选区。
+/// 比对的是**选区文本**（不是整篇正文、也不是长度）——精确、开销小。
 async fn rewrite_section(
     pool: &DbPool,
     profile: &IpProfile,
-    article_id: i64,
-    start: usize,
-    end: usize,
+    edit: &SectionEdit,
     raw: &str,
     task_id: i64,
 ) -> Result<ArticleReady, String> {
-    let replacement = raw.trim();
+    // **解析模型输出**：优先按分隔符协议取正文，取不到才走保守的兜底。
+    // **绝不「丢掉第一行」**——改写结果本来就常是一两行短句，
+    // 那一行是内容，不是标题（详见 `generate::extract_rewrite_body`）。
+    let replacement = generate::extract_rewrite_body(raw);
     if replacement.is_empty() {
         return Err("模型没有输出改写内容，请重试".to_string());
     }
-    let c = conn(pool)?;
-    let article = article_store::get(&c, article_id)?;
-    let new_content = generate::replace_utf16_range(&article.content_md, start, end, replacement)?;
+    let p = pool.clone();
+    let profile = profile.clone();
+    let article_id = edit.article_id;
+    let start = edit.start;
+    let end = edit.end;
+    let selected = edit.selected.clone();
+    let replacement = replacement.clone();
+    let (updated, report) = tokio::task::spawn_blocking(move || {
+        let c = conn(&p)?;
+        let article = article_store::get(&c, article_id)?;
 
-    // **改完要重新质检**：字数、结构、相似度都可能变了。
-    let history = article_store::history_contents(&c, article.ip_id, article_id, 20)?;
-    let report = qc::check(&qc::QcInput {
-        profile,
-        title: &article.title,
-        content: &new_content,
-        history: &history,
-    });
-    let note = serde_json::to_string(&report).map_err(|e| {
-        tracing::error!(error = %e, "序列化质检报告失败");
-        "序列化质检报告失败".to_string()
-    })?;
-    let updated = article_store::update_draft(
-        &c,
-        article_id,
-        &article.title,
-        &new_content,
-        report.words,
-        Some(&note),
-    )?;
+        // **选区陈旧比对**：重读文章后重新换算偏移，再比文本。
+        // 换算失败也是「文章被改过了」——正文变短了，原来的下标已经越界。
+        let stale = || "文章已被修改，请重新选择要重写的段落".to_string();
+        let s = generate::utf16_to_byte_offset(&article.content_md, start).ok_or_else(stale)?;
+        let e = generate::utf16_to_byte_offset(&article.content_md, end).ok_or_else(stale)?;
+        let current = &article.content_md[s..e];
+        if current != selected {
+            return Err(stale());
+        }
+
+        let new_content = generate::replace_utf16_range(&article.content_md, start, end, &replacement)?;
+
+        // **改完要重新质检**：字数、结构、相似度都可能变了。
+        let history = article_store::history_contents(&c, article.ip_id, article_id, 20)?;
+        let report = qc::check(&qc::QcInput {
+            profile: &profile,
+            title: &article.title,
+            content: &new_content,
+            history: &history,
+        });
+        let note = serde_json::to_string(&report).map_err(|e| {
+            tracing::error!(error = %e, "序列化质检报告失败");
+            "序列化质检报告失败".to_string()
+        })?;
+        let updated = article_store::update_draft(
+            &c,
+            article_id,
+            &article.title,
+            &new_content,
+            report.words,
+            Some(&note),
+        )?;
+        Ok::<_, String>((updated, report))
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("回填改写结果", &e))??;
     Ok(ArticleReady {
         task_id,
         article: updated,
@@ -4383,20 +4899,91 @@ async fn finish_task(
     progress_message: &str,
     sink: &ProgressSink,
 ) {
-    write_task_result(pool, task_id, status, task_message).await;
-    emit_terminal_progress(sink, task_id, progress_message);
+    let written = write_task_result(pool, task_id, status, task_message).await;
+    // **写库失败时要在进度文案里说清楚「结果没记上」**——
+    // 不能还报喜（用户会以为一切正常，而任务行其实停在 failed）。
+    // **不把原因拼进来**：原因是**错误文案**（半角冒号），
+    // 拼进**进度文案**（全角冒号）会让同一条消息里两种冒号并存。
+    let final_message = if written {
+        progress_message.to_string()
+    } else {
+        format!("{progress_message}（任务结果未能写入数据库）")
+    };
+    emit_terminal_progress(sink, task_id, &final_message);
 }
 
 /// 只写任务行（**不发终态进度**）。
-async fn write_task_result(pool: &DbPool, task_id: i64, status: &str, task_message: &str) {
+///
+/// 返回 `true` = 写进去了；`false` = 写失败了（已尽力把任务标成失败）。
+async fn write_task_result(pool: &DbPool, task_id: i64, status: &str, task_message: &str) -> bool {
+    let writer = job::real_task_result_writer();
+    write_task_result_with(pool, task_id, status, task_message, &writer).await
+}
+
+/// 只写任务行，**「写任务结果」这一步的写入口可注入**。
+///
+/// **为什么要能注入**：「写任务结果失败 → 再尽力标一次 failed」这条恢复路径
+/// 用**同一个连接池造不出来**：
+/// - `task_run::finish` 只在**行不存在**（或 SQL 报错）时失败；
+/// - `task_run::finish_if_not_finished` 在行不存在时返回 `Ok(false)`——**不报错**。
+///
+/// 于是「第一次写报 `Err`、第二次写真的改到了行」在同一张库上**自然不可能发生**。
+/// 把这一步做成**可替换的写入口**（生产传真实实现，测试传一个会失败的实现），
+/// 这条路径才**测得到**。**生产行为不变**：生产传的就是原来那个实现。
+///
+/// **写失败时怎么办**：写不进去 → 那条任务会**永远停在 `running`**，
+/// 而前端这边已经收到了「生成完成 / 生成失败」的回执——
+/// 任务中心里那条任务会**一直转圈**，而且它还继续占着当天的调用计数。
+/// 所以这里**再尽力**把它标成失败（用带守卫的 `finish_if_not_finished`，
+/// 不会把已经成功的行改回失败）。
+///
+/// **口径**：原因写进**任务行**（错误文案，半角「: 」）；
+/// **进度文案不嵌原因**（进度文案该用全角「：」，混用会一条消息里两种冒号）。
+async fn write_task_result_with(
+    pool: &DbPool,
+    task_id: i64,
+    status: &str,
+    task_message: &str,
+    writer: &TaskResultWriter,
+) -> bool {
     let st = status.to_string();
     let msg = task_message.to_string();
-    let _ = job::write_with_retry(
+    // `Arc::clone` 而不是 `writer.clone()`：后者的接收者是 `&Arc<..>`，
+    // 克隆出来的是**引用**而不是那个 `Arc`（`Clone` 对 `&T` 也实现了）。
+    let writer = Arc::clone(writer);
+    let outcome = job::write_with_retry(
         pool.clone(),
         "写入任务结果",
-        Arc::new(move |c: &DbConn| task_run::finish(c, task_id, &st, Some(msg.as_str()))),
+        Arc::new(move |c: &DbConn| writer(c, task_id, &st, &msg)),
     )
     .await;
+    match outcome {
+        Ok(()) => true,
+        Err(msg) => {
+            tracing::error!(error = %msg, "写入生成任务结果失败");
+            // **原因写进任务行**：任务行是**错误文案**（半角冒号），
+            // 原因本身也是错误文案（半角冒号）——同一条里口径一致。
+            let failure = format!("任务结果未能写入数据库: {msg}");
+            // 状态写不进去 → 这条任务会永远停在 running。
+            // **再尽力把它标成失败**：这一次写**也可能**失败（库真的坏了）——
+            // 库彻底坏掉时，那条行**就是**会停在 running，所以这里只能说「尽力」。
+            let _ = job::write_with_retry(
+                pool.clone(),
+                "标记任务失败",
+                Arc::new(move |c: &DbConn| {
+                    task_run::finish_if_not_finished(
+                        c,
+                        task_id,
+                        task_run::STATUS_FAILED,
+                        Some(&failure),
+                    )
+                    .map(|_| ())
+                }),
+            )
+            .await;
+            false
+        }
+    }
 }
 
 /// 发终态进度。
@@ -4744,6 +5331,525 @@ mod tests {
         assert!(ready.report.blocked, "应命中禁用词");
         assert_eq!(ready.article.status, "draft", "仍是草稿");
     }
+
+    // ------------------------------------------------------------------
+    // 以下是 Task 9 代码质量审查（补丁包 E）带进来的用例。
+    // ------------------------------------------------------------------
+
+    /// **闸门超限时，不许留下任何任务记录**。
+    ///
+    /// **这条守的是「闸门与建任务记录的顺序」**：闸门放在建任务之后的话，
+    /// 界面上会多出一条「没跑成」的任务，用户以为模型被叫了、其实没有，
+    /// 白白心疼一次配额。
+    ///
+    /// **为什么现有 4 条用例都杀不掉这个变异**：它们全都跑在「此刻」——
+    /// 额度没被用尽，闸门永远放行。把闸门与建任务**对调**，
+    /// 这 4 条照样全绿。只有「额度用尽」这一条能把差别显出来。
+    #[tokio::test]
+    async fn the_daily_budget_blocks_before_a_task_record_is_created() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        // 额度 1 次，先用掉它（`mark_running` 之后才开始计数）。
+        let used = task_run::start(&c, JOB_GENERATE).expect("创建任务");
+        task_run::mark_running(&c, used.id).expect("标记运行");
+        let before = task_run::list(&c, Some(100)).expect("列任务").len();
+
+        let err = create_generate_task(&pool, JOB_GENERATE, "创建生成任务", 1, "生成")
+            .await
+            .expect_err("额度用尽时应该被拦住");
+        assert!(
+            err.contains("今日生成次数已达上限"),
+            "错误文案应说清是今日次数超限，实际: {err}"
+        );
+
+        let after = task_run::list(&c, Some(100)).expect("列任务").len();
+        assert_eq!(
+            after, before,
+            "超限时不该留下任务记录（闸门必须在建任务记录之前）"
+        );
+    }
+
+    /// **闸门放行时，任务记录照常建**（对照上一条）。
+    ///
+    /// 只钉「拦住」那一侧的话，把闸门改成「永远拒绝」也能过——
+    /// 那会让生成功能整个不能用。
+    #[tokio::test]
+    async fn a_task_record_is_created_when_the_budget_allows_it() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let before = task_run::list(&c, Some(100)).expect("列任务").len();
+
+        let task = create_generate_task(&pool, JOB_GENERATE, "创建生成任务", 5, "生成")
+            .await
+            .expect("额度够时应该放行");
+        assert_eq!(task.status, task_run::STATUS_QUEUED, "新任务是排队中");
+
+        let after = task_run::list(&c, Some(100)).expect("列任务").len();
+        assert_eq!(after, before + 1, "放行时应该建一条任务记录");
+    }
+
+    /// **局部重写也要问闸门**。
+    ///
+    /// 局部重写同样是一次真实的上百秒模型请求——不问闸门的话，
+    /// 用户可以无限次点「重写这一段」，而闸门一次都不拦。
+    #[tokio::test]
+    async fn a_section_rewrite_also_asks_the_daily_budget() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let used = task_run::start(&c, JOB_GENERATE).expect("创建任务");
+        task_run::mark_running(&c, used.id).expect("标记运行");
+        let before = task_run::list(&c, Some(100)).expect("列任务").len();
+
+        let err = create_generate_task(&pool, JOB_GENERATE, "创建重写任务", 1, "重写")
+            .await
+            .expect_err("额度用尽时重写也应该被拦住");
+        assert!(
+            err.contains("今日重写次数已达上限"),
+            "错误文案应说清是重写次数超限，实际: {err}"
+        );
+        let after = task_run::list(&c, Some(100)).expect("列任务").len();
+        assert_eq!(after, before, "重写被拦住时也不该留下任务记录");
+    }
+
+    /// **写任务结果失败 → 任务行必须落到 `failed`**。
+    ///
+    /// 以前 `write_task_result` 用 `let _ = ...` 把错误**整个吞掉**：
+    /// 两次重试都失败时，任务行停在 `running`，而前端已经收到了完成回执——
+    /// 任务中心里那条任务会**一直转圈**，而且它还继续占着当天的调用计数。
+    ///
+    /// **怎么造出「写不进去」**：注入一个**必定失败**的写入口，
+    /// 而随后的「标 failed」走**真实**的库（同池造不出这个差别，
+    /// 理由见 `job::TaskResultWriter` 的注释）。
+    #[tokio::test]
+    async fn a_failed_task_result_write_still_marks_the_task_failed() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, JOB_GENERATE).expect("创建任务");
+
+        let failing: TaskResultWriter = Arc::new(
+            |_c: &DbConn, _task_id: i64, _status: &str, _message: &str| {
+                Err("注入的失败：模拟写任务结果失败".to_string())
+            },
+        );
+
+        let written = write_task_result_with(
+            &pool,
+            task.id,
+            task_run::STATUS_SUCCESS,
+            "生成完成，共 12 字",
+            &failing,
+        )
+        .await;
+        assert!(!written, "写失败时该返回 false（调用方据此改进度文案）");
+
+        let rows = task_run::list(&c, Some(100)).expect("列任务");
+        let row = rows.iter().find(|t| t.id == task.id).expect("任务行");
+        assert_eq!(
+            row.status,
+            task_run::STATUS_FAILED,
+            "写任务结果失败后，应尽力把任务标成失败（而不是永远停在 running）"
+        );
+        let msg = row.message.as_deref().expect("失败任务应有说明");
+        assert!(
+            msg.starts_with("任务结果未能写入数据库: "),
+            "任务行应写明结果没记上（错误文案用半角冒号），实际: {msg}"
+        );
+        assert!(
+            msg.contains(": "),
+            "任务行是错误文案，分句冒号应是半角，实际: {msg}"
+        );
+    }
+
+    /// **写任务结果成功时，任务行按写入的内容落终态**（对照上一条）。
+    ///
+    /// 只钉「失败」那一侧的话，把整段兜底逻辑删掉也能过——
+    /// 那会让**每一次**成功的生成都变成失败。
+    #[tokio::test]
+    async fn a_successful_task_result_write_keeps_the_status() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, JOB_GENERATE).expect("创建任务");
+
+        let writer = job::real_task_result_writer();
+        let written = write_task_result_with(
+            &pool,
+            task.id,
+            task_run::STATUS_SUCCESS,
+            "生成完成，共 12 字",
+            &writer,
+        )
+        .await;
+        assert!(written, "写成功时该返回 true");
+
+        let rows = task_run::list(&c, Some(100)).expect("列任务");
+        let row = rows.iter().find(|t| t.id == task.id).expect("任务行");
+        assert_eq!(row.status, task_run::STATUS_SUCCESS, "任务应成功");
+        assert_eq!(
+            row.message.as_deref(),
+            Some("生成完成，共 12 字"),
+            "任务行文案应如实写进去"
+        );
+    }
+
+    /// **取消标记在任务体结束后必须被清掉**。
+    ///
+    /// **集合不能只进不出**：标记留着的话，集合单调增长，
+    /// 而且那个 id 会被**永远**判成「已取消」。
+    ///
+    /// **这条守的是「守卫活到任务体结束」**：以前清标记靠任务体里一句手写的
+    /// `clear_cancelled`——任务体 **panic** 时那句话根本跑不到，
+    /// 标记就永远留下了。
+    #[tokio::test]
+    async fn the_cancel_mark_is_cleared_when_the_task_body_finishes() {
+        // **用专门的 id**：这些用例在同一个进程里**并行**跑，
+        // 共用同一个全局集合——共用 id 会互相干扰。
+        let task_id = 9101i64;
+        mark_cancelled(task_id);
+        assert!(is_cancelled(task_id), "取消标记应已插入");
+
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, JOB_GENERATE).expect("创建任务");
+        let sink: ProgressSink = Arc::new(|_| {});
+        // 记录任务体运行期间标记的状态——**不能在里面写 assert**：
+        // `run_guarded` 会把 panic 接成 `JoinError` 吞掉，断言失败没人看得见。
+        let seen_inside = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen2 = seen_inside.clone();
+
+        job::run_guarded(
+            pool.clone(),
+            JOB_GENERATE,
+            task.id,
+            async move {
+                let _cancel_mark = CancelMark(task_id);
+                seen2.store(is_cancelled(task_id), std::sync::atomic::Ordering::SeqCst);
+            },
+            sink,
+        )
+        .await;
+
+        assert!(
+            seen_inside.load(std::sync::atomic::Ordering::SeqCst),
+            "前提：任务体运行期间取消标记还在"
+        );
+        assert!(
+            !is_cancelled(task_id),
+            "任务体结束后取消标记必须被清掉（集合不能只进不出）"
+        );
+    }
+
+    /// **任务体 panic 时，取消标记也必须被清掉**。
+    ///
+    /// 这正是「守卫」相对「手写清理」的全部价值：
+    /// panic 时栈展开会跑 `Drop`，而手写的那句清理**跑不到**。
+    #[tokio::test]
+    async fn the_cancel_mark_is_cleared_even_when_the_task_body_panics() {
+        let task_id = 9102i64;
+        mark_cancelled(task_id);
+        assert!(is_cancelled(task_id), "取消标记应已插入");
+
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, JOB_GENERATE).expect("创建任务");
+        let sink: ProgressSink = Arc::new(|_| {});
+
+        job::run_guarded(
+            pool.clone(),
+            JOB_GENERATE,
+            task.id,
+            async move {
+                let _cancel_mark = CancelMark(task_id);
+                panic!("任务体炸了");
+            },
+            sink,
+        )
+        .await;
+
+        assert!(
+            !is_cancelled(task_id),
+            "任务体 panic 之后取消标记也必须被清掉"
+        );
+    }
+
+    /// **取消一个不存在的任务要报错**。
+    ///
+    /// 以前 `cancel_generate` 不做任何校验：取消一个不存在的 id 也会
+    /// **成功返回**，还往集合里塞了一个永远不会被清掉的标记。
+    #[test]
+    fn cancelling_a_missing_task_is_refused() {
+        let (_dir, pool) = temp_pool();
+        let err = cancel_task(&pool, 9999).expect_err("不存在的任务不该能取消");
+        assert!(
+            err.contains("任务不存在或已被清理"),
+            "应说明任务不存在，实际: {err}"
+        );
+    }
+
+    /// **取消一个已经结束的任务要报错，而且不许留下取消标记**。
+    ///
+    /// 「已经结束」的任务没有任务体会来清标记——标记插进去就永远留下了。
+    #[test]
+    fn cancelling_a_finished_task_is_refused_and_leaves_no_mark() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        // **多建几条**：这些用例在同一个进程里并行跑，
+        // 而取消标记是**全局**的——用靠后的 id 避开别的用例。
+        let mut ids = Vec::new();
+        for _ in 0..5 {
+            ids.push(task_run::start(&c, JOB_GENERATE).expect("创建任务").id);
+        }
+        let task_id = *ids.last().expect("应有任务");
+        task_run::mark_running(&c, task_id).expect("标记运行");
+        task_run::finish(&c, task_id, task_run::STATUS_SUCCESS, Some("生成完成，共 12 字"))
+            .expect("写成功");
+
+        let err = cancel_task(&pool, task_id).expect_err("已结束的任务不该能取消");
+        assert!(
+            err.contains("任务已经结束"),
+            "应说明任务已经结束，实际: {err}"
+        );
+        assert!(
+            !is_cancelled(task_id),
+            "拒绝取消时不该留下取消标记（没有任务体会来清它）"
+        );
+    }
+
+    /// **正在跑的任务可以取消**（取消标记确实被插进去了）。
+    ///
+    /// 与上面那条成对：只钉「拒绝」那一侧的话，把 `cancel_task`
+    /// 改成「永远拒绝」也能过——那会让取消功能整个不能用。
+    #[test]
+    fn cancelling_a_running_task_inserts_the_cancel_mark() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, JOB_GENERATE).expect("创建任务");
+        task_run::mark_running(&c, task.id).expect("标记运行");
+
+        cancel_task(&pool, task.id).expect("正在跑的任务应该能取消");
+        assert!(is_cancelled(task.id), "取消标记应已插入");
+
+        // 收尾：清掉标记，别留给别的用例（全局集合是共用的）。
+        clear_cancelled(task.id);
+    }
+
+    /// **别人的素材不能拿来生成**。
+    ///
+    /// 不校验归属的话：落库的 `article.ip_id` 是 A、`material_id` 却指向 B，
+    /// 素材的「被用过次数」也算到 B 头上。
+    #[tokio::test]
+    async fn a_material_of_another_persona_is_refused() {
+        let (_dir, pool) = temp_pool();
+        let a = seed_profile(&pool);
+        let b = seed_profile(&pool);
+        let material = material_store::add_manual(
+            &pool,
+            b.id,
+            "别人的素材",
+            Some("素材正文"),
+            None,
+            None,
+        )
+        .expect("录入素材");
+
+        // **命令阶段就该拒绝**（一个模型请求都不发）。
+        let err = load_material_for(&pool, a.id, Some(material.id))
+            .await
+            .expect_err("不该接受别人人设的素材");
+        assert!(
+            err.contains("素材不属于该人设"),
+            "应说明素材不属于该人设，实际: {err}"
+        );
+
+        // **落库那一步也要兜住**（命令层之外的入口）。
+        let task_id = seed_task(&pool);
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        let generator: Arc<dyn TextGenerator> = Arc::new(FakeGenerator::ok("标题\n\n正文"));
+        let err = run_generate_job(
+            GenerateInput {
+                pool: pool.clone(),
+                generator,
+                profile: a.clone(),
+                req: generate::build_request(
+                    &a,
+                    &prompt::PromptOptions::default(),
+                    "qwen3:14b",
+                    0.7,
+                    4096,
+                ),
+                target: Target::NewArticle {
+                    material_id: Some(material.id),
+                },
+                task_id,
+            },
+            sink,
+            Arc::new(|_: &str| {}),
+            ready_sink,
+        )
+        .await
+        .expect_err("落库时也要拦住别人人设的素材");
+        assert!(
+            err.contains("素材不属于该人设"),
+            "应说明素材不属于该人设，实际: {err}"
+        );
+
+        // **一条文章都不许落**。
+        let c = conn(&pool).expect("取连接");
+        assert!(
+            article_store::list(&c, a.id, None, None)
+                .expect("列文章")
+                .is_empty(),
+            "素材归属不对时不该落任何文章"
+        );
+    }
+
+    /// **文章在任务跑之前被改过 → 拒绝重写，且原文不被替换**。
+    ///
+    /// 命令阶段用**当时**的正文把 UTF-16 下标换算成字节偏移；
+    /// 任务阶段**重读文章**、再用同一组下标换算。这十几秒里用户若又保存了
+    /// 草稿，被替换的就是**另一段文字**，而提示词里给的还是旧选区。
+    #[tokio::test]
+    async fn a_rewrite_is_refused_when_the_article_changed_in_the_meantime() {
+        let (_dir, pool) = temp_pool();
+        let p = seed_profile(&pool);
+        let c = conn(&pool).expect("取连接");
+        let article = article_store::insert(
+            &c,
+            &Article {
+                ip_id: p.id,
+                title: "标题".into(),
+                content_md: "第一段原文\n第二段原文".into(),
+                content_words: 8,
+                ..Default::default()
+            },
+        )
+        .expect("写入文章");
+
+        // **命令阶段算出来的选区**（UTF-16 下标 0..5 → 「第一段原文」）。
+        let start = 0usize;
+        let end = 5usize;
+        let selected = "第一段原文".to_string();
+
+        // 用户在这十几秒里又保存了草稿：正文变了。
+        let changed = "改过的第一段\n第二段原文";
+        article_store::update_draft(&c, article.id, "标题", changed, 8, None).expect("改稿");
+
+        let task_id = seed_task(&pool);
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        let generator: Arc<dyn TextGenerator> = Arc::new(FakeGenerator::ok("改写后的内容"));
+        let err = run_generate_job(
+            GenerateInput {
+                pool: pool.clone(),
+                generator,
+                profile: p.clone(),
+                req: build_rewrite_request(
+                    &p,
+                    &article,
+                    &selected,
+                    &Settings::default(),
+                ),
+                target: Target::Section(SectionEdit {
+                    article_id: article.id,
+                    start,
+                    end,
+                    selected,
+                }),
+                task_id,
+            },
+            sink,
+            Arc::new(|_: &str| {}),
+            ready_sink,
+        )
+        .await
+        .expect_err("文章被改过之后不该重写");
+        assert!(
+            err.contains("文章已被修改"),
+            "应说明文章已被修改，实际: {err}"
+        );
+
+        let after = article_store::get(&c, article.id).expect("读文章");
+        assert_eq!(
+            after.content_md, changed,
+            "原文不该被替换掉——被替换的会是另一段文字"
+        );
+    }
+
+    /// **模型多吐的标题行不许进正文**。
+    ///
+    /// 局部重写用的系统段已经换成「只输出这一段正文」，
+    /// 可模型未必听话——它若照整篇生成那样多吐一行标题，
+    /// 那一行标题会**原样插进文章正文里**。
+    #[tokio::test]
+    async fn a_rewrite_does_not_put_a_title_into_the_article_body() {
+        let (_dir, pool) = temp_pool();
+        let p = seed_profile(&pool);
+        let c = conn(&pool).expect("取连接");
+        let article = article_store::insert(
+            &c,
+            &Article {
+                ip_id: p.id,
+                title: "标题".into(),
+                content_md: "第一段原文\n第二段原文".into(),
+                content_words: 8,
+                ..Default::default()
+            },
+        )
+        .expect("写入文章");
+
+        let start = 0usize;
+        let end = 5usize;
+        let selected = "第一段原文".to_string();
+
+        let task_id = seed_task(&pool);
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        // **模型不听话**：先吐一行 markdown 标题，再吐正文。
+        let generator: Arc<dyn TextGenerator> =
+            Arc::new(FakeGenerator::ok("## 模型吐的标题\n\n改写后的正文"));
+        let ready = run_generate_job(
+            GenerateInput {
+                pool: pool.clone(),
+                generator,
+                profile: p.clone(),
+                req: build_rewrite_request(
+                    &p,
+                    &article,
+                    &selected,
+                    &Settings::default(),
+                ),
+                target: Target::Section(SectionEdit {
+                    article_id: article.id,
+                    start,
+                    end,
+                    selected,
+                }),
+                task_id,
+            },
+            sink,
+            Arc::new(|_: &str| {}),
+            ready_sink,
+        )
+        .await
+        .expect("重写");
+
+        assert!(
+            !ready.article.content_md.contains("模型吐的标题"),
+            "标题不该混进正文，实际: {}",
+            ready.article.content_md
+        );
+        assert!(
+            ready.article.content_md.contains("改写后的正文"),
+            "改写后的正文应该在，实际: {}",
+            ready.article.content_md
+        );
+        // 被替换掉的确实就是用户选中的那一段。
+        assert!(
+            ready.article.content_md.contains("第二段原文"),
+            "没选中的部分不该被动，实际: {}",
+            ready.article.content_md
+        );
+    }
 }
 ```
 
@@ -4787,7 +5893,7 @@ pub mod task;
 cargo test --manifest-path src-tauri/Cargo.toml --lib commands::article:: -j 1
 ```
 
-Expected: PASS（4 条）。
+Expected: PASS（17 条）。
 
 > **计划里的两个代码块对应仓库里的同一个文件**：`tools/sync_plan_code.py`
 > 只同步 `Create:` 标记的文件，而且**只在代码块首行与文件首行一致时才替换**。
@@ -4803,6 +5909,75 @@ Expected: PASS（4 条）。
 git add src-tauri/src/commands/article.rs src-tauri/src/commands/mod.rs
 git commit -m "feat(commands): 生成、保存草稿、局部重写与取消"
 ```
+
+- [ ] **Step 6: 审查补丁 E（Task 9 的审查后修订）**
+
+Task 9 的实现被审查后改了十处，**都在本节里**，别再改回去：
+
+1. **闸门与建任务记录合并进 `create_generate_task`**（必改①）：
+   原来两条命令各自「先问闸门、后建任务」，中间隔着好几步——
+   闸门与建记录**不在同一个函数里**，就没人能保证「闸门在前面」。
+   现在两条命令都调同一个 `create_generate_task(pool, job, ctx, max_per_day, label)`，
+   闸门**在同一个函数里、建任务记录之前**问。
+   配套测试：`the_daily_budget_blocks_before_a_task_record_is_created`、
+   `a_task_record_is_created_when_the_budget_allows_it`、
+   `a_section_rewrite_also_asks_the_daily_budget`。
+2. **`write_task_result` 不许吞错误**（必改②）：原来写失败只打日志，
+   任务行会永远停在「运行中」。现在写失败时把原因写进任务行
+   （`format!("任务结果未能写入数据库: {msg}")`，**半角冒号**），
+   并尽力把任务落到 `failed`；**进度文案不许嵌错误原因**
+   （`format!("{progress_message}（任务结果未能写入数据库）")`）。
+   「生成完成」/「生成失败」两个文案**一个字都没改**。
+   配套测试：`a_failed_task_result_write_still_marks_the_task_failed`、
+   `a_successful_task_result_write_keeps_the_status`。
+3. **局部重写有自己的系统提示词**（必改③）：原来改写用的是生成用的那份，
+   模型照着「写一篇文章」的要求吐，标题也跟着一起来了。
+   现在 `domain/generate.rs` 里另有一份 `REWRITE_SYSTEM`，
+   并有确定的兜底解析 `extract_rewrite_body`：
+   优先取 `<<<` 与 `>>>` 之间的内容；没有分隔符时**整段当正文**，
+   只剥**开头连续**的 markdown 标题行。
+   **绝不「丢掉第一行」**（那是正文，不是标题），也**绝不复用 `split_title_content`**
+   （它同样会吃掉第一行）。
+   配套测试：`a_rewrite_without_delimiters_keeps_every_line`、
+   `a_leading_markdown_heading_is_stripped_from_the_rewrite_body`、
+   `a_delimited_rewrite_yields_the_wrapped_body`。
+4. **取消标记改用 RAII 守卫**（必改④）：原来取消标记是插进一个全局集合、
+   靠任务体跑完时手动 `clear_cancelled` 清掉的——任务体**中途 panic** 就漏标记，
+   这个任务 id 之后**永远取消不掉**。现在有 `CancelMark(i64)`，
+   它的 `Drop` 负责把 id 从集合里拿掉，任务体持有它，
+   **正常结束与 panic 展开都会清掉**。
+   锁中毒时 `poisoned.into_inner()` 继续用并 `tracing::warn!`
+   （与 `CollectSlot::drop` 同一个路数）。
+5. **`cancel_generate` 要校验任务状态**（必改④）：原来它连任务存不存在都不看，
+   取消一个已经跑完的任务也会说「取消成功」。
+   现在抽出 `fn cancel_task(pool, task_id)`：任务不存在 → 报「任务不存在或已被清理」；
+   已经是终态（`success` / `failed`）→ 报「任务已经结束，无需取消」；
+   否则插标记，**再读一次**任务行（防竞态），这回是终态就**拿掉标记**再报错。
+   配套测试：`cancelling_a_missing_task_is_refused`、
+   `cancelling_a_finished_task_is_refused_and_leaves_no_mark`、
+   `cancelling_a_running_task_inserts_the_cancel_mark`、
+   `the_cancel_mark_is_cleared_when_the_task_body_finishes`、
+   `the_cancel_mark_is_cleared_even_when_the_task_body_panics`。
+6. **同步的数据库调用挪进 `spawn_blocking`**（建议⑥）：
+   `store_new_article` 与 `rewrite_section` 里的数据库调用
+   会占住 Tauri 的异步线程——它们是同步的 SQLite 调用。
+   现在把要用的数据**克隆进闭包**，在 `spawn_blocking` 里做。
+7. **`run_generate_job` 的注释订正**（建议⑦）：原来写着「写失败不能吞」，
+   而代码只打了日志——**注释与代码说的不是一回事**。
+   现在补上后半句：「但它**不致命**——后面的 `write_task_result` 会把终态写进去」。
+8. **素材归属校验**（建议⑨）：原来只按 id 取素材，
+   **没查它是不是这个人设的**——拿别人人设的素材生成文章也能过。
+   现在不匹配时报「素材不属于该人设」。
+   配套测试：`a_material_of_another_persona_is_refused`。
+9. **重写前比对选区**（建议⑩）：命令阶段记下用户选中的那段文字，
+   任务阶段**重新读一次文章**、重新换算偏移、比对文字——
+   文章在这中间被改过（别人改了、或用户又存了一次）时，
+   偏移就对不上了，改写会写坏地方。
+   现在不一致时报「文章已被修改，请重新选择要重写的段落」。
+   配套测试：`a_rewrite_is_refused_when_the_article_changed_in_the_meantime`。
+10. **取消命令的签名**：`cancel_generate` 改成吃
+    `state: tauri::State<'_, AppState>`（前端参数**不变**，仍然只传 `{ taskId }`），
+    这样才能拿到连接池去做状态校验。
 
 ---
 

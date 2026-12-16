@@ -13,6 +13,83 @@ pub const STATUS_DRAFT: &str = "draft";
 pub const GENERATE_SYSTEM: &str =
     "你是一名中文长文作者。严格按用户给出的四段提示词写作，只输出标题与正文，不要解释。";
 
+/// **局部重写**用的系统段。
+///
+/// **为什么要自己的**：整篇生成的系统段说的是「只输出标题与正文」，
+/// 而局部重写的用户段说的是「只重写这一段……不要加标题」。
+/// 两段指令**打架**时，模型有一半的可能会听系统段的话——多吐一行标题。
+/// 而那一行标题会被原样插进文章正文里（用户看到的是段落里凭空多出一个标题）。
+///
+/// **所以这里另起一套**：局部重写要的输出形状**根本不同**
+/// （一段正文，没有标题），系统段必须跟着变。
+///
+/// **分隔符协议**：用 `<<<` 开头、`>>>` 结尾把结果包起来。
+/// 它给解析留了**唯一的确定性抓手**——见 [`extract_rewrite_body`]。
+pub const REWRITE_SYSTEM: &str = "你正在改写一篇文章里的一段。只输出改写后的这一段正文本身，不要标题、不要解释、不要 markdown 标题标记。用 <<< 开头、>>> 结尾把结果包起来。";
+
+/// 从模型输出里取出**改写后的正文**。
+///
+/// **返回的是「正文本身」**，不是「标题 + 正文」——
+/// 局部重写要回填的是一段正文，多一行标题就会在正文里凭空多出一个标题。
+///
+/// **两条路**：
+/// 1. **有分隔符**（`<<<` … `>>>`，取**第一个** `<<<` 与**最后一个** `>>>` 之间）：
+///    这是提示词里明说的协议，是**确定性的**那一半。
+/// 2. **没有分隔符**：模型没听话。这时**不能**猜「第一行是不是标题」——
+///    改写结果本来就常是一两行短句，猜错就等于**吃掉正文的第一行**，
+///    那比标题混进正文更糟（见下面的说明）。
+///    这时只做一件**保守**的事：剥掉开头**连续的 markdown 标题行**
+///    （以 `#` 开头的行），其余**一个字都不动**。
+///
+/// **为什么绝不「丢掉第一行」**：改写结果常常就是一两行，
+/// 第一行是**内容**而不是标题。丢掉它 = 静默吞掉用户选中段落的一部分，
+/// 而用户完全看不出来（正文里就是少了一句话）。
+/// 同样**不能**复用 [`split_title_content`]——它**永远**把第 0 行当标题，
+/// 于是照样会吃掉第一行。
+///
+/// **宁可少修，不误伤正文**：这里的所有取舍都服从这一条。
+///
+/// **空结果**由调用方报错（「模型没有输出改写内容，请重试」）。
+pub fn extract_rewrite_body(raw: &str) -> String {
+    let text = raw.trim();
+    if let Some(body) = delimited_body(text) {
+        return body;
+    }
+    strip_leading_headings(text)
+}
+
+/// 取 `<<<` 与 `>>>` 之间的内容。**没有成对的分隔符时返回 `None`**。
+fn delimited_body(text: &str) -> Option<String> {
+    let open = text.find("<<<")?;
+    let close = text.rfind(">>>")?;
+    // 分隔符必须**前后各留出内容**：开头的 `<<<` 在 `>>>` 之后就不算了。
+    if open + 3 > close {
+        return None;
+    }
+    let body = text[open + 3..close].trim().to_string();
+    // 分隔符里是空的 → 当作「模型没按协议来」，走兜底那条路。
+    if body.is_empty() {
+        return None;
+    }
+    Some(body)
+}
+
+/// 剥掉开头**连续的 markdown 标题行**（以 `#` 开头的行），其余一字不动。
+///
+/// **只剥开头**：正文中间出现的 `#`（比如话题标签）不是标题。
+fn strip_leading_headings(text: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut seen_body = false;
+    for line in text.lines() {
+        if !seen_body && line.trim_start().starts_with('#') {
+            continue;
+        }
+        seen_body = true;
+        kept.push(line);
+    }
+    kept.join("\n").trim().to_string()
+}
+
 /// 拼一次生成请求。
 ///
 /// **用户段就是四段提示词拼出来的完整提示词**（`prompt::build` 的 `full`），
@@ -321,5 +398,77 @@ mod tests {
             .expect("命中禁用词也要落库");
         assert!(report.blocked, "应命中禁用词");
         assert_eq!(stored.status, STATUS_DRAFT, "仍是草稿");
+    }
+
+    /// **没有分隔符时，正文的第一行不许被吃掉**。
+    ///
+    /// 改写结果本来就常是一两行短句——第一行是**内容**，不是标题。
+    /// 「丢掉第一行」这种做法会静默吞掉用户选中段落的一部分，
+    /// 而用户完全看不出来（正文里就是少了一句话）。
+    #[test]
+    fn a_rewrite_without_delimiters_keeps_every_line() {
+        let body = extract_rewrite_body("改写后的第一行\n改写后的第二行");
+        assert!(
+            body.contains("改写后的第一行"),
+            "第一行是正文，不许被当成标题丢掉，实际: {body}"
+        );
+        assert!(
+            body.contains("改写后的第二行"),
+            "第二行也不许丢，实际: {body}"
+        );
+        assert_eq!(body, "改写后的第一行\n改写后的第二行");
+    }
+
+    /// **模型多吐了一行 markdown 标题时，那行标题不许进正文**。
+    ///
+    /// 标题混进正文里，用户看到的是段落里凭空多出一个标题。
+    #[test]
+    fn a_leading_markdown_heading_is_stripped_from_the_rewrite_body() {
+        let body = extract_rewrite_body("## 标题\n\n正文");
+        assert!(
+            !body.contains("## 标题"),
+            "标题行不该混进正文，实际: {body}"
+        );
+        assert!(
+            !body.contains("标题"),
+            "标题一个字都不该进正文，实际: {body}"
+        );
+        assert_eq!(body, "正文");
+    }
+
+    /// **按分隔符协议取正文**。
+    #[test]
+    fn a_delimited_rewrite_yields_the_wrapped_body() {
+        assert_eq!(extract_rewrite_body("<<<正文内容>>>"), "正文内容");
+        // 分隔符里有多余的空白，要去掉。
+        assert_eq!(extract_rewrite_body("<<<  正文内容  >>>"), "正文内容");
+    }
+
+    /// **分隔符里是空的** → 当作「模型没按协议来」，走兜底那条路。
+    ///
+    /// 这时**不能**返回空串（那会让调用方报「模型没有输出改写内容」），
+    /// 也不能把 `<<<` 与 `>>>` 本身当成正文。
+    #[test]
+    fn an_empty_delimited_rewrite_falls_back_to_the_plain_text() {
+        assert_eq!(extract_rewrite_body("<<<>>>"), "<<<>>>");
+    }
+
+    /// **正文中间出现的 `#` 不是标题**，不许被剥掉。
+    ///
+    /// 只剥**开头连续**的标题行——中间的 `#` 是内容的一部分。
+    #[test]
+    fn a_hash_inside_the_body_is_not_stripped() {
+        let body = extract_rewrite_body("正文第一行\n# 中间的话题标签\n正文第二行");
+        assert!(
+            body.contains("# 中间的话题标签"),
+            "正文中间的 # 行不该被剥掉，实际: {body}"
+        );
+    }
+
+    /// **空输出** → 空串（由调用方报「模型没有输出改写内容，请重试」）。
+    #[test]
+    fn an_empty_rewrite_yields_an_empty_body() {
+        assert_eq!(extract_rewrite_body(""), "");
+        assert_eq!(extract_rewrite_body("   \n  "), "");
     }
 }
