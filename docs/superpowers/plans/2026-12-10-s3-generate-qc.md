@@ -175,7 +175,7 @@ S2 放宽过这条（终态进度里保留错误详情，因为当时没有任�
 | 前端类型检查 | `pnpm exec vue-tsc --noEmit` |
 | 前端测试 | `pnpm test`（vitest，`environment: 'node'`，**不要写组件测试**——本机 jsdom 31 是坏的） |
 | Rust 测试 | `cargo test --manifest-path src-tauri/Cargo.toml` |
-| Rust 门禁 | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`，**退出码必须 0** |
+| Rust 门禁 | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings`，**退出码必须 0** |
 | `cargo fmt` | **不是门禁**，不必跑 |
 | 并行度 | cargo 命令一律加 `-j 1`（并行构建会撞 `os error 1455` 页面文件不足） |
 
@@ -205,7 +205,31 @@ S2 放宽过这条（终态进度里保留错误详情，因为当时没有任�
 - `settings.json` 解析失败对用户不可见 → **S9**；
 - `updater.pubkey` 为空串 → **S9**；
 - 前端 `@tauri-apps/plugin-fs` 未用 → **S9**；
-- 文件系统插件何时加回 → **S5 / S9**（S3 不需要读写文件，**不加回 fs 插件**）。
+- 文件系统插件何时加回 → **S5 / S9**（S3 不需要读写文件，**不加回 fs 插件**）；
+- 素材的「用过次数」列**可空**（`INTEGER DEFAULT 0`，没写 `NOT NULL`），
+  但读的时候按整数读——那一列要是 NULL，**读素材会直接失败**
+  （报「读取素材失败: 数据库操作失败」）。今天读不出来是因为所有写入路径都给了具体值
+  （手动录入写 0，采集走列默认值），可列本身允许 NULL → **S4**：读取改成「空值当 0」，
+  跟 `bump_used_count` 里的 `COALESCE` 同一口径。
+
+### 质检审查里剩下的推迟项（本切片**只登记，不改**）
+
+Task 3 的代码审查提了 10 条。4 条是无歧义的缺陷，已经在补丁包 C 里修掉
+（自定义结尾模板被忽略、字数把 Markdown 标记算进去、结尾检查把整篇正文收成
+`Vec<char>`、质检报告缺 `words_ok` 字段）。剩下 5 条**不是缺陷，是产品决策**——
+改与不改会改变「一篇文章算不算过质检」，而那正是创作台上用户看到的红绿：
+
+| 推迟项 | 为什么本切片不改 | 什么时候处置 |
+|---|---|---|
+| 结尾互动段只认 6 个硬编码标志词，「欢迎」「留言」这类通用词也算命中 | 收紧成「必须是问句或祈使句」会误杀大量正常稿子。**误杀比漏报更伤**：用户改到最后一稿还被判结构不完整，只能干瞪眼 | S4：把标志词做成可配置项，或加一个「必须出现在末尾 N 字内」的严格模式 |
+| 禁用词是**子串匹配**：「第一」会命中「第一步」 | 误杀方向。但中文没有空格，做不了真正的词边界匹配；要修必须先有产品决策：给「整词匹配」开关，还是支持 `*` 通配。眼下的出路是命中词会显示出来，用户自己改词表 | S4：先定策略再改代码 |
+| 质检报告的 `persona_ok` 只有两档，没有「未检查」这一档：人设没设固定观点与口头禅时它是 `true`，但那意思其实是「没检查」 | 加第三档要动质检报告、前端类型、创作台红绿渲染三处。半途加只会让「没检查」显示成「一致」，跟现在一样 | S4：加一个「本项是否检查过」的字段 |
+| 禁用词表切分**不按空格**：「最好 第一个」会被当成一个词 | 按空格切会把英文短语（`New York`）切碎成两个词，**更糟**。得先定「词表该怎么写」的规则 | S4：随禁用词编辑器的规则一起定 |
+| `IpProfile.banned_topics` 字段建了但**没有任何代码读它** | 它配的是「选题不该碰的领域」，跟「正文里不该出现的词」是两种东西：前者该在**生成之前**拦（选题阶段），后者在正文里查。本切片的生成入口只有「给素材、给题目」，没有独立的选题步骤可拦 | S5：做选题流程时用上；在此之前它只是人设表里的一列空设置 |
+
+**别在本切片里「顺手」修这五条**：每一条都会改变质检的判过与判不过，
+而创作台的质检红标是**照着质检报告的字段直接渲染**的。
+中途改语义，前端与测试都要跟着改一遍，本切片的验收就失去了意义。
 
 ---
 
@@ -4643,10 +4667,16 @@ pub async fn set_api_key(
 ///
 /// 钥匙串读不出来（没这条记录 / 钥匙串打不开）都算「没有」——
 /// 这里问的是「配没配」，不是「钥匙串健康吗」。
+///
+/// **读钥匙串是阻塞 IO**（它要去问操作系统的凭据管理器），
+/// 在 `async` 命令里直接调会占住 tokio 的工作线程——
+/// 同文件的另两个命令都走了 `spawn_blocking`，这个也得走。
 #[tauri::command]
 pub async fn has_api_key(state: tauri::State<'_, AppState>) -> Result<bool, String> {
     let settings = state.settings()?;
-    Ok(api_key_present(&settings))
+    tauri::async_runtime::spawn_blocking(move || api_key_present(&settings))
+        .await
+        .map_err(|e| crate::error::blocked_task_failed("读取模型密钥状态", &e))
 }
 
 /// 删掉模型密钥。**删不存在的记录不算错**。
@@ -5257,6 +5287,7 @@ function anArticle(id = 1, ipId = 7): Article {
 function aReport(): QualityReport {
   return {
     words: 2,
+    wordsOk: true,
     blocked: false,
     bannedHits: [],
     structureOk: true,
@@ -5730,7 +5761,7 @@ git commit -m "feat(web): 创作台状态——流式正文、质检报告、保
 ```vue
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { NAlert, NButton, NCard, NEmpty, NSpace, NTag, NText } from 'naive-ui'
+import { NAlert, NButton, NCard, NEmpty, NInput, NSpace, NTag, NText } from 'naive-ui'
 import { useArticleStore } from '../stores/article'
 import { useIpStore } from '../stores/ip'
 import { useMaterialStore } from '../stores/material'
@@ -7815,7 +7846,7 @@ Expected: 全绿，退出码 0。
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
 ```
 
 Expected: 退出码 0（**一条 warning 都不许有**）。
