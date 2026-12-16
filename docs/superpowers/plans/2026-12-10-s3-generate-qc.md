@@ -3921,6 +3921,9 @@ fn build_rewrite_request(
 ///
 /// **不依赖 Tauri**：进度出口与流式出口都是注入的 sink，
 /// 所以这段编排能被单测直接驱动。
+///
+/// **因此这里不许出现 `tauri::` 符号**：需要挪到别的线程上跑就用
+/// `tokio::task::spawn_blocking`（`commands::job` 里也是这么约定的）。
 async fn run_generate_job(
     pool: DbPool,
     generator: Arc<dyn TextGenerator>,
@@ -4004,7 +4007,7 @@ async fn run_generate_job(
         material_id: Some(id),
     } = &target
     {
-        let _ = tauri::async_runtime::spawn_blocking({
+        let _ = tokio::task::spawn_blocking({
             let p = pool.clone();
             let id = *id;
             move || {
@@ -4527,7 +4530,15 @@ mod tests {
 cargo test --manifest-path src-tauri/Cargo.toml --lib commands::article:: -j 1
 ```
 
-Expected: PASS（5 条）。
+Expected: PASS（4 条）。
+
+> **计划里的两个代码块对应仓库里的同一个文件**：`tools/sync_plan_code.py`
+> 只同步 `Create:` 标记的文件，而且**只在代码块首行与文件首行一致时才替换**。
+> 测试模块那块的首行是 `#[cfg(test)]`，与文件首行 `use tauri::Emitter;` 对不上，
+> **永远不会被同步**——所以实现完之后，**Step 1 的代码块要装下整个文件**
+> （实现 + 测试模块）：先写完文件，再跑一次同步脚本的**写入模式**
+> （`python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s3-generate-qc.md`），
+> 它会把文件内容回填进 Step 1 的代码块；再跑 `--check`，**退出码必须是 0**。
 
 - [ ] **Step 5: 提交**
 
