@@ -18,6 +18,12 @@ pub const STATUS_FAILED: &str = "failed";
 /// **为什么要它是一个常量**：命令层要区分「任务不存在」（用户取消了一个
 /// 已经没掉的任务）与「数据库正忙」（数据库的问题）——两者混成一句话，
 /// 用户会去查错方向。错误的类型是 `String`，**比对文案是唯一的办法**。
+///
+/// **⚠ 改这里必须同时改命令层**：`commands/article.rs` 的
+/// `map_task_read_error` 拿这条文案做**字符串比对**，把「任务不存在」
+/// 翻成「任务不存在或已被清理」。只改这一处的话，命令层会静默地不再匹配，
+/// 于是「任务不存在」**原样**透给用户（而不是那句更完整的说法），
+/// 而且**没有任何测试会红**。
 pub const ERR_NOT_FOUND: &str = "任务不存在";
 
 /// 列表默认条数。
@@ -43,6 +49,29 @@ pub fn start(conn: &DbConn, job: &str) -> Result<TaskRun, String> {
     )
     .map_err(|e| format!("创建任务记录失败: {}", brief_db_error(&e)))?;
     let id = conn.last_insert_rowid();
+    get_with(conn, id)
+}
+
+/// 建一条任务记录，**指定 id**。
+///
+/// **只给测试用**（`#[cfg(test)]`，不进发布构建）：
+/// 每个测试的临时库都**从 1 开始编号**，而取消标记（`cancelled_tasks`）
+/// 是**进程全局**的、按 task id 索引——测试之间会**撞号**：
+/// A 测试插进去的取消标记会让 B 测试的作业提前收场（「生成已取消」），
+/// 测试于是变成 flaky 的。用**互不重叠的 id 段**来避免。
+///
+/// **显式插 id 是允许的**：`task_run.id` 是 `INTEGER PRIMARY KEY AUTOINCREMENT`，
+/// 显式插 id 会把 `sqlite_sequence` 推到那个值——同一个池里后续自动分配的 id
+/// 不会跟它撞。
+///
+/// **不写 `created_at` / `updated_at`**：`task_run` 表**没有**这两列。
+#[cfg(test)]
+pub fn start_with_id(conn: &DbConn, id: i64, job: &str) -> Result<TaskRun, String> {
+    conn.execute(
+        "INSERT INTO task_run (id, job, status, started_at) VALUES (?1, ?2, ?3, NULL)",
+        params![id, job, STATUS_QUEUED],
+    )
+    .map_err(|e| format!("创建任务记录失败: {}", brief_db_error(&e)))?;
     get_with(conn, id)
 }
 
@@ -701,6 +730,21 @@ mod tests {
             0,
             "被拦住的调用不该留下任务记录"
         );
+    }
+
+    /// **指定 id 建任务**：id 就是给定的那个，状态是「排队中」。
+    ///
+    /// **为什么需要它**：每个测试的临时库都**从 1 开始编号**，
+    /// 而取消标记是**进程全局**的、按 task id 索引——
+    /// 测试之间会撞号，于是整套测试变成 flaky 的。
+    #[test]
+    fn start_with_id_uses_the_given_id() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start_with_id(&conn, 9101, "generate_article").expect("创建任务");
+        assert_eq!(t.id, 9101, "id 必须就是给定的那个");
+        assert_eq!(t.status, STATUS_QUEUED, "新任务是排队中");
+        assert!(t.started_at.is_none(), "排队中的任务不应有开始时间");
     }
 
     /// **`get` 要能按 id 读回一条任务**。

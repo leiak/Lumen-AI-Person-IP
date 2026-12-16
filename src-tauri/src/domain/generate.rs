@@ -35,11 +35,12 @@ pub const REWRITE_SYSTEM: &str = "你正在改写一篇文章里的一段。只�
 /// **两条路**：
 /// 1. **有分隔符**（`<<<` … `>>>`，取**第一个** `<<<` 与**最后一个** `>>>` 之间）：
 ///    这是提示词里明说的协议，是**确定性的**那一半。
+///    **分隔符里是空的** → **没有正文**（返回空串），由调用方报错。
 /// 2. **没有分隔符**：模型没听话。这时**不能**猜「第一行是不是标题」——
 ///    改写结果本来就常是一两行短句，猜错就等于**吃掉正文的第一行**，
 ///    那比标题混进正文更糟（见下面的说明）。
 ///    这时只做一件**保守**的事：剥掉开头**连续的 markdown 标题行**
-///    （以 `#` 开头的行），其余**一个字都不动**。
+///    （**真正的 ATX 标题**，判据见 [`is_atx_heading`]），其余**一个字都不动**。
 ///
 /// **为什么绝不「丢掉第一行」**：改写结果常常就是一两行，
 /// 第一行是**内容**而不是标题。丢掉它 = 静默吞掉用户选中段落的一部分，
@@ -52,36 +53,93 @@ pub const REWRITE_SYSTEM: &str = "你正在改写一篇文章里的一段。只�
 /// **空结果**由调用方报错（「模型没有输出改写内容，请重试」）。
 pub fn extract_rewrite_body(raw: &str) -> String {
     let text = raw.trim();
-    if let Some(body) = delimited_body(text) {
-        return body;
+    match delimited_body(text) {
+        Delimited::Body(body) => body,
+        // **分隔符里是空的** → **没有内容**。
+        // 返回空串，调用方那句「模型没有输出改写内容，请重试」才生效。
+        Delimited::Empty => String::new(),
+        // **没找到分隔符** → 走保守的兜底（整段当正文）。
+        Delimited::Absent => strip_leading_headings(text),
     }
-    strip_leading_headings(text)
 }
 
-/// 取 `<<<` 与 `>>>` 之间的内容。**没有成对的分隔符时返回 `None`**。
-fn delimited_body(text: &str) -> Option<String> {
-    let open = text.find("<<<")?;
-    let close = text.rfind(">>>")?;
+/// 分隔符协议的**结果**。
+///
+/// **为什么要三态**：「没找到分隔符」与「分隔符里是空的」是**两件不同的事**：
+/// - 前者 → 模型**没按协议来** → 走**保守兜底**（整段当正文）；
+/// - 后者 → 模型**按协议来了，却没写内容** → **没有正文**，
+///   该由调用方报「模型没有输出改写内容，请重试」。
+///
+/// 合成一个 `Option` 的话，这两种情况都会变成 `None`——
+/// 于是「分隔符里是空的」被当成「模型没听话」，`<<<>>>` 会被**原样写进正文**。
+enum Delimited {
+    /// 没找到成对的分隔符 → 走兜底（把整段当正文）。
+    Absent,
+    /// 找到了分隔符，但区间是空的 → **没有内容**。
+    Empty,
+    /// 找到了分隔符，正文就是它。
+    Body(String),
+}
+
+/// 取 `<<<` 与 `>>>` 之间的内容。
+///
+/// **取舍**：取的是**第一个** `<<<` 与**最后一个** `>>>` 之间。
+/// 模型要是**忘了收尾**（只吐了 `<<<` 却没吐 `>>>`），整段都会被丢掉；
+/// 模型要是**正文里出现了 `>>>`**，尾于最后一个 `>>>` 的内容会被丢掉。
+///
+/// **这个取舍是有意的**：协议是提示词里明说的（`<<<` 开头、`>>>` 结尾），
+/// 改行为就得引入「像启发式」的猜法——而猜错就是**改坏正文**。
+/// 「宁可少修，不误伤正文」在这里表现为：**宁可少取，不乱猜**。
+fn delimited_body(text: &str) -> Delimited {
+    let Some(open) = text.find("<<<") else {
+        return Delimited::Absent;
+    };
+    let Some(close) = text.rfind(">>>") else {
+        return Delimited::Absent;
+    };
     // 分隔符必须**前后各留出内容**：开头的 `<<<` 在 `>>>` 之后就不算了。
     if open + 3 > close {
-        return None;
+        return Delimited::Absent;
     }
-    let body = text[open + 3..close].trim().to_string();
-    // 分隔符里是空的 → 当作「模型没按协议来」，走兜底那条路。
+    let body = text[open + 3..close].trim();
+    // 分隔符里是空的 → **没有内容**（不是「模型没按协议来」）。
     if body.is_empty() {
-        return None;
+        return Delimited::Empty;
     }
-    Some(body)
+    Delimited::Body(body.to_string())
 }
 
-/// 剥掉开头**连续的 markdown 标题行**（以 `#` 开头的行），其余一字不动。
+/// 判断一行是不是 markdown 的 **ATX 标题**。
+///
+/// **CommonMark 的规则**：`#` 1..=6 个，其后必须是**行尾或空格/制表符**。
+///
+/// **为什么不能只看「以 `#` 开头」**：`#标签` 是**行内 hashtag**，不是标题。
+/// 把它当标题剥掉 = **静默吞掉正文的第一行**，而用户完全看不出来。
+/// 局部重写的结果第一行经常就是 `#今日话题` 这种行内 hashtag。
+///
+/// **七个井号也不是标题**：ATX 标题最多 6 个 `#`，再多就只是正文。
+fn is_atx_heading(line: &str) -> bool {
+    let t = line.trim_start();
+    // `#` 是 ASCII 单字节，所以**字符数 == 字节下标**，`&t[hashes..]` 安全。
+    let hashes = t.chars().take_while(|c| *c == '#').count();
+    if !(1..=6).contains(&hashes) {
+        return false;
+    }
+    let rest = &t[hashes..];
+    rest.is_empty() || rest.starts_with([' ', '\t'])
+}
+
+/// 剥掉开头**连续的 markdown 标题行**（**真正的 ATX 标题**），其余一字不动。
 ///
 /// **只剥开头**：正文中间出现的 `#`（比如话题标签）不是标题。
+///
+/// **判据是 [`is_atx_heading`]**，不是「以 `#` 开头」——
+/// `#标签` 是行内 hashtag，剥掉它就是**静默吞掉正文的第一行**。
 fn strip_leading_headings(text: &str) -> String {
     let mut kept: Vec<&str> = Vec::new();
     let mut seen_body = false;
     for line in text.lines() {
-        if !seen_body && line.trim_start().starts_with('#') {
+        if !seen_body && is_atx_heading(line) {
             continue;
         }
         seen_body = true;
@@ -444,13 +502,50 @@ mod tests {
         assert_eq!(extract_rewrite_body("<<<  正文内容  >>>"), "正文内容");
     }
 
-    /// **分隔符里是空的** → 当作「模型没按协议来」，走兜底那条路。
+    /// **分隔符里是空的** → **没有正文**（返回空串）。
     ///
-    /// 这时**不能**返回空串（那会让调用方报「模型没有输出改写内容」），
-    /// 也不能把 `<<<` 与 `>>>` 本身当成正文。
+    /// 模型**按协议来了，却没写内容**——这不是「模型没按协议来」。
+    /// 返回空串，调用方那句「模型没有输出改写内容，请重试」才生效。
+    ///
+    /// **不能**把 `<<<` 与 `>>>` 本身当成正文（那等于把分隔符写进文章）。
     #[test]
-    fn an_empty_delimited_rewrite_falls_back_to_the_plain_text() {
-        assert_eq!(extract_rewrite_body("<<<>>>"), "<<<>>>");
+    fn an_empty_delimited_rewrite_yields_no_body() {
+        assert_eq!(extract_rewrite_body("<<<>>>"), "");
+        assert_eq!(extract_rewrite_body("<<< >>>"), "");
+        assert_eq!(extract_rewrite_body("<<< \n >>>"), "");
+    }
+
+    /// **`#标签` 是行内 hashtag，不是标题**——第一行**必须保留**。
+    ///
+    /// 局部重写的结果第一行经常就是 `#今日话题` 这种行内 hashtag。
+    /// 把它当标题剥掉 = **静默吞掉正文的第一行**，而用户完全看不出来。
+    #[test]
+    fn a_hashtag_on_the_first_line_is_not_stripped() {
+        let body = extract_rewrite_body("#标签\n正文");
+        assert_eq!(
+            body, "#标签\n正文",
+            "行内 hashtag 不是标题，第一行必须保留"
+        );
+    }
+
+    /// **`# 标题`（井号后有空格）才是标题**——那一行**必须被剥掉**。
+    ///
+    /// 这是上面那条的**对照**：两条合起来才把判据钉死
+    /// （只看「以 `#` 开头」的话，上面那条会红）。
+    #[test]
+    fn a_real_atx_heading_on_the_first_line_is_stripped() {
+        assert_eq!(extract_rewrite_body("# 标题\n正文"), "正文");
+        assert_eq!(extract_rewrite_body("## 标题\n正文"), "正文");
+    }
+
+    /// **七个井号不是标题**（ATX 最多 6 个）——保留。
+    #[test]
+    fn seven_hashes_are_not_a_heading() {
+        let body = extract_rewrite_body("####### 七个井号\n正文");
+        assert_eq!(
+            body, "####### 七个井号\n正文",
+            "七个井号不是 ATX 标题，不该被剥掉"
+        );
     }
 
     /// **正文中间出现的 `#` 不是标题**，不许被剥掉。
@@ -470,5 +565,27 @@ mod tests {
     fn an_empty_rewrite_yields_an_empty_body() {
         assert_eq!(extract_rewrite_body(""), "");
         assert_eq!(extract_rewrite_body("   \n  "), "");
+    }
+
+    /// **系统段里不许出现「IP」**。
+    ///
+    /// **为什么这条护栏放在这个文件里**：护栏要守着**常量所在的文件**——
+    /// `domain/prompt.rs` 那条只扫它自己的四个模板常量，
+    /// 扫不到这里的 `GENERATE_SYSTEM` 与 `REWRITE_SYSTEM`。
+    /// 今天两个常量都没「IP」，但护栏护不住就等于没护。
+    ///
+    /// **为什么禁**：模型很容易把「IP」理解成网络协议，
+    /// 于是整篇文章去谈网络协议而不是个人品牌的内容创作。
+    #[test]
+    fn the_system_prompts_never_contain_ip() {
+        for (name, sys) in [
+            ("GENERATE_SYSTEM", GENERATE_SYSTEM),
+            ("REWRITE_SYSTEM", REWRITE_SYSTEM),
+        ] {
+            assert!(
+                !sys.to_uppercase().contains("IP"),
+                "{name} 里出现了「IP」，实测会把模型带偏到网络协议：{sys}"
+            );
+        }
     }
 }

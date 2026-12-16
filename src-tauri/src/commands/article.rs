@@ -64,13 +64,43 @@ fn is_cancelled(task_id: i64) -> bool {
 /// 改成守卫之后，任务体只要**持有**它，标记就在任务体结束时（含 panic 展开）
 /// 自动清掉——**不靠任务体记得清理**。
 ///
+/// **为什么有「武装」这个开关**：守卫有两种用法——
+/// - **任务体持有它**：任务体结束时（含 panic 展开）标记自动清掉；
+/// - **取消命令持有它**：取消**失败**时标记必须清掉（没有任务体会来清它），
+///   取消**成功**时标记要**留下**（留给任务体去消费）。
+///
+/// 「武装」= 析构时清标记；[`CancelMark::disarm`] = 解除武装，析构时**不动**标记。
+///
 /// **锁中毒也要把锁拿回来**（照 `commands::material` 的 `CollectSlot`）：
 /// 临界区里只有 `HashSet::remove`，不会 panic、也不会把集合弄坏。
-#[derive(Debug)]
-struct CancelMark(i64);
+struct CancelMark {
+    /// 被标记的任务 id。
+    task_id: i64,
+    /// 是否还「武装」。**武装状态下 `Drop` 会清标记**。
+    armed: bool,
+}
+
+impl CancelMark {
+    /// 造一个**武装着**的守卫：析构时会把标记清掉。
+    fn new(task_id: i64) -> Self {
+        Self {
+            task_id,
+            armed: true,
+        }
+    }
+
+    /// **解除武装**：这次取消**成功**，标记要留给任务体去消费。
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
 
 impl Drop for CancelMark {
     fn drop(&mut self) {
+        // **已解除武装**：标记要留给任务体消费，**不许**清。
+        if !self.armed {
+            return;
+        }
         // **毒化也要把锁拿回来**：否则这个任务的取消标记**永久泄漏**。
         let mut set = match cancelled_tasks().lock() {
             Ok(guard) => guard,
@@ -81,16 +111,21 @@ impl Drop for CancelMark {
                 poisoned.into_inner()
             }
         };
-        set.remove(&self.0);
+        set.remove(&self.task_id);
     }
 }
 
 /// 清掉一个取消标记（**只用于「刚插进去就要拿掉」的场景**）。
 ///
 /// 任务体那边的清理由 [`CancelMark`] 负责（那是主路径）；
-/// 这里留着是因为「取消一个刚刚跑完的任务」时，标记刚插进去就要拿掉。
+/// 取消命令那边的清理由**守卫**负责（`cancel_task_with` 里那个武装着的
+/// [`CancelMark`]）——它顺带守着「第二次读失败」那条错误路径。
+///
+/// **只给测试用**（`#[cfg(test)]`）：生产路径已经不需要它了，
+/// 而留着不用的私有函数会被 clippy 的 `dead_code` 拦下。
+#[cfg(test)]
 fn clear_cancelled(task_id: i64) {
-    drop(CancelMark(task_id));
+    drop(CancelMark::new(task_id));
 }
 
 /// 完成回执的出口：把「生成完了，文章在这儿」交给调用方。
@@ -348,8 +383,6 @@ pub async fn generate_article(
             JOB_GENERATE,
             task_id,
             async move {
-                // **取消标记的清理守卫**：任务体结束（**含 panic 展开**）时自动清掉。
-                let _cancel_mark = CancelMark(task_id);
                 let outcome = run_generate_job(
                     GenerateInput {
                         pool: body_pool.clone(),
@@ -462,8 +495,6 @@ pub async fn regenerate_section(
             JOB_GENERATE,
             task_id,
             async move {
-                // **取消标记的清理守卫**：任务体结束（**含 panic 展开**）时自动清掉。
-                let _cancel_mark = CancelMark(task_id);
                 let outcome = run_generate_job(
                     GenerateInput {
                         pool: body_pool.clone(),
@@ -518,43 +549,67 @@ pub async fn cancel_generate(
 }
 
 /// 校验并打上取消标记。**收 `DbPool`**（不是 `AppState`）是为了能单测。
+fn cancel_task(pool: &DbPool, task_id: i64) -> Result<(), String> {
+    cancel_task_with(pool, task_id, task_run::get)
+}
+
+/// 取消的实现。**「读任务行」这一步是可注入的**。
+///
+/// **为什么要能注入**：第二道终态校验守的是**竞态**——
+/// 「第一次读时任务还在跑，插标记的这几毫秒里它跑完了」。
+/// 那个场景在真实时间线上**没法稳定复现**（跑得慢一点、慢一点就过去了），
+/// 只能靠**注入一个每次返回不同结果的 reader**（第一次 `running`、
+/// 第二次 `success`）来钉死。
+/// 仓库里已有同样的做法（`job::TaskResultWriter` / `real_task_result_writer()`）。
 ///
 /// **三步，顺序有讲究**：
 /// 1. 读任务行。不存在 → 拒绝（用户点错了一个任务）。
 /// 2. 状态已是终态（`success` / `failed`）→ 拒绝（它已经跑完了，取消没有意义）。
 /// 3. 打上取消标记；**再读一次**任务行——任务可能刚好在这两步之间跑完了。
 ///    这时把标记**拿掉**并拒绝：标记留着的话，没有任务体会来清它。
-fn cancel_task(pool: &DbPool, task_id: i64) -> Result<(), String> {
+fn cancel_task_with(
+    pool: &DbPool,
+    task_id: i64,
+    read: impl Fn(&DbConn, i64) -> Result<TaskRun, String>,
+) -> Result<(), String> {
     let c = conn(pool)?;
-    let row = task_run::get(&c, task_id).map_err(|e| {
-        // 「不存在」与「数据库正忙」必须分开：前者是用户点错了，
-        // 后者是数据库的问题——混成一句话会让用户去查错方向。
-        if e == task_run::ERR_NOT_FOUND {
-            "任务不存在或已被清理".to_string()
-        } else {
-            e
-        }
-    })?;
+    let row = read(&c, task_id).map_err(map_task_read_error)?;
     if is_terminal_status(&row.status) {
         return Err("任务已经结束，无需取消".to_string());
     }
 
     mark_cancelled(task_id);
+    // **守卫是武装着的**：下面**任何一条**退出路径（读失败、任务已结束）
+    // 都会在析构时把标记清掉——没有任务体会来清它（它可能已经结束了），
+    // 留着就是**永久泄漏**（集合只进不出）。
+    let mut guard = CancelMark::new(task_id);
 
     // **再读一次**：任务可能刚好在这两步之间跑完了。
-    let again = task_run::get(&c, task_id).map_err(|e| {
-        if e == task_run::ERR_NOT_FOUND {
-            "任务不存在或已被清理".to_string()
-        } else {
-            e
-        }
-    })?;
+    let again = read(&c, task_id).map_err(map_task_read_error)?;
     if is_terminal_status(&again.status) {
-        // 标记刚插进去就要拿掉——留着的话没有任务体会来清它。
-        clear_cancelled(task_id);
+        // 守卫析构 → 标记被清掉（不用手写 `clear_cancelled`）。
         return Err("任务已经结束，无需取消".to_string());
     }
+    // **取消成功**：标记要**留给任务体**去消费——解除武装，析构时不清。
+    guard.disarm();
     Ok(())
+}
+
+/// 把「读任务行」的失败翻成用户可见文案。
+///
+/// **「不存在」与「数据库正忙」必须分开**：前者是用户点错了，
+/// 后者是数据库的问题——混成一句话会让用户去查错方向。
+///
+/// **⚠ 依赖 `task_run::ERR_NOT_FOUND` 的文案**：domain 层改了那个常量，
+/// 这里就会**静默地不再匹配**——于是「任务不存在」原样透给用户
+/// （而不是「任务不存在或已被清理」），而且**没有任何测试会红**。
+/// **两处必须一起改**：`domain/task_run.rs` 的 `ERR_NOT_FOUND` 与这里的比对。
+fn map_task_read_error(msg: String) -> String {
+    if msg == task_run::ERR_NOT_FOUND {
+        "任务不存在或已被清理".to_string()
+    } else {
+        msg
+    }
 }
 
 /// 这个状态是不是**终态**（跑完了，再取消没有意义）。
@@ -687,6 +742,12 @@ async fn run_generate_job(
         target,
         task_id,
     } = input;
+    // **取消标记的清理守卫**：任务体结束（**含 panic 展开**）时自动清掉。
+    //
+    // **为什么放在这里而不是命令的闭包里**：那个闭包要 `AppHandle` 驱不动，
+    // 测试**碰不到**——守卫放在这里，创建它的这条路径**才测得到**
+    // （把这一行删掉，现在有的测试就会红）。
+    let _cancel_mark = CancelMark::new(task_id);
     // 标记开始执行。**写失败不能吞**：吞了这条任务会一直停在「排队中」。
     // 但它**不致命**——后面的 `write_task_result` 会把终态写进去。
     if let Err(e) = job::mark_task_running(pool.clone(), task_id).await {
@@ -1049,11 +1110,46 @@ fn emit_terminal_progress(sink: &ProgressSink, task_id: i64, progress_message: &
 
 #[cfg(test)]
 mod tests {
+    // **本模块的用例会拿着钥匙串的测试锁跨 `await`**（见 `lock_for_test`）。
+    //
+    // **为什么必须允许**：钥匙串是**进程外**的共享资源（Windows 凭据管理器），
+    // 多个测试线程同时动它会**偶发丢条目**——`CredWriteW` 返回成功，
+    // 紧接着的 `CredReadW` 却报「没有这条记录」。
+    // 那把锁是 `std::sync::Mutex`，而这些用例是 `async` 的——
+    // clippy 的 `await_holding_lock` 默认会拦下「锁跨 await」。
+    //
+    // **为什么这里安全**：
+    // - 每个 `#[tokio::test]` 都在**自己的线程**上跑（测试框架一用例一线程），
+    //   别的用例在这把锁上等着只是**阻塞它自己那个线程**，不会占住别人的运行时；
+    // - 这把锁**没有嵌套**（不会在持锁时去拿别的锁）；
+    // - 锁中毒时 `lock_for_test` 会 `into_inner()` 拿回来继续用。
+    #![allow(clippy::await_holding_lock)]
+
     use super::*;
 
     use crate::infra::llm::TextGenerator;
     use std::future::Future;
     use std::pin::Pin;
+    // **名字是 `Ordering`，不是 `AtomicOrdering`**——标准库里没有后者。
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    /// **测试用的任务 id 发放器**。
+    ///
+    /// **从 9101 开始、全局递增**——保证同一个进程里任何两个测试拿到的 id
+    /// 都不相同。
+    ///
+    /// **为什么必须唯一**：取消标记（`cancelled_tasks`）是**进程全局**的、
+    /// 按 task id 索引；而每个测试的临时库都**从 1 开始编号**。
+    /// 撞号时，A 测试插进去的取消标记会让 B 测试的作业**提前收场**
+    /// （报「生成已取消」而不是本来该报的错），测试于是变成 **flaky** 的。
+    ///
+    /// **实测**：不修的时候，连跑 50 次会偶发失败（见补丁包 F 的汇报）。
+    static NEXT_TEST_TASK_ID: AtomicI64 = AtomicI64::new(9101);
+
+    /// 领一个**全局唯一**的任务 id。
+    fn next_test_task_id() -> i64 {
+        NEXT_TEST_TASK_ID.fetch_add(1, Ordering::SeqCst)
+    }
 
     /// **假模型**：不联网，按预设的片段吐出正文。
     struct FakeGenerator {
@@ -1178,17 +1274,24 @@ mod tests {
     }
 
     /// 造一个任务行（`run_generate_job` 不会自己建任务）。
-    fn seed_task(pool: &DbPool) -> i64 {
+    ///
+    /// **id 必须由调用方指定**：见 [`next_test_task_id`] 的说明——
+    /// 每个测试的临时库都从 1 开始编号，而取消标记是**进程全局**的、
+    /// 按 task id 索引，撞号会让测试变成 flaky 的。
+    fn seed_task(pool: &DbPool, id: i64) -> i64 {
         let c = conn(pool).expect("取连接");
-        task_run::start(&c, JOB_GENERATE).expect("创建任务").id
+        task_run::start_with_id(&c, id, JOB_GENERATE).expect("创建任务").id
     }
 
     /// **生成成功**：正文落库、质检报告也落库、任务行记成功。
     #[tokio::test]
     async fn a_successful_generation_stores_the_article_and_the_report() {
         let (_dir, pool) = temp_pool();
+        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
+        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
+        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
-        let task_id = seed_task(&pool);
+        let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
         let (ready_sink, sink) = sinks(&log);
         let generator: Arc<dyn TextGenerator> = Arc::new(FakeGenerator::ok(&format!(
@@ -1239,8 +1342,11 @@ mod tests {
     #[tokio::test]
     async fn the_ready_receipt_precedes_the_terminal_progress() {
         let (_dir, pool) = temp_pool();
+        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
+        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
+        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
-        let task_id = seed_task(&pool);
+        let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
         let (ready_sink, sink) = sinks(&log);
         let generator: Arc<dyn TextGenerator> = Arc::new(FakeGenerator::ok(&format!(
@@ -1287,8 +1393,11 @@ mod tests {
     #[tokio::test]
     async fn a_failed_generation_keeps_the_reason_in_the_task_row_only() {
         let (_dir, pool) = temp_pool();
+        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
+        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
+        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
-        let task_id = seed_task(&pool);
+        let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
         let (ready_sink, sink) = sinks(&log);
         let generator: Arc<dyn TextGenerator> =
@@ -1346,8 +1455,11 @@ mod tests {
     #[tokio::test]
     async fn a_blocked_article_is_stored_and_flagged() {
         let (_dir, pool) = temp_pool();
+        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
+        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
+        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
-        let task_id = seed_task(&pool);
+        let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
         let (ready_sink, sink) = sinks(&log);
         let generator: Arc<dyn TextGenerator> = Arc::new(FakeGenerator::ok(&format!(
@@ -1478,7 +1590,7 @@ mod tests {
 
         let failing: TaskResultWriter = Arc::new(
             |_c: &DbConn, _task_id: i64, _status: &str, _message: &str| {
-                Err("注入的失败：模拟写任务结果失败".to_string())
+                Err("注入的失败: 模拟写任务结果失败".to_string())
             },
         );
 
@@ -1504,9 +1616,14 @@ mod tests {
             msg.starts_with("任务结果未能写入数据库: "),
             "任务行应写明结果没记上（错误文案用半角冒号），实际: {msg}"
         );
+        // **不许出现全角冒号**：任务行是**错误文案**，分句冒号一律半角。
+        //
+        // 这条**不是**「含半角冒号」——那一条已被上面那句
+        // `starts_with("任务结果未能写入数据库: ")` **完全蕴含**，恒真、测不出任何东西。
+        // 有区分度的是**反向**断言：任务行里不该混进全角「：」。
         assert!(
-            msg.contains(": "),
-            "任务行是错误文案，分句冒号应是半角，实际: {msg}"
+            !msg.contains('：'),
+            "任务行是错误文案，分句冒号应是半角，不该出现全角，实际: {msg}"
         );
     }
 
@@ -1551,9 +1668,11 @@ mod tests {
     /// 标记就永远留下了。
     #[tokio::test]
     async fn the_cancel_mark_is_cleared_when_the_task_body_finishes() {
-        // **用专门的 id**：这些用例在同一个进程里**并行**跑，
+        // **用专门的 id 段（8001）**：这些用例在同一个进程里**并行**跑，
         // 共用同一个全局集合——共用 id 会互相干扰。
-        let task_id = 9101i64;
+        // **不许用 9101 那一段**：那是 `next_test_task_id` 的号段，
+        // 别的用例的作业正跑在那些 id 上。
+        let task_id = 8001i64;
         mark_cancelled(task_id);
         assert!(is_cancelled(task_id), "取消标记应已插入");
 
@@ -1571,7 +1690,7 @@ mod tests {
             JOB_GENERATE,
             task.id,
             async move {
-                let _cancel_mark = CancelMark(task_id);
+                let _cancel_mark = CancelMark::new(task_id);
                 seen2.store(is_cancelled(task_id), std::sync::atomic::Ordering::SeqCst);
             },
             sink,
@@ -1594,7 +1713,8 @@ mod tests {
     /// panic 时栈展开会跑 `Drop`，而手写的那句清理**跑不到**。
     #[tokio::test]
     async fn the_cancel_mark_is_cleared_even_when_the_task_body_panics() {
-        let task_id = 9102i64;
+        // **专用 id 段（8002）**：理由同上面那条。
+        let task_id = 8002i64;
         mark_cancelled(task_id);
         assert!(is_cancelled(task_id), "取消标记应已插入");
 
@@ -1608,7 +1728,7 @@ mod tests {
             JOB_GENERATE,
             task.id,
             async move {
-                let _cancel_mark = CancelMark(task_id);
+                let _cancel_mark = CancelMark::new(task_id);
                 panic!("任务体炸了");
             },
             sink,
@@ -1625,13 +1745,18 @@ mod tests {
     ///
     /// 以前 `cancel_generate` 不做任何校验：取消一个不存在的 id 也会
     /// **成功返回**，还往集合里塞了一个永远不会被清掉的标记。
+    ///
+    /// **断言的是确切的那句文案**：命令层拿 `task_run::ERR_NOT_FOUND`
+    /// 做**字符串比对**，把「任务不存在」翻成「任务不存在或已被清理」。
+    /// 只断 `contains` 的话，domain 那边改了文案也照样绿——
+    /// 那样用户会看到「任务不存在」而不是更完整的说法。
     #[test]
     fn cancelling_a_missing_task_is_refused() {
         let (_dir, pool) = temp_pool();
         let err = cancel_task(&pool, 9999).expect_err("不存在的任务不该能取消");
-        assert!(
-            err.contains("任务不存在或已被清理"),
-            "应说明任务不存在，实际: {err}"
+        assert_eq!(
+            err, "任务不存在或已被清理",
+            "「任务不存在」必须被翻成更完整的说法（domain 的 ERR_NOT_FOUND 与命令层的比对要一起改）"
         );
     }
 
@@ -1642,11 +1767,11 @@ mod tests {
     fn cancelling_a_finished_task_is_refused_and_leaves_no_mark() {
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
-        // **多建几条**：这些用例在同一个进程里并行跑，
-        // 而取消标记是**全局**的——用靠后的 id 避开别的用例。
+        // **多建几条**：这些用例在同一个进程里并行跑，而取消标记是**全局**的、
+        // 按 task id 索引——**id 必须全局唯一**（见 `next_test_task_id`）。
         let mut ids = Vec::new();
         for _ in 0..5 {
-            ids.push(task_run::start(&c, JOB_GENERATE).expect("创建任务").id);
+            ids.push(seed_task(&pool, next_test_task_id()));
         }
         let task_id = *ids.last().expect("应有任务");
         task_run::mark_running(&c, task_id).expect("标记运行");
@@ -1672,14 +1797,98 @@ mod tests {
     fn cancelling_a_running_task_inserts_the_cancel_mark() {
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
-        let task = task_run::start(&c, JOB_GENERATE).expect("创建任务");
-        task_run::mark_running(&c, task.id).expect("标记运行");
+        let task_id = seed_task(&pool, next_test_task_id());
+        task_run::mark_running(&c, task_id).expect("标记运行");
 
-        cancel_task(&pool, task.id).expect("正在跑的任务应该能取消");
-        assert!(is_cancelled(task.id), "取消标记应已插入");
+        cancel_task(&pool, task_id).expect("正在跑的任务应该能取消");
+        assert!(is_cancelled(task_id), "取消标记应已插入");
 
         // 收尾：清掉标记，别留给别的用例（全局集合是共用的）。
-        clear_cancelled(task.id);
+        clear_cancelled(task_id);
+    }
+
+    /// **任务在「插标记」与「再读一次」之间跑完了** → 必须拒绝，而且**不许留下标记**。
+    ///
+    /// 这就是 `cancel_task` 的**第二道**终态校验守的场景：
+    /// 第一次读时任务还在跑，插标记的这几毫秒里它跑完了。
+    /// - 有第二道校验 → 报「任务已经结束，无需取消」；
+    /// - 没有 → **返回 `Ok` 谎报取消成功**，而且取消标记插进去就
+    ///   **永远没人清**（任务体早就退出了）。
+    ///
+    /// **怎么造出这个竞态**：真实时间线上没法稳定复现，所以**注入**一个
+    /// 「第一次返回 `running`、第二次返回 `success`」的 reader。
+    #[test]
+    fn a_task_that_finished_while_the_mark_was_inserted_is_refused() {
+        let (_dir, pool) = temp_pool();
+        let task_id = next_test_task_id();
+        let calls = std::cell::Cell::new(0u32);
+        let reader = |_c: &DbConn, _id: i64| -> Result<TaskRun, String> {
+            let n = calls.get() + 1;
+            calls.set(n);
+            let status = if n == 1 {
+                task_run::STATUS_RUNNING
+            } else {
+                task_run::STATUS_SUCCESS
+            };
+            Ok(TaskRun {
+                id: task_id,
+                job: JOB_GENERATE.to_string(),
+                status: status.to_string(),
+                message: None,
+                attempt: 1,
+                started_at: None,
+                ended_at: None,
+            })
+        };
+
+        let err = cancel_task_with(&pool, task_id, reader)
+            .expect_err("任务已经结束，不该报取消成功");
+        assert!(
+            err.contains("任务已经结束，无需取消"),
+            "应说明任务已经结束，实际: {err}"
+        );
+        assert!(
+            !is_cancelled(task_id),
+            "拒绝取消时不该留下取消标记（没有任务体会来清它）"
+        );
+    }
+
+    /// **第二次读失败时，取消标记不许留在集合里**。
+    ///
+    /// 原来那条错误路径是 `?` 直接返回——**标记留在集合里**。
+    /// 行被删（`ERR_NOT_FOUND`）时，那个 id 的标记**永久留在全局集合里**，
+    /// 与本模块「集合不能只进不出」的设计前提**直接冲突**。
+    #[test]
+    fn a_failed_second_read_does_not_leak_the_cancel_mark() {
+        let (_dir, pool) = temp_pool();
+        let task_id = next_test_task_id();
+        let calls = std::cell::Cell::new(0u32);
+        let reader = |_c: &DbConn, _id: i64| -> Result<TaskRun, String> {
+            let n = calls.get() + 1;
+            calls.set(n);
+            if n == 1 {
+                return Ok(TaskRun {
+                    id: task_id,
+                    job: JOB_GENERATE.to_string(),
+                    status: task_run::STATUS_RUNNING.to_string(),
+                    message: None,
+                    attempt: 1,
+                    started_at: None,
+                    ended_at: None,
+                });
+            }
+            Err(task_run::ERR_NOT_FOUND.to_string())
+        };
+
+        let err = cancel_task_with(&pool, task_id, reader).expect_err("第二次读失败应报错");
+        assert_eq!(
+            err, "任务不存在或已被清理",
+            "读不到任务时该说的是「任务不存在或已被清理」，实际: {err}"
+        );
+        assert!(
+            !is_cancelled(task_id),
+            "读失败时取消标记不许留在集合里（集合不能只进不出）"
+        );
     }
 
     /// **别人的素材不能拿来生成**。
@@ -1689,6 +1898,9 @@ mod tests {
     #[tokio::test]
     async fn a_material_of_another_persona_is_refused() {
         let (_dir, pool) = temp_pool();
+        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
+        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
+        let _guard = crate::infra::keyring::lock_for_test();
         let a = seed_profile(&pool);
         let b = seed_profile(&pool);
         let material = material_store::add_manual(
@@ -1711,7 +1923,7 @@ mod tests {
         );
 
         // **落库那一步也要兜住**（命令层之外的入口）。
-        let task_id = seed_task(&pool);
+        let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
         let (ready_sink, sink) = sinks(&log);
         let generator: Arc<dyn TextGenerator> = Arc::new(FakeGenerator::ok("标题\n\n正文"));
@@ -1761,6 +1973,9 @@ mod tests {
     #[tokio::test]
     async fn a_rewrite_is_refused_when_the_article_changed_in_the_meantime() {
         let (_dir, pool) = temp_pool();
+        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
+        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
+        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
         let c = conn(&pool).expect("取连接");
         let article = article_store::insert(
@@ -1784,7 +1999,7 @@ mod tests {
         let changed = "改过的第一段\n第二段原文";
         article_store::update_draft(&c, article.id, "标题", changed, 8, None).expect("改稿");
 
-        let task_id = seed_task(&pool);
+        let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
         let (ready_sink, sink) = sinks(&log);
         let generator: Arc<dyn TextGenerator> = Arc::new(FakeGenerator::ok("改写后的内容"));
@@ -1833,6 +2048,9 @@ mod tests {
     #[tokio::test]
     async fn a_rewrite_does_not_put_a_title_into_the_article_body() {
         let (_dir, pool) = temp_pool();
+        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
+        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
+        let _guard = crate::infra::keyring::lock_for_test();
         let p = seed_profile(&pool);
         let c = conn(&pool).expect("取连接");
         let article = article_store::insert(
@@ -1851,7 +2069,7 @@ mod tests {
         let end = 5usize;
         let selected = "第一段原文".to_string();
 
-        let task_id = seed_task(&pool);
+        let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
         let (ready_sink, sink) = sinks(&log);
         // **模型不听话**：先吐一行 markdown 标题，再吐正文。
@@ -1898,6 +2116,180 @@ mod tests {
             ready.article.content_md.contains("第二段原文"),
             "没选中的部分不该被动，实际: {}",
             ready.article.content_md
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 以下是补丁包 F（代码质量复审）带进来的用例。
+    // ------------------------------------------------------------------
+
+    /// **生产路径上真的挂着取消标记的清理守卫**。
+    ///
+    /// **这条守的是「守卫挂在哪儿」**：守卫原来挂在命令的 async 闭包里——
+    /// 那个闭包要 `AppHandle` 驱不动，测试**碰不到**，
+    /// 于是把守卫的创建删掉，现在有的测试**照样全绿**。
+    /// 守卫下沉到 `run_generate_job` 开头之后，这条路径才**测得到**。
+    ///
+    /// **顺带钉住「取消标记会被作业消费」**：作业跑完时看到自己被取消了，
+    /// 于是报「生成已取消」——而守卫随即把标记清掉（集合不能只进不出）。
+    #[tokio::test]
+    async fn the_production_path_clears_the_cancel_mark_when_the_job_finishes() {
+        // **钥匙串测试锁**：钥匙串是**进程外**的共享资源（Windows 凭据管理器）。
+        // 不拿锁就跟别的测试一起动它，会**偶发丢条目**（写成功、紧接着读不到）。
+        let _guard = crate::infra::keyring::lock_for_test();
+        let (_dir, pool) = temp_pool();
+        let p = seed_profile(&pool);
+        let task_id = seed_task(&pool, next_test_task_id());
+        // 先插取消标记：作业跑起来时就会看到自己被取消了。
+        mark_cancelled(task_id);
+        assert!(is_cancelled(task_id), "前提：取消标记应已插入");
+
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        let generator: Arc<dyn TextGenerator> =
+            Arc::new(FakeGenerator::ok(&format!("标题\n\n{}", good_body())));
+        let req = generate::build_request(
+            &p,
+            &prompt::PromptOptions::default(),
+            "qwen3:14b",
+            0.7,
+            4096,
+        );
+
+        let err = run_generate_job(
+            GenerateInput {
+                pool: pool.clone(),
+                generator,
+                profile: p,
+                req,
+                target: Target::NewArticle { material_id: None },
+                task_id,
+            },
+            sink,
+            Arc::new(|_: &str| {}),
+            ready_sink,
+        )
+        .await
+        .expect_err("被取消的作业应该报「生成已取消」");
+        assert!(
+            err.contains("生成已取消"),
+            "被取消的作业应报「生成已取消」，实际: {err}"
+        );
+
+        assert!(
+            !is_cancelled(task_id),
+            "作业结束后取消标记必须被清掉（守卫挂在生产路径上，集合不能只进不出）"
+        );
+    }
+
+    /// **任务行半角、进度行全角**——两种口径**各自钉住**。
+    ///
+    /// **为什么要两种都钉**：它们是**故意**不同的（语境不同）：
+    /// - **任务行**是**错误文案**（「哪里失败了、为什么」）→ 分句冒号**半角**；
+    /// - **进度行**是**进度文案** → 分句冒号**全角**。
+    ///
+    /// 只钉一种的话，把另一种改掉没有测试会红——
+    /// 而用户看到的是「前面全角、最后一条半角」的混排。
+    ///
+    /// **抄自 `commands/material.rs` 的同名护栏**（采集侧），
+    /// 文案按**生成侧的实际措辞**改。
+    #[tokio::test]
+    async fn the_task_row_keeps_half_width_colons_and_the_progress_text_does_not() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task = task_run::start(&c, JOB_GENERATE).expect("创建任务");
+
+        // **注入一个必定失败的写入口**：写失败时任务行才会拿到那句
+        // 「任务结果未能写入数据库: …」（错误文案口径，半角冒号）。
+        let failing: TaskResultWriter = Arc::new(
+            |_c: &DbConn, _task_id: i64, _status: &str, _message: &str| {
+                Err("注入的失败: 模拟写任务结果失败".to_string())
+            },
+        );
+        let written = write_task_result_with(
+            &pool,
+            task.id,
+            task_run::STATUS_SUCCESS,
+            "生成完成，共 12 字",
+            &failing,
+        )
+        .await;
+        assert!(!written, "写失败时该返回 false");
+
+        // **任务行**：半角。
+        let rows = task_run::list(&c, Some(100)).expect("列任务");
+        let row = rows.iter().find(|t| t.id == task.id).expect("任务行");
+        let task_text = row.message.as_deref().expect("失败任务应有说明");
+        assert!(
+            task_text.contains(": "),
+            "任务行是错误文案，分句冒号应是半角，实际: {task_text}"
+        );
+        assert!(
+            !task_text.contains('：'),
+            "任务行是错误文案，不该混进全角冒号，实际: {task_text}"
+        );
+
+        // **进度行**：全角（这里整条里一个分句冒号都没有）。
+        let log = EventLog::new();
+        let (_ready_sink, sink) = sinks(&log);
+        finish_task(
+            &pool,
+            task.id,
+            task_run::STATUS_FAILED,
+            "模型服务返回状态码 400",
+            "生成失败",
+            &sink,
+        )
+        .await;
+        let progress_text = log.last_terminal_progress();
+        assert!(
+            !progress_text.contains(": "),
+            "进度文案用全角冒号，不该出现半角「: 」，实际: {progress_text}"
+        );
+        assert!(
+            !progress_text.contains('：'),
+            "这条进度文案里不该有全角分句冒号（没有要分句的内容），实际: {progress_text}"
+        );
+    }
+
+    /// **进度文案的后缀不该嵌错误详情**。
+    ///
+    /// **错误文案用半角冒号、进度文案用全角**——两者混在同一条消息里，
+    /// 用户看到的就是「一半一半的冒号」。
+    /// 所以失败原因只进**任务行**，进度文案只说「生成失败」。
+    ///
+    /// **写库失败时进度文案要补一句「结果没记上」**——
+    /// 但那**不是错误详情**：它不带原因，只带一个固定的括号后缀。
+    #[tokio::test]
+    async fn the_terminal_progress_suffix_does_not_embed_the_error_details() {
+        let (_dir, pool) = temp_pool();
+        let log = EventLog::new();
+        let (_ready_sink, sink) = sinks(&log);
+
+        // **任务行不存在** → 写不进去 → 进度文案要补上那个后缀。
+        finish_task(
+            &pool,
+            987654,
+            task_run::STATUS_FAILED,
+            "模型服务返回状态码 400",
+            "生成失败",
+            &sink,
+        )
+        .await;
+
+        let msg = log.last_terminal_progress();
+        assert!(
+            msg.contains("生成失败"),
+            "进度文案该说清是生成失败，实际: {msg}"
+        );
+        assert!(
+            !msg.contains("400"),
+            "错误详情只进任务行，进度文案里不该有，实际: {msg}"
+        );
+        let suffix = msg.rsplit_once('（').map(|(_, s)| s).unwrap_or("");
+        assert_eq!(
+            suffix, "任务结果未能写入数据库）",
+            "进度文案的后缀不该嵌错误详情（错误文案用半角冒号、进度文案用全角，混在一起一条消息里两种冒号并存），实际: {msg}"
         );
     }
 }
