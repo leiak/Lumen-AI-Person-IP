@@ -7198,6 +7198,35 @@ export const cancelGenerate = async (taskId: number): Promise<boolean> => {
 }
 
 /**
+ * 把 `article.qualityNote` 里的 JSON 原文解析成质检报告。
+ *
+ * **解析失败返回 `null`，不抛错**：这一列是自由文本，
+ * 旧行里可能躺着别的内容——解析不出来就当「没有报告」，
+ * 不该让打开文章这件事整个失败。
+ *
+ * **形状也要验**：光「是个对象」还不够，得是**报告的形状**。
+ * 至少验 `words` 是数字、`blocked` 是布尔、`bannedHits` 与 `notes` 是数组——
+ * 创作台的质检面板会直接 `bannedHits.join('、')` 并遍历 `notes`，
+ * 形状不对的话前端会崩。
+ */
+export const parseQualityReport = (note: string | null): QualityReport | null => {
+  if (note === null || note.trim() === '') return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(note)
+  } catch {
+    return null
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+  const v = parsed as Record<string, unknown>
+  if (typeof v.words !== 'number') return null
+  if (typeof v.blocked !== 'boolean') return null
+  if (!Array.isArray(v.bannedHits)) return null
+  if (!Array.isArray(v.notes)) return null
+  return parsed as QualityReport
+}
+
+/**
  * **重导出三个事件载荷类型**。
  *
  * 生成界面要订阅那两个事件，拿到载荷得先有类型——
@@ -7262,6 +7291,7 @@ import {
   generateArticle,
   getArticle,
   listArticles,
+  parseQualityReport,
   READY_EVENT,
   regenerateSection,
   saveDraft,
@@ -7354,6 +7384,61 @@ describe('api/article 事件名', () => {
     expect(READY_EVENT).toBe('task://ready')
   })
 })
+
+/**
+ * 质检报告的解析。
+ *
+ * **后端把整份报告以 JSON 原文存进 `article.quality_note`**，
+ * 打开一篇已存文章时要把那份原文解析回结构化的报告——
+ * 不解析的话「打开旧文章」时质检面板永远是空的。
+ *
+ * **这一列是自由文本**：旧行里可能躺着别的内容（甚至不是 JSON），
+ * 所以解析失败必须**返回 `null` 而不是抛错**——
+ * 不该让「打开一篇文章」这件事整个失败。
+ */
+describe('api/article 质检报告解析', () => {
+  /** 一份完整的报告（字段与后端 `models::QualityReport` 一一对应）。 */
+  const aReport = {
+    words: 120,
+    wordsOk: true,
+    blocked: false,
+    bannedHits: [] as string[],
+    structureOk: true,
+    simScore: null as number | null,
+    personaOk: true,
+    notes: ['字数合格'],
+  }
+
+  it('能解析出完整的质检报告', () => {
+    expect(parseQualityReport(JSON.stringify(aReport))).toEqual(aReport)
+  })
+
+  it('空内容与空白都算「没有报告」', () => {
+    expect(parseQualityReport(null)).toBeNull()
+    expect(parseQualityReport('')).toBeNull()
+    expect(parseQualityReport('   ')).toBeNull()
+  })
+
+  it('不是 JSON 的文本解析不出报告，且不抛错', () => {
+    expect(() => parseQualityReport('这不是 JSON')).not.toThrow()
+    expect(parseQualityReport('这不是 JSON')).toBeNull()
+    // 截断的 JSON 也是「不是 JSON」
+    expect(parseQualityReport('{"words": 1')).toBeNull()
+  })
+
+  it('形状不对的 JSON 解析不出报告', () => {
+    // 少字段
+    expect(parseQualityReport('{"a":1}')).toBeNull()
+    // 类型不对
+    expect(parseQualityReport(JSON.stringify({ ...aReport, words: '120' }))).toBeNull()
+    expect(parseQualityReport(JSON.stringify({ ...aReport, blocked: 'false' }))).toBeNull()
+    expect(parseQualityReport(JSON.stringify({ ...aReport, bannedHits: '无' }))).toBeNull()
+    expect(parseQualityReport(JSON.stringify({ ...aReport, notes: {} }))).toBeNull()
+    // 数组不是报告
+    expect(parseQualityReport('[]')).toBeNull()
+    expect(parseQualityReport('null')).toBeNull()
+  })
+})
 ```
 
 - [ ] **Step 5: 运行测试确认通过**
@@ -7362,7 +7447,7 @@ describe('api/article 事件名', () => {
 pnpm test -- src/api/__tests__/article.test.ts
 ```
 
-Expected: PASS（5 条）。
+Expected: PASS（9 条）。
 
 - [ ] **Step 6: 类型检查**
 
@@ -7386,6 +7471,8 @@ git commit -m "feat(web): 文章与密钥的前端类型和 API 封装"
 **Files:**
 - Create: `src/stores/article.ts`
 - Create: `src/stores/__tests__/article.test.ts`
+- Modify: `src/api/article.ts`
+- Modify: `src/api/__tests__/article.test.ts`
 
 - [ ] **Step 1: 写失败测试**
 
@@ -7408,6 +7495,7 @@ const { api, toast } = vi.hoisted(() => ({
     generateArticle: vi.fn(),
     regenerateSection: vi.fn(),
     cancelGenerate: vi.fn(),
+    parseQualityReport: vi.fn(),
   },
   toast: vi.fn(),
 }))
@@ -7421,6 +7509,23 @@ vi.mock('../../api/article', () => ({
   generateArticle: api.generateArticle,
   regenerateSection: api.regenerateSection,
   cancelGenerate: api.cancelGenerate,
+  parseQualityReport: api.parseQualityReport,
+}))
+
+/**
+ * 必须 mock 掉 `../../api/material`。
+ *
+ * store 从 `../api/material` import `PROGRESS_EVENT`（**不在本地重抄一份**：
+ * 抄的那份会漂移，而漂移的后果是「前端去订阅后端永远不发的事件」）。
+ *
+ * 不 mock 的话会加载真的 `api/material.ts`——它 `import { invokeApi } from './client'`，
+ * 而 `../../api/client` 被 mock 掉了、`invokeApi` 不存在：
+ * 眼下不会立刻炸，但这个隐患不该留着。
+ *
+ * 参考 `src/stores/__tests__/material.test.ts` 的写法。
+ */
+vi.mock('../../api/material', () => ({
+  PROGRESS_EVENT: 'task://progress',
 }))
 
 /** 捕获事件订阅的处理器，测试里手动触发。 */
@@ -7489,6 +7594,19 @@ function aReport(): QualityReport {
   }
 }
 
+/** 一条任务记录。 */
+function aTask(id = 42) {
+  return {
+    id,
+    job: 'generate_article',
+    status: 'queued',
+    message: null,
+    attempt: 0,
+    startedAt: null,
+    endedAt: null,
+  }
+}
+
 describe('创作台 store', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
@@ -7498,25 +7616,10 @@ describe('创作台 store', () => {
     api.listArticles.mockResolvedValue([anArticle()])
     api.getArticle.mockResolvedValue(anArticle())
     api.saveDraft.mockResolvedValue(anArticle())
-    api.generateArticle.mockResolvedValue({
-      id: 42,
-      job: 'generate_article',
-      status: 'queued',
-      message: null,
-      attempt: 0,
-      startedAt: null,
-      endedAt: null,
-    })
-    api.regenerateSection.mockResolvedValue({
-      id: 43,
-      job: 'generate_article',
-      status: 'queued',
-      message: null,
-      attempt: 0,
-      startedAt: null,
-      endedAt: null,
-    })
+    api.generateArticle.mockResolvedValue(aTask(42))
+    api.regenerateSection.mockResolvedValue(aTask(43))
     api.cancelGenerate.mockResolvedValue(true)
+    api.parseQualityReport.mockReturnValue(null)
   })
 
   it('流式片段按到达顺序拼成正文', async () => {
@@ -7606,6 +7709,93 @@ describe('创作台 store', () => {
     expect(store.generating).toBe(true)
     expect(store.lastError).toBeNull()
   })
+
+  /**
+   * **完成回执可能早于 invoke 的返回。**
+   *
+   * 后端 `generate_article` 的顺序是「建任务行 → 起后台任务 → 立刻返回任务记录」，
+   * 于是回执完全可能比 invoke 的响应先到前端。
+   *
+   * 这时**不能**把它当成「别人的回执」丢掉：丢掉的话这次生成就永远收不了尾，
+   * `generating` 永远是 true——界面上一直转圈，而且**没有任何报错**。
+   *
+   * 所以回执要先存进缓冲，等任务记录回来时再认领。
+   */
+  it('完成回执早于任务记录返回时，文章与报告照样到位', async () => {
+    let resolveGen: (t: unknown) => void = () => {}
+    api.generateArticle.mockReset()
+    api.generateArticle.mockImplementationOnce(
+      () => new Promise((r) => { resolveGen = r }),
+    )
+    const store = useArticleStore()
+    const p = store.generate(7, null)
+    // 等订阅装上、请求发出去
+    await flush()
+
+    // **回执先到**：invoke 还没回来
+    handlers['task://ready']?.({ taskId: 42, article: anArticle(5), report: aReport() })
+    // 任务记录这时才回来
+    resolveGen(aTask(42))
+    await p
+
+    expect(store.current?.id, '早到的回执必须被认领').toBe(5)
+    expect(store.report, '早到的回执里带着质检报告').not.toBeNull()
+    expect(store.generating, '这次已经结束了，不该还在转圈').toBe(false)
+  })
+
+  /**
+   * **失败也可能早于 invoke 的返回。**
+   *
+   * 后端的失败路径**只发终态进度、不发完成回执**（失败详情在任务行里），
+   * 所以这条进度是失败时**唯一**的状态收敛点。
+   *
+   * 丢掉它 → `generating` 永远为 true → 界面上一直转圈，而且没有任何报错。
+   */
+  it('终态进度早于任务记录返回时，不会一直转圈', async () => {
+    let resolveGen: (t: unknown) => void = () => {}
+    api.generateArticle.mockReset()
+    api.generateArticle.mockImplementationOnce(
+      () => new Promise((r) => { resolveGen = r }),
+    )
+    const store = useArticleStore()
+    const p = store.generate(7, null)
+    await flush()
+
+    // **失败先到**：invoke 还没回来
+    handlers['task://progress']?.({
+      job: 'generate_article',
+      taskId: 42,
+      pct: 100,
+      msg: '生成失败',
+      done: true,
+    })
+    resolveGen(aTask(42))
+    await p
+
+    expect(store.generating, '失败了就不该还在转圈').toBe(false)
+    expect(store.lastError, '失败原因要留在界面上').toContain('生成失败')
+  })
+
+  /**
+   * **打开一篇已存文章时，质检报告要从 `qualityNote` 里读出来。**
+   *
+   * 后端把整份报告以 JSON 原文存进这一列；不读的话「打开旧文章」时
+   * 质检面板永远是空的——尽管这篇文章明明有报告。
+   *
+   * 解析放在 api 层（`parseQualityReport`），store 只调它。
+   */
+  it('打开已存文章时，质检报告从 qualityNote 里解析出来', async () => {
+    const report = aReport()
+    api.parseQualityReport.mockReturnValue(report)
+    const store = useArticleStore()
+
+    await store.selectArticle(1)
+
+    expect(api.parseQualityReport, '要把 qualityNote 交给 api 层解析').toHaveBeenCalledWith(null)
+    // **用 `toEqual` 不用 `toBe`**：报告存进 `ref` 之后是响应式代理，
+    // 引用已经不是原来那个对象了（内容一样）。
+    expect(store.report, '打开的文章要带着它的质检报告').toEqual(report)
+  })
 })
 ```
 
@@ -7629,25 +7819,51 @@ import {
   generateArticle,
   getArticle,
   listArticles,
+  parseQualityReport,
   regenerateSection,
   saveDraft,
   READY_EVENT,
   STREAM_EVENT,
 } from '../api/article'
+/**
+ * 进度事件名**从 api 层 import**，不在这里另抄一份。
+ *
+ * `api/material.ts` 已经导出了它（后端 `commands::job::PROGRESS_EVENT`），
+ * 本地再抄一份就是「同一个字面量抄两遍」：抄的那份会漂移，
+ * 而漂移的后果是「前端去订阅后端永远不发的事件」。
+ */
+import { PROGRESS_EVENT } from '../api/material'
 import { onEvent } from '../api/events'
 import { toastError, withToast } from '../api/client'
 import type { Article, ArticleReady, QualityReport, StreamChunk } from '../types/models'
 
-/** 进度事件名。与后端 `commands::job::PROGRESS_EVENT` 一致。 */
-const PROGRESS_EVENT = 'task://progress'
-
 /**
- * `finishedTaskIds` 的上限。
+ * 「早到事件」缓冲的上限。
  *
- * 这个集合只用来应对「终态先于 invoke 返回」那一种竞态，用完即可丢。
+ * 缓冲只用来应对「终态先于 invoke 返回」那一种竞态，用完即可丢。
  * 应用长时间开着时它会一直涨，所以留个上限。
  */
-const FINISHED_TASK_IDS_MAX = 64
+const EARLY_EVENTS_MAX = 64
+
+/**
+ * 终态进度只说「生成失败」，**不带详情**——失败详情在**任务行**里。
+ *
+ * 这里是**错误文案**（不是进度文案）：冒号用半角「: 」，
+ * 与 `save_draft` 的错误文案同一口径；一条消息里不许两种冒号并存。
+ */
+const GENERATE_FAILED = '生成失败，详情见任务中心'
+
+/**
+ * 把终态进度里的文案变成创作台的错误文案。
+ *
+ * **后端给的中文优先**：终态进度的文案是「生成失败」，
+ * 任务体崩了时是「任务异常中断」——都比笼统的兜底文案具体。
+ * 万一后端哪天给了英文，就退回兜底文案（界面只说中文）。
+ */
+function failureText(msg: string): string {
+  if (msg.includes('生成失败')) return GENERATE_FAILED
+  return /[一-龥]/.test(msg) ? msg : GENERATE_FAILED
+}
 
 export const useArticleStore = defineStore('article', () => {
   /** 当前人设 id。创作台围绕一个人设工作。 */
@@ -7689,8 +7905,35 @@ export const useArticleStore = defineStore('article', () => {
   let unlistenProgress: (() => void) | null = null
   /** 订阅的「代」。用来防止并发时重复订阅。 */
   let listenGeneration = 0
-  /** 已经收到终态的任务 id。用来处理「终态先于 invoke 返回」的竞态。 */
-  const finishedTaskIds = new Set<number>()
+  /**
+   * **早到的完成回执**：invoke 还没回来，回执就到了。
+   *
+   * 后端 `generate_article` 的顺序是「建任务行 → 起后台任务 → 立刻返回任务记录」，
+   * 所以回执完全可能**先于** invoke 的响应到达前端。
+   * 这时还不知道自己的任务 id，回执只能先存着，等任务记录回来再认领。
+   */
+  const earlyReady = new Map<number, ArticleReady>()
+  /**
+   * **早到的失败**：invoke 还没回来，终态进度就到了。
+   *
+   * 后端的失败路径**只发终态进度、不发完成回执**（失败详情在任务行里），
+   * 所以这条进度是失败时**唯一**的状态收敛点——丢掉它就永远转圈。
+   */
+  const earlyFailed = new Map<number, string>()
+
+  /**
+   * 记一条早到的事件，并给缓冲封顶。
+   *
+   * **满了就丢最早的一条**：缓冲用完即可丢，但应用长时间开着时它会一直涨。
+   */
+  function remember<T>(buf: Map<number, T>, taskId: number, value: T): void {
+    buf.set(taskId, value)
+    while (buf.size > EARLY_EVENTS_MAX) {
+      const oldest = buf.keys().next().value
+      if (oldest === undefined) break
+      buf.delete(oldest)
+    }
+  }
 
   /**
    * 退订所有事件监听，并**复位状态**。
@@ -7703,6 +7946,10 @@ export const useArticleStore = defineStore('article', () => {
     listenGeneration += 1
     streamingTaskId.value = null
     streaming.value = ''
+    // **缓冲里的回执也作废**：退订之后不会再有新的事件来认领它们，
+    // 留着只是白占地方。
+    earlyReady.clear()
+    earlyFailed.clear()
     if (unlistenStream) {
       unlistenStream()
       unlistenStream = null
@@ -7726,10 +7973,14 @@ export const useArticleStore = defineStore('article', () => {
     streaming.value += c.delta
   }
 
-  /** 处理「生成完成」回执。 */
-  function onReady(ready: ArticleReady): void {
-    if (ready.taskId !== streamingTaskId.value) return
-    streamingTaskId.value = null
+  /**
+   * 应用一份完成回执：文章、质检报告、流式正文都到位。
+   *
+   * **不碰 `streamingTaskId`**：清它由调用方决定——
+   * 事件到达时该清，早到的回执在 invoke 返回时**不该**设它
+   * （那个任务已经结束了，再设上去就永远收不到它的终态，转圈永不消失）。
+   */
+  function applyReady(ready: ArticleReady): void {
     current.value = ready.article
     report.value = ready.report
     // **生成成功就把流式正文收进正文**：界面上显示的仍是同一段文字，
@@ -7739,12 +7990,24 @@ export const useArticleStore = defineStore('article', () => {
     // 只能靠刷新页面才发现。`ipId` 是 `loadArticles` 时记下的；
     // 没加载过列表就不刷（`loadArticles` 也得有个 id 才有意义）。
     if (ipId.value !== null) void loadArticles(ipId.value)
-    finishedTaskIds.add(ready.taskId)
-    while (finishedTaskIds.size > FINISHED_TASK_IDS_MAX) {
-      const oldest = finishedTaskIds.values().next().value
-      if (oldest === undefined) break
-      finishedTaskIds.delete(oldest)
+  }
+
+  /** 处理「生成完成」回执。 */
+  function onReady(ready: ArticleReady): void {
+    if (ready.taskId !== streamingTaskId.value) {
+      // **早到**：invoke 还没回来，回执就到了。
+      // 只在「正在等任务 id」时才存着——不在等的时候收到的是别的任务的历史回执，
+      // 存下来是纯浪费。
+      if (pendingGenerates.value > 0) {
+        remember(earlyReady, ready.taskId, ready)
+      }
+      return
     }
+    streamingTaskId.value = null
+    // **成功回执到了 → 同任务 id 的失败记录作废**：
+    // 后端成功时是「先发回执、再发终态进度」，两条事件会先后到。
+    earlyFailed.delete(ready.taskId)
+    applyReady(ready)
   }
 
   /**
@@ -7760,10 +8023,17 @@ export const useArticleStore = defineStore('article', () => {
   function onProgress(p: { job: string; taskId: number; done: boolean; msg: string }): void {
     if (p.job !== 'generate_article') return
     if (!p.done) return
-    if (p.taskId !== streamingTaskId.value) return
+    if (p.taskId !== streamingTaskId.value) {
+      // **早到**：invoke 还没回来，终态进度就到了。
+      // 同上：只在「正在等任务 id」时才存着。
+      if (pendingGenerates.value > 0) {
+        remember(earlyFailed, p.taskId, p.msg)
+      }
+      return
+    }
     // **还没收到回执就收到终态进度 = 这次失败了**。
     streamingTaskId.value = null
-    lastError.value = '生成失败，详情见任务中心'
+    lastError.value = failureText(p.msg)
   }
 
   /**
@@ -7812,8 +8082,39 @@ export const useArticleStore = defineStore('article', () => {
     if (!a) return
     current.value = a
     streaming.value = a.contentMd
-    report.value = null
+    // **质检报告要从 `qualityNote` 里读出来**：后端把整份报告以 JSON 原文
+    // 存进这一列（不新增列）。不读的话「打开一篇已存文章」时质检面板是空的——
+    // 明明这篇文章有报告。解析放在 api 层（`parseQualityReport`），
+    // 解析不出来就当「没有报告」。
+    report.value = parseQualityReport(a.qualityNote)
     lastError.value = null
+  }
+
+  /**
+   * 任务记录回来之后，先看有没有**早到**的事件。
+   *
+   * 有 → 这次生成**已经结束了**：不能再把它算成「正在生成」，
+   * 否则转圈永远不消失，而且没有任何报错。
+   * 没有 → 走正常流程（这次还在跑）。
+   *
+   * @returns 是否已经提前收尾（是的话调用方不要再设 `streamingTaskId`）。
+   */
+  function consumeEarly(taskId: number): boolean {
+    const ready = earlyReady.get(taskId)
+    if (ready) {
+      earlyReady.delete(taskId)
+      // 成功回执到了 → 同任务 id 的失败记录作废。
+      earlyFailed.delete(taskId)
+      applyReady(ready)
+      return true
+    }
+    const failedMsg = earlyFailed.get(taskId)
+    if (failedMsg !== undefined) {
+      earlyFailed.delete(taskId)
+      lastError.value = failureText(failedMsg)
+      return true
+    }
+    return false
   }
 
   /**
@@ -7826,18 +8127,22 @@ export const useArticleStore = defineStore('article', () => {
     lastError.value = null
     const subscribed = await withToast(ensureListening(), '订阅生成事件')
     if (!subscribed) return
+    // 记下发起时的订阅代：退订发生在下面 await 的期间时，
+    // 终态事件永远收不到，那时不能再把它算成「正在生成」。
+    const gen = listenGeneration
     pendingGenerates.value += 1
     try {
       const task = await withToast(generateArticle(id, materialId), '发起生成')
       if (!task) return
+      // **终态可能比 invoke 返回先到**（后端先起后台任务、再返回任务记录）。
+      // 先认领早到的事件：认领到了就说明这次已经结束了。
+      if (consumeEarly(task.id)) return
+      if (gen !== listenGeneration) {
+        // 退订发生在请求还在飞的时候 → 终态永远收不到 → 不能算成「正在生成」。
+        return
+      }
       streamingTaskId.value = task.id
       streaming.value = ''
-      // **终态可能比 invoke 返回先到**（后端先起后台任务、再返回任务记录）。
-      // 这时文章已经落库了，要把列表刷一次。
-      if (finishedTaskIds.has(task.id)) {
-        finishedTaskIds.delete(task.id)
-        await loadArticles(id)
-      }
     } finally {
       pendingGenerates.value -= 1
     }
@@ -7881,10 +8186,14 @@ export const useArticleStore = defineStore('article', () => {
     lastError.value = null
     const subscribed = await withToast(ensureListening(), '订阅生成事件')
     if (!subscribed) return
+    const gen = listenGeneration
     pendingGenerates.value += 1
     try {
       const task = await withToast(regenerateSection(a.id, start, end), '发起局部重写')
       if (!task) return
+      // 早到的终态（回执或失败）同样要认领——理由与 `generate()` 一样。
+      if (consumeEarly(task.id)) return
+      if (gen !== listenGeneration) return
       streamingTaskId.value = task.id
       streaming.value = ''
     } finally {
@@ -7915,7 +8224,7 @@ export const useArticleStore = defineStore('article', () => {
 pnpm test -- src/stores/__tests__/article.test.ts
 ```
 
-Expected: PASS（7 条）。
+Expected: PASS（10 条）。
 
 - [ ] **Step 5: 类型检查**
 
@@ -7928,7 +8237,7 @@ Expected: 无错误。
 - [ ] **Step 6: 提交**
 
 ```bash
-git add src/stores/article.ts src/stores/__tests__/article.test.ts
+git add src/stores/article.ts src/stores/__tests__/article.test.ts src/api/article.ts src/api/__tests__/article.test.ts docs/superpowers/plans/2026-12-10-s3-generate-qc.md
 git commit -m "feat(web): 创作台状态——流式正文、质检报告、保存与重写"
 ```
 

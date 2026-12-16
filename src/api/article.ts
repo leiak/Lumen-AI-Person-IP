@@ -77,6 +77,35 @@ export const cancelGenerate = async (taskId: number): Promise<boolean> => {
 }
 
 /**
+ * 把 `article.qualityNote` 里的 JSON 原文解析成质检报告。
+ *
+ * **解析失败返回 `null`，不抛错**：这一列是自由文本，
+ * 旧行里可能躺着别的内容——解析不出来就当「没有报告」，
+ * 不该让打开文章这件事整个失败。
+ *
+ * **形状也要验**：光「是个对象」还不够，得是**报告的形状**。
+ * 至少验 `words` 是数字、`blocked` 是布尔、`bannedHits` 与 `notes` 是数组——
+ * 创作台的质检面板会直接 `bannedHits.join('、')` 并遍历 `notes`，
+ * 形状不对的话前端会崩。
+ */
+export const parseQualityReport = (note: string | null): QualityReport | null => {
+  if (note === null || note.trim() === '') return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(note)
+  } catch {
+    return null
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+  const v = parsed as Record<string, unknown>
+  if (typeof v.words !== 'number') return null
+  if (typeof v.blocked !== 'boolean') return null
+  if (!Array.isArray(v.bannedHits)) return null
+  if (!Array.isArray(v.notes)) return null
+  return parsed as QualityReport
+}
+
+/**
  * **重导出三个事件载荷类型**。
  *
  * 生成界面要订阅那两个事件，拿到载荷得先有类型——

@@ -14,6 +14,7 @@ import {
   generateArticle,
   getArticle,
   listArticles,
+  parseQualityReport,
   READY_EVENT,
   regenerateSection,
   saveDraft,
@@ -104,5 +105,60 @@ describe('api/article 事件名', () => {
   it('流式正文与生成完成的事件名不得漂移', () => {
     expect(STREAM_EVENT).toBe('task://stream')
     expect(READY_EVENT).toBe('task://ready')
+  })
+})
+
+/**
+ * 质检报告的解析。
+ *
+ * **后端把整份报告以 JSON 原文存进 `article.quality_note`**，
+ * 打开一篇已存文章时要把那份原文解析回结构化的报告——
+ * 不解析的话「打开旧文章」时质检面板永远是空的。
+ *
+ * **这一列是自由文本**：旧行里可能躺着别的内容（甚至不是 JSON），
+ * 所以解析失败必须**返回 `null` 而不是抛错**——
+ * 不该让「打开一篇文章」这件事整个失败。
+ */
+describe('api/article 质检报告解析', () => {
+  /** 一份完整的报告（字段与后端 `models::QualityReport` 一一对应）。 */
+  const aReport = {
+    words: 120,
+    wordsOk: true,
+    blocked: false,
+    bannedHits: [] as string[],
+    structureOk: true,
+    simScore: null as number | null,
+    personaOk: true,
+    notes: ['字数合格'],
+  }
+
+  it('能解析出完整的质检报告', () => {
+    expect(parseQualityReport(JSON.stringify(aReport))).toEqual(aReport)
+  })
+
+  it('空内容与空白都算「没有报告」', () => {
+    expect(parseQualityReport(null)).toBeNull()
+    expect(parseQualityReport('')).toBeNull()
+    expect(parseQualityReport('   ')).toBeNull()
+  })
+
+  it('不是 JSON 的文本解析不出报告，且不抛错', () => {
+    expect(() => parseQualityReport('这不是 JSON')).not.toThrow()
+    expect(parseQualityReport('这不是 JSON')).toBeNull()
+    // 截断的 JSON 也是「不是 JSON」
+    expect(parseQualityReport('{"words": 1')).toBeNull()
+  })
+
+  it('形状不对的 JSON 解析不出报告', () => {
+    // 少字段
+    expect(parseQualityReport('{"a":1}')).toBeNull()
+    // 类型不对
+    expect(parseQualityReport(JSON.stringify({ ...aReport, words: '120' }))).toBeNull()
+    expect(parseQualityReport(JSON.stringify({ ...aReport, blocked: 'false' }))).toBeNull()
+    expect(parseQualityReport(JSON.stringify({ ...aReport, bannedHits: '无' }))).toBeNull()
+    expect(parseQualityReport(JSON.stringify({ ...aReport, notes: {} }))).toBeNull()
+    // 数组不是报告
+    expect(parseQualityReport('[]')).toBeNull()
+    expect(parseQualityReport('null')).toBeNull()
   })
 })
