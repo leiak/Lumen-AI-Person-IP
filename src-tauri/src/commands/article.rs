@@ -2269,4 +2269,18 @@ mod tests {
         assert_eq!(STREAM_EVENT, "task://stream", "流式正文事件名不许漂移");
         assert_eq!(READY_EVENT, "task://ready", "生成完成事件名不许漂移");
     }
+
+    /// **生成任务的 job 名不许漂移**。
+    ///
+    /// 进度事件带着 `job` 名，前端要靠它把「生成」的终态与「采集」的终态分开
+    /// （前端 `src/api/article.ts` 里有一份**手工抄写**的 `GENERATE_JOB` 副本）。
+    ///
+    /// 任一侧漂移，前端就会**静默丢掉所有终态进度**——
+    /// 界面一直转圈、没有任何报错，而所有测试全绿。
+    ///
+    /// **两边各钉一半**：前端侧也有一条断言同名常量的测试。
+    #[test]
+    fn the_job_name_is_pinned() {
+        assert_eq!(JOB_GENERATE, "generate_article", "生成任务名不许漂移");
+    }
 }

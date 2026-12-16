@@ -6488,6 +6488,20 @@ mod tests {
         assert_eq!(STREAM_EVENT, "task://stream", "流式正文事件名不许漂移");
         assert_eq!(READY_EVENT, "task://ready", "生成完成事件名不许漂移");
     }
+
+    /// **生成任务的 job 名不许漂移**。
+    ///
+    /// 进度事件带着 `job` 名，前端要靠它把「生成」的终态与「采集」的终态分开
+    /// （前端 `src/api/article.ts` 里有一份**手工抄写**的 `GENERATE_JOB` 副本）。
+    ///
+    /// 任一侧漂移，前端就会**静默丢掉所有终态进度**——
+    /// 界面一直转圈、没有任何报错，而所有测试全绿。
+    ///
+    /// **两边各钉一半**：前端侧也有一条断言同名常量的测试。
+    #[test]
+    fn the_job_name_is_pinned() {
+        assert_eq!(JOB_GENERATE, "generate_article", "生成任务名不许漂移");
+    }
 }
 ```
 
@@ -7135,6 +7149,18 @@ export const STREAM_EVENT = 'task://stream'
 export const READY_EVENT = 'task://ready'
 
 /**
+ * 生成任务的 job 名。与后端 `commands::article::JOB_GENERATE` 一致。
+ *
+ * **进度事件带着 job 名**，前端要靠它把「生成」的进度与「采集」的进度分开。
+ * 这里手抄一份的话，后端一改名，前端就会**静默丢掉所有终态进度**——
+ * 界面一直转圈、没有任何报错，而**所有测试照样全绿**。
+ *
+ * **两边各钉一半**：Rust 侧有一条断言这个字面量的测试，
+ * 前端侧也有一条（`src/api/__tests__/article.test.ts`）。
+ */
+export const GENERATE_JOB = 'generate_article'
+
+/**
  * 列出文章。
  *
  * **参数名是 camelCase**：后端 Rust 侧写的是 `ip_id`，
@@ -7323,6 +7349,7 @@ import { invoke } from '@tauri-apps/api/core'
 import {
   cancelGenerate,
   generateArticle,
+  GENERATE_JOB,
   getArticle,
   listArticles,
   parseQualityReport,
@@ -7416,6 +7443,22 @@ describe('api/article 事件名', () => {
   it('流式正文与生成完成的事件名不得漂移', () => {
     expect(STREAM_EVENT).toBe('task://stream')
     expect(READY_EVENT).toBe('task://ready')
+  })
+})
+
+/**
+ * **生成任务的 job 名不许漂移。**
+ *
+ * 进度事件带着 `job` 名，前端要靠它把「生成」的终态与「采集」的终态分开。
+ * 手抄一份的话，后端一改名，前端就会**静默丢掉所有终态进度**——
+ * 界面一直转圈、没有任何报错，而**所有测试照样全绿**。
+ *
+ * **Rust 侧也有一条断言同名常量的测试**：两边各钉一半，
+ * 合起来才抓得住单侧漂移（只钉一边的话，另一边改了照样全绿）。
+ */
+describe('api/article 任务名', () => {
+  it('生成任务的 job 名不得漂移', () => {
+    expect(GENERATE_JOB).toBe('generate_article')
   })
 })
 
@@ -7527,7 +7570,7 @@ describe('api/article 质检报告解析', () => {
 pnpm test -- src/api/__tests__/article.test.ts
 ```
 
-Expected: PASS（12 条）。
+Expected: PASS（13 条）。
 
 - [ ] **Step 6: 类型检查**
 
@@ -7583,6 +7626,7 @@ const { api, toast } = vi.hoisted(() => ({
 vi.mock('../../api/article', () => ({
   STREAM_EVENT: 'task://stream',
   READY_EVENT: 'task://ready',
+  GENERATE_JOB: 'generate_article',
   listArticles: api.listArticles,
   getArticle: api.getArticle,
   saveDraft: api.saveDraft,
@@ -7608,13 +7652,25 @@ vi.mock('../../api/material', () => ({
   PROGRESS_EVENT: 'task://progress',
 }))
 
-/** 捕获事件订阅的处理器，测试里手动触发。 */
-const handlers: Record<string, (p: unknown) => void> = {}
+/**
+ * 捕获事件订阅的处理器，测试里手动触发。
+ *
+ * **累积式**（同一个事件被订阅几次就有几个处理器）：
+ * 覆盖式（`handlers[name] = h`）会**天然看不见重复订阅**——
+ * 重复订一遍时后一个把前一个盖掉，看起来一切正常，
+ * 而实际上同一条事件会被**处理两遍**（正文变成双份）。
+ */
+const handlers: Record<string, Array<(p: unknown) => void>> = {}
+
+/** 触发一次事件：把它的**所有**处理器都叫一遍。 */
+function emit(name: string, payload: unknown): void {
+  for (const h of handlers[name] ?? []) h(payload)
+}
 
 vi.mock('../../api/events', () => ({
   onEvent: vi.fn(async (name: string, h: (p: unknown) => void) => {
-    handlers[name] = h
-    return vi.fn()
+    ;(handlers[name] ??= []).push(h)
+    return () => {}
   }),
 }))
 
@@ -7636,6 +7692,7 @@ vi.mock('../../api/client', () => ({
 }))
 
 import { useArticleStore } from '../article'
+import { onEvent } from '../../api/events'
 import type { Article, QualityReport } from '../../types/models'
 
 /** 让挂起的 promise 有机会推进。 */
@@ -7693,6 +7750,13 @@ describe('创作台 store', () => {
     for (const k of Object.keys(handlers)) delete handlers[k]
     vi.mocked(toast).mockReset()
     for (const fn of Object.values(api)) vi.mocked(fn).mockReset()
+    // **事件订阅的 mock 也要重置**：否则上一条测试订过的次数会被算到下一条头上，
+    // 「只订阅一次」那条断言就成了假阳性。
+    vi.mocked(onEvent).mockReset()
+    vi.mocked(onEvent).mockImplementation(async (name: string, h: (p: unknown) => void) => {
+      ;(handlers[name] ??= []).push(h)
+      return () => {}
+    })
     api.listArticles.mockResolvedValue([anArticle()])
     api.getArticle.mockResolvedValue(anArticle())
     api.saveDraft.mockResolvedValue(anArticle())
@@ -7707,8 +7771,8 @@ describe('创作台 store', () => {
     await store.generate(7, null)
     await flush()
 
-    handlers['task://stream']?.({ taskId: 42, articleId: null, delta: '第一段', done: false })
-    handlers['task://stream']?.({ taskId: 42, articleId: null, delta: '第二段', done: false })
+    emit('task://stream', { taskId: 42, articleId: null, delta: '第一段', done: false })
+    emit('task://stream', { taskId: 42, articleId: null, delta: '第二段', done: false })
 
     expect(store.streaming).toBe('第一段第二段')
   })
@@ -7718,7 +7782,7 @@ describe('创作台 store', () => {
     await store.generate(7, null)
     await flush()
 
-    handlers['task://stream']?.({ taskId: 999, articleId: null, delta: '别人的', done: false })
+    emit('task://stream', { taskId: 999, articleId: null, delta: '别人的', done: false })
 
     expect(store.streaming).toBe('')
   })
@@ -7728,7 +7792,7 @@ describe('创作台 store', () => {
     await store.generate(7, null)
     await flush()
 
-    handlers['task://ready']?.({ taskId: 42, article: anArticle(5), report: aReport() })
+    emit('task://ready', { taskId: 42, article: anArticle(5), report: aReport() })
 
     expect(store.current?.id).toBe(5)
     expect(store.report?.blocked).toBe(false)
@@ -7744,6 +7808,29 @@ describe('创作台 store', () => {
 
     expect(ok).toBe(false)
     expect(store.lastError).toContain('正文包含禁用词')
+    expect(toast, '后端给的中文原因原样弹出来').toHaveBeenCalledWith('正文包含禁用词: 最好')
+  })
+
+  /**
+   * **英文异常不进界面。**
+   *
+   * `api/client.ts` 的口径是「**英文原文只进控制台**」
+   * （`withToast` 里是 `hasChinese(raw) ? raw : '未知原因'`）。
+   * `save()` 自己 try/catch 之后弹的那一句也要走同一道检查，
+   * 否则 Tauri 框架产的英文异常会直接糊在界面上。
+   *
+   * **`lastError` 仍然保留原文**：那是后端给的准确原因，界面据此标红。
+   */
+  it('保存失败时，英文异常只进控制台，界面上说「未知原因」', async () => {
+    const store = useArticleStore()
+    await store.selectArticle(1)
+    api.saveDraft.mockRejectedValue(new Error('invalid args: missing field `kind`'))
+
+    const ok = await store.save('标题', '正文')
+
+    expect(ok).toBe(false)
+    expect(store.lastError, 'lastError 保留后端原文').toContain('missing field')
+    expect(toast, '英文原文不进界面').toHaveBeenCalledWith('未知原因')
   })
 
   it('取消生成会调后端的取消命令', async () => {
@@ -7761,7 +7848,7 @@ describe('创作台 store', () => {
     await store.generate(7, null)
     await flush()
 
-    handlers['task://progress']?.({
+    emit('task://progress', {
       job: 'generate_article',
       taskId: 42,
       pct: 100,
@@ -7785,7 +7872,7 @@ describe('创作台 store', () => {
     await store.generate(7, null)
     await flush()
 
-    handlers['task://progress']?.({
+    emit('task://progress', {
       job: 'generate_article',
       taskId: 42,
       pct: 100,
@@ -7807,7 +7894,7 @@ describe('创作台 store', () => {
     await store.generate(7, null)
     await flush()
 
-    handlers['task://progress']?.({
+    emit('task://progress', {
       job: 'generate_article',
       taskId: 42,
       pct: 100,
@@ -7824,7 +7911,7 @@ describe('创作台 store', () => {
     await store.generate(7, null)
     await flush()
 
-    handlers['task://progress']?.({
+    emit('task://progress', {
       job: 'collect_materials',
       taskId: 42,
       pct: 100,
@@ -7868,7 +7955,7 @@ describe('创作台 store', () => {
     await store.selectArticle(1)
     await store.rewriteSection(0, 2)
 
-    handlers['task://progress']?.({
+    emit('task://progress', {
       job: 'generate_article',
       taskId: 43,
       pct: 100,
@@ -7888,8 +7975,9 @@ describe('创作台 store', () => {
    * 同 task id 的终态进度就是成功那次的**尾巴**——
    * 它要是被当成失败记下来，这次生成就会被判成「失败」。
    *
-   * **判据是「同一个 task id 的回执已经到过」，不是文案**
-   * （不看「生成完成」四个字——那是把后端的措辞抄进前端）。
+   * **为什么它不会被当成失败**：尾巴进的是失败缓冲，
+   * 但 `consumeEarly()` **先查成功缓冲**——认领到回执时，
+   * 会连带删掉**同一个 task id** 的那条失败记录。
    */
   it('回执先到之后同 task id 的终态进度不会把这次判成失败', async () => {
     let resolveGen: (t: unknown) => void = () => {}
@@ -7902,9 +7990,9 @@ describe('创作台 store', () => {
     await flush()
 
     // 回执先到（进缓冲）
-    handlers['task://ready']?.({ taskId: 42, article: anArticle(5), report: aReport() })
+    emit('task://ready', { taskId: 42, article: anArticle(5), report: aReport() })
     // 成功那次的尾巴：同 task id 的终态进度
-    handlers['task://progress']?.({
+    emit('task://progress', {
       job: 'generate_article',
       taskId: 42,
       pct: 100,
@@ -7920,47 +8008,175 @@ describe('创作台 store', () => {
   })
 
   /**
-   * **「回执到过」不等于「这条进度是成功那次的尾巴」。**
+   * **正常顺序下（invoke 先返回），成功那次的尾巴也不该被当成失败。**
    *
-   * 两个生成同时在飞时：A 的完成回执先到（进缓冲），紧接着 B 的终态失败进度也到了。
-   * 若判据写成「**有过回执**就忽略这条进度」，B 的失败就被吞了：
-   * B 的任务记录回来时找不到自己的失败记录 → 只能当成「还在跑」→
-   * `generating` 永远为 true（界面上一直转圈），而且**没有任何报错**。
+   * 这一条与上面那条走的是**不同的路径**：
+   * 上面是「回执先到」（尾巴进缓冲，靠 `consumeEarly()` 认领时清掉），
+   * 这一条是「invoke 先返回」（尾巴到达时 `pendingGenerates` 已经归零，
+   * 尾巴**根本进不了缓冲**）。
    *
-   * 正确的判据是「**同一个 task id** 的回执到过」——
-   * 必须是同一次生成的尾巴才忽略，别人的回执跟你没关系。
+   * **这条隐含不变量以前没有测试、也没有注释**：
+   * 「尾巴到达时正在等任务 id 吗」——不等的就不该存。
    */
-  it('并发两个生成时，别人的回执不会把这次的失败吞掉', async () => {
-    // 每次调用挂一个待决的 promise：**按调用顺序**对应两次生成。
-    const resolvers: Array<(t: unknown) => void> = []
-    api.generateArticle.mockReset()
-    api.generateArticle.mockImplementation(
-      () => new Promise((r) => { resolvers.push(r as (t: unknown) => void) }),
-    )
+  it('正常顺序下（任务记录先返回），成功那次的尾巴不会把这次判成失败', async () => {
     const store = useArticleStore()
-    const pa = store.generate(7, null)
-    const pb = store.generate(7, null)
+    await store.generate(7, null)
     await flush()
-    expect(resolvers.length, '两个请求都要发出去了').toBe(2)
 
-    // A 的完成回执先到（进缓冲）
-    handlers['task://ready']?.({ taskId: 42, article: anArticle(5), report: aReport() })
-    // B 的终态失败进度也先到 —— **不能**因为「有回执到过」就被丢掉
-    handlers['task://progress']?.({
+    // 回执到了：这次已经收尾
+    emit('task://ready', { taskId: 42, article: anArticle(5), report: aReport() })
+    // 后端紧接着补的终态进度（成功那次的尾巴）
+    emit('task://progress', {
       job: 'generate_article',
-      taskId: 43,
+      taskId: 42,
       pct: 100,
-      msg: '生成失败',
+      msg: '生成完成',
       done: true,
     })
 
-    resolvers[0](aTask(42))
-    resolvers[1](aTask(43))
-    await pa
-    await pb
+    expect(store.current?.id, '这次是成功的').toBe(5)
+    expect(store.lastError, '成功就不该有失败文案').toBeNull()
+    expect(store.generating).toBe(false)
+  })
 
-    expect(store.lastError, 'B 的失败必须被认领到').toContain('生成失败')
-    expect(store.generating, 'B 失败了就不该还在转圈').toBe(false)
+  /**
+   * **第二次生成被入口守卫拒绝，第一个生成不受影响。**
+   *
+   * `streamingTaskId` 只有一个槽：第二个任务回来时会把第一个的任务 id 顶掉，
+   * 第一个的回执（`42 !== 43`）就被当成「别人的」丢掉 →
+   * **文章已经在后端落库了，界面永远不显示**；失败时更是**一句报错都没有**。
+   *
+   * 所以**本页面一次只支持一个生成**，第二个在**入口**就被拒绝：
+   * **连请求都不发**（`generateArticle` 只被调一次）。
+   *
+   * 这条也钉住了「事件只订一遍」：重复订阅会让同一条分片被处理两遍
+   * （正文变成双份），而这里只订了三个事件。
+   */
+  it('并发发起第二次生成时：它被入口守卫拒绝，第一个生成不受影响', async () => {
+    let resolveGen: (t: unknown) => void = () => {}
+    api.generateArticle.mockReset()
+    api.generateArticle.mockImplementationOnce(
+      () => new Promise((r) => { resolveGen = r }),
+    )
+    const store = useArticleStore()
+    const p = store.generate(7, null)
+    // **同一个 tick 里的第二次点击**（不等第一个发起完）：
+    // 「正在等任务 id」那个窗口里 `generating` 也必须是 true，
+    // 否则双击就能从这道缝里钻进来。
+    const p2 = store.generate(7, null)
+    await p2
+    await flush()
+
+    expect(api.generateArticle, '第二个生成不许发 invoke').toHaveBeenCalledTimes(1)
+    expect(toast, '要告诉用户为什么没反应').toHaveBeenCalledWith('已有生成在进行，请等它结束')
+    expect(vi.mocked(onEvent), '三个事件只订阅一次').toHaveBeenCalledTimes(3)
+
+    // 第一个生成照常收尾
+    resolveGen(aTask(42))
+    await p
+
+    // **同一条分片只处理一遍**：重复订阅会让正文变成双份。
+    emit('task://stream', { taskId: 42, articleId: null, delta: '第一段', done: false })
+    expect(store.streaming, '正文不能是双份').toBe('第一段')
+
+    emit('task://ready', { taskId: 42, article: anArticle(5), report: aReport() })
+
+    expect(store.current?.id, '第一个生成要照常完成').toBe(5)
+    expect(store.lastError, '不该有失败文案').toBeNull()
+    expect(store.generating).toBe(false)
+  })
+
+  /**
+   * **生成在进行时，局部重写也被入口守卫拒绝。**
+   *
+   * 与「第二个生成」同一个道理：一次只支持一个生成，
+   * 否则局部重写会把 `streamingTaskId` 顶掉，生成的那篇就再也回不来了。
+   */
+  it('生成在进行时，局部重写也被入口守卫拒绝', async () => {
+    let resolveGen: (t: unknown) => void = () => {}
+    api.generateArticle.mockReset()
+    api.generateArticle.mockImplementationOnce(
+      () => new Promise((r) => { resolveGen = r }),
+    )
+    const store = useArticleStore()
+    // 先打开一篇文章（局部重写得有文章才能改）
+    await store.selectArticle(1)
+    const p = store.generate(7, null)
+    await flush()
+
+    await store.rewriteSection(0, 2)
+
+    expect(api.regenerateSection, '局部重写不许发 invoke').not.toHaveBeenCalled()
+    expect(toast, '要告诉用户为什么没反应').toHaveBeenCalledWith('已有生成在进行，请等它结束')
+
+    resolveGen(aTask(42))
+    await p
+  })
+
+  /**
+   * **订阅还没装上就退订了，要说一句话。**
+   *
+   * `ensureListening()` 返回 `false` 有两种含义：**订阅失败**（真故障，
+   * `withToast` 已经弹过中文）与**订阅作废**（页面在订阅 resolve 之前就走了）。
+   * 两者都静默吞掉的话，用户点了「生成」却既不转圈也不报错，
+   * 像按钮坏了。
+   */
+  it('订阅还没装上就退订了，要说「本次生成已取消」', async () => {
+    // 让订阅卡住：我们自己决定它什么时候装上。
+    let release: () => void = () => {}
+    const gate = new Promise<void>((r) => { release = r })
+    vi.mocked(onEvent).mockImplementation(async (name: string, h: (p: unknown) => void) => {
+      await gate
+      ;(handlers[name] ??= []).push(h)
+      return () => {}
+    })
+    const store = useArticleStore()
+    const p = store.generate(7, null)
+    await flush()
+
+    // 页面在订阅装上之前就走了
+    store.stopListening()
+    release()
+    await p
+
+    expect(toast, '要告诉用户这次没跑起来').toHaveBeenCalledWith('本次生成已取消: 页面已离开')
+    expect(api.generateArticle, '订阅没成就不该发起生成').not.toHaveBeenCalled()
+  })
+
+  /**
+   * **订阅失败时，已经装上的那几个监听器要退掉。**
+   *
+   * 三个事件订阅里只要有一个失败，另两个**已经装上了**：
+   * 不退掉的话，它们会继续活着（`unlistenStream` 等仍是 `null`，
+   * 下次还会再订一遍）→ 同一条事件被处理两遍（正文变成双份）。
+   *
+   * **而且失败要能重试**：不能把一个失败的 promise 永久缓存住。
+   */
+  it('三个事件里有一个订阅失败时，已经装上的那两个要退掉，并且还能重试', async () => {
+    const unsubscribed: string[] = []
+    vi.mocked(onEvent).mockImplementation(async (name: string, h: (p: unknown) => void) => {
+      if (name === 'task://ready') throw new Error('无法订阅事件')
+      ;(handlers[name] ??= []).push(h)
+      return () => { unsubscribed.push(name) }
+    })
+    const store = useArticleStore()
+
+    await store.generate(7, null)
+
+    expect(api.generateArticle, '订阅没成功就不该发起生成').not.toHaveBeenCalled()
+    expect(
+      unsubscribed,
+      '半装着的监听器会把同一条事件处理两遍，必须退掉',
+    ).toEqual(['task://stream', 'task://progress'])
+
+    // **失败要能重试**：订阅恢复正常后，再发起一次就该成。
+    vi.mocked(onEvent).mockImplementation(async (name: string, h: (p: unknown) => void) => {
+      ;(handlers[name] ??= []).push(h)
+      return () => {}
+    })
+    await store.generate(7, null)
+
+    expect(api.generateArticle, '重试要真的把请求发出去').toHaveBeenCalledTimes(1)
   })
 
   /**
@@ -7986,7 +8202,7 @@ describe('创作台 store', () => {
     await flush()
 
     // **回执先到**：invoke 还没回来
-    handlers['task://ready']?.({ taskId: 42, article: anArticle(5), report: aReport() })
+    emit('task://ready', { taskId: 42, article: anArticle(5), report: aReport() })
     // 任务记录这时才回来
     resolveGen(aTask(42))
     await p
@@ -8015,7 +8231,7 @@ describe('创作台 store', () => {
     await flush()
 
     // **失败先到**：invoke 还没回来
-    handlers['task://progress']?.({
+    emit('task://progress', {
       job: 'generate_article',
       taskId: 42,
       pct: 100,
@@ -8049,6 +8265,68 @@ describe('创作台 store', () => {
     // 引用已经不是原来那个对象了（内容一样）。
     expect(store.report, '打开的文章要带着它的质检报告').toEqual(report)
   })
+
+  /**
+   * **保存成功后，质检面板要显示后端重算的那一份。**
+   *
+   * 后端 `save_draft` **会重算质检并写回 `quality_note`**，
+   * 返回的 `Article` 里带着**新的** `qualityNote`。
+   *
+   * 不重新解析的话，用户改了正文再保存，面板里的字数、是否合格、相似度
+   * 全是**保存前**那一份——**面板在说一件与库里不一致的事**。
+   */
+  it('保存成功后，质检报告刷新成后端重算的那一份', async () => {
+    const store = useArticleStore()
+    // 先打开一篇没有报告的旧文章
+    await store.selectArticle(1)
+    expect(store.report, '打开时还没有报告').toBeNull()
+    // 界面上正在看某个人设的列表（保存后要刷它）
+    await store.loadArticles(7)
+    vi.mocked(api.listArticles).mockClear()
+
+    const newReport = aReport()
+    const newNote = '{"words":9}'
+    api.parseQualityReport.mockReturnValue(newReport)
+    api.saveDraft.mockResolvedValue({ ...anArticle(1), contentMd: '新正文', qualityNote: newNote })
+
+    const ok = await store.save('标题', '新正文')
+
+    expect(ok).toBe(true)
+    expect(
+      api.parseQualityReport,
+      '要用保存后返回的那份 qualityNote 重新解析',
+    ).toHaveBeenCalledWith(newNote)
+    expect(store.report, '面板要显示新报告，不是保存前那一份').toEqual(newReport)
+    expect(api.listArticles, '保存后要刷新文章列表').toHaveBeenCalledTimes(1)
+  })
+
+  /**
+   * **退订之后状态必须复位。**
+   *
+   * `stopListening()` 是导出的公开 API（页面卸载时调）：
+   * 退订 = 这些任务的终态**永远收不到**了，所以转圈必须停、
+   * 半截正文也必须清掉——否则用户看到的是「永远在生成」的假象。
+   */
+  it('退订之后不再转圈，编辑框里的半截正文也清空', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+    emit('task://stream', { taskId: 42, articleId: null, delta: '半截正文', done: false })
+    expect(store.generating).toBe(true)
+
+    store.stopListening()
+
+    expect(store.generating, '退订 = 终态永远收不到，必须复位').toBe(false)
+    expect(store.streaming, '半截正文不该留在编辑框里').toBe('')
+
+    // **退订之后还能重新订阅**：在途的订阅缓存要一起清掉，
+    // 否则下一次会拿到那个「早就 resolve 过的旧 promise」，
+    // 以为还订着（其实监听器已经退掉了）→ 终态永远收不到 → 永远转圈。
+    vi.mocked(onEvent).mockClear()
+    await store.generate(7, null)
+    await flush()
+    expect(vi.mocked(onEvent), '退订之后要重新订阅').toHaveBeenCalledTimes(3)
+  })
 })
 ```
 
@@ -8070,6 +8348,7 @@ import { computed, onScopeDispose, ref } from 'vue'
 import {
   cancelGenerate,
   generateArticle,
+  GENERATE_JOB,
   getArticle,
   listArticles,
   parseQualityReport,
@@ -8088,7 +8367,7 @@ import {
 import { PROGRESS_EVENT } from '../api/material'
 import { onEvent } from '../api/events'
 import { toastError, withToast } from '../api/client'
-import type { Article, ArticleReady, QualityReport, StreamChunk } from '../types/models'
+import type { Article, ArticleReady, Progress, QualityReport, StreamChunk } from '../types/models'
 
 /**
  * 「早到事件」缓冲的上限。
@@ -8114,6 +8393,16 @@ const EARLY_EVENTS_MAX = 64
 const GENERATE_FAILED = '生成失败，详情见任务中心'
 
 /**
+ * 错误文案里有没有中文。
+ *
+ * **与 `api/client.ts` 的 `withToast` 同一口径**：英文原文只进控制台，
+ * 界面上要么显示后端给的中文原因，要么给一句兜底的中文。
+ */
+function hasChinese(s: string): boolean {
+  return /[一-龥]/.test(s)
+}
+
+/**
  * 把终态进度里的文案变成创作台的错误文案。
  *
  * **后端给的中文优先**：用户自己点的取消，后端给的是「生成已取消」——
@@ -8123,7 +8412,7 @@ const GENERATE_FAILED = '生成失败，详情见任务中心'
  */
 function failureText(msg: string): string {
   if (msg.includes('生成失败')) return GENERATE_FAILED
-  return /[一-龥]/.test(msg) ? msg : GENERATE_FAILED
+  return hasChinese(msg) ? msg : GENERATE_FAILED
 }
 
 export const useArticleStore = defineStore('article', () => {
@@ -8164,6 +8453,17 @@ export const useArticleStore = defineStore('article', () => {
   let unlistenStream: (() => void) | null = null
   let unlistenReady: (() => void) | null = null
   let unlistenProgress: (() => void) | null = null
+  /**
+   * **在途的订阅动作**。用来防止并发时重复订阅。
+   *
+   * 守卫「已经订上了没有」（`unlistenStream` 等）只看得到**上一次 await 之后**的状态：
+   * 两个调用在同一个 tick 里进来时，两边都看到「还没订上」→ **各订一遍** →
+   * 同一条流式分片被两个 handler 各拼一次（正文变成双份），
+   * 而且第一套订阅的退订函数被第二套覆盖，**第一套永远退不掉**。
+   *
+   * 缓存在途的 promise，两个调用共用同一个 → 只订一遍。
+   */
+  let listening: Promise<boolean> | null = null
   /** 订阅的「代」。用来防止并发时重复订阅。 */
   let listenGeneration = 0
   /**
@@ -8223,13 +8523,18 @@ export const useArticleStore = defineStore('article', () => {
       unlistenProgress()
       unlistenProgress = null
     }
+    // **在途的订阅也不算数了**：它 resolve 时会发现自己过期（`listenGeneration` 变了）
+    // 而把自己退掉，所以这里清掉缓存，下次重新订阅。
+    listening = null
   }
 
   onScopeDispose(stopListening)
 
   /** 处理一块流式正文。 */
   function onChunk(c: StreamChunk): void {
-    // **只认自己那个任务**：并发两个生成时，别人的片段不能拼进来。
+    // **只认自己那个任务**：别的事件（别的任务、别的页面）发来的片段不能拼进来。
+    // **本页面一次只支持一个生成**（见 `generate()` 的入口守卫），
+    // 所以同一时刻只有一个任务在飞——这里防的是「历史任务的迟到片段」。
     if (c.taskId !== streamingTaskId.value) return
     streaming.value += c.delta
   }
@@ -8248,7 +8553,8 @@ export const useArticleStore = defineStore('article', () => {
     // 用户接着编辑的就是这一份。
     streaming.value = ready.article.contentMd
     // **文章已经落库，左边的列表要跟上**——否则用户看不到刚生成的那篇，
-    // 只能靠刷新页面才发现。`ipId` 是 `loadArticles` 时记下的；
+    // 只能靠刷新页面才发现。
+    // **刷的是「界面正在看」的那个人设的列表**：`ipId` 是 `loadArticles()` 时记下的，
     // 没加载过列表就不刷（`loadArticles` 也得有个 id 才有意义）。
     if (ipId.value !== null) void loadArticles(ipId.value)
   }
@@ -8282,22 +8588,27 @@ export const useArticleStore = defineStore('article', () => {
    * 于是「终态进度到达时任务 id 还在」= **这次没成**
    * （终态进度的文案有四种：生成失败 / 生成已取消 / 任务异常中断 / 生成完成）。
    */
-  function onProgress(p: { job: string; taskId: number; done: boolean; msg: string }): void {
-    if (p.job !== 'generate_article') return
+  function onProgress(p: Progress): void {
+    // **job 名从 api 层 import**（`GENERATE_JOB`），不在这里手抄：
+    // 后端一改名，前端就会**静默丢掉所有终态进度**——
+    // 永久转圈、没有任何报错，而所有测试照样全绿。
+    if (p.job !== GENERATE_JOB) return
     if (!p.done) return
     if (p.taskId !== streamingTaskId.value) {
-      // **成功那次的尾巴**：后端保证**先发完成回执、再发终态进度**，
-      // 所以回执已经进了缓冲时，这条进度就是成功那次的尾巴——**直接忽略**。
+      // **不是自己那个任务**。
       //
-      // **不看文案**（不去匹配「生成完成」四个字）：那是把后端的措辞抄进前端，
-      // 措辞一改就失效。判据是**同一个 task id 的回执已经到过**。
+      // **本页面一次只支持一个生成**（见 `generate()` 的入口守卫），
+      // 同一时刻只有一个任务在飞。于是这条终态进度只有两种来路：
+      // - **成功那次的尾巴**：后端**先发完成回执、再发终态进度**，
+      //   回执已经把这次收尾了（`streamingTaskId` 已清空）；
+      // - **早到的失败**：invoke 还没回来，终态进度就到了。
       //
-      // **条件必须是「同一个 task id」，不是「有回执」。** 写成「有回执到过」
-      // 就成了张冠李戴：并发两个生成时，A 的回执会把 B 的失败进度一起吞掉，
-      // B 于是永远收不了尾（转圈不消失、也没有报错）。
-      if (earlyReady.has(p.taskId)) return
-      // **早到**：invoke 还没回来，终态进度就到了。
-      // 同上：只在「正在等任务 id」时才存着。
+      // **尾巴进了失败缓冲也没用**：`consumeEarly()` 先查成功缓冲，
+      // 认领回执时会连带删掉**同一个 task id** 的失败记录——
+      // 那条陈旧记录永远不会被读到。
+      //
+      // **早到**：只在「正在等任务 id」时才存着——
+      // 不在等的时候收到的是别的任务的历史终态，存下来是纯浪费。
       if (pendingGenerates.value > 0) {
         remember(earlyFailed, p.taskId, p.msg)
       }
@@ -8309,36 +8620,53 @@ export const useArticleStore = defineStore('article', () => {
   }
 
   /**
-   * 订阅三个事件。**全部订阅成功才算成功**——
-   * 少订一个就会出现「正文在流但界面不显示」这类半吊子状态。
+   * 订阅三个事件。
+   *
+   * **在途的订阅 promise 缓存起来**（`listening`）：两个调用在同一个 tick 里
+   * 进来时共用同一个 promise → **只订一遍**。
+   *
+   * **用 `Promise.allSettled`，不是 `Promise.all`**：
+   * `Promise.all` 里只要有一个 reject，另外两个**已经装上的订阅**的退订函数
+   * 就被整个丢掉（既没赋值也没被调用）→ 它们继续活着，而 `unlistenStream` 等
+   * 仍是 `null` → 下次再订一遍 → 现场好几个监听器，
+   * 同一条事件被处理两遍（正文变成双份）。
+   *
+   * 所以：**任一个订阅失败，就把已经装上的那几个退掉**，返回 `false`。
+   *
+   * **失败要能重试**：不把失败的 promise 永久缓存住（缓存置回 `null`）。
    */
   async function ensureListening(): Promise<boolean> {
     if (unlistenStream && unlistenReady && unlistenProgress) return true
-    const gen = listenGeneration
-    try {
-      const [us, ur, up] = await Promise.all([
-        onEvent<StreamChunk>(STREAM_EVENT, onChunk),
-        onEvent<ArticleReady>(READY_EVENT, onReady),
-        onEvent<{ job: string; taskId: number; done: boolean; msg: string }>(
-          PROGRESS_EVENT,
-          onProgress,
-        ),
-      ])
-      // 退订发生在订阅 resolve 之前 → 这次订阅作废，立刻退掉。
-      if (gen !== listenGeneration) {
-        us()
-        ur()
-        up()
-        return false
-      }
-      unlistenStream = us
-      unlistenReady = ur
-      unlistenProgress = up
-      return true
-    } catch (e) {
-      console.error('[创作台] 订阅事件失败', e)
-      return false
+    if (!listening) {
+      const gen = listenGeneration
+      listening = (async () => {
+        const results = await Promise.allSettled([
+          onEvent<StreamChunk>(STREAM_EVENT, onChunk),
+          onEvent<ArticleReady>(READY_EVENT, onReady),
+          onEvent<Progress>(PROGRESS_EVENT, onProgress),
+        ])
+        // 已经装上的那几个（`allSettled` 保序，与订阅顺序一致）。
+        const unsubs = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
+        // **任一个订阅失败 → 把已经装上的那几个退掉**：
+        // 半装着的监听器会把同一条事件处理两遍。
+        if (results.some((r) => r.status === 'rejected')) {
+          for (const u of unsubs) u()
+          // **失败要能重试**：不能把一个失败的 promise 永久缓存住。
+          listening = null
+          return false
+        }
+        // 退订发生在订阅 resolve 之前 → 这次订阅作废，立刻退掉。
+        if (gen !== listenGeneration) {
+          for (const u of unsubs) u()
+          return false
+        }
+        unlistenStream = unsubs[0]
+        unlistenReady = unsubs[1]
+        unlistenProgress = unsubs[2]
+        return true
+      })()
     }
+    return await listening
   }
 
   /** 拉文章列表。 */
@@ -8392,19 +8720,48 @@ export const useArticleStore = defineStore('article', () => {
   /**
    * 发起生成。**立刻返回**，正文在后台流式产出。
    *
+   * **本页面一次只支持一个生成**：入口处就有**同步**守卫——
+   * 已经有生成在进行时，第二次调用**直接拒绝**（连请求都不发）。
+   *
+   * **为什么不做成真并发**：`streamingTaskId` 只有一个槽，
+   * 第二个任务回来时会把第一个的任务 id 顶掉 → 第一个的回执
+   * （`42 !== 43`）会被当成「别人的」丢掉 →
+   * **文章已经在后端落库了，界面永远不显示**；
+   * 第一个失败时更是**一句报错都没有**。
+   * 界面也没法同时显示两篇文档，所以不支持并发。
+   *
    * **订阅失败就不发起**：没有流式事件就看不到正文，
    * 界面上会是一片空白——比「这次没生成成」更糟。
+   *
+   * @param ipId 人设 id（**不是文章 id**）。
    */
-  async function generate(id: number, materialId: number | null): Promise<void> {
+  async function generate(ipId: number, materialId: number | null): Promise<void> {
+    // **入口守卫**：已有生成在进行 → 拒绝这次。
+    // **同步判断**（在任何 await 之前）：双击「生成」时，
+    // 第二个进来时第一个已经把 `pendingGenerates` 加上了 → 这里直接拒绝。
+    if (generating.value) {
+      toastError('已有生成在进行，请等它结束')
+      return
+    }
     lastError.value = null
-    const subscribed = await withToast(ensureListening(), '订阅生成事件')
-    if (!subscribed) return
-    // 记下发起时的订阅代：退订发生在下面 await 的期间时，
-    // 终态事件永远收不到，那时不能再把它算成「正在生成」。
-    const gen = listenGeneration
+    // **`pendingGenerates` 在最前面加**：点了按钮那一刻 `generating` 就该是 true。
+    // 早先它是 `ensureListening()` 之后才加的，于是「正在等任务 id」这个窗口里
+    // `generating` 还是 false——双击就能从这道缝里钻进来。
     pendingGenerates.value += 1
     try {
-      const task = await withToast(generateArticle(id, materialId), '发起生成')
+      // 记下发起时的订阅代：退订发生在下面 await 的期间时，
+      // 终态事件永远收不到，那时不能再把它算成「正在生成」。
+      const gen = listenGeneration
+      const subscribed = await withToast(ensureListening(), '订阅生成事件')
+      if (!subscribed) {
+        // **订阅作废 ≠ 订阅失败**：
+        // - 订阅失败是真正的故障，`withToast` 已经弹过一句中文；
+        // - 订阅作废是「页面在订阅 resolve 之前就离开了」。
+        // 两者都用 `false` 表示，调用方分不清，所以这里补一句中文。
+        if (gen !== listenGeneration) toastError('本次生成已取消: 页面已离开')
+        return
+      }
+      const task = await withToast(generateArticle(ipId, materialId), '发起生成')
       if (!task) return
       // **终态可能比 invoke 返回先到**（后端先起后台任务、再返回任务记录）。
       // 先认领早到的事件：认领到了就说明这次已经结束了。
@@ -8438,12 +8795,22 @@ export const useArticleStore = defineStore('article', () => {
       const saved = await saveDraft(a.id, title, contentMd)
       current.value = saved
       streaming.value = saved.contentMd
+      // **后端在保存时重算了质检**（`save_draft` 会把新报告写回 `quality_note`），
+      // 不重新解析的话，面板显示的还是**保存前**那一份——
+      // 面板在说一件与库里不一致的事。
+      report.value = parseQualityReport(saved.qualityNote)
+      // 标题也可能在保存时被改过 → 列表要跟上（与 `applyReady` 同一个理由）。
+      if (ipId.value !== null) void loadArticles(ipId.value)
       lastError.value = null
       return true
     } catch (e) {
       const raw = e instanceof Error ? e.message : String(e)
+      // **`lastError` 保留后端原文**：那是最准确的原因，界面据此标红。
       lastError.value = raw
-      toastError(raw)
+      // **但 toast 那一句要走中文判定**（与 `api/client.ts` 的 `withToast` 同一口径）：
+      // 英文原文只进控制台，界面上换成一句兜底的中文。
+      console.error('[创作台] 保存草稿失败', e)
+      toastError(hasChinese(raw) ? raw : '未知原因')
       return false
     }
   }
@@ -8466,12 +8833,23 @@ export const useArticleStore = defineStore('article', () => {
   async function rewriteSection(start: number, end: number): Promise<void> {
     const a = current.value
     if (!a) return
+    // **入口守卫**：与 `generate()` 同一条规矩——**一次只支持一个生成**。
+    if (generating.value) {
+      toastError('已有生成在进行，请等它结束')
+      return
+    }
     lastError.value = null
-    const subscribed = await withToast(ensureListening(), '订阅生成事件')
-    if (!subscribed) return
-    const gen = listenGeneration
+    // **`pendingGenerates` 在最前面加**：理由与 `generate()` 一样
+    // （点击那一刻 `generating` 就得是 true，窗口才关得住）。
     pendingGenerates.value += 1
     try {
+      const gen = listenGeneration
+      const subscribed = await withToast(ensureListening(), '订阅生成事件')
+      if (!subscribed) {
+        // **订阅作废 ≠ 订阅失败**：理由与 `generate()` 一样。
+        if (gen !== listenGeneration) toastError('本次重写已取消: 页面已离开')
+        return
+      }
       const task = await withToast(regenerateSection(a.id, start, end), '发起局部重写')
       if (!task) return
       // 早到的终态（回执或失败）同样要认领——理由与 `generate()` 一样。
@@ -8506,7 +8884,7 @@ export const useArticleStore = defineStore('article', () => {
 pnpm test -- src/stores/__tests__/article.test.ts
 ```
 
-Expected: PASS（16 条）。
+Expected: PASS（23 条）。
 
 - [ ] **Step 5: 类型检查**
 

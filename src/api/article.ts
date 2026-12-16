@@ -14,6 +14,18 @@ export const STREAM_EVENT = 'task://stream'
 export const READY_EVENT = 'task://ready'
 
 /**
+ * 生成任务的 job 名。与后端 `commands::article::JOB_GENERATE` 一致。
+ *
+ * **进度事件带着 job 名**，前端要靠它把「生成」的进度与「采集」的进度分开。
+ * 这里手抄一份的话，后端一改名，前端就会**静默丢掉所有终态进度**——
+ * 界面一直转圈、没有任何报错，而**所有测试照样全绿**。
+ *
+ * **两边各钉一半**：Rust 侧有一条断言这个字面量的测试，
+ * 前端侧也有一条（`src/api/__tests__/article.test.ts`）。
+ */
+export const GENERATE_JOB = 'generate_article'
+
+/**
  * 列出文章。
  *
  * **参数名是 camelCase**：后端 Rust 侧写的是 `ip_id`，

@@ -12,6 +12,7 @@ import { invoke } from '@tauri-apps/api/core'
 import {
   cancelGenerate,
   generateArticle,
+  GENERATE_JOB,
   getArticle,
   listArticles,
   parseQualityReport,
@@ -105,6 +106,22 @@ describe('api/article 事件名', () => {
   it('流式正文与生成完成的事件名不得漂移', () => {
     expect(STREAM_EVENT).toBe('task://stream')
     expect(READY_EVENT).toBe('task://ready')
+  })
+})
+
+/**
+ * **生成任务的 job 名不许漂移。**
+ *
+ * 进度事件带着 `job` 名，前端要靠它把「生成」的终态与「采集」的终态分开。
+ * 手抄一份的话，后端一改名，前端就会**静默丢掉所有终态进度**——
+ * 界面一直转圈、没有任何报错，而**所有测试照样全绿**。
+ *
+ * **Rust 侧也有一条断言同名常量的测试**：两边各钉一半，
+ * 合起来才抓得住单侧漂移（只钉一边的话，另一边改了照样全绿）。
+ */
+describe('api/article 任务名', () => {
+  it('生成任务的 job 名不得漂移', () => {
+    expect(GENERATE_JOB).toBe('generate_article')
   })
 })
 
