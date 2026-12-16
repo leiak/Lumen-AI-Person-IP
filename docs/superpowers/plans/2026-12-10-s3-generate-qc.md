@@ -7920,6 +7920,50 @@ describe('创作台 store', () => {
   })
 
   /**
+   * **「回执到过」不等于「这条进度是成功那次的尾巴」。**
+   *
+   * 两个生成同时在飞时：A 的完成回执先到（进缓冲），紧接着 B 的终态失败进度也到了。
+   * 若判据写成「**有过回执**就忽略这条进度」，B 的失败就被吞了：
+   * B 的任务记录回来时找不到自己的失败记录 → 只能当成「还在跑」→
+   * `generating` 永远为 true（界面上一直转圈），而且**没有任何报错**。
+   *
+   * 正确的判据是「**同一个 task id** 的回执到过」——
+   * 必须是同一次生成的尾巴才忽略，别人的回执跟你没关系。
+   */
+  it('并发两个生成时，别人的回执不会把这次的失败吞掉', async () => {
+    // 每次调用挂一个待决的 promise：**按调用顺序**对应两次生成。
+    const resolvers: Array<(t: unknown) => void> = []
+    api.generateArticle.mockReset()
+    api.generateArticle.mockImplementation(
+      () => new Promise((r) => { resolvers.push(r as (t: unknown) => void) }),
+    )
+    const store = useArticleStore()
+    const pa = store.generate(7, null)
+    const pb = store.generate(7, null)
+    await flush()
+    expect(resolvers.length, '两个请求都要发出去了').toBe(2)
+
+    // A 的完成回执先到（进缓冲）
+    handlers['task://ready']?.({ taskId: 42, article: anArticle(5), report: aReport() })
+    // B 的终态失败进度也先到 —— **不能**因为「有回执到过」就被丢掉
+    handlers['task://progress']?.({
+      job: 'generate_article',
+      taskId: 43,
+      pct: 100,
+      msg: '生成失败',
+      done: true,
+    })
+
+    resolvers[0](aTask(42))
+    resolvers[1](aTask(43))
+    await pa
+    await pb
+
+    expect(store.lastError, 'B 的失败必须被认领到').toContain('生成失败')
+    expect(store.generating, 'B 失败了就不该还在转圈').toBe(false)
+  })
+
+  /**
    * **完成回执可能早于 invoke 的返回。**
    *
    * 后端 `generate_article` 的顺序是「建任务行 → 起后台任务 → 立刻返回任务记录」，
@@ -8247,6 +8291,10 @@ export const useArticleStore = defineStore('article', () => {
       //
       // **不看文案**（不去匹配「生成完成」四个字）：那是把后端的措辞抄进前端，
       // 措辞一改就失效。判据是**同一个 task id 的回执已经到过**。
+      //
+      // **条件必须是「同一个 task id」，不是「有回执」。** 写成「有回执到过」
+      // 就成了张冠李戴：并发两个生成时，A 的回执会把 B 的失败进度一起吞掉，
+      // B 于是永远收不了尾（转圈不消失、也没有报错）。
       if (earlyReady.has(p.taskId)) return
       // **早到**：invoke 还没回来，终态进度就到了。
       // 同上：只在「正在等任务 id」时才存着。
@@ -8458,7 +8506,7 @@ export const useArticleStore = defineStore('article', () => {
 pnpm test -- src/stores/__tests__/article.test.ts
 ```
 
-Expected: PASS（15 条）。
+Expected: PASS（16 条）。
 
 - [ ] **Step 5: 类型检查**
 
