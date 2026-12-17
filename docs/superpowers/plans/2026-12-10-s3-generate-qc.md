@@ -9949,12 +9949,16 @@ const usableMaterials = computed(() => mat.materials.slice(0, 20))
  * 所以这里**只说「没选中」**，把「人设配置」指过去，
  * **不替用户断言「还没有人设」**：
  * 那是拿「不知道」说成「没有」，与 `src/pages/Settings.vue` 的 `failed` 同一类错。
+ *
+ * **但也不能指一条死路**：一个人设都还没有的用户看到「选一个」是选不着的，
+ * 所以文案里带上「一个都还没有就新建一个」——
+ * 那是**指引**，不是**断言**（没有说「现在一个都没有」）。
  */
 const ipHint = computed(() => {
   if (ip.isDraftingNew) {
     return '正在新建人设：先到「人设配置」把新建的这个存下来，再回来生成'
   }
-  return '还没有选中人设：先到「人设配置」选一个，再回来生成'
+  return '还没有选中人设：先到「人设配置」挑一个（一个都还没有就新建一个），再回来生成'
 })
 
 /** 质检面板每一行的三种状态。 */
@@ -10049,8 +10053,11 @@ const DIRTY_HINT = '正文有未保存的改动: 先保存，再生成或重写�
 /**
  * 本地「正在发起生成」。
  *
- * **`art.generating` 要等 invoke 回来才为真**：从点「生成」到请求返回之间，
- * 编辑框还是能敲字，而生成结束时整篇换掉 → 那几毫秒里敲进去的字会丢。
+ * **`art.generating` 要等 `ensureListening()` 那次 await 结束才为真**：
+ * store 里 `pendingGenerates` 是在 `await ensureListening()` **之后**才加的
+ * （`src/stores/article.ts`），而 `ensureListening()` 首次可能要等一次真实 IPC。
+ * 那段窗口里 `art.generating` 还是 false，编辑框能敲字，
+ * 而生成结束时整篇换掉 → 那几毫秒里敲进去的字会丢。
  * 这个 ref 从**点按钮那一刻**起就把编辑框锁上。
  */
 const starting = ref(false)
@@ -10058,8 +10065,9 @@ const starting = ref(false)
 /**
  * 质检面板底下那行说明。
  *
- * **面板显示的是上一次保存时的报告**：编辑正文不重算——
- * 后端只在**保存**与**生成**时算质检，前端不自己算（自己算会与后端漂移）。
+ * **面板显示的是最近一次「生成 / 重写 / 保存」时的报告**：编辑正文不重算——
+ * 后端只在**保存**、**生成**与**重写**时算质检，前端不自己算
+ * （自己算会与后端漂移）。
  *
  * **界面必须说明这一点**：不然用户把正文删到 50 字，
  * 面板还写着「1200 字 / 通过」，与编辑框里的内容对不上。
@@ -10067,9 +10075,9 @@ const starting = ref(false)
 const qcNote = computed(() => {
   if (!art.report) return ''
   if (dirty.value) {
-    return '这份报告是上一次保存时算的；正文改过还没保存，保存后才会重算。'
+    return '这份报告是最近一次生成、重写或保存时算的；正文改过还没保存，保存后才会重算。'
   }
-  return '这份报告是上一次保存时算的。'
+  return '这份报告是最近一次生成、重写或保存时算的。'
 })
 
 /**
@@ -10102,8 +10110,8 @@ watch(
  *   用户根本敲不了字。
  *
  * （原先这里写的是「生成期间编辑框是禁用的，所以覆盖不会吃掉用户刚敲的字」。
- * 那个说法**站不住**：`art.generating` 要等 invoke 回来才为真，
- * 点击「生成」到请求返回之间编辑框还能敲字——
+ * 那个说法**站不住**：`art.generating` 要等 `ensureListening()` 那次 await
+ * 结束才为真，点击「生成」到那之前编辑框还能敲字——
  * 而那一段里敲进去的字，恰恰会被生成结束时整篇换掉的动作吃掉。）
  */
 watch(
@@ -10282,13 +10290,17 @@ async function onRewrite() {
               **生成中不许换文章**：`selectArticle` 里已经有一道守卫会开口说话，
               这里再置灰一道，是为了让「不能点」这件事**看得见**——
               按钮亮着却点不动，用户只会当它坏了。
+
+              **`starting` 也算**：从点「生成」到 `ensureListening()` 返回之间，
+              列表还能点就会让用户「刚选中的那篇」被生成结果顶掉——
+              那个选择被静默覆盖，界面还不提示。
             -->
             <n-button
               v-for="a in art.articles"
               :key="a.id"
               size="small"
               :type="art.current?.id === a.id ? 'primary' : 'default'"
-              :disabled="art.generating"
+              :disabled="art.generating || starting"
               style="text-align: left"
               @click="art.selectArticle(a.id)"
             >
@@ -10316,11 +10328,14 @@ async function onRewrite() {
               <!--
                 **生成中不许保存**：`save()` 里也有守卫（会弹一句中文），
                 同样在这里置灰一道。
+
+                **`starting` 也算**：那几十毫秒里能点保存，
+                「生成期间不许保存」这条不变量就有洞。
               -->
               <n-button
                 size="small"
                 :loading="saving"
-                :disabled="!art.current || art.generating"
+                :disabled="!art.current || art.generating || starting"
                 @click="onSave"
               >
                 保存
@@ -10402,7 +10417,7 @@ async function onRewrite() {
               · {{ note }}
             </n-text>
             <!--
-              **说明这份报告是什么时候算的**：面板显示的是上一次保存时的报告，
+              **说明这份报告是什么时候算的**：面板显示的是最近一次生成、重写或保存时的报告，
               编辑正文不重算——不说明的话，用户把正文删到 50 字，
               面板还写着「1200 字 / 通过」，与编辑框里的内容对不上。
             -->
@@ -10827,6 +10842,43 @@ describe('任务中心 store', () => {
 
     expect(store.tasks.map((t) => t.id)).toEqual([2])
     expect(store.loading).toBe(false)
+  })
+
+  /**
+   * **在途保护的另一个方向**：过期的请求**不许收掉 `loading`**。
+   *
+   * 上一条测的是「过期请求不许写列表」；
+   * 这里测的是另一半：**过期的那次先回来、新的那次还在飞**——
+   * `loading` 必须仍然是 `true`（界面还在转圈）。
+   * 把 `finally` 里的 `if (seq === tasksSeq)` 去掉，这条测试会红：
+   * 转圈会在新请求还在飞的时候消失，空状态文案就从
+   * 「正在读取任务记录…」跳回「还没有任务记录」。
+   */
+  it('过期的请求先回来时 loading 仍然是 true', async () => {
+    let resolveFirst: (v: unknown) => void = () => {}
+    let resolveSecond: (v: unknown) => void = () => {}
+    api.listTaskRuns.mockReset()
+    api.listTaskRuns
+      .mockImplementationOnce(() => new Promise((r) => { resolveFirst = r }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveSecond = r }))
+    const store = useTaskStore()
+
+    const first = store.loadTasks()
+    await flush()
+    const second = store.loadTasks()
+    await flush()
+
+    // **过期的那次先回来**，新的那次还在飞。
+    resolveFirst([aTask({ id: 1 })])
+    await first
+
+    expect(store.loading, '新的请求还在飞，转圈不能消失').toBe(true)
+
+    resolveSecond([aTask({ id: 2 })])
+    await second
+
+    expect(store.loading, '都回来了才收掉').toBe(false)
+    expect(store.tasks.map((t) => t.id)).toEqual([2])
   })
 })
 ```

@@ -245,4 +245,41 @@ describe('任务中心 store', () => {
     expect(store.tasks.map((t) => t.id)).toEqual([2])
     expect(store.loading).toBe(false)
   })
+
+  /**
+   * **在途保护的另一个方向**：过期的请求**不许收掉 `loading`**。
+   *
+   * 上一条测的是「过期请求不许写列表」；
+   * 这里测的是另一半：**过期的那次先回来、新的那次还在飞**——
+   * `loading` 必须仍然是 `true`（界面还在转圈）。
+   * 把 `finally` 里的 `if (seq === tasksSeq)` 去掉，这条测试会红：
+   * 转圈会在新请求还在飞的时候消失，空状态文案就从
+   * 「正在读取任务记录…」跳回「还没有任务记录」。
+   */
+  it('过期的请求先回来时 loading 仍然是 true', async () => {
+    let resolveFirst: (v: unknown) => void = () => {}
+    let resolveSecond: (v: unknown) => void = () => {}
+    api.listTaskRuns.mockReset()
+    api.listTaskRuns
+      .mockImplementationOnce(() => new Promise((r) => { resolveFirst = r }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveSecond = r }))
+    const store = useTaskStore()
+
+    const first = store.loadTasks()
+    await flush()
+    const second = store.loadTasks()
+    await flush()
+
+    // **过期的那次先回来**，新的那次还在飞。
+    resolveFirst([aTask({ id: 1 })])
+    await first
+
+    expect(store.loading, '新的请求还在飞，转圈不能消失').toBe(true)
+
+    resolveSecond([aTask({ id: 2 })])
+    await second
+
+    expect(store.loading, '都回来了才收掉').toBe(false)
+    expect(store.tasks.map((t) => t.id)).toEqual([2])
+  })
 })
