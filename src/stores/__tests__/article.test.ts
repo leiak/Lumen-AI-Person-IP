@@ -74,13 +74,19 @@ vi.mock('../../api/events', () => ({
  * 必须 mock 掉 `api/client`：它在模块顶层 import 了 naive-ui 的
  * `createDiscreteApi`，而本机 vitest 是 `environment: 'node'`（没有 DOM）。
  *
- * **语义要跟真的 `withToast` 一致**：失败时返回 `null`。
+ * **语义要跟真的 `withToast` 一致**：失败时返回 `null`，
+ * 而且**弹一句中文**（真的那个是 `${label}失败: ${中文原因}`）。
+ *
+ * **不照抄这句的后果**：「订阅失败要弹一句中文」那条就测不出来——
+ * 真的 `withToast` 会弹，mock 里的不会，两边语义不一样。
  */
 vi.mock('../../api/client', () => ({
-  withToast: async (p: Promise<unknown>) => {
+  withToast: async (p: Promise<unknown>, label: string) => {
     try {
       return await p
-    } catch {
+    } catch (e) {
+      const raw = e instanceof Error ? e.message : String(e)
+      toast(`${label}失败: ${/[一-龥]/.test(raw) ? raw : '未知原因'}`)
       return null
     }
   },
@@ -408,11 +414,18 @@ describe('创作台 store', () => {
    *
    * 这一条与上面那条走的是**不同的路径**：
    * 上面是「回执先到」（尾巴进缓冲，靠 `consumeEarly()` 认领时清掉），
-   * 这一条是「invoke 先返回」（尾巴到达时 `pendingGenerates` 已经归零，
-   * 尾巴**根本进不了缓冲**）。
+   * 这一条是「invoke 先返回」——回执已经把这次收尾了，
+   * 尾巴到达时 `streamingTaskId` 已经是 null，**不是自己那个任务**。
    *
-   * **这条隐含不变量以前没有测试、也没有注释**：
-   * 「尾巴到达时正在等任务 id 吗」——不等的就不该存。
+   * **这条真正验证的是**：尾巴**不会**把这次判成失败。
+   * 断言只有三条：文章到位（`current.id`）、没有失败文案（`lastError`）、
+   * 不再转圈（`generating`）。
+   *
+   * **它没有验证的**：尾巴到底进没进缓冲。
+   * `onProgress` 里 `if (pendingGenerates.value > 0)` 那个判据
+   * **在正确性上是观察不到的**（任务 id 唯一，陈旧记录不会被误认领），
+   * 它是**内存卫生**（别让陈旧事件占着缓冲、把有用的挤出去）——
+   * 那条不变量另有测试盯着（缓冲封顶那两条）。
    */
   it('正常顺序下（任务记录先返回），成功那次的尾巴不会把这次判成失败', async () => {
     const store = useArticleStore()
@@ -676,11 +689,12 @@ describe('创作台 store', () => {
    */
   it('保存成功后，质检报告刷新成后端重算的那一份', async () => {
     const store = useArticleStore()
-    // 先打开一篇没有报告的旧文章
+    // 界面上正在看某个人设的列表（保存后要刷它）
+    // **顺序与真实界面一致**：先刷列表，再从列表里打开一篇文章。
+    await store.loadArticles(7)
+    // 再打开一篇没有报告的旧文章
     await store.selectArticle(1)
     expect(store.report, '打开时还没有报告').toBeNull()
-    // 界面上正在看某个人设的列表（保存后要刷它）
-    await store.loadArticles(7)
     vi.mocked(api.listArticles).mockClear()
 
     const newReport = aReport()
@@ -725,5 +739,415 @@ describe('创作台 store', () => {
     await store.generate(7, null)
     await flush()
     expect(vi.mocked(onEvent), '退订之后要重新订阅').toHaveBeenCalledTimes(3)
+  })
+
+  /**
+   * **生成进行中不许换文章。**
+   *
+   * `streaming` 是**流式正文缓冲区**，而 `onChunk` 只按 `taskId` 放行、
+   * **不看** `streaming` 里装的是谁的内容。
+   * 中途换文章 → 下一片分片**拼在别篇文章的正文后面** →
+   * 点「保存」把混合文本写进那篇文章，那篇文章被覆盖。
+   *
+   * 所以生成期间**不换文章**，并且要说一句话（不许静默）。
+   */
+  it('生成进行中不许换文章', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    await store.selectArticle(2)
+
+    expect(api.getArticle, '生成期间不许去取别的文章').not.toHaveBeenCalled()
+    expect(store.current, '当前文章不能被换掉').toBeNull()
+    expect(toast, '要告诉用户为什么没反应').toHaveBeenCalledWith('已有生成在进行，请等它结束')
+
+    // **分片照常拼进流式缓冲**：守卫不许把正文也弄丢。
+    emit('task://stream', { taskId: 42, articleId: null, delta: '第一段', done: false })
+    expect(store.streaming).toBe('第一段')
+  })
+
+  /**
+   * **生成进行中不许保存。**
+   *
+   * 生成期间 `current` 仍然是**上一篇打开的文章**，而页面传给 `save()` 的正文
+   * 跟着 `art.streaming` 走 → 保存下来的是那段**正在生成的正文**，
+   * 写进了上一篇。
+   *
+   * 而且生成期间保存的语义本来就不成立：回执一到，正文会被整体换掉。
+   */
+  it('生成进行中不许保存', async () => {
+    const store = useArticleStore()
+    await store.selectArticle(1)
+    await store.generate(7, null)
+    await flush()
+
+    const ok = await store.save('标题', '正在生成的正文')
+
+    expect(ok).toBe(false)
+    expect(api.saveDraft, '生成期间不许发保存请求').not.toHaveBeenCalled()
+    expect(toast, '要告诉用户为什么没反应').toHaveBeenCalledWith('生成正在进行，暂时不能保存')
+  })
+
+  /**
+   * **早先那次订阅失败时，不许把后来那次的订阅缓存冲掉。**
+   *
+   * `listening` 缓存的是「在途的订阅动作」。失败分支原来**无条件**把它置 null，
+   * 而它并不知道此刻 `listening` 里装的已经不是自己那个 promise 了。
+   *
+   * 后果：后来那次（在途的）订阅被冲掉 → 再点一次「生成」就**又订一遍** →
+   * 两套监听器同时活着 → 同一条流式分片被两个 handler 各拼一次 → **正文变成双份**。
+   *
+   * **断言的是 `onEvent` 的调用次数**：订了几遍是这件事唯一能观测到的后果，
+   * 只断言「结果对不对」是**杀不掉**这个变异的。
+   */
+  it('早先那次订阅失败时，不许把后来那次的订阅缓存冲掉', async () => {
+    // **三次订阅尝试**，各自一道闸门：第 0 次里「ready」那个订阅会失败。
+    const releases: Array<() => void> = []
+    const gates: Array<Promise<void>> = []
+    for (let i = 0; i < 3; i += 1) {
+      let release: () => void = () => {}
+      gates.push(new Promise<void>((r) => { release = r }))
+      releases.push(release)
+    }
+    let calls = 0
+    vi.mocked(onEvent).mockImplementation(async (name: string, h: (p: unknown) => void) => {
+      const attempt = Math.floor(calls / 3)
+      calls += 1
+      await gates[attempt]
+      if (attempt === 0 && name === 'task://ready') throw new Error('无法订阅事件')
+      ;(handlers[name] ??= []).push(h)
+      return () => {}
+    })
+    const store = useArticleStore()
+    // 第 0 次尝试（在途）
+    const p0 = store.generate(7, null)
+    await flush()
+    // 页面卸载 → 在途的订阅作废，缓存被清掉
+    store.stopListening()
+    // 第 1 次尝试（**在途**）
+    const p1 = store.generate(7, null)
+    await flush()
+    // 第 0 次这时才 resolve，并且失败
+    releases[0]()
+    await flush()
+    // 第 2 次尝试：缓存被冲掉的话，这里会**多订一遍**
+    const p2 = store.generate(7, null)
+    await flush()
+
+    expect(
+      vi.mocked(onEvent),
+      '后来那次订阅的缓存不许被冲掉（不然会重复订阅 → 正文双份）',
+    ).toHaveBeenCalledTimes(6)
+
+    releases[1]()
+    releases[2]()
+    await Promise.all([p0, p1, p2])
+  })
+
+  /**
+   * **订阅真失败时要说一句中文，不能静悄悄。**
+   *
+   * `ensureListening()` 把失败**抛出去**，由 `withToast` 弹一句中文。
+   * 静悄悄的话，用户点了「生成」，界面毫无动静，像按钮坏了。
+   *
+   * **「订阅作废」（页面在 resolve 之前就走了）不是错误**：
+   * 那一条不弹「失败」，弹的是「本次生成已取消」。
+   */
+  it('订阅真失败时要说一句中文，不能静悄悄', async () => {
+    vi.mocked(onEvent).mockImplementation(async (name: string) => {
+      if (name === 'task://ready') throw new Error('无法订阅事件')
+      return () => {}
+    })
+    const store = useArticleStore()
+
+    await store.generate(7, null)
+
+    expect(toast, '订阅失败要说一句中文').toHaveBeenCalledWith('订阅生成事件失败: 无法订阅事件')
+    expect(toast, '这不是取消，不该说「页面已离开」').not.toHaveBeenCalledWith('本次生成已取消: 页面已离开')
+    expect(api.generateArticle, '订阅没成功就不该发起生成').not.toHaveBeenCalled()
+  })
+
+  /**
+   * **换人设时，上一个人设的编辑态要清掉。**
+   *
+   * 编辑框里若还留着上一个人设那篇的正文，用户改一改点保存 →
+   * **写回上一个人设名下**。用户以为在写新人设的东西。
+   *
+   * **清空要趁在请求之前**（先例见 `stores/material.ts` 的 `loadMaterials()`）：
+   * 请求失败时列表不会更新，旧行会一直赖着。
+   */
+  it('换人设时，上一个人设的列表与编辑态都要清掉', async () => {
+    const store = useArticleStore()
+    await store.loadArticles(7)
+    await store.selectArticle(1)
+    expect(store.current, '先打开一篇').not.toBeNull()
+    expect(store.streaming).toBe('正文')
+
+    // **新人设的列表请求失败**：清空必须已经做过了。
+    api.listArticles.mockRejectedValueOnce(new Error('读取文章列表失败'))
+    await store.loadArticles(8)
+
+    expect(store.articles, '换人设要换列表空间').toEqual([])
+    expect(store.current, '编辑态不许留着别人人设的正文').toBeNull()
+    expect(store.report, '质检报告也要清').toBeNull()
+    expect(store.streaming, '流式正文也要清').toBe('')
+  })
+
+  /**
+   * **同一个人设重复加载列表**（`applyReady()` 刷列表走的就是这条路）
+   * **不许清编辑态**：清了会把用户正在看的东西抹掉。
+   */
+  it('同一个人设重复加载列表时，不许把正在看的文章抹掉', async () => {
+    const store = useArticleStore()
+    await store.loadArticles(7)
+    await store.selectArticle(1)
+
+    await store.loadArticles(7)
+
+    expect(store.current, '刷列表不该把用户正在看的文章抹掉').not.toBeNull()
+    expect(store.streaming).toBe('正文')
+  })
+
+  /**
+   * **回执属于别的人设时，不许落进编辑态。**
+   *
+   * 在甲的人设下发起生成 → 生成期间切到乙 → 回执到达 →
+   * 编辑框里出现**甲**的那篇新文章，而左栏列表是乙的 →
+   * 用户改一改点保存 → **写回甲名下**。
+   *
+   * 文章**已经落库**了（后端写的），切回原人设就能在列表里看到。
+   */
+  it('回执属于别的人设时，不许落进编辑态', async () => {
+    const store = useArticleStore()
+    await store.loadArticles(7)
+    await store.generate(7, null)
+    await flush()
+
+    // 生成期间切到别的人设
+    await store.loadArticles(8)
+    // 回执到了：它属于**原来那个人设**
+    emit('task://ready', { taskId: 42, article: anArticle(5, 7), report: aReport() })
+
+    expect(store.current, '别人人设的文章不许落进编辑态').toBeNull()
+    expect(store.report, '质检报告也不许落进编辑态').toBeNull()
+    expect(store.streaming, '流式正文也不许落进编辑态').toBe('')
+    expect(toast, '要告诉用户文章在哪').toHaveBeenCalledWith('文章已在原人设下生成完成: 切回原人设就能看到')
+  })
+
+  /**
+   * **退订时清掉早到事件的缓冲。**
+   *
+   * 退订之后不会再有新的事件来认领缓冲里的回执/失败，
+   * 留着只是白占地方。
+   *
+   * **不清的后果**：退订之后任务记录才回来 → `consumeEarly()` 认领了
+   * 那条早就作废的回执 → 界面显示一篇**根本没在生成**的文章。
+   */
+  it('退订时清掉早到事件的缓冲', async () => {
+    let resolveGen: (t: unknown) => void = () => {}
+    api.generateArticle.mockReset()
+    api.generateArticle.mockImplementationOnce(
+      () => new Promise((r) => { resolveGen = r }),
+    )
+    const store = useArticleStore()
+    const p = store.generate(7, null)
+    await flush()
+
+    // 早到的回执与早到的失败都进了缓冲
+    emit('task://ready', { taskId: 42, article: anArticle(5), report: aReport() })
+    emit('task://progress', {
+      job: 'generate_article',
+      taskId: 42,
+      pct: 100,
+      msg: '生成失败',
+      done: true,
+    })
+
+    store.stopListening()
+    resolveGen(aTask(42))
+    await p
+
+    expect(store.current, '退订后早到的回执不许再被认领').toBeNull()
+    expect(store.lastError, '退订后早到的失败不许再被认领').toBeNull()
+  })
+
+  /**
+   * **早到事件的缓冲满了要丢最早的一条。**
+   *
+   * 缓冲只用来应对「终态先于 invoke 返回」那一种竞态，用完即可丢。
+   * 应用长时间开着时它会一直涨，所以留个上限（64 条）。
+   *
+   * **这里依赖 `Map` 的插入顺序**：最早进来的就是最早该走的。
+   */
+  it('早到事件的缓冲满了，最早的一条被丢出去', async () => {
+    let resolveGen: (t: unknown) => void = () => {}
+    api.generateArticle.mockReset()
+    api.generateArticle.mockImplementationOnce(
+      () => new Promise((r) => { resolveGen = r }),
+    )
+    const store = useArticleStore()
+    const p = store.generate(7, null)
+    await flush()
+
+    // 塞 65 条（上限 64）：最早的那条（task id 1）要被丢出去
+    for (let id = 1; id <= 65; id += 1) {
+      emit('task://ready', { taskId: id, article: anArticle(id), report: aReport() })
+    }
+    resolveGen(aTask(1))
+    await p
+
+    expect(store.current, '最早的那条已经被丢出去了').toBeNull()
+  })
+
+  it('早到事件的缓冲满了，最新的一条还在', async () => {
+    let resolveGen: (t: unknown) => void = () => {}
+    api.generateArticle.mockReset()
+    api.generateArticle.mockImplementationOnce(
+      () => new Promise((r) => { resolveGen = r }),
+    )
+    const store = useArticleStore()
+    const p = store.generate(7, null)
+    await flush()
+
+    for (let id = 1; id <= 65; id += 1) {
+      emit('task://ready', { taskId: id, article: anArticle(id), report: aReport() })
+    }
+    resolveGen(aTask(65))
+    await p
+
+    expect(store.current, '最新的一条不能被丢').not.toBeNull()
+    expect(store.current?.id).toBe(65)
+  })
+
+  /**
+   * **没有正在编辑的文章时，保存要说一句。**
+   */
+  it('没有正在编辑的文章时，保存会说一句', async () => {
+    const store = useArticleStore()
+
+    const ok = await store.save('标题', '正文')
+
+    expect(ok).toBe(false)
+    expect(store.lastError).toBe('没有正在编辑的文章')
+    expect(api.saveDraft, '没有文章就不该发请求').not.toHaveBeenCalled()
+  })
+
+  /**
+   * **生成还在发起中时点「取消」，要说一句话。**
+   *
+   * invoke 还没返回的窗口里 `streamingTaskId` 还是 null，
+   * 用户点「取消」毫无反应，像按钮坏了。
+   */
+  it('生成还在发起中时点取消，要说一句话', async () => {
+    let resolveGen: (t: unknown) => void = () => {}
+    api.generateArticle.mockReset()
+    api.generateArticle.mockImplementationOnce(
+      () => new Promise((r) => { resolveGen = r }),
+    )
+    const store = useArticleStore()
+    const p = store.generate(7, null)
+    await flush()
+
+    await store.cancel()
+
+    expect(api.cancelGenerate, '还没有任务 id 就不该发取消命令').not.toHaveBeenCalled()
+    expect(toast, '要告诉用户为什么没反应').toHaveBeenCalledWith('生成还在发起中，暂时不能取消')
+
+    resolveGen(aTask(42))
+    await p
+  })
+
+  it('什么都没生成时点取消，也要说一句话', async () => {
+    const store = useArticleStore()
+
+    await store.cancel()
+
+    expect(api.cancelGenerate, '没有任务就不该发取消命令').not.toHaveBeenCalled()
+    expect(toast, '不许静默').toHaveBeenCalledWith('当前没有正在进行的生成')
+  })
+
+  /**
+   * **取消的文案要说清「不会立刻停下」。**
+   *
+   * 后端 `commands/article.rs`：取消标记只在**整篇返回之后**才检查，
+   * 所以模型会把这一篇跑完（token 与当日次数闸门照扣），结果被丢弃。
+   * 早先的文案写「模型会在当前这一段结束后停下」，与后端实际语义不符。
+   */
+  it('取消的文案要说清「不会立刻停下」', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    await store.cancel()
+
+    expect(api.cancelGenerate).toHaveBeenCalledWith(42)
+    expect(toast).toHaveBeenCalledWith('已请求取消，模型会把这一篇跑完才作废，这次的结果不会保留')
+  })
+
+  /**
+   * **任务行没写进去时，不许说「详情见任务中心」。**
+   *
+   * 后端 `finish_task` 在写任务行失败时给进度文案加后缀
+   * 「（任务结果未能写入数据库）」。恰恰是这种情况下任务行**没**写进去，
+   * 任务中心里**没有**详情——说「详情见任务中心」是把用户指到死路。
+   *
+   * **后缀要留住**：那是「这次的结果没记上」的唯一线索。
+   */
+  it('任务行没写进去时，不说「详情见任务中心」，但把后缀留住', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    emit('task://progress', {
+      job: 'generate_article',
+      taskId: 42,
+      pct: 100,
+      msg: '生成失败（任务结果未能写入数据库）',
+      done: true,
+    })
+
+    expect(store.lastError, '后缀要留住').toContain('任务结果未能写入数据库')
+    expect(store.lastError, '任务行没写进去，任务中心里没有详情').not.toContain('详情见任务中心')
+  })
+
+  /**
+   * **任务行写进去了时说「详情见任务中心」**——那种情况下详情确实在任务行里。
+   */
+  it('任务行写进去了时说「详情见任务中心」', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    emit('task://progress', {
+      job: 'generate_article',
+      taskId: 42,
+      pct: 100,
+      msg: '生成失败',
+      done: true,
+    })
+
+    expect(store.lastError).toBe('生成失败，详情见任务中心')
+  })
+
+  /**
+   * **「生成已取消」带后缀时也保留后缀**——
+   * 与「生成失败」带后缀时**同一套口径**（早先是一个丢一个留）。
+   */
+  it('「生成已取消」带后缀时也保留后缀', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    emit('task://progress', {
+      job: 'generate_article',
+      taskId: 42,
+      pct: 100,
+      msg: '生成已取消（任务结果未能写入数据库）',
+      done: true,
+    })
+
+    expect(store.lastError).toBe('生成已取消（任务结果未能写入数据库）')
+    expect(store.lastError).not.toContain('详情见任务中心')
   })
 })

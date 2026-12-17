@@ -48,6 +48,19 @@ const EARLY_EVENTS_MAX = 64
 const GENERATE_FAILED = '生成失败，详情见任务中心'
 
 /**
+ * 后端在「任务行没写进去」时给终态进度加的后缀。
+ *
+ * 后端 `commands/article.rs` 的 `finish_task` 里：写任务行失败时，
+ * 进度文案变成 `{progress_message}（任务结果未能写入数据库）`。
+ * 于是「生成失败（任务结果未能写入数据库）」
+ * 「生成已取消（任务结果未能写入数据库）」都可能出现。
+ *
+ * **这个后缀必须留着**：它说明**任务行没写进去** →
+ * 任务中心里**没有**详情 → **不许**说「详情见任务中心」。
+ */
+const TASK_RESULT_NOT_SAVED = '任务结果未能写入数据库'
+
+/**
  * 错误文案里有没有中文。
  *
  * **与 `api/client.ts` 的 `withToast` 同一口径**：英文原文只进控制台，
@@ -60,14 +73,30 @@ function hasChinese(s: string): boolean {
 /**
  * 把终态进度里的文案变成创作台的错误文案。
  *
+ * **统一口径：后端给的中文原文一律原样保留**（含「（任务结果未能写入数据库）」这类后缀）。
+ * 早先的写法对「生成失败」一律改写成兜底文案，**把后缀丢了**；
+ * 而「生成已取消（任务结果未能写入数据库）」却留着整个后缀——
+ * 同一类后缀，一种丢一种留。现在**两种都留**。
+ *
+ * **只有一种例外**：不带后缀的「生成失败」——那种情况下任务行**写进去了**，
+ * 失败详情在任务行里（任务中心看），所以补一句「详情见任务中心」。
+ *
+ * **带后缀的绝不能补这句指引**：恰恰是任务行没写进去的时候，
+ * 任务中心里**没有**详情，指过去是死路。
+ *
  * **后端给的中文优先**：用户自己点的取消，后端给的是「生成已取消」——
  * 那就显示「生成已取消」，**不要**改写成「生成失败」（那是倒退：
  * 用户会以为出错了，而他刚刚点的就是取消）。
  * 万一后端哪天给了英文，才退回兜底文案（界面只说中文）。
  */
 function failureText(msg: string): string {
+  if (!hasChinese(msg)) return GENERATE_FAILED
+  // 带「结果没记上」的后缀 → 任务行**没**写进去 → 任务中心里没有详情 →
+  // **不许**说「详情见任务中心」。后端原文原样保留。
+  if (msg.includes(TASK_RESULT_NOT_SAVED)) return msg
+  // 不带后缀的「生成失败」：任务行写进去了 → 详情在任务中心。
   if (msg.includes('生成失败')) return GENERATE_FAILED
-  return hasChinese(msg) ? msg : GENERATE_FAILED
+  return msg
 }
 
 export const useArticleStore = defineStore('article', () => {
@@ -200,8 +229,19 @@ export const useArticleStore = defineStore('article', () => {
    * **不碰 `streamingTaskId`**：清它由调用方决定——
    * 事件到达时该清，早到的回执在 invoke 返回时**不该**设它
    * （那个任务已经结束了，再设上去就永远收不到它的终态，转圈永不消失）。
+   *
+   * **回执属于别的人设时不许落进编辑态**：生成期间用户可能切到别的人设。
+   * 这时把回执写进编辑框，界面上会出现「一篇属于别人人设的文章」，
+   * 而左栏列表是当前人设的——用户改一改点保存，就会写回**原来那个人设**名下。
+   *
+   * 文章**已经落库**了（后端写的），切回原人设就能在列表里看到。
    */
   function applyReady(ready: ArticleReady): void {
+    if (ipId.value !== null && ready.article.ipId !== ipId.value) {
+      // **错误文案**：冒号用半角「: 」，一条消息里不许两种冒号并存。
+      toastError('文章已在原人设下生成完成: 切回原人设就能看到')
+      return
+    }
     current.value = ready.article
     report.value = ready.report
     // **生成成功就把流式正文收进正文**：界面上显示的仍是同一段文字，
@@ -286,7 +326,13 @@ export const useArticleStore = defineStore('article', () => {
    * 仍是 `null` → 下次再订一遍 → 现场好几个监听器，
    * 同一条事件被处理两遍（正文变成双份）。
    *
-   * 所以：**任一个订阅失败，就把已经装上的那几个退掉**，返回 `false`。
+   * 所以：**任一个订阅失败，就把已经装上的那几个退掉**，并**把失败抛出去**。
+   *
+   * **订阅失败要抛出去**（与 `stores/material.ts` 的 `ensureListening` 同一口径）：
+   * 调用方用 `withToast` 包着，会弹一句**中文**（「订阅生成事件失败: …」）。
+   * 静悄悄返回的话，用户点了「生成」界面毫无动静，像按钮坏了。
+   * **「订阅作废」（页面在 resolve 之前就走了）不是错误**：那一条返回 `false`，
+   * 由调用方单独说一句「本次生成已取消」。
    *
    * **失败要能重试**：不把失败的 promise 永久缓存住（缓存置回 `null`）。
    */
@@ -294,7 +340,14 @@ export const useArticleStore = defineStore('article', () => {
     if (unlistenStream && unlistenReady && unlistenProgress) return true
     if (!listening) {
       const gen = listenGeneration
-      listening = (async () => {
+      /**
+       * **这一次订阅的身份**：失败时用它判断「缓存里装的还是不是我」。
+       *
+       * 写成 `let` + 先给 `null`：闭包里读它时它已经赋值了
+       * （闭包在第一个 `await` 之后才继续跑，而赋值在那之前就完成了）。
+       */
+      let mine: Promise<boolean> | null = null
+      mine = (async () => {
         const results = await Promise.allSettled([
           onEvent<StreamChunk>(STREAM_EVENT, onChunk),
           onEvent<ArticleReady>(READY_EVENT, onReady),
@@ -306,9 +359,12 @@ export const useArticleStore = defineStore('article', () => {
         // 半装着的监听器会把同一条事件处理两遍。
         if (results.some((r) => r.status === 'rejected')) {
           for (const u of unsubs) u()
-          // **失败要能重试**：不能把一个失败的 promise 永久缓存住。
-          listening = null
-          return false
+          // **只有自己仍是当前那一次**才清缓存：
+          // 不然会把后来那次订阅的缓存冲掉 → 下次再订一遍 → 重复订阅 → 正文双份。
+          // （中途发生过 `stopListening()` 说明那次已经把缓存清了，轮不到这里再清。）
+          if (listening === mine) listening = null
+          // **失败抛出去**：由调用方的 `withToast` 弹一句中文。
+          throw new Error('无法订阅事件')
         }
         // 退订发生在订阅 resolve 之前 → 这次订阅作废，立刻退掉。
         if (gen !== listenGeneration) {
@@ -320,19 +376,52 @@ export const useArticleStore = defineStore('article', () => {
         unlistenProgress = unsubs[2]
         return true
       })()
+      listening = mine
     }
     return await listening
   }
 
-  /** 拉文章列表。 */
+  /**
+   * 拉文章列表。
+   *
+   * **换人设就换列表空间**（先例见 `stores/material.ts` 的 `loadMaterials()`）：
+   * 换人设时把列表、当前文章、质检报告、流式正文**一起清空**。
+   *
+   * **为什么编辑态也要清**：编辑框里若还留着上一个人设那篇的正文，
+   * 用户改一改点保存 → **写回上一个人设名下**。用户以为在写新人设的东西。
+   *
+   * **清空要趁在请求之前**：请求失败时列表不会更新，旧行会一直赖着——
+   * 那正是本条要防的错位。
+   *
+   * **同一个人设重复加载不清**：`applyReady()` 刷列表走的就是这条路，
+   * 清了会把用户正在看的东西抹掉。
+   */
   async function loadArticles(id: number): Promise<void> {
-    ipId.value = id
+    if (ipId.value !== id) {
+      ipId.value = id
+      articles.value = []
+      current.value = null
+      report.value = null
+      streaming.value = ''
+    }
     const list = await withToast(listArticles(id), '读取文章列表')
     if (list) articles.value = list
   }
 
-  /** 打开一篇文章。 */
+  /**
+   * 打开一篇文章。
+   *
+   * **生成进行中不许换文章**：`streaming` 是**流式正文缓冲区**，
+   * 而 `onChunk` 只按 `taskId` 放行、**不看** `streaming` 里装的是谁的内容。
+   * 中途换文章 → 下一片分片会**拼在别篇文章的正文后面** →
+   * 点「保存」把混合文本写进那篇文章，那篇文章被覆盖。
+   */
   async function selectArticle(id: number): Promise<void> {
+    if (generating.value) {
+      // **不静默**：用户点了没反应，只当是按钮坏了。
+      toastError('已有生成在进行，请等它结束')
+      return
+    }
     const a = await withToast(getArticle(id), '读取文章')
     if (!a) return
     current.value = a
@@ -388,18 +477,28 @@ export const useArticleStore = defineStore('article', () => {
    * **订阅失败就不发起**：没有流式事件就看不到正文，
    * 界面上会是一片空白——比「这次没生成成」更糟。
    *
-   * @param ipId 人设 id（**不是文章 id**）。
+   * @param personaId 人设 id（**不是文章 id**）。
+   *
+   * **与 store 里的 `ipId` ref 不是一回事**：
+   * - `ipId`（ref）= **界面正在看的人设**（`loadArticles()` 记下的那个）；
+   * - `personaId`（形参）= **这次给谁生成**。
+   *
+   * 早先形参也叫 `ipId`，把 store 里那个 ref **遮蔽**了——
+   * 函数体里一写 `ipId.value` 拿到的就是形参（一个 number），不是 ref。
+   * 眼下没出事只是因为函数体里没用到 `ipId.value`；改名把这个坑填掉。
    */
-  async function generate(ipId: number, materialId: number | null): Promise<void> {
+  async function generate(personaId: number, materialId: number | null): Promise<void> {
     // 记下发起时的订阅代：退订发生在下面 await 的期间时，
     // 终态事件永远收不到，那时不能再把它算成「正在生成」。
     const gen = listenGeneration
     const subscribed = await withToast(ensureListening(), '订阅生成事件')
     if (!subscribed) {
       // **订阅作废 ≠ 订阅失败**：
-      // - 订阅失败是真正的故障，`withToast` 已经弹过一句中文；
-      // - 订阅作废是「页面在订阅 resolve 之前就离开了」。
-      // 两者都用 `false` 表示，调用方分不清，所以这里补一句中文。
+      // - 订阅失败是真正的故障：`ensureListening()` 把失败**抛出去**，
+      //   `withToast` 已经弹过一句中文（「订阅生成事件失败: …」）；
+      // - 订阅作废是「页面在订阅 resolve 之前就离开了」，那**不是错误**，
+      //   返回 `false`，不弹「失败」。
+      // 两者都会走到这里，所以要分清：**只有作废那一种才由这里说话**。
       if (gen !== listenGeneration) toastError('本次生成已取消: 页面已离开')
       return
     }
@@ -431,7 +530,7 @@ export const useArticleStore = defineStore('article', () => {
     // 本次任务的任何事件都还不可能到 → 语义是准的。
     pendingGenerates.value += 1
     try {
-      const task = await withToast(generateArticle(ipId, materialId), '发起生成')
+      const task = await withToast(generateArticle(personaId, materialId), '发起生成')
       if (!task) return
       // **终态可能比 invoke 返回先到**（后端先起后台任务、再返回任务记录）。
       // 先认领早到的事件：认领到了就说明这次已经结束了。
@@ -454,8 +553,18 @@ export const useArticleStore = defineStore('article', () => {
    *
    * **命中禁用词时后端会拒绝**：错误文案原样留在 `lastError` 里，
    * 界面据此标红——不改一个字，因为那是后端给的准确原因。
+   *
+   * **生成进行中不许保存**：生成期间 `current` 仍然是**上一篇打开的文章**，
+   * 而页面传给这里的正文跟着 `art.streaming` 走 →
+   * 保存下来的是那段**正在生成的正文**，写进了上一篇。
+   * 而且生成期间保存的语义本来就不成立：回执一到，正文会被整体换掉。
    */
   async function save(title: string, contentMd: string): Promise<boolean> {
+    if (generating.value) {
+      lastError.value = '生成正在进行，暂时不能保存'
+      toastError('生成正在进行，暂时不能保存')
+      return false
+    }
     const a = current.value
     if (!a) {
       lastError.value = '没有正在编辑的文章'
@@ -535,13 +644,30 @@ export const useArticleStore = defineStore('article', () => {
     }
   }
 
-  /** 取消生成。 */
+  /**
+   * 取消生成。
+   *
+   * **取消不是「立刻停下」**：后端 `commands/article.rs` 里，
+   * 取消标记只在**整篇返回之后**才检查（一次 `await` 中途砍流会漏掉半个响应），
+   * 所以模型会把这一篇跑完，token 与当日次数闸门照扣，最后结果被丢弃、
+   * 任务标成「生成已取消」。**这一轮等于白跑**，文案必须说清楚。
+   *
+   * **没有可取消的任务时不静默**：invoke 还没返回的窗口里
+   * `streamingTaskId` 还是 null，用户点「取消」毫无反应，像按钮坏了。
+   */
   async function cancel(): Promise<void> {
     const id = streamingTaskId.value
-    if (id === null) return
+    if (id === null) {
+      toastError(
+        generating.value
+          ? '生成还在发起中，暂时不能取消'
+          : '当前没有正在进行的生成',
+      )
+      return
+    }
     const ok = await withToast(cancelGenerate(id), '取消生成')
     if (!ok) return
-    toastError('已请求取消，模型会在当前这一段结束后停下')
+    toastError('已请求取消，模型会把这一篇跑完才作废，这次的结果不会保留')
   }
 
   return {
