@@ -10516,6 +10516,9 @@ vi.mock('../../api/client', () => ({
 import { useTaskStore } from '../task'
 import type { TaskRun } from '../../types/models'
 
+/** 让挂起的 promise 有机会推进。 */
+const flush = () => new Promise((r) => setTimeout(r, 0))
+
 /** 一条够用的任务记录。 */
 function aTask(over: Partial<TaskRun> = {}): TaskRun {
   return {
@@ -10560,6 +10563,52 @@ describe('任务中心 store', () => {
     expect(store.visibleTasks.map((t) => t.id)).toEqual([2])
   })
 
+  /**
+   * **默认（`onlyFailed === false`）时显示的是全部任务。**
+   *
+   * 早先只测了 `onlyFailed === true` 的那一条分支，
+   * 默认那条分支没被测到——把 `visibleTasks` 写成
+   * 「永远只留失败的那些」的话，测试照样全绿。
+   */
+  it('默认显示全部任务', async () => {
+    api.listTaskRuns.mockResolvedValue([
+      aTask({ id: 1, status: 'success' }),
+      aTask({ id: 2, status: 'failed' }),
+      aTask({ id: 3, status: 'running' }),
+    ])
+    const store = useTaskStore()
+
+    expect(store.onlyFailed, '默认不是「只看失败」').toBe(false)
+    await store.loadTasks()
+
+    expect(store.visibleTasks.map((t) => t.id)).toEqual([1, 2, 3])
+  })
+
+  /**
+   * **在途时 `loading` 是 `true`。**
+   *
+   * 界面靠它显示「正在读取」：请求还没回来时列表是空的，
+   * 而这时候**已经有记录了**——不显示「正在读取」就说了一句假话。
+   */
+  it('拉取还在飞的时候 loading 是 true', async () => {
+    let resolveList: (v: unknown) => void = () => {}
+    api.listTaskRuns.mockReset()
+    api.listTaskRuns.mockImplementationOnce(
+      () => new Promise((r) => { resolveList = r }),
+    )
+    const store = useTaskStore()
+
+    const p = store.loadTasks()
+    await flush()
+
+    expect(store.loading, '请求还在飞').toBe(true)
+
+    resolveList([aTask()])
+    await p
+
+    expect(store.loading, '请求回来了').toBe(false)
+  })
+
   it('机器名翻成中文', async () => {
     const store = useTaskStore()
 
@@ -10567,6 +10616,20 @@ describe('任务中心 store', () => {
     expect(store.jobLabel('generate_article')).toBe('生成文章')
     expect(store.statusLabel('failed')).toBe('失败')
     expect(store.statusLabel('running')).toBe('执行中')
+  })
+
+  /**
+   * **`queued` 与 `success` 的中文名也要测到。**
+   *
+   * 早先只测了 `failed` 与 `running` 两个状态，
+   * 「排队中」与「成功」这两个中文名没人盯着——
+   * 映射表里写错了也没人知道。
+   */
+  it('排队中与成功也翻成中文', () => {
+    const store = useTaskStore()
+
+    expect(store.statusLabel('queued')).toBe('排队中')
+    expect(store.statusLabel('success')).toBe('成功')
   })
 
   it('没见过的机器名原样返回而不是空串', () => {
@@ -10609,7 +10672,12 @@ import { listTaskRuns } from '../api/material'
 import { withToast } from '../api/client'
 import type { TaskRun } from '../types/models'
 
-/** 任务列表最多拉多少条。 */
+/**
+ * 任务列表的**拉取上限**：后端一次最多给这么多条。
+ *
+ * **不是「只留 100 条」**：它是一个**请求参数**（传给后端当 limit 用），
+ * 界面上有多少条取决于库里有多少条——库里只有 7 条就只显示 7 条。
+ */
 const TASK_LIMIT = 100
 
 /**
@@ -10696,7 +10764,7 @@ Expected: PASS（5 条）。
 
 ```vue
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { computed, onMounted } from 'vue'
 import { NButton, NCard, NEmpty, NSpace, NSwitch, NTag, NText } from 'naive-ui'
 import { useTaskStore } from '../stores/task'
 
@@ -10709,6 +10777,22 @@ function statusTagType(status: string): 'default' | 'info' | 'success' | 'error'
   if (status === 'running') return 'info'
   return 'default'
 }
+
+/**
+ * 空状态的文案。
+ *
+ * **原来只有一句「还没有任务记录」**，在两种**可达**的状态下是错的：
+ * - **正在加载**：第一次打开页面时列表还没到，界面说「还没有任务记录」——其实有；
+ * - **「只看失败」打开着、但一条失败都没有**：界面说「还没有任务记录」——
+ *   其实有一堆成功的。
+ *
+ * 做法照 `src/pages/Materials.vue` 的 `emptyDescription`（本仓库的先例）。
+ */
+const emptyDescription = computed(() => {
+  if (tasks.loading) return '正在读取任务记录…'
+  if (tasks.onlyFailed) return '没有失败的任务'
+  return '还没有任务记录'
+})
 
 onMounted(() => {
   void tasks.loadTasks()
@@ -10749,11 +10833,18 @@ onMounted(() => {
       </n-card>
     </n-space>
     <!--
-      **空状态放在 `n-space` 外面**：naive-ui 的 `n-space` 给每个子元素包一层
-      `<div key="1">`，条件渲染的子元素会让 Vue 的 keyed diff 报
-      「Duplicate keys found during update」。
+      **空状态放在 `n-space` 外面**：让它独占一整行。
+
+      **顺带把 `n-space` 的重复 key 说清楚**：naive-ui 的 `n-space` 给**每一个**
+      子元素都包一层 `<div key="1">`，所以同一个 `n-space` 里有**两个以上**子元素时，
+      开发模式就会报「Duplicate keys found during update」——
+      **跟 `v-if` 无关**，`v-for` 的子元素也一样重复。
+      那是**全仓既有的、无害的开发期噪音**，不要为了消它改结构。
     -->
-    <n-empty v-if="tasks.visibleTasks.length === 0" description="还没有任务记录" />
+    <n-empty
+      v-if="!tasks.loading && tasks.visibleTasks.length === 0"
+      :description="emptyDescription"
+    />
   </n-card>
 </template>
 ```

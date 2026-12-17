@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { computed, onMounted } from 'vue'
 import { NButton, NCard, NEmpty, NSpace, NSwitch, NTag, NText } from 'naive-ui'
 import { useTaskStore } from '../stores/task'
 
@@ -12,6 +12,22 @@ function statusTagType(status: string): 'default' | 'info' | 'success' | 'error'
   if (status === 'running') return 'info'
   return 'default'
 }
+
+/**
+ * 空状态的文案。
+ *
+ * **原来只有一句「还没有任务记录」**，在两种**可达**的状态下是错的：
+ * - **正在加载**：第一次打开页面时列表还没到，界面说「还没有任务记录」——其实有；
+ * - **「只看失败」打开着、但一条失败都没有**：界面说「还没有任务记录」——
+ *   其实有一堆成功的。
+ *
+ * 做法照 `src/pages/Materials.vue` 的 `emptyDescription`（本仓库的先例）。
+ */
+const emptyDescription = computed(() => {
+  if (tasks.loading) return '正在读取任务记录…'
+  if (tasks.onlyFailed) return '没有失败的任务'
+  return '还没有任务记录'
+})
 
 onMounted(() => {
   void tasks.loadTasks()
@@ -52,10 +68,17 @@ onMounted(() => {
       </n-card>
     </n-space>
     <!--
-      **空状态放在 `n-space` 外面**：naive-ui 的 `n-space` 给每个子元素包一层
-      `<div key="1">`，条件渲染的子元素会让 Vue 的 keyed diff 报
-      「Duplicate keys found during update」。
+      **空状态放在 `n-space` 外面**：让它独占一整行。
+
+      **顺带把 `n-space` 的重复 key 说清楚**：naive-ui 的 `n-space` 给**每一个**
+      子元素都包一层 `<div key="1">`，所以同一个 `n-space` 里有**两个以上**子元素时，
+      开发模式就会报「Duplicate keys found during update」——
+      **跟 `v-if` 无关**，`v-for` 的子元素也一样重复。
+      那是**全仓既有的、无害的开发期噪音**，不要为了消它改结构。
     -->
-    <n-empty v-if="tasks.visibleTasks.length === 0" description="还没有任务记录" />
+    <n-empty
+      v-if="!tasks.loading && tasks.visibleTasks.length === 0"
+      :description="emptyDescription"
+    />
   </n-card>
 </template>

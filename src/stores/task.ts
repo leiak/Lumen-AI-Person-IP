@@ -4,7 +4,12 @@ import { listTaskRuns } from '../api/material'
 import { withToast } from '../api/client'
 import type { TaskRun } from '../types/models'
 
-/** 任务列表最多拉多少条。 */
+/**
+ * 任务列表的**拉取上限**：后端一次最多给这么多条。
+ *
+ * **不是「只留 100 条」**：它是一个**请求参数**（传给后端当 limit 用），
+ * 界面上有多少条取决于库里有多少条——库里只有 7 条就只显示 7 条。
+ */
 const TASK_LIMIT = 100
 
 /**

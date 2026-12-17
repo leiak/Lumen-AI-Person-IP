@@ -34,6 +34,9 @@ vi.mock('../../api/client', () => ({
 import { useTaskStore } from '../task'
 import type { TaskRun } from '../../types/models'
 
+/** 让挂起的 promise 有机会推进。 */
+const flush = () => new Promise((r) => setTimeout(r, 0))
+
 /** 一条够用的任务记录。 */
 function aTask(over: Partial<TaskRun> = {}): TaskRun {
   return {
@@ -78,6 +81,52 @@ describe('任务中心 store', () => {
     expect(store.visibleTasks.map((t) => t.id)).toEqual([2])
   })
 
+  /**
+   * **默认（`onlyFailed === false`）时显示的是全部任务。**
+   *
+   * 早先只测了 `onlyFailed === true` 的那一条分支，
+   * 默认那条分支没被测到——把 `visibleTasks` 写成
+   * 「永远只留失败的那些」的话，测试照样全绿。
+   */
+  it('默认显示全部任务', async () => {
+    api.listTaskRuns.mockResolvedValue([
+      aTask({ id: 1, status: 'success' }),
+      aTask({ id: 2, status: 'failed' }),
+      aTask({ id: 3, status: 'running' }),
+    ])
+    const store = useTaskStore()
+
+    expect(store.onlyFailed, '默认不是「只看失败」').toBe(false)
+    await store.loadTasks()
+
+    expect(store.visibleTasks.map((t) => t.id)).toEqual([1, 2, 3])
+  })
+
+  /**
+   * **在途时 `loading` 是 `true`。**
+   *
+   * 界面靠它显示「正在读取」：请求还没回来时列表是空的，
+   * 而这时候**已经有记录了**——不显示「正在读取」就说了一句假话。
+   */
+  it('拉取还在飞的时候 loading 是 true', async () => {
+    let resolveList: (v: unknown) => void = () => {}
+    api.listTaskRuns.mockReset()
+    api.listTaskRuns.mockImplementationOnce(
+      () => new Promise((r) => { resolveList = r }),
+    )
+    const store = useTaskStore()
+
+    const p = store.loadTasks()
+    await flush()
+
+    expect(store.loading, '请求还在飞').toBe(true)
+
+    resolveList([aTask()])
+    await p
+
+    expect(store.loading, '请求回来了').toBe(false)
+  })
+
   it('机器名翻成中文', async () => {
     const store = useTaskStore()
 
@@ -85,6 +134,20 @@ describe('任务中心 store', () => {
     expect(store.jobLabel('generate_article')).toBe('生成文章')
     expect(store.statusLabel('failed')).toBe('失败')
     expect(store.statusLabel('running')).toBe('执行中')
+  })
+
+  /**
+   * **`queued` 与 `success` 的中文名也要测到。**
+   *
+   * 早先只测了 `failed` 与 `running` 两个状态，
+   * 「排队中」与「成功」这两个中文名没人盯着——
+   * 映射表里写错了也没人知道。
+   */
+  it('排队中与成功也翻成中文', () => {
+    const store = useTaskStore()
+
+    expect(store.statusLabel('queued')).toBe('排队中')
+    expect(store.statusLabel('success')).toBe('成功')
   })
 
   it('没见过的机器名原样返回而不是空串', () => {
