@@ -12725,10 +12725,14 @@ fn list_articles_over_ipc_never_returns_another_profile_s_articles() {
 /// 参数名改了、或者中间少一次转换，Option 收到 None
 /// → **静默不筛选、不限条**，界面看着正常，数据是错的。
 ///
-/// **反过来**：传成 snake_case 也要被拒——
-/// 可选参数缺键时 tauri 会当 None 处理（不报错），
+/// **注意**：可选参数**传错名字不会报错**——
+/// tauri 收到缺键的 `Option` 会当 None 处理，
 /// 所以「不传」与「传错名字」长得一模一样，
-/// 这条要**两个都传上**才断得出差别。
+/// 光看「没报错」断不出差别。
+///
+/// 这条要靠**值的变化**来断：键名真被认下时，
+/// `limit` 给 1 就只回一篇、`status` 给 "published" 就一篇不剩；
+/// 键名被忽略（当 None）时，这两种情况**都回三篇**。
 #[test]
 fn list_articles_over_ipc_honours_the_status_and_limit_arguments() {
     let dir = tempfile::tempdir().expect("创建临时目录");
