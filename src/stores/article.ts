@@ -277,16 +277,27 @@ export const useArticleStore = defineStore('article', () => {
    * 退订 = 这些任务的终态我永远收不到，所以必须复位：
    * 不清 `streamingTaskId` 的话，`generating` 会永久为 true——
    * 用户看到的转圈永远不消失，而且没有任何报错。
+   *
+   * **草稿的口径：只回退正文，不动标题**——理由见下面那段注释。
    */
   function stopListening(): void {
     listenGeneration += 1
     streamingTaskId.value = null
-    streaming.value = ''
-    // **草稿跟着流式正文一起清**：退订之后半截正文**永远收不到后续分片**，
+    // **正文回到当前文章的正文**（与生成失败那条路径同口径）：
+    // 退订之后半截正文**永远收不到后续分片**，
     // 留着它就是一段**残缺**的文章摆在编辑框里。
-    // （以前页面侧那个 `watch(() => art.streaming)` 顺手做了这件事，
-    // 草稿挪进 store 后要自己做。）
-    draftBody.value = ''
+    streaming.value = current.value?.contentMd ?? ''
+    // **草稿正文跟 `streaming` 同一口径**：生成期间草稿里装的是**流式正文**，
+    // 退订后那半截再也收不到后续分片 → 回退到当前文章的正文。
+    //
+    // **这不丢用户的东西**：用户自己敲的字在**生成开始时**就已经被清掉了
+    // （见 `generate()` 里的 `syncDraft(null)`），草稿里此时装的是流式正文。
+    draftBody.value = streaming.value
+    // **标题原样保留**：那是用户自己敲的字，**退订事件没有资格销毁它**。
+    //
+    // **为什么不能在退订时清草稿**：`stopListening` 是**对外导出**的，
+    // 将来页面在 `onUnmounted` 里调它时，
+    // 清草稿会把 P0-1 刚修好的「切页丢字」重新引进来。
     // **这次生成也作废了**：归属不明的分片不许再拼进来。
     streamingIpId.value = null
     // **缓冲里的回执也作废**：退订之后不会再有新的事件来认领它们，
@@ -672,7 +683,10 @@ export const useArticleStore = defineStore('article', () => {
       // - 订阅作废是「页面在订阅 resolve 之前就离开了」，那**不是错误**，
       //   返回 `false`，不弹「失败」。
       // 两者都会走到这里，所以要分清：**只有作废那一种才由这里说话**。
-      if (gen !== listenGeneration) toastError('本次生成已取消: 页面已离开')
+      //
+      // **这是中性提示，不是错误**：页面走了，这次生成本来就没跑起来，
+      // 没有谁做错了什么。所以用 `toastInfo`，也不用半角冒号。
+      if (gen !== listenGeneration) toastInfo('本次生成已取消，页面已离开')
       return
     }
     // **入口守卫在订阅之后**：已有生成在进行 → 拒绝这次（连请求都不发）。
@@ -722,9 +736,15 @@ export const useArticleStore = defineStore('article', () => {
       // **这里清空是对的**：生成的是一篇**新文章**，旧正文本来就不该留着。
       // （局部重写正相反——它改的是同一篇，`rewriteSection()` 里**不能**清空。）
       streaming.value = ''
-      // **草稿也跟着清**：以前页面侧那个 `watch(() => art.streaming)` 顺手做了这件事，
-      // 草稿挪进 store 后要自己做——不然编辑框里留着上一篇的正文。
-      draftBody.value = ''
+      // **草稿（标题与正文）一起清**：生成的是一篇**新文章**，
+      // 旧正文本来就不该留着；**标题也一起清**——
+      // 否则「当前没有文章」时用户敲的标题会**留在标题框里**，
+      // 而正文框是空的，一屏自相矛盾。
+      //
+      // **这不会丢用户的字**：`Studio.vue` 的 `onGenerate` 里有 `dirty` 守卫，
+      // 有未保存的改动时那次生成**根本发不出去**。
+      // 所以能走到这里时，标题草稿要么等于当前文章的标题、要么压根没有当前文章。
+      syncDraft(null)
     } finally {
       pendingGenerates.value -= 1
     }
@@ -844,7 +864,8 @@ export const useArticleStore = defineStore('article', () => {
     const subscribed = await withToast(ensureListening(), '订阅生成事件')
     if (!subscribed) {
       // **订阅作废 ≠ 订阅失败**：理由与 `generate()` 一样。
-      if (gen !== listenGeneration) toastError('本次重写已取消: 页面已离开')
+      // **这是中性提示，不是错误**：与「本次生成已取消」同一口径。
+      if (gen !== listenGeneration) toastInfo('本次重写已取消，页面已离开')
       return
     }
     // **入口守卫在订阅之后**：与 `generate()` 同一条规矩——**一次只支持一个生成**。

@@ -10,7 +10,7 @@ import { createPinia, setActivePinia } from 'pinia'
  *
  * 参考 `src/stores/__tests__/ip.test.ts` 的写法。
  */
-const { api, unlisten, toast } = vi.hoisted(() => ({
+const { api, unlisten, toast, info } = vi.hoisted(() => ({
   api: {
     listMaterials: vi.fn(),
     addMaterial: vi.fn(),
@@ -22,6 +22,12 @@ const { api, unlisten, toast } = vi.hoisted(() => ({
   },
   unlisten: vi.fn(),
   toast: vi.fn(),
+  /**
+   * **中性提示的出口，要与 `toastError` 分开**：
+   * 复用同一个 mock 就分不清「弹的是哪种提示」，
+   * 「已取消」这类**不是错误**的提示会被红色错误条吞掉。
+   */
+  info: vi.fn(),
 }))
 
 vi.mock('../../api/material', () => ({
@@ -64,6 +70,10 @@ vi.mock('../../api/events', () => ({
  * `toastError` 是 store 直接弹提示的出口，也得 mock 掉，
  * 否则测试环境里会真的去碰 naive-ui。
  *
+ * **`toastInfo` 也要 mock，而且要与 `toastError` 分开**：
+ * 「本次采集已取消」是**中性提示**，不是错误——
+ * 复用同一个 mock 就分不清「弹的是哪种提示」。
+ *
  * 参考 `src/stores/__tests__/ip.test.ts` 的写法。
  */
 vi.mock('../../api/client', () => ({
@@ -75,6 +85,7 @@ vi.mock('../../api/client', () => ({
     }
   },
   toastError: toast,
+  toastInfo: info,
 }))
 
 import { useMaterialStore } from '../material'
@@ -275,7 +286,9 @@ describe('素材 store', () => {
     // 收不到终态 → 不能把任务算成「正在采集」，否则转圈永远不消失
     expect(store.collecting).toBe(false)
     // 作废不是静默的：要给用户一句中文
-    expect(toast).toHaveBeenCalledWith('本次采集已取消: 页面已离开')
+    // **这是中性提示，不是错误**：用 `toastInfo`，也不用半角冒号。
+    expect(info).toHaveBeenCalledWith('本次采集已取消，页面已离开')
+    expect(toast, '取消不是错误，不该用错误提示').not.toHaveBeenCalled()
     // 订阅没装上 → 不该发起采集
     expect(api.collectMaterials).not.toHaveBeenCalled()
   })

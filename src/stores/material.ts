@@ -16,7 +16,7 @@ import {
   saveSource as saveSourceApi,
 } from '../api/material'
 import { onEvent } from '../api/events'
-import { toastError, withToast } from '../api/client'
+import { toastInfo, withToast } from '../api/client'
 import type { Material, Progress, SourceConfig, SourceConfigInput, TaskRun } from '../types/models'
 
 /**
@@ -360,7 +360,9 @@ export const useMaterialStore = defineStore('material', () => {
       // 两者都用 false/null 表示，调用方分不清，所以这里补一句中文。
       if (gen !== listenGeneration) {
         // **页面已经走了**：状态由 `stopListening()` 复位，这里不用管。
-        toastError('本次采集已取消: 页面已离开')
+        // **这是中性提示，不是错误**：页面走了，这次采集本来就没跑起来，
+        // 没有谁做错了什么。所以用 `toastInfo`，也不用半角冒号。
+        toastInfo('本次采集已取消，页面已离开')
       } else if (progress.value === null && prevProgress) {
         // **订阅失败 = 这次采集压根没开始**：用户看到的应该是**上一轮的汇总**，
         // 不是一片空白。跟下面「请求被拒」是同一个缺陷的另一个出口。

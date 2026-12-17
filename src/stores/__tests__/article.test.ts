@@ -789,8 +789,39 @@ describe('创作台 store', () => {
     release()
     await p
 
-    expect(toast, '要告诉用户这次没跑起来').toHaveBeenCalledWith('本次生成已取消: 页面已离开')
+    expect(info, '要告诉用户这次没跑起来').toHaveBeenCalledWith('本次生成已取消，页面已离开')
     expect(api.generateArticle, '订阅没成就不该发起生成').not.toHaveBeenCalled()
+  })
+
+  /**
+   * **重写还没订阅上就退订了，要说「本次重写已取消」。**
+   *
+   * 与「本次生成已取消」**同一口径**：这是**中性提示**，不是错误——
+   * 页面走了，这次重写本来就没跑起来，没有谁做错了什么。
+   * 所以用 `toastInfo`，也不用半角冒号。
+   */
+  it('重写还没订阅上就退订了，要说「本次重写已取消」', async () => {
+    // 让订阅卡住：我们自己决定它什么时候装上。
+    let release: () => void = () => {}
+    const gate = new Promise<void>((r) => { release = r })
+    vi.mocked(onEvent).mockImplementation(async (name: string, h: (p: unknown) => void) => {
+      await gate
+      ;(handlers[name] ??= []).push(h)
+      return () => {}
+    })
+    const store = useArticleStore()
+    // **先打开一篇文章**：局部重写得有文章才能改
+    await store.selectArticle(1)
+    const p = store.rewriteSection(0, 2)
+    await flush()
+
+    // 页面在订阅装上之前就走了
+    store.stopListening()
+    release()
+    await p
+
+    expect(info, '要告诉用户这次没跑起来').toHaveBeenCalledWith('本次重写已取消，页面已离开')
+    expect(api.regenerateSection, '订阅没成就不该发起重写').not.toHaveBeenCalled()
   })
 
   /**
@@ -1102,7 +1133,7 @@ describe('创作台 store', () => {
     await store.generate(7, null)
 
     expect(toast, '订阅失败要说一句中文').toHaveBeenCalledWith('订阅生成事件失败: 无法订阅事件')
-    expect(toast, '这不是取消，不该说「页面已离开」').not.toHaveBeenCalledWith('本次生成已取消: 页面已离开')
+    expect(info, '这不是取消，不该说「页面已离开」').not.toHaveBeenCalledWith('本次生成已取消，页面已离开')
     expect(api.generateArticle, '订阅没成功就不该发起生成').not.toHaveBeenCalled()
   })
 
@@ -1110,7 +1141,7 @@ describe('创作台 store', () => {
    * **订阅失败且页面已经离开时，只说「本次生成已取消」。**
    *
    * 订阅**既失败又被退订作废**时，本来会弹**两条** toast：
-   * 「订阅生成事件失败: 无法订阅事件」与「本次生成已取消: 页面已离开」。
+   * 「订阅生成事件失败: 无法订阅事件」与「本次生成已取消，页面已离开」。
    *
    * **作废要先判**：页面已经走了，「订阅失败」那句话**没有接收者**；
    * 故障也不会丢——`stopListening()` 已经把 `listening` 缓存清掉，
@@ -1137,7 +1168,7 @@ describe('创作台 store', () => {
     release()
     await p
 
-    expect(toast, '要告诉用户这次没跑起来').toHaveBeenCalledWith('本次生成已取消: 页面已离开')
+    expect(info, '要告诉用户这次没跑起来').toHaveBeenCalledWith('本次生成已取消，页面已离开')
     expect(
       toast,
       '页面已经走了，订阅失败那句没有接收者',
@@ -1702,5 +1733,167 @@ describe('创作台 store', () => {
     expect(store.current, '别人人设的文章不许落进编辑态').toBeNull()
     expect(store.streaming, '别人人设的半截正文必须清掉').toBe('')
     expect(store.draftBody, '草稿也要跟着清').toBe('')
+  })
+
+  /**
+   * **生成成功后，这次的归属要作废**（`streamingIpId` 归 null）。
+   *
+   * **不清的后果**：下一次生成的分片可能被误判成「别人人设的」——
+   * `onChunk` 的守卫是「`streamingIpId` 不是 null 且与当前人设不同就拒收」，
+   * 于是**新生成的那篇**的分片被拒收，正文永远出不来。
+   *
+   * **前置必须先让它非 null**：否则断言恒真（`null` 本来就是初值）。
+   */
+  it('生成成功后，这次生成的归属要作废', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+    expect(store.streamingIpId, '生成中要有归属').toBe(7)
+
+    emit('task://ready', { taskId: 42, article: anArticle(5), report: aReport() })
+
+    expect(store.streamingIpId, '收尾后归属要作废').toBeNull()
+  })
+
+  /**
+   * **回执属于别人人设时（拒收分支），这次的归属也要作废。**
+   *
+   * 拒收 = 这次生成已经收尾了（文章落在别的人设名下）。
+   * 归属还留着的话，下一次生成的分片会被误判成「别人人设的」。
+   */
+  it('回执属于别人人设时，这次生成的归属要作废', async () => {
+    const store = useArticleStore()
+    // **先加载人设的列表**：拒收分支的条件是「当前人设不是 null 且与回执不符」
+    await store.loadArticles(7)
+    await store.generate(7, null)
+    await flush()
+    expect(store.streamingIpId, '生成中要有归属').toBe(7)
+
+    // 回执属于**别人人设** → 走拒收分支
+    emit('task://ready', { taskId: 42, article: anArticle(5, 9), report: aReport() })
+
+    expect(store.streamingIpId, '拒收后归属要作废').toBeNull()
+  })
+
+  /**
+   * **生成失败后，这次的归属也要作废。**
+   *
+   * 失败路径只发终态进度、不发完成回执，那条进度是**唯一**的收尾点——
+   * 归属不清的话就没有别的机会清了。
+   */
+  it('生成失败后，这次生成的归属要作废', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+    expect(store.streamingIpId, '生成中要有归属').toBe(7)
+
+    emit('task://progress', {
+      job: 'generate_article',
+      taskId: 42,
+      pct: 100,
+      msg: '生成失败',
+      done: true,
+    })
+
+    expect(store.streamingIpId, '失败收尾后归属要作废').toBeNull()
+  })
+
+  /**
+   * **刷新同一个人的列表，不许作废在途的「打开某一篇」。**
+   *
+   * `loadArticles()` 里那句 `selectSeq += 1` 只在**换人设**时该 bump：
+   * 同一个人设的列表刷新（`applyReady()` 刷列表走的就是这条路）
+   * bump 了会把用户正在看的那篇的在途请求作废 →
+   * 请求被作废 → `current` 不变 → **界面像是没反应**（点了文章打不开）。
+   */
+  it('刷新同一个人的列表，不许作废在途的「打开某一篇」', async () => {
+    let resolveGet: (v: unknown) => void = () => {}
+    api.getArticle.mockReset()
+    api.getArticle.mockImplementationOnce(
+      () => new Promise((r) => { resolveGet = r }),
+    )
+    const store = useArticleStore()
+    // **先加载人设的列表**：这样后面那次才是「同一个人设的刷新」，
+    // 而不是「换人设」（换人设本来就该作废在途的打开请求）。
+    await store.loadArticles(7)
+
+    // 「打开某一篇」在飞（**不要 await**）
+    const p = store.selectArticle(1)
+    await flush()
+
+    // 同一个人设的列表刷新
+    await store.loadArticles(7)
+
+    // 这时才回来
+    resolveGet(anArticle(1))
+    await p
+
+    expect(store.current?.id, '这次打开没有被打断').toBe(1)
+  })
+
+  /**
+   * **退订不许销毁用户自己敲的标题草稿。**
+   *
+   * 草稿是**用户的字**。退订只是一个事件收不到的通知，
+   * 它没有资格销毁用户敲的东西。
+   *
+   * **更不能清整份草稿**：`stopListening` 是**对外导出**的，
+   * 将来页面在 `onUnmounted` 里调它时，
+   * 清草稿会把 P0-1 刚修好的「切页丢字」重新引进来。
+   */
+  it('退订不许销毁用户自己敲的标题草稿', async () => {
+    const store = useArticleStore()
+    await store.selectArticle(1)
+    store.draftTitle = '用户敲的标题'
+
+    store.stopListening()
+
+    expect(store.draftTitle, '退订没有资格销毁用户敲的字').toBe('用户敲的标题')
+  })
+
+  /**
+   * **退订后正文回到当前文章的正文**，不留半截生成内容。
+   *
+   * 退订之后半截正文**永远收不到后续分片**，
+   * 留着它就是一段**残缺**的文章摆在编辑框里。
+   * 回退到当前文章的正文，与「生成失败」那条路径同一口径。
+   */
+  it('退订后正文回到当前文章的正文，不留半截生成内容', async () => {
+    const store = useArticleStore()
+    // 先打开一篇：生成的是**新**文章，`current` 仍然是这一篇
+    await store.selectArticle(1)
+    await store.generate(7, null)
+    await flush()
+
+    // 流式吐了几段
+    emit('task://stream', { taskId: 42, articleId: null, delta: '半截正文', done: false })
+    expect(store.draftBody, '流式正文先进来').toBe('半截正文')
+
+    store.stopListening()
+
+    expect(store.draftBody, '半截正文不许留在编辑框里').toBe(store.current?.contentMd)
+    expect(store.draftBody, '要回到当前文章的正文').toBe('正文')
+  })
+
+  /**
+   * **生成开始时，标题与正文草稿一起清掉。**
+   *
+   * 生成的是一篇**新文章**：旧正文本来就不该留着，
+   * **标题也一起清**——否则「当前没有文章」时用户敲的标题留在标题框里，
+   * 而正文框是空的，**一屏自相矛盾**。
+   *
+   * **这不会丢用户的字**：`Studio.vue` 的 `onGenerate` 里有 `dirty` 守卫，
+   * 有未保存的改动时那次生成根本发不出去。
+   */
+  it('生成开始时，标题与正文草稿一起清掉', async () => {
+    const store = useArticleStore()
+    await store.selectArticle(1)
+    store.draftTitle = '标题草稿'
+    store.draftBody = '正文草稿'
+
+    await store.generate(7, null)
+
+    expect(store.draftTitle, '标题草稿不许留着').toBe('')
+    expect(store.draftBody, '旧正文不许留着').toBe('')
   })
 })

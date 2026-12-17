@@ -591,4 +591,53 @@ mod tests {
             "短素材应逐字出现在两个分隔符之间"
         );
     }
+
+    /// **`{material}` 必须独占一行**。
+    ///
+    /// 素材块自己带边界标记与多行正文。把它挤在同一行里，
+    /// 模型就分不清哪句是模板、哪句是素材——「输出格式：…」会被当成素材内容，
+    /// 而素材里的换行会把后面的模板整段吞掉。
+    ///
+    /// **两个断言都要**：
+    /// - 模板里**有且仅有一行**是 `{material}`（独占一行）；
+    /// - 渲染后，素材起始分隔符那一行的**前一行**恰好是引导语
+    ///   ——说明素材块从行首开始，没有别的文字粘在它前面。
+    #[test]
+    fn material_placeholder_occupies_a_line_by_itself() {
+        // **有且仅有一行**：去掉首尾空白后恰好等于 `{material}`。
+        let placeholder_lines: Vec<&str> = CURRENT_TEMPLATE
+            .lines()
+            .map(str::trim)
+            .filter(|l| *l == "{material}")
+            .collect();
+        assert_eq!(
+            placeholder_lines.len(),
+            1,
+            "本次段模板里应当**有且仅有一行**是 `{{material}}`（独占一行），实际：{CURRENT_TEMPLATE}"
+        );
+        // **只出现一次**：模板里别处再放一个 `{material}` 就会把素材渲染两遍。
+        assert_eq!(
+            CURRENT_TEMPLATE.matches("{material}").count(),
+            1,
+            "本次段模板里 `{{material}}` 只该出现一次，实际：{CURRENT_TEMPLATE}"
+        );
+
+        // **渲染后，素材块从行首开始**。
+        let preview = build(
+            &profile(),
+            &PromptOptions { material_summary: Some("第一行\n第二行"), ..Default::default() },
+        );
+        let lines: Vec<&str> = preview.current.lines().collect();
+        let i_begin = lines
+            .iter()
+            .position(|l| l.trim() == MATERIAL_BEGIN)
+            .expect("本次段里应有素材起始分隔符");
+        assert!(i_begin > 0, "素材起始分隔符前面应当有引导语那一行：{}", preview.current);
+        assert_eq!(
+            lines[i_begin - 1].trim(),
+            MATERIAL_HEADER,
+            "素材块必须从行首开始（引导语独占一行）：{}",
+            preview.current
+        );
+    }
 }
