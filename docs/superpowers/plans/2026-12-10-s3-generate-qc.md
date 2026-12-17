@@ -6424,7 +6424,7 @@ mod tests {
         let progress_text = log.last_terminal_progress();
         assert!(
             !progress_text.contains(": "),
-            "进度文案不嵌错误详情，不该出现半角「: 」，实际: {progress_text}"
+            "这条进度文案里不该有半角分句冒号（没有要分句的内容），实际: {progress_text}"
         );
         assert!(
             !progress_text.contains('：'),
@@ -11248,11 +11248,12 @@ fn summarize_task(report: &CollectReport) -> String {
 /// 所以那时进度行也带着错误详情——**那一行的分句冒号当时已经被换成全角**
 /// （S2 用 `to_progress_punctuation` 做这件事，Task 16 里那个函数已被删掉），
 /// 所以它**本身并不混排**。
-/// 真正混排的是**更早**的时候：终态进度直接复用任务行的原文，
-/// 错误详情是半角冒号，同一条消息里于是既有全角又有半角。
+/// 真正难看的是**一屏里两种冒号并存**：采集器发的中间进度
+/// （「正在采集：源A」）是全角，最后那条终态进度却是半角——
+/// 用户看到的是「前面全角、最后一条半角」。
 /// 任务中心落地之后，**进度行不必再背第二份错误详情**，
 /// 那个「把半角冒号转成全角」的转写也**整个不需要了**——
-/// 「一条消息里两种冒号并存」从此没有机会发生。
+/// 终态进度从此只有计数，**一个分句冒号都没有**。
 ///
 /// **出错的源数仍然报**：「N 个源出错」是**计数**不是错误详情，
 /// 进度行留着它，用户才知道「这一轮有问题，去任务中心看」。
@@ -11431,9 +11432,8 @@ let s0 = summarize(&r0);
     ///
     /// S2 时这一行带着错误详情，**那一行的分句冒号当时已经被换成全角**
     /// （S2 用 `to_progress_punctuation` 做这件事，Task 16 里那个函数已被删掉），
-    /// 所以它**本身并不混排**——真正混排的是**更早**的时候：
-    /// 终态进度直接复用任务行的原文，错误详情是半角冒号，
-    /// 同一条消息里于是既有全角又有半角。
+    /// 所以它**本身并不混排**——难看的是**一屏里两种冒号并存**：
+    /// 中间那些进度（「正在采集：源A」）是全角，最后这条却是半角。
     ///
     /// S3 任务中心落地后，**任务行**才是诊断入口，
     /// 所以终态进度退回成纯进度文案：只有计数，没有错误详情。
@@ -11791,7 +11791,12 @@ fn collapsed_count(entries: &[FeedEntry]) -> usize {
                 report.truncated += truncated_count(entries.len(), materials.len());
                 // **塌缩的条目也要报出来**：它们会互相覆盖、只剩一条，
                 // 不报的话就是**静默丢数据**。
-                report.collapsed += collapsed_count(&entries) as i64;
+                //
+                // **只数真正处理过的那一段**：`build_materials` 只取前
+                // `MAX_ENTRIES_PER_SOURCE` 条，被上限砍掉的那些**根本没入库**，
+                // 也就谈不上「合并」——数进去就是说了句假话。
+                let taken = entries.len().min(MAX_ENTRIES_PER_SOURCE);
+                report.collapsed += collapsed_count(&entries[..taken]) as i64;
 ```
 
 - [ ] **Step 5: 汇总文案里报出塌缩条数**

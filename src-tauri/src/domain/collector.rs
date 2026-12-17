@@ -374,7 +374,12 @@ where
                 report.truncated += truncated_count(entries.len(), materials.len());
                 // **塌缩的条目也要报出来**：它们会互相覆盖、只剩一条，
                 // 不报的话就是**静默丢数据**。
-                report.collapsed += collapsed_count(&entries) as i64;
+                //
+                // **只数真正处理过的那一段**：`build_materials` 只取前
+                // `MAX_ENTRIES_PER_SOURCE` 条，被上限砍掉的那些**根本没入库**，
+                // 也就谈不上「合并」——数进去就是说了句假话。
+                let taken = entries.len().min(MAX_ENTRIES_PER_SOURCE);
+                report.collapsed += collapsed_count(&entries[..taken]) as i64;
                 let p = pool.clone();
                 let m = materials;
                 match tokio::task::spawn_blocking(move || persist(&p, &m)).await {
@@ -1471,5 +1476,30 @@ mod tests {
             published_at: None,
         }];
         assert_eq!(collapsed_count(&entries), 0, "有链接的条目不该被算成塌缩");
+    }
+
+    /// **有标题但没链接的条目不算塌缩**。
+    ///
+    /// 塌缩的条件是「**既无标题又无链接**」：只有这种条目的指纹才**必然**相同
+    /// （`sha256(source_id \x1f url \x1f title)`，url 与 title 都是空）。
+    ///
+    /// **这条用例是去掉的**：`collapsed_count` 里 `no_url && no_title` 退化成
+    /// 只判 `no_url` 的话，原来那两条用例照样全绿——
+    /// 「有标题」与「有链接」在样例里恰好同时成立，标题那一半没人盯着。
+    /// 这里补上「有标题、没链接」这一种，两半就都钉住了。
+    #[test]
+    fn entries_with_a_title_but_no_link_are_not_counted_as_collapsed() {
+        let entries = [FeedEntry {
+            title: "有标题没链接".to_string(),
+            url: None,
+            summary: None,
+            content: None,
+            published_at: None,
+        }];
+        assert_eq!(
+            collapsed_count(&entries),
+            0,
+            "有标题的条目指纹不是必然相同，不该算塌缩"
+        );
     }
 }

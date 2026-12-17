@@ -110,6 +110,21 @@ const SLOW_FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </channel>
 </rss>"#;
 
+/// **一个「既无标题又无链接」的源**：两个条目都没有 `<title>`，也没有 `<link>`。
+///
+/// 这两个条目的指纹**必然相同**（`sha256(source_id \x1f "" \x1f "(无标题)")`）
+/// → upsert 会把它们**合并成一行**。
+const COLLAPSED_FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+<channel>
+<title>无标题无链接源</title>
+<link>http://127.0.0.1/</link>
+<description>测试</description>
+<item><description>第一个没有标题也没有链接的条目</description></item>
+<item><description>第二个没有标题也没有链接的条目</description></item>
+</channel>
+</rss>"#;
+
 /// 慢端点**真的睡多久**。
 ///
 /// **必须真的睡**（而不是「假装慢」）：撞上限这条分支是靠
@@ -217,6 +232,11 @@ fn start_server() -> u16 {
                     "/private/feed.xml" => {
                         ("200 OK", "application/rss+xml; charset=utf-8", FEED)
                     }
+                    "/collapsed/feed.xml" => (
+                        "200 OK",
+                        "application/rss+xml; charset=utf-8",
+                        COLLAPSED_FEED,
+                    ),
                     // **慢端点**：先真的睡够，再回响应。
                     // 睡在**这条连接的线程**里——每个连接一个线程，
                     // 所以不会挡住别的请求（`/robots.txt` 照常秒回）。
@@ -661,5 +681,38 @@ async fn entries_beyond_the_per_source_limit_are_truncated_and_reported() {
         material::count(&conn, ip_id).expect("计数"),
         50,
         "库里只该有 50 行"
+    );
+}
+
+/// **既无标题又无链接的条目会合并成一行，报告里说得清合并了几条。**
+///
+/// 这是 `report.collapsed` 的**唯一真实判别力来源**：
+/// `collapsed_count` 那个纯函数只验算术，删掉采集循环里
+/// `report.collapsed += …` 那行，现有测试照样全绿。
+///
+/// **场景**：一个源，两个条目都没有标题也没有链接 → 指纹必然相同
+/// → upsert 把它们合并成一行。
+///
+/// **断言**：
+/// - `fetched == 2`（抓到了 2 条）；
+/// - `collapsed == 2`（两条都合并了——**报告里那个数不是摆设**）；
+/// - 库里只有 **1 行**（真的合并了，不只是报了个数）。
+#[tokio::test(flavor = "multi_thread")]
+async fn entries_without_title_or_link_are_merged_and_counted() {
+    http::set_min_interval(Duration::from_millis(10));
+
+    let port = start_server();
+    let (_dir, pool, ip_id) = setup(port, "/collapsed/feed.xml");
+
+    let report = collector::collect_all(pool.clone(), ip_id, |_pct, _msg| {}).await;
+
+    assert_eq!(report.fetched, 2, "应抓到 2 条，实际报告: {report:?}");
+    assert_eq!(report.collapsed, 2, "两条都该算合并，实际报告: {report:?}");
+
+    let conn = db::conn(&pool).expect("取连接");
+    assert_eq!(
+        material::count(&conn, ip_id).expect("计数"),
+        1,
+        "同指纹的两个条目该合并成一行"
     );
 }

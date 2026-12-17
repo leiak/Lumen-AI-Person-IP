@@ -2205,7 +2205,7 @@ mod tests {
         let progress_text = log.last_terminal_progress();
         assert!(
             !progress_text.contains(": "),
-            "进度文案不嵌错误详情，不该出现半角「: 」，实际: {progress_text}"
+            "这条进度文案里不该有半角分句冒号（没有要分句的内容），实际: {progress_text}"
         );
         assert!(
             !progress_text.contains('：'),
