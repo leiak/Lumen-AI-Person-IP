@@ -292,14 +292,27 @@ onUnmounted(() => mat.stopListening())
       </template>
 
       <n-space vertical size="medium">
+        <!--
+          **用 `v-show` 而不是 `v-if`**：naive-ui 的 `n-space` 给每个子元素
+          写死 `key="1"`，而 `v-if` 为假时留下的是一个**注释节点**——
+          它会把 Vue 的头尾同步打断，让中间的壳子落进 keyed diff，
+          扫出一堆重复的 key，报 `[Vue warn]: Duplicate keys found during update: 1`。
+          `v-show` 让子元素**数量恒定**，那条分支就走不到了。
+
+          **这个 `n-space` 里有**两个**条件渲染的子元素**（进度条与进度文案），
+          所以这两个必须**一起**改成 `v-show`——只改一个，剩下那个还会断同步。
+
+          **`v-show` 的元素一直挂在那儿**，所以绑定要**空值安全**：
+          `mat.progress` 为 `null` 时也得能渲染。
+        -->
         <n-progress
-          v-if="mat.progress"
+          v-show="mat.progress != null"
           type="line"
-          :percentage="mat.progress.pct"
-          :status="mat.progress.done ? 'success' : 'default'"
-          :processing="!mat.progress.done"
+          :percentage="mat.progress?.pct ?? 0"
+          :status="mat.progress?.done ? 'success' : 'default'"
+          :processing="mat.progress != null && !mat.progress.done"
         />
-        <n-text v-if="mat.progress" depth="3">{{ progressText }}</n-text>
+        <n-text v-show="mat.progress != null" depth="3">{{ progressText }}</n-text>
 
         <n-spin :show="mat.loading">
           <n-data-table

@@ -370,6 +370,12 @@ fn summarize_counts(report: &CollectReport) -> String {
     if report.truncated > 0 {
         s.push_str(&format!("，{} 条超出单源上限未入库", report.truncated));
     }
+    if report.collapsed > 0 {
+        s.push_str(&format!(
+            "，{} 条条目既无标题又无链接，已合并",
+            report.collapsed
+        ));
+    }
     if !report.errors.is_empty() {
         if report.failed_sources > 0 {
             s.push_str(&format!("，{} 个源出错", report.failed_sources));
@@ -1230,6 +1236,25 @@ mod tests {
         assert!(
             acquire_collect_slot(9005).is_ok(),
             "后台任务结束后，采集位必须被释放"
+        );
+    }
+
+    /// **塌缩的条目数要报出来**——至少不静默。
+    ///
+    /// 这是**计数**不是错误详情，所以任务行与进度行都报。
+    #[test]
+    fn summarize_reports_the_collapsed_count() {
+        let mut r = report();
+        r.collapsed = 2;
+        let s = summarize_task(&r);
+        assert!(
+            s.contains("2 条条目既无标题又无链接"),
+            "应报出被合并的条目数，实际: {s}"
+        );
+        let p = summarize_progress(&r);
+        assert!(
+            p.contains("2 条条目既无标题又无链接"),
+            "进度行也要报出被合并的条目数，实际: {p}"
         );
     }
 }

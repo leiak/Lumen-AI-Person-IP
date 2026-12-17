@@ -18,6 +18,12 @@ pub const MAX_ENTRIES_PER_SOURCE: usize = 50;
 /// 一次采集的总时长上限（秒）。
 pub const COLLECT_TIME_LIMIT_SECS: u64 = 180;
 
+/// 标题缺失时的兜底文案。
+///
+/// **它同时是「这条本来就没有标题」的标记**——
+/// `collapsed_count` 靠它把「解析器补的标题」与「真标题」分开。
+const NO_TITLE: &str = "(无标题)";
+
 /// 从 RSS / Atom 里解析出来的一条条目。
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeedEntry {
@@ -54,7 +60,7 @@ pub fn parse_feed(bytes: &[u8]) -> Result<Vec<FeedEntry>, String> {
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
             .or_else(|| url.clone())
-            .unwrap_or_else(|| "(无标题)".to_string());
+            .unwrap_or_else(|| NO_TITLE.to_string());
 
         out.push(FeedEntry {
             title,
@@ -366,6 +372,9 @@ where
                 // 单源条数上限砍掉的部分必须**报出来**：
                 // 否则报告会写「抓到 300 条，新增 50 条」，用户以为丢了 250 条。
                 report.truncated += truncated_count(entries.len(), materials.len());
+                // **塌缩的条目也要报出来**：它们会互相覆盖、只剩一条，
+                // 不报的话就是**静默丢数据**。
+                report.collapsed += collapsed_count(&entries) as i64;
                 let p = pool.clone();
                 let m = materials;
                 match tokio::task::spawn_blocking(move || persist(&p, &m)).await {
@@ -419,6 +428,28 @@ where
     // 否则用户会先看到这里的「有 N 个源出错」、紧接着看到命令层的另一个数字。
     report.failed_sources = failed_sources as i64;
     report
+}
+
+/// 数一数这个源里有几条「既无标题又无链接」的条目。
+///
+/// **它们会塌缩成一行**：指纹是 `sha256(source_id || SEP || url || SEP || title)`，
+/// 既无标题又无链接的条目指纹完全相同，于是
+/// `ON CONFLICT(ip_id, fingerprint) DO UPDATE` 把它们**互相覆盖**——
+/// 同一个源里有几条就只剩一条，其余静默消失。
+///
+/// **不改指纹公式**（改了会让所有现存素材的指纹全变，
+/// 下次采集把每一行都重插一遍），改为**显式计数**：至少不静默。
+///
+/// **标题是解析器兜底出来的也算**：那是「本来就没有标题」的痕迹。
+fn collapsed_count(entries: &[FeedEntry]) -> usize {
+    entries
+        .iter()
+        .filter(|e| {
+            let no_url = e.url.as_deref().map(str::trim).unwrap_or("").is_empty();
+            let no_title = e.title.trim().is_empty() || e.title.trim() == NO_TITLE;
+            no_url && no_title
+        })
+        .count()
 }
 
 /// 被单源条数上限砍掉的条目数。
@@ -1387,5 +1418,58 @@ mod tests {
         let c = conn(&pool).expect("取连接");
         let n = material::count(&c, ip_id).expect("计数");
         assert_eq!(n, 2, "行数不应增加");
+    }
+
+    /// 「既无标题又无链接」的条目会**塌缩成一行**。
+    ///
+    /// 指纹是 `sha256(source_id || SEP || url || SEP || title)`，
+    /// 这类条目的指纹完全相同，于是 upsert 把它们**互相覆盖**——
+    /// 同一个源里有几条就只剩一条，其余**静默**消失。
+    ///
+    /// **不改指纹公式**（改了会让所有现存素材的指纹全变，
+    /// 下次采集把每一行都重插一遍），改为**显式计数**：至少不静默。
+    #[test]
+    fn collapsed_entries_are_counted() {
+        let entries = [
+            FeedEntry {
+                title: "有标题".to_string(),
+                url: Some("https://example.com/a".to_string()),
+                summary: None,
+                content: None,
+                published_at: None,
+            },
+            FeedEntry {
+                title: NO_TITLE.to_string(),
+                url: None,
+                summary: None,
+                content: None,
+                published_at: None,
+            },
+            FeedEntry {
+                title: NO_TITLE.to_string(),
+                url: None,
+                summary: None,
+                content: None,
+                published_at: None,
+            },
+        ];
+        assert_eq!(
+            collapsed_count(&entries),
+            2,
+            "两条既无标题又无链接的条目应被计数"
+        );
+    }
+
+    /// **有链接的条目不算塌缩**——指纹里有 url，不会撞。
+    #[test]
+    fn entries_with_a_link_are_not_counted_as_collapsed() {
+        let entries = [FeedEntry {
+            title: NO_TITLE.to_string(),
+            url: Some("https://example.com/a".to_string()),
+            summary: None,
+            content: None,
+            published_at: None,
+        }];
+        assert_eq!(collapsed_count(&entries), 0, "有链接的条目不该被算成塌缩");
     }
 }

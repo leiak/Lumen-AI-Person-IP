@@ -181,7 +181,7 @@ export interface PromptPreview {
  * **目前没有任何命令返回它**：后端把采集结果压成一句**中文**写进
  * `task_run.message`（`commands::material::summarize_task`），
  * `collect_materials` 只回 `TaskRun`（此刻 `message` 还是 `null`）。
- * 所以前端**拿不到**这八个字段——
+ * 所以前端**拿不到**这九个字段——
  * 别去 `listTaskRuns()` 的中文里正则抠数字，文案一改就显示错数。
  *
  * 它留在 `types/models.ts` 只是为了**与 Rust 侧一一对应**（后端加字段时这里要跟）。
@@ -194,6 +194,13 @@ export interface CollectReport {
   skipped: number
   /** 被单源条数上限砍掉的条目数。 */
   truncated: number
+  /**
+   * **被合并成一条的条目数**。
+   *
+   * 「既无标题又无链接」的条目指纹相同，upsert 会把它们互相覆盖——
+   * 同一个源里有几条就只剩一条。这是**计数**，会出现在采集的汇总文案里。
+   */
+  collapsed: number
   /**
    * **出错的源**数量（不含系统级错误）。
    *

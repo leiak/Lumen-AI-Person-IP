@@ -198,7 +198,7 @@ S2 放宽过这条（终态进度里保留错误详情，因为当时没有任�
 |---|---|
 | 同一条源里「既无标题又无链接」的条目会**塌缩成一行**（静默丢数据） | **不动指纹公式**（改了会让所有现存素材的指纹全变、下次采集把每行重插一遍）。改为**显式计数**：`CollectReport` 加 `collapsed` 字段，采集器统计「同一个源里有几条既无标题又无链接」，汇总文案里报出来。至少**不静默**。 |
 | 终态进度文案里**保留**了错误详情 | **回退到严格口径**：进度文案不再嵌错误详情，原因只进任务行。前提是 S3 落地**任务中心**页面（`/tasks`）。见 Task 15。 |
-| 采集时控制台报 `[Vue warn]: Duplicate keys found during update: 1` | 根因在第三方（naive-ui 的 `n-space` 给每个子元素写死 `key: 1`）。S3 改 `Materials.vue`：把 `n-space` 里**条件渲染**的子元素改成 `v-show`（子元素数量恒定 → 不触发 keyed diff）。见 Task 17。 |
+| 采集时控制台报 `[Vue warn]: Duplicate keys found during update: 1` | 根因在第三方（naive-ui 的 `n-space` 给每个子元素写死 `key: 1`），但**只有同一个 `n-space` 里有**两个以上**条件渲染（`v-if`）的子元素时才会报**——`v-if` 为假留下的是注释节点，它把 Vue 的头尾同步打断，让中间的壳子落进 keyed diff。S3 改 `Materials.vue` 的**进度区**那个 `n-space`：把它的两个 `v-if` 改成 `v-show`（子元素数量恒定 → 不触发 keyed diff）。见 Task 17。 |
 
 **不在本切片处置**（原样留着，别顺手改）：
 
@@ -11825,27 +11825,53 @@ Expected: 全绿。
 
 ### 17.2 修 `n-space` 的重复键警告
 
-- [ ] **Step 9: 改 `Materials.vue`**
+- [ ] **Step 9: 改 `Materials.vue`——改的是**进度区**那个 `n-space`**
 
-**根因**（naive-ui 2.45.3 的 `es/space/src/Space.mjs`）：
-`Space` 把**每个**子元素包进一个 `<div key="1">`——**每个子元素的 key 都写死是 1**。
-而 `v-if` 为假时，Vue 给的是**注释节点**（`Comment`），naive-ui **不包它**，
-于是子元素数组变成 `[Comment(key=null), div(key=1), div(key=1), …]`。
+**先说清楚触发条件**（已读源码 + 浏览器实测确认，照抄下面这段，别再照旧版本改）：
 
-Vue 的 `patchKeyedChildren` 先做「从开头同步」：第 0 个位置上
-`div` 与 `Comment` **类型不同** → 同步中断 → 走 keyed diff 分支 →
-**扫描新数组的 key，发现两个 `1`** → 报
-`[Vue warn]: Duplicate keys found during update: 1`。
+Vue 3.5.47 的 `patchKeyedChildren`
+（`node_modules/.pnpm/@vue+runtime-core@3.5.47/node_modules/@vue/runtime-core/dist/runtime-core.esm-bundler.js`
+第 6722 行起）分三段：**从开头同步** → **从尾同步** → **keyed diff**。
+**重复键的检查只写在第三段**（`Duplicate keys found during update:`，
+约第 6799 行）。前两段把子元素配平了就直接挂载，**根本不查重复键**。
 
-**改成 `v-show`** 之后，`v-if` 那个位置**永远是一个 div**，
-同步中断不了，keyed diff 那条分支根本走不到 → 警告消失。
+naive-ui 2.45.3 的 `Space`（`es/space/src/Space.mjs`）给**每一个**子元素
+包一层 `<div key="1">`——所有壳子的 key 都一样。
+`v-if` 为假时那个位置留下的是 **Comment**（naive-ui 不包它），
+Comment 与 div **类型不同** → 头尾同步被打断 → 中间的壳子落进 keyed diff
+→ 扫出两个 `key="1"` → 报 `[Vue warn]: Duplicate keys found during update: 1`。
+
+**于是触发条件是**：同一个 `n-space` 里**至少两个**条件渲染（`v-if`）的子元素
+（这样才有两个以上的壳子落进 keyed diff 那段）。
+**只有一个 `v-if` 时进不去那条分支**：中间只剩一个壳子，扫不出重复。
+**`v-for` 的子元素不是元凶**：`v-for` 展开成的是元素不是 Comment，
+头尾同步照样配得平。
+
+**全仓唯一会报的地方是 `src/pages/Materials.vue` 的进度区**（`n-space vertical size="medium"`，
+里面是进度条、进度文案、素材表格三块）：它有**两个**条件渲染的子元素——
+进度条与进度文案都写着 `v-if="mat.progress"`。
+采集一开始，`mat.progress` 从 `null` 变成有值 → 两个位置**同时**从 Comment 变成 div
+→ 报重复键。
+
+**改成 `v-show`**：子元素**数量恒定**，永远是三个 div → 头尾同步配得平
+→ keyed diff 那条分支走不到 → 警告消失。
+
+**`v-if` 换成 `v-show` 不是无脑替换**，有两个后果：
+- **元素一直挂在那儿** → `mat.progress` 为 `null` 时也要能渲染 → 绑定要**空值安全**；
+- **`v-show` 加在组件上**是给组件的**根元素**加 `display: none`，
+  naive-ui 的 `n-progress` / `n-text` 都有根元素 → 生效。
 
 `src/pages/Materials.vue` 里，把
 
 ```vue
-        <n-space v-if="mat.sources.length === 0" align="center">
-          <n-text depth="3">还没有采集源</n-text>
-        </n-space>
+        <n-progress
+          v-if="mat.progress"
+          type="line"
+          :percentage="mat.progress.pct"
+          :status="mat.progress.done ? 'success' : 'default'"
+          :processing="!mat.progress.done"
+        />
+        <n-text v-if="mat.progress" depth="3">{{ progressText }}</n-text>
 ```
 
 改成
@@ -11854,15 +11880,30 @@ Vue 的 `patchKeyedChildren` 先做「从开头同步」：第 0 个位置上
         <!--
           **用 `v-show` 而不是 `v-if`**：naive-ui 的 `n-space` 给每个子元素
           写死 `key="1"`，而 `v-if` 为假时留下的是一个**注释节点**——
-          它会让 Vue 的 keyed diff 扫出一堆重复的 key，
-          报 `[Vue warn]: Duplicate keys found during update: 1`。
-          `v-show` 让这个位置永远是一个真实元素，子元素类型恒定，
-          那条警告就不会再出现。
+          它会把 Vue 的头尾同步打断，让中间的壳子落进 keyed diff，
+          扫出一堆重复的 key，报 `[Vue warn]: Duplicate keys found during update: 1`。
+          `v-show` 让子元素**数量恒定**，那条分支就走不到了。
+
+          **这个 `n-space` 里有**两个**条件渲染的子元素**（进度条与进度文案），
+          所以这两个必须**一起**改成 `v-show`——只改一个，剩下那个还会断同步。
+
+          **`v-show` 的元素一直挂在那儿**，所以绑定要**空值安全**：
+          `mat.progress` 为 `null` 时也得能渲染。
         -->
-        <n-space v-show="mat.sources.length === 0" align="center">
-          <n-text depth="3">还没有采集源</n-text>
-        </n-space>
+        <n-progress
+          v-show="mat.progress != null"
+          type="line"
+          :percentage="mat.progress?.pct ?? 0"
+          :status="mat.progress?.done ? 'success' : 'default'"
+          :processing="mat.progress != null && !mat.progress.done"
+        />
+        <n-text v-show="mat.progress != null" depth="3">{{ progressText }}</n-text>
 ```
+
+**不要改采集源那个 `n-space`**：它只有**一个**条件渲染的子元素（空状态），
+加上 `v-for` 展开的源列表——`v-for` 展开成的是元素不是 Comment，
+头尾同步配得平，**那里从来不会报重复键**。
+（旧版本这一节改的就是它，前提是错的。）
 
 - [ ] **Step 10: 类型检查与构建**
 
@@ -11873,22 +11914,134 @@ pnpm build
 
 Expected: 都成功。
 
-- [ ] **Step 11: 手工验证警告确实没了**
+- [ ] **Step 11: Playwright 复现——证明「改之前会报、改之后不报」**
 
-起开发服务器：
+**光说「理论上不报了」不算数**，要证据。
+用一个**临时** Vite 工程（放仓库里、复用仓库的 `node_modules`、**验完删掉、不许提交**），
+并排放两个 `n-space`，形状照抄 `src/pages/Materials.vue` 的进度区：
 
-```bash
-pnpm dev
+- **形状 A（改之前）**：两个子元素都是 `v-if`；
+- **形状 B（改之后）**：两个子元素都是 `v-show`。
+
+两个都用按钮切换条件，`main.ts` 里挂 `app.config.warnHandler`
+把 Vue 的警告收进 `window.__warnings`。
+
+**必须同时看到两件事**（只看到一件说明不了问题）：
+
+- 切形状 A → `window.__warnings` 里**出现** `Duplicate keys found during update`；
+- 切形状 B → `window.__warnings` 里**没有**这条。
+
+（形状 A 是**阳性对照**：它要是不报，就说明这个复现根本没触发，
+后面「不报」的结论就是空的。）
+
+**最小工程**（四个文件）：
+
+`index.html`：
+
+```html
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>n-space 重复键复现</title>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/main.ts"></script>
+  </body>
+</html>
 ```
 
-在「素材库」页里加**两个**采集源（**两个**才够——一个源时数组里只有一个
-key 为 1 的元素，扫不出重复），观察浏览器控制台：
+`vite.config.ts`：
 
-- **改之前**：出现 `[Vue warn]: Duplicate keys found during update: 1`；
-- **改之后**：不再出现。
+```ts
+import { defineConfig } from 'vite'
+import vue from '@vitejs/plugin-vue'
 
-（改之前这条警告只在「源从 0 个变成 2 个及以上」时出现——
-源一直是 1 个时数组里只有一个 `key="1"`，扫不出重复。）
+export default defineConfig({
+  plugins: [vue()],
+  // 缓存目录**放在仓库外**：本仓库的 `node_modules/.vite` 正被别人用着，
+  // 两个 vite 抢同一个缓存目录会互相删对方的产物。
+  cacheDir: 'C:/Users/wma19/AppData/Local/Temp/s3spec/.vite-cache',
+  server: { port: 5199, strictPort: true },
+})
+```
+
+`main.ts`：
+
+```ts
+import { createApp } from 'vue'
+import App from './App.vue'
+
+const app = createApp(App)
+
+/** 把 Vue 的警告收集起来：断言要看的就是它。 */
+const warnings: string[] = []
+app.config.warnHandler = (msg, _instance, trace) => {
+  warnings.push(`${msg}\n${trace ?? ''}`)
+  console.warn('[VUE-WARN-HANDLER]', msg, trace ?? '')
+}
+;(window as unknown as Record<string, unknown>).__warnings = warnings
+
+app.mount('#app')
+```
+
+`App.vue`：
+
+```vue
+<script setup lang="ts">
+import { ref } from 'vue'
+import { NButton, NEmpty, NProgress, NSpace, NSpin, NText } from 'naive-ui'
+
+const aOn = ref(false)
+const bOn = ref(false)
+</script>
+
+<template>
+  <div>
+    <NSpace vertical size="medium">
+      <NProgress v-if="aOn" type="line" :percentage="50" />
+      <NText v-if="aOn" depth="3">progress 50%</NText>
+      <NSpin :show="false">
+        <NEmpty description="empty" />
+      </NSpin>
+    </NSpace>
+  </div>
+  <div>
+    <NSpace vertical size="medium">
+      <NProgress v-show="bOn" type="line" :percentage="50" />
+      <NText v-show="bOn" depth="3">progress 50%</NText>
+      <NSpin :show="false">
+        <NEmpty description="empty" />
+      </NSpin>
+    </NSpace>
+  </div>
+  <NButton @click="aOn = !aOn">toggle A</NButton>
+  <NButton @click="bOn = !bOn">toggle B</NButton>
+</template>
+```
+
+起服务器（**在临时目录里**，端口 5199）：
+
+```bash
+pnpm exec vite .tmp-nspace-verify --port 5199
+```
+
+用 Playwright 打开 `http://localhost:5199/`，点「toggle A」与「toggle B」，
+数 `window.__warnings` 的条数。
+
+Expected（控制者已实测过）：
+
+```
+[A_two_v_if]   warns_before=0 warns_after=1 dup_lines=1
+   >> Duplicate keys found during update:1Make sure keys are unique. at <Space> at <App>
+[B_two_v_show] warns_before=1 warns_after=1 dup_lines=1
+```
+
+**看两行就够**：形状 A **多出一条**重复键警告（0 → 1），
+形状 B **一条都没有**（1 → 1）。
+
+**验完把 `.tmp-nspace-verify/` 删掉**（临时目录，不许提交）。
 
 - [ ] **Step 12: 提交**
 
