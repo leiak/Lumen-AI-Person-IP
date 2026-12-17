@@ -9485,7 +9485,7 @@ git commit -m "feat(web): 创作台状态——流式正文、质检报告、保
 > **这一页为什么没有单元测试**：本仓库的 vitest 是 `environment: 'node'`，jsdom 31 在本机是坏的，
 > 所以**不许写组件测试**。创作台的行为全部落在**已经测过的**两层里——
 > 状态在 `src/stores/article.ts`（Task 13，40 条测试），
-> 后端调用在 `src/api/article.ts`（Task 12，五条测试）。
+> 后端调用在 `src/api/article.ts`（Task 12，13 条测试）。
 > 这一层只做「把状态画出来、把点击翻译成 store 调用」，靠 `vue-tsc` 与 `pnpm build` 把关。
 
 - [ ] **Step 1: 写 `src/pages/Studio.vue`**
