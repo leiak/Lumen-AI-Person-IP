@@ -168,4 +168,81 @@ describe('任务中心 store', () => {
     expect(store.tasks).toHaveLength(1)
     expect(store.loading).toBe(false)
   })
+
+  /**
+   * **读失败要单独记一笔**：`failed` 为真。
+   *
+   * **「不知道」不等于「没有」**：界面靠它说「读取失败」，
+   * 而不是「还没有任务记录」。
+   */
+  it('读失败时记下 failed', async () => {
+    api.listTaskRuns.mockRejectedValue(new Error('boom'))
+    const store = useTaskStore()
+
+    await store.loadTasks()
+
+    expect(store.failed).toBe(true)
+  })
+
+  /**
+   * **读回来了就把 `failed` 清掉**：上一次失败不代表现在还失败。
+   */
+  it('读成功之后 failed 清掉', async () => {
+    api.listTaskRuns.mockRejectedValue(new Error('boom'))
+    const store = useTaskStore()
+    await store.loadTasks()
+    expect(store.failed).toBe(true)
+
+    api.listTaskRuns.mockResolvedValue([aTask()])
+    await store.loadTasks()
+
+    expect(store.failed).toBe(false)
+    expect(store.tasks).toHaveLength(1)
+  })
+
+  /**
+   * **请求时带上 100 条的上限**。
+   *
+   * `TASK_LIMIT` 是**请求参数**（传给后端当 limit 用），
+   * 不是「只留 100 条」——库里有多少条就显示多少条。
+   * 改这个数字要有测试变红。
+   */
+  it('请求时带上 100 条的上限', async () => {
+    api.listTaskRuns.mockResolvedValue([])
+    const store = useTaskStore()
+
+    await store.loadTasks()
+
+    expect(api.listTaskRuns).toHaveBeenCalledWith(100)
+  })
+
+  /**
+   * **在途保护**：后发起的请求先回来时，**先发起的那个不许写列表**。
+   *
+   * 做法与 `src/stores/material.ts` 的 `materialsSeq` 一样：
+   * 只有最后一次请求能写列表、才能收掉 `loading`。
+   */
+  it('只有最后一次请求能写列表', async () => {
+    let resolveFirst: (v: unknown) => void = () => {}
+    api.listTaskRuns.mockReset()
+    api.listTaskRuns
+      .mockImplementationOnce(() => new Promise((r) => { resolveFirst = r }))
+      .mockImplementationOnce(() => Promise.resolve([aTask({ id: 2 })]))
+    const store = useTaskStore()
+
+    const first = store.loadTasks()
+    await flush()
+    const second = store.loadTasks()
+    await second
+
+    // 第二次先回来：列表是它的。
+    expect(store.tasks.map((t) => t.id)).toEqual([2])
+
+    // 第一次后回来：它是过期的，不许覆盖。
+    resolveFirst([aTask({ id: 1 })])
+    await first
+
+    expect(store.tasks.map((t) => t.id)).toEqual([2])
+    expect(store.loading).toBe(false)
+  })
 })

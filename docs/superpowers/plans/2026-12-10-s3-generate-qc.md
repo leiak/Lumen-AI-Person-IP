@@ -9937,6 +9937,25 @@ const saving = ref(false)
 const ipId = computed(() => ip.currentId)
 /** 创作台只看前 20 条素材，够用又不至于把左栏撑爆。 */
 const usableMaterials = computed(() => mat.materials.slice(0, 20))
+/**
+ * 顶部那条提示的文案。
+ *
+ * **「没有人」与「没选中」是两回事**：
+ * - **正在新建**（`ip.isDraftingNew`）：人设**已经在建了**，只是还没存下来；
+ * - **没选中**：可能是压根没人设，也可能是没选。
+ *
+ * **创作台分不清这两种**：人设列表只在「人设配置」页与「素材」页拉过
+ * （`src/stores/ip.ts` 的 `loadIps()`），创作台**没拉过**——
+ * 所以这里**只说「没选中」**，把「人设配置」指过去，
+ * **不替用户断言「还没有人设」**：
+ * 那是拿「不知道」说成「没有」，与 `src/pages/Settings.vue` 的 `failed` 同一类错。
+ */
+const ipHint = computed(() => {
+  if (ip.isDraftingNew) {
+    return '正在新建人设：先到「人设配置」把新建的这个存下来，再回来生成'
+  }
+  return '还没有选中人设：先到「人设配置」选一个，再回来生成'
+})
 
 /** 质检面板每一行的三种状态。 */
 type QcState = 'ok' | 'warn' | 'info'
@@ -10017,6 +10036,41 @@ const dirty = computed(() => {
   if (art.generating) return false
   return draftTitle.value !== a.title || draftBody.value !== a.contentMd
 })
+/**
+ * **未保存改动的统一提示**。
+ *
+ * **两个通道用同一个字符串**：红条上写什么，弹出来就是什么。
+ * （`src/stores/article.ts` 里是同一处做法。）
+ *
+ * **半角冒号**：这是错误文案，冒号用「: 」。
+ */
+const DIRTY_HINT = '正文有未保存的改动: 先保存，再生成或重写选中段'
+
+/**
+ * 本地「正在发起生成」。
+ *
+ * **`art.generating` 要等 invoke 回来才为真**：从点「生成」到请求返回之间，
+ * 编辑框还是能敲字，而生成结束时整篇换掉 → 那几毫秒里敲进去的字会丢。
+ * 这个 ref 从**点按钮那一刻**起就把编辑框锁上。
+ */
+const starting = ref(false)
+
+/**
+ * 质检面板底下那行说明。
+ *
+ * **面板显示的是上一次保存时的报告**：编辑正文不重算——
+ * 后端只在**保存**与**生成**时算质检，前端不自己算（自己算会与后端漂移）。
+ *
+ * **界面必须说明这一点**：不然用户把正文删到 50 字，
+ * 面板还写着「1200 字 / 通过」，与编辑框里的内容对不上。
+ */
+const qcNote = computed(() => {
+  if (!art.report) return ''
+  if (dirty.value) {
+    return '这份报告是上一次保存时算的；正文改过还没保存，保存后才会重算。'
+  }
+  return '这份报告是上一次保存时算的。'
+})
 
 /**
  * 人设切换时重新拉文章与素材。
@@ -10041,8 +10095,16 @@ watch(
 /**
  * 生成中的正文实时灌进编辑框。
  *
- * 生成期间编辑框是**禁用**的（见模板里的 `:disabled`），
- * 所以这里的覆盖不会吃掉用户刚敲的字。
+ * **用户敲的字不会被吃掉**，两个理由：
+ * - **点「生成」之前必然没有未保存的改动**（`onGenerate` 里有守卫）——
+ *   生成出来的是**新的一篇**，生成结束时整篇换掉，丢不掉任何东西；
+ * - **编辑框从点按钮那一刻起就是禁用的**（`starting` + 模板里的 `:disabled`），
+ *   用户根本敲不了字。
+ *
+ * （原先这里写的是「生成期间编辑框是禁用的，所以覆盖不会吃掉用户刚敲的字」。
+ * 那个说法**站不住**：`art.generating` 要等 invoke 回来才为真，
+ * 点击「生成」到请求返回之间编辑框还能敲字——
+ * 而那一段里敲进去的字，恰恰会被生成结束时整篇换掉的动作吃掉。）
  */
 watch(
   () => art.streaming,
@@ -10077,7 +10139,15 @@ watch(
   { immediate: true },
 )
 
-/** 发起生成。 */
+/**
+ * 发起生成。
+ *
+ * **有未保存的改动就不许生成**：生成出来的是**新的一篇**，
+ * 生成结束时 `current` 被整体换掉 → 编辑框里没保存的改动**被静默丢掉**。
+ *
+ * **按钮不置灰**：置灰了用户只当按钮坏了；这里开口说话，
+ * 告诉他「先保存」（与「重写选中段」同一个口径）。
+ */
 async function onGenerate() {
   const id = ipId.value
   if (id == null) {
@@ -10085,7 +10155,17 @@ async function onGenerate() {
     return
   }
   if (art.generating) return
-  await art.generate(id, materialId.value)
+  if (dirty.value) {
+    toastError(DIRTY_HINT)
+    return
+  }
+  // **从点按钮那一刻就把编辑框锁上**（见 `starting` 的注释）。
+  starting.value = true
+  try {
+    await art.generate(id, materialId.value)
+  } finally {
+    starting.value = false
+  }
 }
 
 /** 取消生成。 */
@@ -10126,7 +10206,7 @@ async function onRewrite() {
   //
   // 按钮已经置灰，这里再自保一道（函数本身也要经得起直接调用）。
   if (dirty.value) {
-    toastError('正文有未保存的改动: 先保存，再重写选中段')
+    toastError(DIRTY_HINT)
     return
   }
   const start = el.selectionStart
@@ -10146,10 +10226,14 @@ async function onRewrite() {
     `n-space` 给不了这种控制。
 
     **顺带把 `n-space` 的重复 key 说清楚**：naive-ui 的 `n-space` 给**每一个**
-    子元素都包一层 `<div key="1">`，所以同一个 `n-space` 里有**两个以上**子元素时，
-    开发模式就会报「Duplicate keys found during update」——
-    **跟 `v-if` 无关**，`v-for` 的子元素也一样重复。
-    那是**全仓既有的、无害的开发期噪音**，不要为了消它改结构。
+    子元素都包一层 `<div key="1">`——所有壳子的 key 都一样。
+    Vue 的重复键检查**只在「keyed diff」那条分支上跑**：
+    头尾两次同步把子元素配平了，剩下的就直接挂载，**不查**重复键；
+    只有剩下**两个以上**壳子落进那条分支，才会报
+    「Duplicate keys found during update」。
+    **条件渲染（`v-if`）的子元素是元凶**：它变成 Comment，
+    会把头尾同步打断，让中间的壳子落进那条分支。
+    本页的 `n-space` 里条件渲染的子元素**一个都没有** → 不会报。
   -->
   <div style="display: flex; flex-direction: column; gap: 16px">
     <n-alert v-if="art.lastError" type="error" :show-icon="false">
@@ -10160,7 +10244,7 @@ async function onRewrite() {
       页面看上去一切正常，像按钮坏了。
     -->
     <n-alert v-if="ipId === null" type="warning" :show-icon="false">
-      还没有选人设：先到「人设配置」建一个，再回来生成
+      {{ ipHint }}
     </n-alert>
 
     <div style="display: flex; gap: 16px; align-items: flex-start">
@@ -10220,7 +10304,12 @@ async function onRewrite() {
         <n-card title="正文" size="small">
           <template #header-extra>
             <n-space>
-              <n-button size="small" type="primary" :loading="art.generating" @click="onGenerate">
+              <n-button
+                size="small"
+                type="primary"
+                :loading="art.generating || starting"
+                @click="onGenerate"
+              >
                 生成
               </n-button>
               <n-button size="small" :disabled="!art.generating" @click="onCancel">取消</n-button>
@@ -10244,7 +10333,7 @@ async function onRewrite() {
               -->
               <n-button
                 size="small"
-                :disabled="!art.current || art.generating || dirty"
+                :disabled="!art.current || art.generating || starting || dirty"
                 @click="onRewrite"
               >
                 重写选中段
@@ -10261,13 +10350,13 @@ async function onRewrite() {
               v-model:value="draftTitle"
               placeholder="标题"
               size="small"
-              :disabled="art.generating"
+              :disabled="art.generating || starting"
             />
             <textarea
               ref="bodyEl"
               v-model="draftBody"
               placeholder="生成后在这里继续编辑"
-              :disabled="art.generating"
+              :disabled="art.generating || starting"
               style="
                 width: 100%;
                 min-height: 420px;
@@ -10284,7 +10373,7 @@ async function onRewrite() {
               命中禁用词「{{ art.report.bannedHits.join('」「') }}」，正文已保存，修改后再发布。
             </n-alert>
             <n-alert v-if="dirty" type="warning" :show-icon="false">
-              正文有未保存的改动：先保存，再重写选中段。
+              {{ DIRTY_HINT }}
             </n-alert>
           </div>
         </n-card>
@@ -10312,6 +10401,12 @@ async function onRewrite() {
             <n-text v-for="(note, i) in art.report.notes" :key="i" depth="3" style="display: block">
               · {{ note }}
             </n-text>
+            <!--
+              **说明这份报告是什么时候算的**：面板显示的是上一次保存时的报告，
+              编辑正文不重算——不说明的话，用户把正文删到 50 字，
+              面板还写着「1200 字 / 通过」，与编辑框里的内容对不上。
+            -->
+            <n-text depth="3" style="display: block">{{ qcNote }}</n-text>
           </n-space>
           <n-text v-else depth="3">还没有质检报告</n-text>
         </n-card>
@@ -10656,6 +10751,83 @@ describe('任务中心 store', () => {
     expect(store.tasks).toHaveLength(1)
     expect(store.loading).toBe(false)
   })
+
+  /**
+   * **读失败要单独记一笔**：`failed` 为真。
+   *
+   * **「不知道」不等于「没有」**：界面靠它说「读取失败」，
+   * 而不是「还没有任务记录」。
+   */
+  it('读失败时记下 failed', async () => {
+    api.listTaskRuns.mockRejectedValue(new Error('boom'))
+    const store = useTaskStore()
+
+    await store.loadTasks()
+
+    expect(store.failed).toBe(true)
+  })
+
+  /**
+   * **读回来了就把 `failed` 清掉**：上一次失败不代表现在还失败。
+   */
+  it('读成功之后 failed 清掉', async () => {
+    api.listTaskRuns.mockRejectedValue(new Error('boom'))
+    const store = useTaskStore()
+    await store.loadTasks()
+    expect(store.failed).toBe(true)
+
+    api.listTaskRuns.mockResolvedValue([aTask()])
+    await store.loadTasks()
+
+    expect(store.failed).toBe(false)
+    expect(store.tasks).toHaveLength(1)
+  })
+
+  /**
+   * **请求时带上 100 条的上限**。
+   *
+   * `TASK_LIMIT` 是**请求参数**（传给后端当 limit 用），
+   * 不是「只留 100 条」——库里有多少条就显示多少条。
+   * 改这个数字要有测试变红。
+   */
+  it('请求时带上 100 条的上限', async () => {
+    api.listTaskRuns.mockResolvedValue([])
+    const store = useTaskStore()
+
+    await store.loadTasks()
+
+    expect(api.listTaskRuns).toHaveBeenCalledWith(100)
+  })
+
+  /**
+   * **在途保护**：后发起的请求先回来时，**先发起的那个不许写列表**。
+   *
+   * 做法与 `src/stores/material.ts` 的 `materialsSeq` 一样：
+   * 只有最后一次请求能写列表、才能收掉 `loading`。
+   */
+  it('只有最后一次请求能写列表', async () => {
+    let resolveFirst: (v: unknown) => void = () => {}
+    api.listTaskRuns.mockReset()
+    api.listTaskRuns
+      .mockImplementationOnce(() => new Promise((r) => { resolveFirst = r }))
+      .mockImplementationOnce(() => Promise.resolve([aTask({ id: 2 })]))
+    const store = useTaskStore()
+
+    const first = store.loadTasks()
+    await flush()
+    const second = store.loadTasks()
+    await second
+
+    // 第二次先回来：列表是它的。
+    expect(store.tasks.map((t) => t.id)).toEqual([2])
+
+    // 第一次后回来：它是过期的，不许覆盖。
+    resolveFirst([aTask({ id: 1 })])
+    await first
+
+    expect(store.tasks.map((t) => t.id)).toEqual([2])
+    expect(store.loading).toBe(false)
+  })
 })
 ```
 
@@ -10710,8 +10882,24 @@ export const useTaskStore = defineStore('task', () => {
   const tasks = ref<TaskRun[]>([])
   /** 正在拉列表。 */
   const loading = ref(false)
+  /**
+   * **上一次读取失败**。
+   *
+   * **「不知道」不等于「没有」**：读失败时列表可能一条都没读到，
+   * 界面若还说「还没有任务记录」，就是在断言「从来没有过任务记录」。
+   * 分法照 `src/pages/Settings.vue` 的 `failed`（本仓库的先例）。
+   */
+  const failed = ref(false)
   /** 只看失败的任务。 */
   const onlyFailed = ref(false)
+
+  /**
+   * **在途请求的序号**。
+   *
+   * 用途与 `src/stores/material.ts` 的 `materialsSeq` 一样：
+   * 只有最后一次请求能写列表、才能收掉 `loading`。
+   */
+  let tasksSeq = 0
 
   /** 界面上要显示的任务。 */
   const visibleTasks = computed(() =>
@@ -10723,14 +10911,29 @@ export const useTaskStore = defineStore('task', () => {
    *
    * **拉失败时保留旧列表**：清空的话，用户会以为「任务都没了」，
    * 而真相只是这一次刷新失败。
+   *
+   * **失败要单独记一笔**：读失败时列表可能一条都没读到，
+   * 界面得能说「读取失败」而不是「还没有任务记录」。
+   *
+   * **在途保护**：只有最后一次请求能写列表、才能收掉 `loading`——
+   * 与 `src/stores/material.ts` 的 `materialsSeq` 同一做法。
    */
   async function loadTasks(): Promise<void> {
+    const seq = ++tasksSeq
     loading.value = true
     try {
       const list = await withToast(listTaskRuns(TASK_LIMIT), '读取任务记录')
-      if (list) tasks.value = list
+      if (seq !== tasksSeq) return
+      if (list) {
+        tasks.value = list
+        failed.value = false
+      } else {
+        failed.value = true
+      }
     } finally {
-      loading.value = false
+      // 只有最后一次请求结束时才把 `loading` 收掉，
+      // 否则第二个请求还在飞、转圈却已经消失。
+      if (seq === tasksSeq) loading.value = false
     }
   }
 
@@ -10747,6 +10950,7 @@ export const useTaskStore = defineStore('task', () => {
   return {
     tasks,
     loading,
+    failed,
     onlyFailed,
     visibleTasks,
     loadTasks,
@@ -10787,15 +10991,22 @@ function statusTagType(status: string): 'default' | 'info' | 'success' | 'error'
 /**
  * 空状态的文案。
  *
- * **原来只有一句「还没有任务记录」**，在两种**可达**的状态下是错的：
+ * **原来只有一句「还没有任务记录」**，在三种**可达**的状态下是错的：
  * - **正在加载**：第一次打开页面时列表还没到，界面说「还没有任务记录」——其实有；
+ * - **读取失败**：`withToast` 失败时返回 `null`，列表可能一条都没读到——
+ *   这时说「还没有任务记录」是在断言「从来没有过任务记录」；
+ *   **「不知道」不等于「没有」**（与 `src/pages/Settings.vue` 的 `failed` 同一道理）；
  * - **「只看失败」打开着、但一条失败都没有**：界面说「还没有任务记录」——
  *   其实有一堆成功的。
+ *
+ * **「读取失败」排在「只看失败」前面**：读失败时可能压根没读到任何一条，
+ * 这时说「没有失败的任务」是在断言「确实没有失败的任务」。
  *
  * 做法照 `src/pages/Materials.vue` 的 `emptyDescription`（本仓库的先例）。
  */
 const emptyDescription = computed(() => {
   if (tasks.loading) return '正在读取任务记录…'
+  if (tasks.failed) return '读取失败，请点「刷新」重试'
   if (tasks.onlyFailed) return '没有失败的任务'
   return '还没有任务记录'
 })
@@ -10842,10 +11053,14 @@ onMounted(() => {
       **空状态放在 `n-space` 外面**：让它独占一整行。
 
       **顺带把 `n-space` 的重复 key 说清楚**：naive-ui 的 `n-space` 给**每一个**
-      子元素都包一层 `<div key="1">`，所以同一个 `n-space` 里有**两个以上**子元素时，
-      开发模式就会报「Duplicate keys found during update」——
-      **跟 `v-if` 无关**，`v-for` 的子元素也一样重复。
-      那是**全仓既有的、无害的开发期噪音**，不要为了消它改结构。
+      子元素都包一层 `<div key="1">`——所有壳子的 key 都一样。
+      Vue 的重复键检查**只在「keyed diff」那条分支上跑**：
+      头尾两次同步把子元素配平了，剩下的就直接挂载，**不查**重复键；
+      只有剩下**两个以上**壳子落进那条分支，才会报
+      「Duplicate keys found during update」。
+      **条件渲染（`v-if`）的子元素是元凶**：它变成 Comment，
+      会把头尾同步打断，让中间的壳子落进那条分支。
+      本页的 `n-space` 里条件渲染的子元素**最多只有一个** → 不会报。
     -->
     <n-empty v-if="tasks.visibleTasks.length === 0" :description="emptyDescription" />
   </n-card>

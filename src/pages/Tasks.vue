@@ -16,15 +16,22 @@ function statusTagType(status: string): 'default' | 'info' | 'success' | 'error'
 /**
  * 空状态的文案。
  *
- * **原来只有一句「还没有任务记录」**，在两种**可达**的状态下是错的：
+ * **原来只有一句「还没有任务记录」**，在三种**可达**的状态下是错的：
  * - **正在加载**：第一次打开页面时列表还没到，界面说「还没有任务记录」——其实有；
+ * - **读取失败**：`withToast` 失败时返回 `null`，列表可能一条都没读到——
+ *   这时说「还没有任务记录」是在断言「从来没有过任务记录」；
+ *   **「不知道」不等于「没有」**（与 `src/pages/Settings.vue` 的 `failed` 同一道理）；
  * - **「只看失败」打开着、但一条失败都没有**：界面说「还没有任务记录」——
  *   其实有一堆成功的。
+ *
+ * **「读取失败」排在「只看失败」前面**：读失败时可能压根没读到任何一条，
+ * 这时说「没有失败的任务」是在断言「确实没有失败的任务」。
  *
  * 做法照 `src/pages/Materials.vue` 的 `emptyDescription`（本仓库的先例）。
  */
 const emptyDescription = computed(() => {
   if (tasks.loading) return '正在读取任务记录…'
+  if (tasks.failed) return '读取失败，请点「刷新」重试'
   if (tasks.onlyFailed) return '没有失败的任务'
   return '还没有任务记录'
 })
@@ -71,10 +78,14 @@ onMounted(() => {
       **空状态放在 `n-space` 外面**：让它独占一整行。
 
       **顺带把 `n-space` 的重复 key 说清楚**：naive-ui 的 `n-space` 给**每一个**
-      子元素都包一层 `<div key="1">`，所以同一个 `n-space` 里有**两个以上**子元素时，
-      开发模式就会报「Duplicate keys found during update」——
-      **跟 `v-if` 无关**，`v-for` 的子元素也一样重复。
-      那是**全仓既有的、无害的开发期噪音**，不要为了消它改结构。
+      子元素都包一层 `<div key="1">`——所有壳子的 key 都一样。
+      Vue 的重复键检查**只在「keyed diff」那条分支上跑**：
+      头尾两次同步把子元素配平了，剩下的就直接挂载，**不查**重复键；
+      只有剩下**两个以上**壳子落进那条分支，才会报
+      「Duplicate keys found during update」。
+      **条件渲染（`v-if`）的子元素是元凶**：它变成 Comment，
+      会把头尾同步打断，让中间的壳子落进那条分支。
+      本页的 `n-space` 里条件渲染的子元素**最多只有一个** → 不会报。
     -->
     <n-empty v-if="tasks.visibleTasks.length === 0" :description="emptyDescription" />
   </n-card>

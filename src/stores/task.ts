@@ -36,8 +36,24 @@ export const useTaskStore = defineStore('task', () => {
   const tasks = ref<TaskRun[]>([])
   /** 正在拉列表。 */
   const loading = ref(false)
+  /**
+   * **上一次读取失败**。
+   *
+   * **「不知道」不等于「没有」**：读失败时列表可能一条都没读到，
+   * 界面若还说「还没有任务记录」，就是在断言「从来没有过任务记录」。
+   * 分法照 `src/pages/Settings.vue` 的 `failed`（本仓库的先例）。
+   */
+  const failed = ref(false)
   /** 只看失败的任务。 */
   const onlyFailed = ref(false)
+
+  /**
+   * **在途请求的序号**。
+   *
+   * 用途与 `src/stores/material.ts` 的 `materialsSeq` 一样：
+   * 只有最后一次请求能写列表、才能收掉 `loading`。
+   */
+  let tasksSeq = 0
 
   /** 界面上要显示的任务。 */
   const visibleTasks = computed(() =>
@@ -49,14 +65,29 @@ export const useTaskStore = defineStore('task', () => {
    *
    * **拉失败时保留旧列表**：清空的话，用户会以为「任务都没了」，
    * 而真相只是这一次刷新失败。
+   *
+   * **失败要单独记一笔**：读失败时列表可能一条都没读到，
+   * 界面得能说「读取失败」而不是「还没有任务记录」。
+   *
+   * **在途保护**：只有最后一次请求能写列表、才能收掉 `loading`——
+   * 与 `src/stores/material.ts` 的 `materialsSeq` 同一做法。
    */
   async function loadTasks(): Promise<void> {
+    const seq = ++tasksSeq
     loading.value = true
     try {
       const list = await withToast(listTaskRuns(TASK_LIMIT), '读取任务记录')
-      if (list) tasks.value = list
+      if (seq !== tasksSeq) return
+      if (list) {
+        tasks.value = list
+        failed.value = false
+      } else {
+        failed.value = true
+      }
     } finally {
-      loading.value = false
+      // 只有最后一次请求结束时才把 `loading` 收掉，
+      // 否则第二个请求还在飞、转圈却已经消失。
+      if (seq === tasksSeq) loading.value = false
     }
   }
 
@@ -73,6 +104,7 @@ export const useTaskStore = defineStore('task', () => {
   return {
     tasks,
     loading,
+    failed,
     onlyFailed,
     visibleTasks,
     loadTasks,
