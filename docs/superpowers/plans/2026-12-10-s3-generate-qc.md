@@ -10664,6 +10664,7 @@ git commit -m "feat(web): 任务中心——任务记录列表与失败筛选"
 **Files:**
 - Modify: `src-tauri/src/commands/material.rs`
 - Modify: `src-tauri/src/domain/collector.rs`
+- Modify: `src/types/models.ts`
 
 > **Task 6 的那张「保留」表里提到 `to_progress_punctuation`**——它在本任务里被删掉。
 > 那是计划演进，不是矛盾：Task 6 负责搬家，Task 16 负责口径。
@@ -11042,7 +11043,23 @@ let s0 = summarize(&r0);
                 // 它会被 `summarize_task` 串成一整句给用户看。原始信息只进日志。
 ```
 
-- [ ] **Step 8: 跑测试**
+- [ ] **Step 8: 改前端类型里的过期函数名**
+
+`summarize` 改名成 `summarize_task` 之后，前端类型里指着旧名字的注释就指空了。
+
+`src/types/models.ts` 里，把
+
+```ts
+ * `task_run.message`（`commands::material::summarize`），
+```
+
+换成
+
+```ts
+ * `task_run.message`（`commands::material::summarize_task`），
+```
+
+- [ ] **Step 9: 跑测试**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -11055,17 +11072,17 @@ Expected: 全绿。**特别确认**这三条还在（名字变了）：
 - `the_terminal_progress_message_does_not_embed_the_error_details`
 - `the_terminal_progress_message_has_no_stray_separator_without_errors`
 
-- [ ] **Step 9: 提交**
+- [ ] **Step 10: 提交**
 
 ```bash
-git add src-tauri/src/commands/material.rs src-tauri/src/domain/collector.rs
+git add src-tauri/src/commands/material.rs src-tauri/src/domain/collector.rs src/types/models.ts
 git commit -m "fix(domain): 回退严格口径——终态进度不再嵌错误文案，详情只留在任务行"
 ```
 
-- [ ] **Step 10: 变异测试——把回退撤掉，测试必须红**
+- [ ] **Step 11: 变异测试——把回退撤掉，测试必须红**
 
 **先提交再变异**：`git checkout --` 会把整个文件的改动全还原掉，
-不先提交的话前面 8 步的工作会一起丢。
+不先提交的话前面 10 步的工作会一起丢。
 
 把 `summarize_progress` 改回带错误详情：
 
@@ -11323,6 +11340,22 @@ fn collapsed_count(entries: &[FeedEntry]) -> usize {
    * 同一个源里有几条就只剩一条。这是**计数**，会出现在采集的汇总文案里。
    */
   collapsed: number
+```
+
+**再把接口上方那段文档注释里的字段个数改掉**：这个接口的文档注释写着
+「所以前端**拿不到**这八个字段」——加了 `collapsed` 之后是**九个**，
+数字不跟着改，注释就在说假话。
+
+把
+
+```ts
+ * 所以前端**拿不到**这八个字段——
+```
+
+换成
+
+```ts
+ * 所以前端**拿不到**这九个字段——
 ```
 
 - [ ] **Step 8: 跑测试**
@@ -11759,7 +11792,7 @@ git commit -m "test: 生成流水线的端到端测试"
 //! 会**编译报错**。
 
 use ip_desk_lib::commands::article;
-use ip_desk_lib::domain::{generate, ip_profile};
+use ip_desk_lib::domain::{generate, ip_profile, task_run};
 use ip_desk_lib::infra::config::SettingsStore;
 use ip_desk_lib::infra::db;
 use ip_desk_lib::models::{Article, IpProfile};
@@ -11920,14 +11953,22 @@ fn get_article_over_ipc_returns_camel_case_fields() {
 }
 
 /// **取消任务的参数名是 `taskId`**。
+///
+/// **必须先种一条真任务**：命令拿到 `task_id` 之后**先读任务行**，
+/// 读不到就拒绝（「用户点错了一个任务」）——那是业务校验，
+/// 不是参数名的锅。所以这里先建一条 `running` 的任务再取消它。
 #[test]
 fn cancel_generate_over_ipc_uses_the_camel_case_task_id() {
     let dir = tempfile::tempdir().expect("创建临时目录");
     let app = mock_app(dir.path());
+    let pool = app.state::<AppState>().db().clone();
+    let c = db::conn(&pool).expect("取连接");
+    let t = task_run::start(&c, "generate_article").expect("创建任务");
+    task_run::mark_running(&c, t.id).expect("标记运行");
 
-    invoke(&app, "cancel_generate", json!({ "taskId": 7 })).expect("camelCase 应成功");
+    invoke(&app, "cancel_generate", json!({ "taskId": t.id })).expect("camelCase 应成功");
 
-    let err = invoke(&app, "cancel_generate", json!({ "task_id": 7 }))
+    let err = invoke(&app, "cancel_generate", json!({ "task_id": t.id }))
         .expect_err("snake_case 的 task_id 必须被拒绝");
     let msg = err.to_string();
     assert!(
@@ -12006,5 +12047,5 @@ Expected: 三条命令全部退出码 0。
 
 ```bash
 git add docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md
-git commit -m "docs: S3 切片计划就绪"
+git commit -m "docs: S3 切片验收完成"
 ```
