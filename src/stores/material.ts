@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, onScopeDispose, ref } from 'vue'
 import {
   addMaterial,
+  COLLECT_JOB,
   collectMaterials,
   deleteSource,
   listMaterials,
@@ -150,6 +151,14 @@ export const useMaterialStore = defineStore('material', () => {
 
   /** 处理一条进度事件。 */
   function onProgress(p: Progress): void {
+    // **按 job 过滤**：素材 store 与创作台 store 订阅**同一个** `task://progress` 事件。
+    // 不过滤的话，创作台的生成进度会串进素材页——素材库顶部出现一条
+    // 写着「生成完成，共 1234 字」的进度条，连「谁的人设在采」的前缀也没了。
+    //
+    // **job 名从 api 层 import**（`COLLECT_JOB`），不在这里手抄：
+    // 抄的那份会与后端漂移，而后端一改名，正常的采集进度会被**全部挡掉**——
+    // 进度条永远不出现，而且没有任何报错。
+    if (p.job !== COLLECT_JOB) return
     progress.value = p
     // **记下这条进度属于哪个人设**（任务→人设的映射在终态之前一直留着，
     // 终态那条事件才把它删掉）。拿不到就是「不知道」——

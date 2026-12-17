@@ -65,6 +65,29 @@ export function toastError(message: string): void {
   messageApi().error(message)
 }
 
+/**
+ * 弹一条**中性**提示（不是错误）。
+ *
+ * **什么时候用**：事情**没有出错**，但也不能静默——
+ * 「已请求取消」「在别的人设下生成完成」这类。
+ * 用 `toastError` 弹会把它们显示成红色，用户读成失败。
+ *
+ * **中性提示不用半角冒号**：「: 」是错误文案的口径（「动作: 原因」），
+ * 中性提示没有「原因」要交代，就别用冒号。
+ */
+export function toastInfo(message: string): void {
+  messageApi().info(message)
+}
+
+/**
+ * 弹一条**成功**提示。
+ *
+ * 与 `toastInfo` 同一套口径：**不是错误**，所以不用半角冒号。
+ */
+export function toastSuccess(message: string): void {
+  messageApi().success(message)
+}
+
 export function invokeApi<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   return invoke<T>(cmd, args)
 }

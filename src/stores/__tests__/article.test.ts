@@ -6,7 +6,7 @@ import { createPinia, setActivePinia } from 'pinia'
  * 而 `import` 语句又比模块体先执行。若把 `vi.fn()` 写在普通 `const` 里，
  * 工厂在模块体执行**之前**就跑到了 → 变量还在 TDZ。
  */
-const { api, toast } = vi.hoisted(() => ({
+const { api, toast, info } = vi.hoisted(() => ({
   api: {
     listArticles: vi.fn(),
     getArticle: vi.fn(),
@@ -17,6 +17,12 @@ const { api, toast } = vi.hoisted(() => ({
     parseQualityReport: vi.fn(),
   },
   toast: vi.fn(),
+  /**
+   * **中性提示的出口，要与 `toastError` 分开**：
+   * 复用同一个 mock 就分不清「弹的是哪种提示」，
+   * 「取消已受理」这类**不是错误**的提示会被红色错误条吞掉。
+   */
+  info: vi.fn(),
 }))
 
 vi.mock('../../api/article', () => ({
@@ -91,6 +97,7 @@ vi.mock('../../api/client', () => ({
     }
   },
   toastError: toast,
+  toastInfo: info,
 }))
 
 import { useArticleStore } from '../article'
@@ -151,6 +158,7 @@ describe('创作台 store', () => {
     setActivePinia(createPinia())
     for (const k of Object.keys(handlers)) delete handlers[k]
     vi.mocked(toast).mockReset()
+    vi.mocked(info).mockReset()
     for (const fn of Object.values(api)) vi.mocked(fn).mockReset()
     // **事件订阅的 mock 也要重置**：否则上一条测试订过的次数会被算到下一条头上，
     // 「只订阅一次」那条断言就成了假阳性。
@@ -1237,7 +1245,10 @@ describe('创作台 store', () => {
     expect(store.current, '别人人设的文章不许落进编辑态').toBeNull()
     expect(store.report, '质检报告也不许落进编辑态').toBeNull()
     expect(store.streaming, '流式正文也不许落进编辑态').toBe('')
-    expect(toast, '要告诉用户文章在哪').toHaveBeenCalledWith('文章已在原人设下生成完成: 切回原人设就能看到')
+    // **这不是错误**：文章已经生成成功了，只是它属于别的人设。
+    // 所以用**中性**提示，不用红色错误条，也不用半角冒号。
+    expect(info, '要告诉用户文章在哪').toHaveBeenCalledWith('文章已在原人设下生成完成，切回原人设就能看到')
+    expect(toast, '这不是错误，不该用错误提示').not.toHaveBeenCalled()
   })
 
   /**
@@ -1387,7 +1398,9 @@ describe('创作台 store', () => {
     await store.cancel()
 
     expect(api.cancelGenerate).toHaveBeenCalledWith(42)
-    expect(toast).toHaveBeenCalledWith('已请求取消，模型会把这一篇跑完才作废，这次的结果不会保留')
+    // **取消已受理不是错误**：用**中性**提示，别弹成红色。
+    expect(info).toHaveBeenCalledWith('已请求取消，模型会把这一篇跑完才作废，这次的结果不会保留')
+    expect(toast, '取消不是错误，不该用错误提示').not.toHaveBeenCalled()
   })
 
   /**
@@ -1454,5 +1467,240 @@ describe('创作台 store', () => {
 
     expect(store.lastError).toBe('生成已取消（任务结果未能写入数据库）')
     expect(store.lastError).not.toContain('详情见任务中心')
+  })
+
+  /**
+   * **草稿归 store 管。**
+   *
+   * 早先草稿是**页面本地的 ref**：切换路由把组件销毁 → 那个 ref 跟着没了 →
+   * 用户刚敲的字**静默丢失**，没有任何提示，`dirty` 还变回 false。
+   *
+   * 现在草稿在 store 里（store 跨路由存活），离开页面再回来时
+   * 编辑框里还是刚才那段。
+   */
+  it('选中一篇文章后，草稿在 store 里，内容就是那篇的标题与正文', async () => {
+    const store = useArticleStore()
+
+    await store.selectArticle(1)
+
+    expect(store.draftTitle, '草稿标题就是那篇的标题').toBe('标题')
+    expect(store.draftBody, '草稿正文就是那篇的正文').toBe('正文')
+  })
+
+  /**
+   * **换人设时草稿要跟着清空。**
+   *
+   * 编辑框里若还留着上一个人设的正文，用户改一改点保存 →
+   * **写回上一个人设名下**。用户以为在写新人设的东西。
+   */
+  it('换人设时草稿要跟着清空', async () => {
+    const store = useArticleStore()
+    await store.selectArticle(1)
+    store.draftBody = '用户敲的字'
+
+    await store.loadArticles(8)
+
+    expect(store.draftBody, '不许把上一个人设的草稿带过去').toBe('')
+    expect(store.draftTitle, '标题草稿也要清').toBe('')
+  })
+
+  /**
+   * **刷新同一个人的列表不许冲掉草稿。**
+   *
+   * `applyReady()` 刷列表走的就是 `loadArticles(同一个 id)` 这条路。
+   * 清了草稿就把用户正在看的东西抹掉——而生成刚完成时正是走这条路。
+   */
+  it('刷新同一个人的列表不许冲掉草稿', async () => {
+    const store = useArticleStore()
+    await store.loadArticles(7)
+    await store.selectArticle(1)
+    store.draftBody = '用户敲的字'
+
+    await store.loadArticles(7)
+
+    expect(store.draftBody, '列表刷新不许把草稿冲掉').toBe('用户敲的字')
+  })
+
+  /**
+   * **选中另一篇时草稿换成那篇的。**
+   *
+   * 否则编辑框里留着上一篇的正文，用户一点保存就把它写进刚打开的那篇。
+   */
+  it('选中另一篇时草稿换成那篇的', async () => {
+    const articleA = { ...anArticle(1), title: '甲的标题', contentMd: '甲的正文' }
+    const articleB = { ...anArticle(2), title: '乙的标题', contentMd: '乙的正文' }
+    api.getArticle.mockReset()
+    api.getArticle.mockResolvedValueOnce(articleA).mockResolvedValueOnce(articleB)
+    const store = useArticleStore()
+
+    await store.selectArticle(1)
+    store.draftBody = '用户敲的字'
+    await store.selectArticle(2)
+
+    expect(store.draftTitle).toBe('乙的标题')
+    expect(store.draftBody, '草稿要换成刚选中的那篇').toBe('乙的正文')
+  })
+
+  /**
+   * **保存成功后不再算脏。**
+   *
+   * 用户可能输入了带首尾空白的标题，服务端会 trim。
+   * 不同步草稿的话，保存成功后草稿仍与库里那篇不一致 →
+   * 界面还在说「有未保存的改动」，而正文明明已经存进去了。
+   */
+  it('保存成功后草稿与库里那篇对齐，不再算脏', async () => {
+    const store = useArticleStore()
+    await store.selectArticle(1)
+    // **服务端会把标题的首尾空白 trim 掉**
+    api.saveDraft.mockReset()
+    api.saveDraft.mockImplementation(async (_id: number, title: string) => ({
+      ...anArticle(1),
+      title: title.trim(),
+      contentMd: '新正文',
+    }))
+    // 用户敲进去的样子
+    store.draftTitle = '  标题  '
+    store.draftBody = '新正文'
+
+    const ok = await store.save('  标题  ', '新正文')
+
+    expect(ok).toBe(true)
+    expect(store.draftTitle, '标题要跟着服务端 trim 过的来').toBe('标题')
+    expect(store.draftBody, '正文要跟着服务端存进去的来').toBe('新正文')
+    expect(store.draftTitle, '标题不许与库里那篇不一致').toBe(store.current?.title)
+    expect(store.draftBody, '正文不许与库里那篇不一致').toBe(store.current?.contentMd)
+  })
+
+  /**
+   * **生成中编辑框显示的是流式正文。**
+   *
+   * 这样离开页面再回来时，编辑框里是**正在生成的那一段**，
+   * 而不是上一段。
+   */
+  it('生成中编辑框显示的是流式正文', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    emit('task://stream', { taskId: 42, articleId: null, delta: '第一段', done: false })
+    emit('task://stream', { taskId: 42, articleId: null, delta: '第二段', done: false })
+
+    expect(store.draftBody, '生成中编辑框显示流式正文').toBe('第一段第二段')
+  })
+
+  /**
+   * **生成新文章时，草稿要跟着旧正文一起清掉。**
+   *
+   * 生成的是一篇**新文章**，旧正文本来就不该留着。
+   */
+  it('生成新文章时草稿要跟着旧正文一起清掉', async () => {
+    const store = useArticleStore()
+    await store.selectArticle(1)
+    expect(store.draftBody, '先打开一篇，草稿里有正文').toBe('正文')
+
+    await store.generate(7, null)
+
+    expect(store.draftBody, '旧正文不许留着').toBe('')
+  })
+
+  /**
+   * **后到的响应不许把用户的选择改回去。**
+   *
+   * 文章列表里点甲、隔几百毫秒点乙 → `getArticle(甲)` 后到 →
+   * `current` = 甲、编辑框 = 甲的正文、列表高亮甲——
+   * 而用户最后点的是乙，被**静默回退**，无报错、无提示。
+   */
+  it('后到的响应不许把用户的选择改回去', async () => {
+    let resolveFirst: (v: unknown) => void = () => {}
+    const first = new Promise((r) => { resolveFirst = r })
+    api.getArticle.mockReset()
+    api.getArticle
+      // 甲：慢
+      .mockImplementationOnce(() => first)
+      // 乙：快
+      .mockResolvedValueOnce({ ...anArticle(2), title: '第二篇' })
+    const store = useArticleStore()
+
+    const p1 = store.selectArticle(1)
+    const p2 = store.selectArticle(2)
+    await p2
+
+    expect(store.current?.id, '第二篇先到').toBe(2)
+
+    // 甲这时才返回（过期）
+    resolveFirst({ ...anArticle(1), title: '第一篇' })
+    await p1
+
+    expect(store.current?.id, '后到的响应不许把选择改回去').toBe(2)
+    expect(store.draftTitle, '草稿也不许被旧响应换掉').toBe('第二篇')
+  })
+
+  /**
+   * **生成完成后，草稿要换成刚生成的那篇。**
+   *
+   * 回执到了之后 `current` 换成了新文章，编辑框要跟着换——
+   * 否则用户接着编辑的还是上一篇的正文，一点保存就把新文章覆盖了。
+   */
+  it('生成完成后，草稿换成刚生成的那篇', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    emit('task://ready', {
+      taskId: 42,
+      article: { ...anArticle(5), title: '新文章', contentMd: '新正文' },
+      report: aReport(),
+    })
+
+    expect(store.current?.id).toBe(5)
+    expect(store.draftTitle, '草稿标题要换成新文章的').toBe('新文章')
+    expect(store.draftBody, '草稿正文要换成新文章的').toBe('新正文')
+  })
+
+  /**
+   * **别人人设的分片不许拼进来。**
+   *
+   * 点「生成」→ 生成期间切到别的人设 → 迟到的分片仍被认领 →
+   * 编辑框里出现**属于别人人设**的半截文章，而界面在当前人设的名下 →
+   * 那段文字**存不进去也删不掉**。
+   */
+  it('别人人设的分片不许拼进来', async () => {
+    const store = useArticleStore()
+    await store.loadArticles(7)
+    await store.generate(7, null)
+    await flush()
+
+    // 生成期间切到别的人设
+    await store.loadArticles(8)
+
+    // 甲人设的迟到分片：task id 还是对的那个
+    emit('task://stream', { taskId: 42, articleId: null, delta: '甲的半截正文', done: false })
+
+    expect(store.streaming, '别人人设的分片不许拼进来').not.toContain('甲的半截正文')
+    expect(store.draftBody, '草稿里也不许有别人人设的分片').not.toContain('甲的半截正文')
+  })
+
+  /**
+   * **回执属于别人人设时，要把流式正文清掉。**
+   *
+   * 拒收时编辑框里那段是**别人人设**的内容——
+   * 留着它就是在当前人设的名下显示别人的半截文章。
+   */
+  it('回执属于别人人设时，要把流式正文清掉', async () => {
+    const store = useArticleStore()
+    await store.loadArticles(7)
+    await store.generate(7, null)
+    await flush()
+
+    // 甲人设的半截正文已经在流式缓冲区里
+    emit('task://stream', { taskId: 42, articleId: null, delta: '甲的半截正文', done: false })
+    expect(store.streaming, '半截正文先进来').toBe('甲的半截正文')
+
+    // 回执属于**别人人设**（不是当前在看的人设）→ 拒收
+    emit('task://ready', { taskId: 42, article: anArticle(5, 9), report: aReport() })
+
+    expect(store.current, '别人人设的文章不许落进编辑态').toBeNull()
+    expect(store.streaming, '别人人设的半截正文必须清掉').toBe('')
+    expect(store.draftBody, '草稿也要跟着清').toBe('')
   })
 })

@@ -26,6 +26,12 @@ const { api, unlisten, toast } = vi.hoisted(() => ({
 
 vi.mock('../../api/material', () => ({
   PROGRESS_EVENT: 'task://progress',
+  /**
+   * **必须补上 `COLLECT_JOB`**：store 用它做 job 过滤。
+   * 不 mock 它的话，store import 到的是 `undefined` →
+   * 过滤条件恒为真 → 正常的采集进度也被挡掉（正例会红）。
+   */
+  COLLECT_JOB: 'collect_materials',
   listMaterials: api.listMaterials,
   addMaterial: api.addMaterial,
   collectMaterials: api.collectMaterials,
@@ -968,5 +974,54 @@ describe('素材 store', () => {
     expect(store.progressByTask[1], '没跑完的那条要清掉（终态永远收不到）').toBeUndefined()
     expect(store.progressByTask[2]?.msg, '跑完的汇总要留着').toBe('甲完成')
     expect(store.progressByTask[3]?.msg, '跑完的汇总要留着').toBe('乙完成')
+  })
+
+  /**
+   * **别的 job 的进度不许写进素材 store。**
+   *
+   * 素材 store 与创作台 store 订阅**同一个** `task://progress` 事件。
+   * 不过滤的话，在创作台点「生成」→ 切到素材库页 →
+   * 后端发一条 job 是 `generate_article` 的进度 →
+   * 素材库顶部出现一条写着「生成完成，共 1234 字」的进度条，
+   * 连「谁的人设在采」的前缀也没了（`progressIpId` 变成 null）。
+   */
+  it('别的 job 的进度不写进素材 store', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+
+    handler?.({
+      job: 'generate_article',
+      taskId: 9,
+      pct: 100,
+      msg: '生成完成，共 1234 字',
+      done: true,
+    })
+
+    expect(store.progress, '别的 job 的进度不许覆盖素材进度').toBeNull()
+    expect(store.progressByTask[9], '别的 job 的任务不许进表').toBeUndefined()
+    expect(store.progressIpId, '别的 job 不许带出人设前缀').toBeNull()
+  })
+
+  /**
+   * **正例**：正常的采集进度**照常**写进来。
+   *
+   * 过滤条件写错（job 名与后端对不上、或恒为真）时，
+   * 上面的反例照样绿——所以必须有一条正例钉住「过滤没把正常进度也挡掉」。
+   */
+  it('采集任务的进度照常写进素材 store', async () => {
+    const store = useMaterialStore()
+    await store.collect(1)
+
+    handler?.({
+      job: 'collect_materials',
+      taskId: 9,
+      pct: 50,
+      msg: '正在采集：源1',
+      done: false,
+    })
+
+    expect(store.progress?.msg, '正常的采集进度要进来').toBe('正在采集：源1')
+    expect(store.progressByTask[9]?.msg, '正常的采集进度要进表').toBe('正在采集：源1')
+    expect(store.progressIpId).toBe(1)
   })
 })

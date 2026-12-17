@@ -21,7 +21,7 @@ import {
  */
 import { PROGRESS_EVENT } from '../api/material'
 import { onEvent } from '../api/events'
-import { toastError, withToast } from '../api/client'
+import { toastError, toastInfo, withToast } from '../api/client'
 import type { Article, ArticleReady, Progress, QualityReport, StreamChunk } from '../types/models'
 
 /**
@@ -154,6 +154,32 @@ export const useArticleStore = defineStore('article', () => {
   /** 已发起但还没拿到任务记录的生成次数。 */
   const pendingGenerates = ref(0)
 
+  /**
+   * **标题草稿。草稿归 store 管。**
+   *
+   * **为什么不能放在页面里**：草稿放页面本地时，切换路由会把组件销毁，
+   * 两个 ref 跟着没了 → 用户刚敲的字**静默丢失**，没有任何提示。
+   * 而 store 是**跨路由存活**的，草稿跟着它走 →
+   * 离开页面再回来，编辑框里还是刚才那段。
+   */
+  const draftTitle = ref('')
+  /**
+   * **正文草稿。草稿归 store 管**（理由同 `draftTitle`）。
+   *
+   * 生成期间它装的是**正在流式产出的正文**。
+   */
+  const draftBody = ref('')
+  /**
+   * **这次生成/重写是给哪个人设做的。**
+   *
+   * `null` = **还不知道**（还没开始生成，或已经收尾）。
+   *
+   * **为什么要它**：生成期间用户可能切到别的人设。那时
+   * A 人设的半截正文会出现在 B 的编辑框里——界面在 B 的名下，
+   * 内容是 A 的，存也存不进、删也删不掉。
+   */
+  const streamingIpId = ref<number | null>(null)
+
   /** 是否正在生成。 */
   const generating = computed(
     () => pendingGenerates.value > 0 || streamingTaskId.value !== null,
@@ -201,6 +227,35 @@ export const useArticleStore = defineStore('article', () => {
    * 而界面在看**乙**。不看序号的话，这个错位**没有任何报错**。
    */
   let articlesSeq = 0
+  /**
+   * **「打开单篇」的请求序号**：只有最后一次请求的响应才允许写入编辑态。
+   *
+   * **在途请求序号守卫**（先例见 `stores/ip.ts` 的 `selectSeq`
+   * 与 `stores/material.ts` 的 `materialsSeq`）。
+   *
+   * 文章列表里点 A、隔几百毫秒点 B → `getArticle(A)` 后到 →
+   * `current` = A、编辑框 = A 的正文、列表高亮 A ——
+   * 而用户最后点的是 B，被**静默回退**，无报错、无提示。
+   */
+  let selectSeq = 0
+
+  /**
+   * 把草稿与某篇文章对齐。
+   *
+   * **草稿的生命周期归 store 管**：草稿存在 store 里，跨路由存活，
+   * 所以「离开页面再回来」不会把用户没保存的字弄丢。
+   *
+   * @param a 文章；`null` 表示**没有正在编辑的文章**（草稿清空）。
+   */
+  function syncDraft(a: Article | null): void {
+    if (a == null) {
+      draftTitle.value = ''
+      draftBody.value = ''
+      return
+    }
+    draftTitle.value = a.title
+    draftBody.value = a.contentMd
+  }
 
   /**
    * 记一条早到的事件，并给缓冲封顶。
@@ -227,6 +282,13 @@ export const useArticleStore = defineStore('article', () => {
     listenGeneration += 1
     streamingTaskId.value = null
     streaming.value = ''
+    // **草稿跟着流式正文一起清**：退订之后半截正文**永远收不到后续分片**，
+    // 留着它就是一段**残缺**的文章摆在编辑框里。
+    // （以前页面侧那个 `watch(() => art.streaming)` 顺手做了这件事，
+    // 草稿挪进 store 后要自己做。）
+    draftBody.value = ''
+    // **这次生成也作废了**：归属不明的分片不许再拼进来。
+    streamingIpId.value = null
     // **缓冲里的回执也作废**：退订之后不会再有新的事件来认领它们，
     // 留着只是白占地方。
     earlyReady.clear()
@@ -256,7 +318,24 @@ export const useArticleStore = defineStore('article', () => {
     // **本页面一次只支持一个生成**（见 `generate()` 的入口守卫），
     // 所以同一时刻只有一个任务在飞——这里防的是「历史任务的迟到片段」。
     if (c.taskId !== streamingTaskId.value) return
+    // **别人人设的分片不许拼进来**：生成期间用户可能切到别的人设。
+    // 那样的话，甲人设的半截正文会出现在乙的编辑框里——
+    // 界面在乙的名下，内容是甲的，存也存不进、删也删不掉。
+    //
+    // **`ipId` 为 null 是「还不知道在看谁」→ 放行**，
+    // 与 `applyReady` 的既有口径一致。
+    if (
+      streamingIpId.value !== null &&
+      ipId.value !== null &&
+      streamingIpId.value !== ipId.value
+    ) {
+      return
+    }
     streaming.value += c.delta
+    // **草稿跟着流式正文走**：生成期间编辑框显示的就是这段正文。
+    // 这样离开页面再回来时，编辑框里是**正在生成的那一段**，
+    // 而不是上一段。
+    draftBody.value = streaming.value
   }
 
   /**
@@ -274,8 +353,16 @@ export const useArticleStore = defineStore('article', () => {
    */
   function applyReady(ready: ArticleReady): void {
     if (ipId.value !== null && ready.article.ipId !== ipId.value) {
-      // **错误文案**：冒号用半角「: 」，一条消息里不许两种冒号并存。
-      toastError('文章已在原人设下生成完成: 切回原人设就能看到')
+      // **这不是错误**：文章已经生成成功了，只是它属于别的人设。
+      // 所以用**中性**提示（不是红色错误条），也不用半角冒号。
+      toastInfo('文章已在原人设下生成完成，切回原人设就能看到')
+      // **拒收时要把流式正文清掉**：编辑框里那段是**别人人设**的内容，
+      // 留着它就是在当前人设的名下显示别人的半截文章——
+      // 存也存不进、删也删不掉。
+      streaming.value = current.value?.contentMd ?? ''
+      draftBody.value = streaming.value
+      // **这次生成已经收尾了**：归属作废，迟到的分片不许再拼进来。
+      streamingIpId.value = null
       return
     }
     current.value = ready.article
@@ -283,11 +370,15 @@ export const useArticleStore = defineStore('article', () => {
     // **生成成功就把流式正文收进正文**：界面上显示的仍是同一段文字，
     // 用户接着编辑的就是这一份。
     streaming.value = ready.article.contentMd
+    // **草稿与库里那篇对齐**：编辑框里显示的正文要跟着换过去。
+    syncDraft(ready.article)
     // **文章已经落库，左边的列表要跟上**——否则用户看不到刚生成的那篇，
     // 只能靠刷新页面才发现。
-    // **刷的是「界面正在看」的那个人设的列表**：`ipId` 是 `loadArticles()` 时记下的，
+    // **刷的是「界面正在看」那个人设的列表**：`ipId` 是 `loadArticles()` 时记下的，
     // 没加载过列表就不刷（`loadArticles` 也得有个 id 才有意义）。
     if (ipId.value !== null) void loadArticles(ipId.value)
+    // **这次生成收尾了**：归属作废，迟到的分片不许再拼进来。
+    streamingIpId.value = null
   }
 
   /** 处理「生成完成」回执。 */
@@ -353,6 +444,10 @@ export const useArticleStore = defineStore('article', () => {
     // 不清掉的话，编辑框里留的是半截正文，用户一点「保存」
     // 就把它写进**上一篇**——已保存的原文被覆盖。
     streaming.value = current.value?.contentMd ?? ''
+    // **草稿跟着一起回到当前文章的正文**（与 `streaming` 同一口径）。
+    draftBody.value = streaming.value
+    // **这次生成收尾了**：归属作废，迟到的分片不许再拼进来。
+    streamingIpId.value = null
   }
 
   /**
@@ -460,6 +555,16 @@ export const useArticleStore = defineStore('article', () => {
       current.value = null
       report.value = null
       streaming.value = ''
+      // **草稿也要清**：编辑框里若还留着上一个人设的正文，
+      // 用户改一改点保存 → **写回上一个人设名下**。用户以为在写新人设的东西。
+      syncDraft(null)
+      // **让在途的「打开某一篇」作废**：切换人设之后，
+      // 之前那次打开文章的响应回来时若无条件写回编辑态，
+      // 就会把**上一个人设**的文章摆到新人设的界面上。
+      //
+      // **同一个人设的列表刷新不要 bump**：那是 `applyReady()` 走的路，
+      // bump 了会把用户正在看的那篇的在途请求作废。
+      selectSeq += 1
     }
     // **序号在请求发出之前取**：晚到的旧响应会发现自己过期（`seq !== articlesSeq`），
     // 于是**不许**写回列表。
@@ -483,10 +588,17 @@ export const useArticleStore = defineStore('article', () => {
       toastError('已有生成在进行，请等它结束')
       return
     }
+    // **序号在请求发出之前取**：晚到的旧响应会发现自己过期。
+    const seq = ++selectSeq
     const a = await withToast(getArticle(id), '读取文章')
+    // **在途请求序号守卫**：后到的旧响应会发现自己过期（`seq !== selectSeq`），
+    // 于是**不许**写回编辑态——用户最后点的是哪篇，界面上就该是哪篇。
+    if (seq !== selectSeq) return
     if (!a) return
     current.value = a
     streaming.value = a.contentMd
+    // **草稿与这篇文章对齐**（草稿归 store 管，跨路由存活）。
+    syncDraft(a)
     // **质检报告要从 `qualityNote` 里读出来**：后端把整份报告以 JSON 原文
     // 存进这一列（不新增列）。不读的话「打开一篇已存文章」时质检面板是空的——
     // 明明这篇文章有报告。解析放在 api 层（`parseQualityReport`），
@@ -604,9 +716,15 @@ export const useArticleStore = defineStore('article', () => {
         return
       }
       streamingTaskId.value = task.id
+      // **记下这次生成是给谁做的**：生成期间用户可能切到别的人设，
+      // 那时迟到的分片不许拼进当前人设的编辑框（见 `onChunk`）。
+      streamingIpId.value = personaId
       // **这里清空是对的**：生成的是一篇**新文章**，旧正文本来就不该留着。
       // （局部重写正相反——它改的是同一篇，`rewriteSection()` 里**不能**清空。）
       streaming.value = ''
+      // **草稿也跟着清**：以前页面侧那个 `watch(() => art.streaming)` 顺手做了这件事，
+      // 草稿挪进 store 后要自己做——不然编辑框里留着上一篇的正文。
+      draftBody.value = ''
     } finally {
       pendingGenerates.value -= 1
     }
@@ -660,6 +778,12 @@ export const useArticleStore = defineStore('article', () => {
       if (sameArticle && samePersona) {
         current.value = saved
         streaming.value = saved.contentMd
+        // **草稿要跟库里那篇对齐**。
+        //
+        // **必须**：用户可能输入了带首尾空白的标题，服务端会 trim；
+        // 不同步的话，保存成功后草稿仍与库里那篇不一致 →
+        // 界面还在说「有未保存的改动」，而正文明明已经存进去了。
+        syncDraft(saved)
         // **后端在保存时重算了质检**（`save_draft` 会把新报告写回 `quality_note`），
         // 不重新解析的话，面板显示的还是**保存前**那一份——
         // 面板在说一件与库里不一致的事。
@@ -742,6 +866,9 @@ export const useArticleStore = defineStore('article', () => {
       if (consumeEarly(task.id)) return
       if (gen !== listenGeneration) return
       streamingTaskId.value = task.id
+      // **局部重写改的是当前文章**，它属于当前人设——
+      // 归属就是当前文章归属的那个人设。
+      streamingIpId.value = a.ipId
     } finally {
       pendingGenerates.value -= 1
     }
@@ -770,11 +897,12 @@ export const useArticleStore = defineStore('article', () => {
     }
     const ok = await withToast(cancelGenerate(id), '取消生成')
     if (!ok) return
-    toastError('已请求取消，模型会把这一篇跑完才作废，这次的结果不会保留')
+    toastInfo('已请求取消，模型会把这一篇跑完才作废，这次的结果不会保留')
   }
 
   return {
     ipId, articles, current, streaming, streamingTaskId, report, lastError, generating,
+    draftTitle, draftBody, streamingIpId,
     loadArticles, selectArticle, generate, save, rewriteSection, cancel,
     stopListening,
   }

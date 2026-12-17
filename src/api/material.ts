@@ -11,6 +11,16 @@ import type {
 export const PROGRESS_EVENT = 'task://progress'
 
 /**
+ * 采集任务的 job 名。**从后端 `commands/material.rs` 的 `JOB_COLLECT` 对应而来**，
+ * 不在 store 里另抄一份字面量（抄的那份会漂移）。
+ *
+ * **为什么要它**：素材 store 与创作台 store 订阅**同一个** `task://progress` 事件。
+ * 不按 job 过滤的话，创作台的生成进度会串进素材页——
+ * 素材库顶部出现一条写着「生成完成，共 1234 字」的进度条。
+ */
+export const COLLECT_JOB = 'collect_materials'
+
+/**
  * 列出素材。
  *
  * **参数名是 camelCase**：后端 Rust 侧写的是 `ip_id`，

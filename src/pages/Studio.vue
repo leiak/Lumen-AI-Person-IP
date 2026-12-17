@@ -21,10 +21,27 @@ const art = useArticleStore()
  */
 const bodyEl = ref<HTMLTextAreaElement | null>(null)
 
-/** 标题草稿。 */
-const draftTitle = ref('')
-/** 正文草稿。 */
-const draftBody = ref('')
+/**
+ * **标题草稿。草稿在 store 里**，这里只是它的读写口。
+ *
+ * **为什么不能是页面本地的 ref**：草稿放页面里时，切换路由会把组件销毁，
+ * 那个 ref 跟着没了 → 用户刚敲的字**静默丢失**，没有任何提示。
+ * store 是**跨路由存活**的，草稿跟着它走 →
+ * 离开页面再回来，编辑框里还是刚才那段。
+ */
+const draftTitle = computed({
+  get: () => art.draftTitle,
+  set: (v: string) => { art.draftTitle = v },
+})
+/**
+ * **正文草稿。草稿在 store 里**（理由同 `draftTitle`）。
+ *
+ * 生成期间它装的是**正在流式产出的正文**。
+ */
+const draftBody = computed({
+  get: () => art.draftBody,
+  set: (v: string) => { art.draftBody = v },
+})
 /** 选中的素材 id；`null` = 不带素材生成。 */
 const materialId = ref<number | null>(null)
 /** 正在保存。 */
@@ -198,51 +215,18 @@ watch(
 )
 
 /**
- * 生成中的正文实时灌进编辑框。
+ * **草稿的生命周期归 store 管**，页面这边**不再 watch** `art.streaming`
+ * 与 `art.current`。
  *
- * **用户敲的字不会被吃掉**，两个理由：
- * - **点「生成」之前必然没有未保存的改动**（`onGenerate` 里有守卫）——
- *   生成出来的是**新的一篇**，生成结束时整篇换掉，丢不掉任何东西；
- * - **编辑框从点按钮那一刻起就是禁用的**（`starting` + 模板里的 `:disabled`），
- *   用户根本敲不了字。
+ * - 「`current` 变 null 就清空编辑框」由 store 的 `loadArticles()`
+ *   （换人设 → `syncDraft(null)`）承担；
+ * - 「`current` 变了就换成那篇的标题正文」由 store 的 `selectArticle()`
+ *   与 `applyReady()`（→ `syncDraft(那篇)`）承担；
+ * - 「流式正文实时灌进编辑框」由 store 的 `onChunk()` 承担。
  *
- * （原先这里写的是「生成期间编辑框是禁用的，所以覆盖不会吃掉用户刚敲的字」。
- * 那个说法**站不住**：`art.generating` 要等 `ensureListening()` 那次 await
- * 结束才为真，点击「生成」到那之前编辑框还能敲字——
- * 而那一段里敲进去的字，恰恰会被生成结束时整篇换掉的动作吃掉。）
+ * **删掉 watch 之后，「切回创作台时编辑框是空的」这个老问题不会回来**：
+ * 草稿在 store 里，store 跨路由存活，编辑框的内容跟着 store 走。
  */
-watch(
-  () => art.streaming,
-  (v) => {
-    draftBody.value = v
-  },
-)
-
-/**
- * 换一篇文章时，标题与正文一起换。
- *
- * **`current` 变成 `null` 时要把编辑框清空**：换人设、关掉文章之后，
- * 编辑框里还留着上一篇的正文——用户会以为那还是当前这篇，
- * 一保存就把旧文写进新文章。
- *
- * **`immediate: true`**：store 是**跨路由存活**的。
- * 从别的页面回到创作台时，`current` 里**已经有**文章了，
- * 而 watch 是**注册之后**才触发的——不 immediate 的话，
- * 编辑框会是空的，而左边列表里明明高亮着一篇。
- */
-watch(
-  () => art.current,
-  (a) => {
-    if (!a) {
-      draftTitle.value = ''
-      draftBody.value = ''
-      return
-    }
-    draftTitle.value = a.title
-    draftBody.value = a.contentMd
-  },
-  { immediate: true },
-)
 
 /**
  * 发起生成。
@@ -481,8 +465,15 @@ async function onRewrite() {
                 resize: vertical;
               "
             ></textarea>
+            <!--
+              **不许说「正文已保存」**：后端命中禁用词时**拒绝保存**，
+              那句话对当前编辑框里的文本是假的（界面会同时说「禁用词」与
+              「正文已保存」两条自相矛盾的话）。
+              这一句只说两件**真的**事：这份报告是**最近一次**算的，
+              以及**保存时会重新校验**、命中就拒绝。
+            -->
             <n-alert v-if="art.report?.blocked" type="error" :show-icon="false">
-              命中禁用词「{{ art.report.bannedHits.join('」「') }}」，正文已保存，修改后再发布。
+              最近一次质检命中禁用词「{{ art.report.bannedHits.join('」「') }}」。保存时会重新校验，命中就拒绝。
             </n-alert>
             <n-alert v-if="dirty" type="warning" :show-icon="false">
               {{ DIRTY_HINT }}
