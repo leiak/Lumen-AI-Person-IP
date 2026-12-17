@@ -113,31 +113,31 @@ onMounted(() => {
       <n-text v-else depth="3">尚未读到后端配置</n-text>
     </n-spin>
 
-<n-divider style="margin: 16px 0" />
-<n-space vertical size="small">
-  <n-space align="center">
-    <n-text strong>模型密钥</n-text>
-    <n-tag v-if="keyPresent" type="success" size="small">已配置</n-tag>
-    <n-tag v-else type="default" size="small">未配置</n-tag>
-  </n-space>
-  <n-text depth="3">
-    密钥只写进系统钥匙串，不落库、不回显。删掉之后需要在模型服务方重新取一次。
-  </n-text>
-  <n-space align="center">
-    <n-input
-      v-model:value="keyInput"
-      type="password"
-      show-password-on="click"
-      placeholder="粘贴模型服务的密钥"
-      style="max-width: 480px"
-      :disabled="keySaving"
-    />
-    <n-button type="primary" :loading="keySaving" :disabled="keyInput === ''" @click="onSaveKey">
-      保存
-    </n-button>
-    <n-button :disabled="!keyPresent || keySaving" @click="onDeleteKey">删除</n-button>
-  </n-space>
-</n-space>
+    <n-divider style="margin: 16px 0" />
+    <n-space vertical size="small">
+      <n-space align="center">
+        <n-text strong>模型密钥</n-text>
+        <n-tag v-if="keyPresent" type="success" size="small">已配置</n-tag>
+        <n-tag v-else type="default" size="small">未配置</n-tag>
+      </n-space>
+      <n-text depth="3">
+        密钥只写进系统钥匙串，不落库、不回显。删掉之后需要在模型服务方重新取一次。
+      </n-text>
+      <n-space align="center">
+        <n-input
+          v-model:value="keyInput"
+          type="password"
+          show-password-on="click"
+          placeholder="粘贴模型服务的密钥"
+          style="max-width: 480px"
+          :disabled="keySaving"
+        />
+        <n-button type="primary" :loading="keySaving" :disabled="keyInput === ''" @click="onSaveKey">
+          保存
+        </n-button>
+        <n-button :disabled="!keyPresent || keySaving" @click="onDeleteKey">删除</n-button>
+      </n-space>
+    </n-space>
     <n-text v-if="health" depth="3" style="display: block; margin-top: 12px">健康检查：{{ health }}</n-text>
   </n-card>
 </template>
