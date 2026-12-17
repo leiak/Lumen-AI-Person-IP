@@ -276,7 +276,7 @@ where
             }
             Err(e) => {
                 // `JoinError` 的原文是英文的，不许进用户可见的 `errors`——
-                // 它会被 `summarize` 串成一整句给用户看。原始信息只进日志。
+                // 它会被 `summarize_task` 串成一整句给用户看。原始信息只进日志。
                 report.errors.push(crate::error::blocked_task_failed("读取采集源", &e));
                 on_progress(0, "采集未能开始：读取采集源任务失败");
                 report.failed_sources = failed_sources as i64;

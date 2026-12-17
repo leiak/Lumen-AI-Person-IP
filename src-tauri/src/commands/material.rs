@@ -11,7 +11,7 @@ use crate::state::AppState;
 
 // **本文件现在只承担采集这一件事**：Tauri 命令的适配层（6 个 `#[tauri::command]`）、
 // 采集任务的编排（`run_collect_job` / `finish_collect_job`）与报告文案
-// （`summarize` 与 `summarize_progress`），
+// （`summarize_task` 与 `summarize_progress`），
 // 以及**进程级的采集位注册表**（`RUNNING_COLLECTS` / `CollectSlot`）。
 //
 // **任务状态机在 `commands/job.rs`**：采集与生成共用同一套，
@@ -278,14 +278,15 @@ async fn finish_collect_job_with(
     sink: ProgressSink,
     write_result: TaskResultWriter,
 ) {
-    // **任务行文案**：错误语境 → 错误文案的标点口径（分句冒号**半角**）。
-    let message = summarize(report);
-    // **进度文案**：进度语境 → 进度文案的标点口径（分句冒号**全角**）。
+    // **任务行文案**：错误语境 → **错误文案**口径（分句冒号**半角**），
+    // **带完整的错误详情**——它是诊断入口。
+    let message = summarize_task(report);
+    // **进度文案**：进度语境 → **进度文案**口径，**不嵌错误详情**。
     //
     // **两种口径故意不同**：任务行记的是「哪里失败了、为什么」（错误文案），
-    // 进度行说的是「这一轮干完了没有」（进度文案）——语境不同，标点口径就不同。
-    // 采集器自己发的每一条进度（「正在采集：源A」）都是全角，
-    // 终态进度**必须**跟它们同口径，否则用户看到的是「前面全角、最后一条半角」。
+    // 进度行说的是「这一轮干完了没有」（进度文案）。
+    // 诊断入口是**任务行**（任务中心渲染它），所以进度行不必也不该
+    // 再背一份错误详情——带着它就会出现「前面全角、最后一条半角」的混排。
     let progress_message = summarize_progress(report);
     let status = if report.errors.is_empty() {
         task_run::STATUS_SUCCESS
@@ -306,7 +307,7 @@ async fn finish_collect_job_with(
             tracing::error!(error = %msg, "写入采集任务结果失败");
             // **原因写进任务行**：任务行是**错误文案**（半角冒号），
             // 原因本身也是错误文案（半角冒号）——同一条里口径一致。
-            // 进度文案那边**不嵌**原因：进度文案该用全角冒号，
+            // 进度文案那边**不嵌**原因：进度文案**不嵌**错误文案，
             // 两者混在一条消息里会看到一半一半的冒号。
             let failure = format!("任务结果未能写入数据库: {msg}");
             // 状态写不进去 → 这条任务会永远停在 running。
@@ -329,7 +330,7 @@ async fn finish_collect_job_with(
             .await;
             // 至少要让用户从文案里知道「结果没记上」，不能还报喜。
             // **不把 `{msg}` 拼进来**：它是**错误文案**（半角冒号），
-            // 拼进**进度文案**（全角冒号）会让同一条消息里两种冒号混用。
+            // 进度文案**不嵌**错误文案——拼进来会让同一条消息里两种冒号混用。
             format!("{progress_message}（任务结果未能写入数据库）")
         }
     };
@@ -342,59 +343,13 @@ async fn finish_collect_job_with(
     });
 }
 
-/// 把采集报告压成一句话（**任务行**文案）。
+/// 汇总文案的**计数骨架**。任务行与进度行共用这一段。
 ///
-/// **口径**：**错误文案**——分句冒号是**半角**「: 」。
-/// 任务行记的是「哪里失败了、为什么」，与后端所有错误文案同一口径。
+/// **计数部分（几个源、几条、跳过几个、超限几条、出错几个源）
+/// 两种口径完全一致**——用户看到的数字不该因为文案落在哪一行而变。
 ///
-/// **「出错」的口径**：命令层与采集器的收尾文案**必须同源同口径**——
-/// 采集器数的是「出错的**源**」（`report.failed_sources`），
-/// 这里也用同一个数；剩下的才算系统级问题（读源列表失败、撞总时长上限）。
-/// 两边口径不一致的话，用户会在同一次会话里先看到「有 2 个源出错」、
-/// 紧接着看到「3 处出错」两个对不上的数字。
-///
-/// **被上限砍掉的条数也要报**：否则用户看到「抓到 300 条，新增 50 条」，
-/// 会以为另外 250 条丢了。条数取 `report.truncated`（真的被砍掉的），
-/// **不能**用 `fetched - inserted`——那会把「已存在而被更新」的条目也算成被砍掉的。
-fn summarize(report: &CollectReport) -> String {
-    summarize_with(report, |msg| msg.to_string())
-}
-
-/// 把采集报告压成一句话（**进度文案**）。
-///
-/// **与 `summarize` 的唯一区别**：错误详情里的**分句冒号**从半角「: 」
-/// 换成全角「：」——进度文案是这个口径（采集器发的每一条进度都是全角：
-/// 「正在采集：源A」「已跳过停用的源：源A」）。
-///
-/// **信息一个字都不许丢**：任务列表要到 S3 才渲染，
-/// **终态进度文案是 S2 里用户唯一的诊断入口**——
-/// 把错误详情删掉 = 把「哪个源失败了、为什么」从用户眼前拿走。
-/// 所以这里只换标点，不换内容。
-///
-/// **两种口径并存是故意的**：任务行是**错误文案**、进度行是**进度文案**，
-/// 语境不同，标点口径就不同。
-fn summarize_progress(report: &CollectReport) -> String {
-    summarize_with(report, to_progress_punctuation)
-}
-
-/// 把错误文案里的**分句冒号**（半角「: 」）换成进度文案的全角「：」。
-///
-/// **只换「冒号 + 空格」**：URL 里的冒号（`https://…`）后面跟的是 `/`
-/// 不是空格，属于**技术记号**（和 `ip_id` 同性质），**一个字都不许动**——
-/// 把 `https:` 换成 `https：`，用户点不开链接。
-fn to_progress_punctuation(msg: &str) -> String {
-    msg.replace(": ", "：")
-}
-
-/// 汇总文案的**公共骨架**：计数部分与错误详情怎么渲染是分开的两件事。
-///
-/// - 计数部分（几个源、几条、跳过几个、超限几条）**两种口径完全一致**；
-/// - 错误详情由 `render_error` 决定用哪种标点口径
-///   （任务行半角 / 进度行全角）。
-fn summarize_with<F>(report: &CollectReport, render_error: F) -> String
-where
-    F: Fn(&str) -> String,
-{
+/// **错误详情不在这一层**：任务行要、进度行不要，各自由各自那层决定。
+fn summarize_counts(report: &CollectReport) -> String {
     let mut s = format!(
         "处理 {} 个源，抓到 {} 条，新增 {} 条，更新 {} 条",
         report.sources, report.fetched, report.inserted, report.updated
@@ -416,14 +371,53 @@ where
         if system_errors > 0 {
             s.push_str(&format!("，另有 {system_errors} 处系统级问题"));
         }
-        for msg in report.errors.iter().take(3) {
-            s.push_str(&format!("；{}", render_error(msg)));
-        }
-        if report.errors.len() > 3 {
-            s.push_str(&format!("；其余 {} 条错误未列出", report.errors.len() - 3));
-        }
     }
     s
+}
+
+/// 把采集报告压成一句话（**任务行**文案）。
+///
+/// **口径**：**错误文案**——分句冒号是**半角**「: 」。
+/// 任务行记的是「哪里失败了、为什么」，与后端所有错误文案同一口径。
+///
+/// **「出错」的口径**：命令层与采集器的收尾文案**必须同源同口径**——
+/// 采集器数的是「出错的**源**」（`report.failed_sources`），
+/// 这里也用同一个数；剩下的才算系统级问题（读源列表失败、撞总时长上限）。
+/// 两边口径不一致的话，用户会在同一次会话里先看到「有 2 个源出错」、
+/// 紧接着看到「3 处出错」两个对不上的数字。
+///
+/// **被上限砍掉的条数也要报**：否则用户看到「抓到 300 条，新增 50 条」，
+/// 会以为另外 250 条丢了。条数取 `report.truncated`（真的被砍掉的），
+/// **不能**用 `fetched - inserted`——那会把「已存在而被更新」的条目也算成被砍掉的。
+///
+/// **错误详情在这里拼**：前 3 条逐条列出，其余用「其余 N 条错误未列出」概括。
+/// **原样保留错误原文**——半角冒号不动、URL 里的冒号也不动。
+fn summarize_task(report: &CollectReport) -> String {
+    let mut s = summarize_counts(report);
+    for msg in report.errors.iter().take(3) {
+        s.push_str(&format!("；{}", msg));
+    }
+    if report.errors.len() > 3 {
+        s.push_str(&format!("；其余 {} 条错误未列出", report.errors.len() - 3));
+    }
+    s
+}
+
+/// 把采集报告压成一句话（**进度文案**）。
+///
+/// **不嵌错误详情**：S3 起任务中心落地，**任务行**才是诊断入口
+/// （那里有完整的错误原文、半角冒号）。进度行只回答「这一轮干完了没有」。
+///
+/// **为什么要回退**：S2 里终态进度是用户**唯一的**诊断入口，
+/// 所以那时进度行也带着错误详情（只是把分句冒号换成全角）。
+/// 代价是**一条消息里两种冒号并存**——
+/// 「正在采集：源A」（全角）…… 最后一条「…；源A: 采集源返回状态码 404」（半角）。
+/// 任务中心落地之后，这个代价不用付了。
+///
+/// **出错的源数仍然报**：「N 个源出错」是**计数**不是错误详情，
+/// 进度行留着它，用户才知道「这一轮有问题，去任务中心看」。
+fn summarize_progress(report: &CollectReport) -> String {
+    summarize_counts(report)
 }
 
 /// 列出全部采集源。
@@ -547,7 +541,7 @@ mod tests {
         r.fetched = 120;
         r.inserted = 100;
         r.updated = 20;
-        let s = summarize(&r);
+        let s = summarize_task(&r);
         assert!(s.contains("3 个源"), "应说明处理了几个源，实际: {s}");
         assert!(s.contains("120 条"), "应说明抓到多少条，实际: {s}");
         assert!(s.contains("新增 100 条"), "应说明新增多少条，实际: {s}");
@@ -563,13 +557,13 @@ mod tests {
         let mut r = report();
         r.sources = 5;
         r.skipped = 2;
-        let s = summarize(&r);
+        let s = summarize_task(&r);
         assert!(s.contains("跳过 2 个停用的源"), "实际: {s}");
 
         let mut r0 = report();
         r0.sources = 5;
         r0.skipped = 0;
-        let s0 = summarize(&r0);
+        let s0 = summarize_task(&r0);
         assert!(!s0.contains("跳过"), "没有源被跳过时不该提「跳过」，实际: {s0}");
     }
 
@@ -590,7 +584,7 @@ mod tests {
         r.inserted = 0;
         r.updated = 50;
         r.truncated = 10;
-        let s = summarize(&r);
+        let s = summarize_task(&r);
         assert!(s.contains("10 条超出单源上限未入库"), "实际: {s}");
         assert!(
             !s.contains("60 条超出单源上限未入库"),
@@ -601,7 +595,7 @@ mod tests {
         r0.fetched = 50;
         r0.inserted = 50;
         r0.truncated = 0;
-        let s0 = summarize(&r0);
+        let s0 = summarize_task(&r0);
         assert!(
             !s0.contains("超出单源上限"),
             "没砍条数时不该提上限，实际: {s0}"
@@ -624,7 +618,7 @@ mod tests {
             "源B: 返回状态码 404".to_string(),
             "读取采集源失败: 数据库正忙".to_string(),
         ];
-        let s = summarize(&r);
+        let s = summarize_task(&r);
         assert!(s.contains("2 个源出错"), "应说清出错了几个源，实际: {s}");
         assert!(
             s.contains("1 处系统级问题"),
@@ -643,7 +637,7 @@ mod tests {
         r.errors = (1..=5)
             .map(|i| format!("错误{i}"))
             .collect::<Vec<String>>();
-        let s = summarize(&r);
+        let s = summarize_task(&r);
         assert!(s.contains("5 个源出错"), "实际: {s}");
         assert!(s.contains("错误1"), "应列出第 1 条，实际: {s}");
         assert!(s.contains("错误2"), "应列出第 2 条，实际: {s}");
@@ -666,7 +660,7 @@ mod tests {
         let mut r = report();
         r.failed_sources = 3;
         r.errors = vec!["甲".to_string(), "乙".to_string(), "丙".to_string()];
-        let s = summarize(&r);
+        let s = summarize_task(&r);
         assert!(s.contains("3 个源出错"), "实际: {s}");
         assert!(
             !s.contains("其余"),
@@ -682,7 +676,7 @@ mod tests {
     #[test]
     fn summarize_stays_quiet_when_there_are_no_errors() {
         let r = report();
-        let s = summarize(&r);
+        let s = summarize_task(&r);
         assert!(!s.contains("出错"), "没有错误时不该提「出错」，实际: {s}");
     }
 
@@ -818,18 +812,16 @@ mod tests {
             last.msg
         );
         // **进度文案的后缀里不许嵌错误详情**——
-        // 错误文案用半角冒号、进度文案用全角，
+        // 错误文案用半角冒号、进度文案不嵌错误文案，
         // 两者混在同一条消息里会看到一半一半的冒号。
         //
         // **现在可以钉整条消息了**：终态进度文案走的是**进度口径**的渲染
-        // （`summarize_progress`），错误详情里的分句冒号**已经**被换成全角，
+        // （`summarize_progress`），它**只有计数、没有错误详情**，
         // 所以整条消息里**不该再有半角「: 」**。
-        // 以前钉不了整条，是因为错误详情原样进进度（半角）——
-        // 那时只能退而求其次钉后缀；口径统一之后就不必了。
         //
         // 这条报告**没有错误**，所以整条消息里连一个分句冒号都没有——
         // 真正带错误详情的那条由
-        // `the_terminal_progress_message_uses_progress_punctuation` 钉。
+        // `the_terminal_progress_message_does_not_embed_the_error_details` 钉。
         assert!(
             !last.msg.contains(": "),
             "终态进度文案里不该有半角冒号（进度文案用全角），实际: {}",
@@ -843,71 +835,72 @@ mod tests {
         );
     }
 
-    /// **任务行半角、进度行全角**——两种口径**各自钉住**。
+    /// **任务行留详情，进度行不留**——S3 起的严格口径。
     ///
-    /// **为什么要两种都钉**：它们是**故意**不同的（语境不同）：
-    /// - **任务行**是**错误文案**（「哪里失败了、为什么」）→ 分句冒号**半角**；
-    /// - **进度行**是**进度文案** → 分句冒号**全角**。
+    /// **为什么要回退**：S2 里终态进度是用户**唯一的**诊断入口，
+    /// 所以那时进度行也带着错误详情（只是把分句冒号换成全角）。
+    /// S3 任务中心落地后，**任务行**才是诊断入口，
+    /// 进度行就只回答「这一轮干完了没有」。
     ///
-    /// 只钉一种的话，把另一种改掉没有测试会红——
-    /// 而用户看到的是「前面全角、最后一条半角」的混排。
+    /// **回退之后得到什么**：
+    /// - 任务行：完整的错误原文，半角冒号（**错误文案**口径）；
+    /// - 进度行：只有计数，**一个字错误详情都没有**。
     ///
-    /// **URL 里的冒号不许动**：`https://` 的冒号后面跟的是 `/` 不是空格，
-    /// 属于**技术记号**（和 `ip_id` 同性质）——换成全角会让用户点不开链接。
+    /// 这条测试钉的就是这个分工：两边各写各的，不许互相渗。
     #[test]
-    fn the_task_row_keeps_half_width_colons_and_the_progress_text_does_not() {
+    fn the_task_row_keeps_the_error_details_and_the_progress_text_does_not() {
         let mut r = report();
         r.failed_sources = 1;
         r.errors = vec!["源A: 采集源返回状态码 404: https://example.com/feed.xml".to_string()];
 
-        // 任务行：半角。
-        let task_text = summarize(&r);
-        assert!(
-            task_text.contains(": "),
-            "任务行是错误文案，分句冒号应是半角，实际: {task_text}"
-        );
+        // 任务行：错误详情原文保留，分句冒号半角。
+        let task_text = summarize_task(&r);
         assert!(
             task_text.contains("源A: 采集源返回状态码 404"),
             "任务行应保留错误详情原文，实际: {task_text}"
         );
+        assert!(
+            task_text.contains("https://example.com/feed.xml"),
+            "任务行应保留 URL 原文，实际: {task_text}"
+        );
+        assert!(
+            task_text.contains("1 个源出错"),
+            "应报出出错的源数，实际: {task_text}"
+        );
 
-        // 进度行：全角。
+        // 进度行：只有计数，**不许出现错误详情**。
         let progress_text = summarize_progress(&r);
         assert!(
+            !progress_text.contains("源A"),
+            "进度文案不嵌错误详情，实际: {progress_text}"
+        );
+        assert!(
+            !progress_text.contains("404"),
+            "进度文案不嵌错误详情，实际: {progress_text}"
+        );
+        assert!(
             !progress_text.contains(": "),
-            "进度文案不该有半角冒号，实际: {progress_text}"
-        );
-        assert!(
-            progress_text.contains("源A：采集源返回状态码 404"),
-            "进度文案应把分句冒号换成全角，实际: {progress_text}"
-        );
-        assert!(
-            progress_text.contains("https://example.com/feed.xml"),
-            "URL 里的冒号是技术记号，不许被换成全角，实际: {progress_text}"
-        );
-        // **信息一个字都不许丢**。
-        assert!(
-            progress_text.contains("源A") && progress_text.contains("404"),
-            "错误详情不许丢（终态进度是 S2 里唯一的诊断入口），实际: {progress_text}"
+            "进度文案里不该有半角冒号，实际: {progress_text}"
         );
         assert!(
             progress_text.contains("1 个源出错"),
-            "应报出出错的源数，实际: {progress_text}"
+            "出错源数是计数不是错误详情，进度行要留着，实际: {progress_text}"
         );
     }
 
-    /// **终态进度文案**（用户屏幕上最后那一行）必须按**进度口径**渲染。
+    /// **终态进度文案**（用户屏幕上最后那一行）**不许嵌错误详情**。
     ///
-    /// 以前终态进度直接用 `summarize()` 的结果——那是**任务行**的口径
-    /// （错误详情半角冒号）。于是用户看到的是：
-    /// 「正在采集：源A」（全角）…… 最后一条「…；源A: 采集源返回状态码 404: https://…」（半角），
+    /// S2 时这一行带着错误详情（半角冒号），于是用户看到的是
+    /// 「正在采集：源A」（全角）…… 最后一条「…；源A: 采集源返回状态码 404」（半角），
     /// **一条消息里两种冒号并存**。
     ///
+    /// S3 任务中心落地后，**任务行**才是诊断入口，
+    /// 所以终态进度退回成纯进度文案：只有计数，没有错误详情。
+    ///
     /// 这里钉的是**整条**终态进度文案：不含半角「: 」，
-    /// 但**「源A」「404」「1 个源出错」一个都不许丢**——
-    /// 任务列表要到 S3 才渲染，终态进度是 S2 里用户**唯一的诊断入口**。
+    /// 也不含错误详情里的关键字。
     #[tokio::test]
-    async fn the_terminal_progress_message_uses_progress_punctuation() {
+    async fn the_terminal_progress_message_does_not_embed_the_error_details() {
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
         let t = task_run::start(&c, JOB_COLLECT).expect("创建任务");
@@ -927,34 +920,29 @@ mod tests {
         let msg = &last.msg;
         assert!(
             !msg.contains(": "),
-            "终态进度文案里不该有半角冒号（进度文案用全角），实际: {msg}"
+            "终态进度文案里不该有半角冒号，实际: {msg}"
         );
-        assert!(msg.contains("源A"), "信息不许丢：应指出是哪个源，实际: {msg}");
-        assert!(msg.contains("404"), "信息不许丢：应说清状态码，实际: {msg}");
-        assert!(msg.contains("1 个源出错"), "应报出出错源数，实际: {msg}");
         assert!(
-            msg.contains("https://example.com/feed.xml"),
-            "URL 里的冒号是技术记号，不许被换成全角，实际: {msg}"
+            !msg.contains("源A") && !msg.contains("404"),
+            "终态进度文案不嵌错误详情（详情在任务行里），实际: {msg}"
         );
+        assert!(msg.contains("1 个源出错"), "应报出出错源数，实际: {msg}");
 
-        // **任务行仍然是错误文案口径**：分句冒号保持半角，详情原文保留。
+        // **任务行是诊断入口**：错误详情原文与半角冒号都在那里。
         let row = task_row(&pool, t.id);
         assert_eq!(row.status, task_run::STATUS_FAILED, "有错误应记失败");
         let row_msg = row.message.as_deref().expect("失败任务应有说明");
-        assert!(
-            row_msg.contains(": "),
-            "任务行是错误文案，分句冒号应是半角，实际: {row_msg}"
-        );
         assert!(
             row_msg.contains("源A: 采集源返回状态码 404: https://example.com/feed.xml"),
             "任务行应保留错误详情原文，实际: {row_msg}"
         );
     }
 
-    /// **没有错误时，终态进度文案里不该有多余的分号。**
+    /// **终态进度文案里一个分号都不该有。**
     ///
-    /// 错误详情是用「；」串进汇总的——一条错误都没有时，
-    /// 那个「；」不该出现（否则末尾挂着一个孤零零的分号）。
+    /// 错误详情是用「；」串进**任务行**的；进度行只有计数，
+    /// 计数之间用的是「，」。于是进度行里一个「；」都不该有——
+    /// 有的话就是错误详情漏进来了。
     #[tokio::test]
     async fn the_terminal_progress_message_has_no_stray_separator_without_errors() {
         let (_dir, pool) = temp_pool();

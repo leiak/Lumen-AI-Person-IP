@@ -179,7 +179,7 @@ export interface PromptPreview {
  * 一次采集的结果汇总（后端 `models::CollectReport`）。
  *
  * **目前没有任何命令返回它**：后端把采集结果压成一句**中文**写进
- * `task_run.message`（`commands::material::summarize`），
+ * `task_run.message`（`commands::material::summarize_task`），
  * `collect_materials` 只回 `TaskRun`（此刻 `message` 还是 `null`）。
  * 所以前端**拿不到**这八个字段——
  * 别去 `listTaskRuns()` 的中文里正则抠数字，文案一改就显示错数。
