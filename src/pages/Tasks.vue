@@ -76,9 +76,6 @@ onMounted(() => {
       **跟 `v-if` 无关**，`v-for` 的子元素也一样重复。
       那是**全仓既有的、无害的开发期噪音**，不要为了消它改结构。
     -->
-    <n-empty
-      v-if="!tasks.loading && tasks.visibleTasks.length === 0"
-      :description="emptyDescription"
-    />
+    <n-empty v-if="tasks.visibleTasks.length === 0" :description="emptyDescription" />
   </n-card>
 </template>

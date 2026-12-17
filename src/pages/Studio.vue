@@ -102,10 +102,16 @@ const qcTag = computed<{ type: 'error' | 'warning' | 'success'; text: string }>(
  * 编辑框里的标题草稿也会跟着回到库里的那个。
  *
  * **没有正在编辑的文章时不算脏**：没有东西可丢。
+ *
+ * **生成中也不算脏**：那时编辑框里装的是**正在生成的正文**，
+ * 不是用户改出来的东西——拿它跟库里那篇比，比出来的差异是假的。
  */
 const dirty = computed(() => {
   const a = art.current
   if (!a) return false
+  // **生成中不算脏**：那时编辑框里装的是**正在生成的正文**，
+  // 不是用户改出来的东西——拿它跟库里那篇比，比出来的差异是假的。
+  if (art.generating) return false
   return draftTitle.value !== a.title || draftBody.value !== a.contentMd
 })
 
