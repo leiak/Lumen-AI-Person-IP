@@ -264,7 +264,7 @@ Task 9 的代码审查提了 12 条。8 条是无歧义的缺陷，已经在补�
 
 | 问题 | 为什么本切片不改 | 留给谁 |
 |---|---|---|
-| `src-tauri/tests/model_defaults.rs` 里其余 4 条用例仍有裸 SQL（`ip_profile` / `article` / `publish_record` / `task_run` / `source_config` / `material` / `comment` 的 INSERT） | 那是 S0/S2 遗留，不是 S3 引入的；搬它们要跨 5 个实体的 domain 层一起动，是一次独立的搬迁 | S4：S4 要加迁移与更多表，那时一并搬 |
+| `src-tauri/tests/**` 里仍有裸 SQL，跨**三个文件**：`tests/model_defaults.rs` 的其余 4 条用例（`ip_profile` / `article` / `publish_record` / `task_run` / `source_config` / `material` / `comment` 的 INSERT）、`tests/collect_pipeline.rs:288` 与 `tests/material_commands.rs:70` 各一条 `INSERT INTO ip_profile` | 那是 S0/S2 遗留，不是 S3 引入的；搬它们要跨 5 个实体的 domain 层一起动，是一次独立的搬迁 | S4：S4 要加迁移与更多表，那时一并搬 |
 | 终审 P1-7：已受理的取消可能仍保住结果（`commands/article.rs` 的取消只在拿到整篇之后检查一次，落库前的那段时间窗口里取消会被受理但结果照样留下），前端那句「这次的结果不会保留」因此可能是假的 | 修它要改**取消与落库的先后顺序**（后端编排层），属于行为变更，不该混在文案/前端这一轮里 | S5：S5 做发布回填与状态流转，取消语义要跟状态机一起定 |
 | 终审 P1-9：用户主动取消的任务在任务中心显示成红色「失败」（后端把取消写成 `failed` 状态 + 「生成已取消」文案，而 `task_run` 的状态 CHECK 只允许 queued/running/success/failed） | 加一个 `cancelled` 状态要**改表结构**（SQLite 的 CHECK 约束改不了，要重建表 + 加迁移 `003_*.sql`），那是状态机的活 | S5：S5 做 `draft→approved→published` 全链路的状态流转，那时一起加 `cancelled` |
 | 终审 P2-13：全仓没有一条断言守住 `Authorization` 头（`infra/llm.rs` 的 `req.bearer_auth(key)`） | 补这条要改 `tests/llm_client.rs` 的假服务器（让它回显请求头），与本轮三条 P0 无关 | S4 |
