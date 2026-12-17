@@ -390,18 +390,18 @@ mod tests {
              INSERT INTO material (ip_id, source, title, fingerprint) VALUES (1, 'rss', '标题', 'fp1');",
         )
         .expect("插入测试数据");
-        // 同 IP 同 fingerprint → 拒绝
+        // 同 ip_id 同 fingerprint → 拒绝
         let err = conn.execute(
             "INSERT INTO material (ip_id, source, title, fingerprint) VALUES (1, 'rss', '标题2', 'fp1')",
             [],
         );
-        assert!(err.is_err(), "同 IP 重复 fingerprint 应被唯一索引拒绝");
-        // 不同 IP 同 fingerprint → 允许（第二个 IP 复用同一 RSS 源是合法的）
+        assert!(err.is_err(), "同 ip_id 重复 fingerprint 应被唯一索引拒绝");
+        // 不同 ip_id 同 fingerprint → 允许（第二个 ip_id 复用同一 RSS 源是合法的）
         conn.execute(
             "INSERT INTO material (ip_id, source, title, fingerprint) VALUES (2, 'rss', '标题3', 'fp1')",
             [],
         )
-        .expect("不同 IP 同 fingerprint 应允许");
+        .expect("不同 ip_id 同 fingerprint 应允许");
     }
 
     #[test]
@@ -515,12 +515,12 @@ mod tests {
             [],
         );
         assert!(err.is_err(), "同文章同平台的重复发布记录应被拒绝");
-        // 同 IP 同周期 digest → 拒绝
+        // 同 ip_id 同周期 digest → 拒绝
         let err = conn.execute(
             "INSERT INTO feedback_digest (ip_id, period, summary, directives) VALUES (1, '2026-W49', 's2', 'd2')",
             [],
         );
-        assert!(err.is_err(), "同 IP 同周期的重复 digest 应被拒绝");
+        assert!(err.is_err(), "同 ip_id 同周期的重复 digest 应被拒绝");
         // 手动来源（external_id 为 NULL）同记录重复内容 → 拒绝
         conn.execute_batch("INSERT INTO comment (record_id, content) VALUES (1, '评论');")
             .unwrap();
