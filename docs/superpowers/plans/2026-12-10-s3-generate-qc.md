@@ -9593,14 +9593,30 @@ watch(
   },
 )
 
-/** 换一篇文章时，标题与正文一起换。 */
+/**
+ * 换一篇文章时，标题与正文一起换。
+ *
+ * **`current` 变成 `null` 时要把编辑框清空**：换人设、关掉文章之后，
+ * 编辑框里还留着上一篇的正文——用户会以为那还是当前这篇，
+ * 一保存就把旧文写进新文章。
+ *
+ * **`immediate: true`**：store 是**跨路由存活**的。
+ * 从别的页面回到创作台时，`current` 里**已经有**文章了，
+ * 而 watch 是**注册之后**才触发的——不 immediate 的话，
+ * 编辑框会是空的，而左边列表里明明高亮着一篇。
+ */
 watch(
   () => art.current,
   (a) => {
-    if (!a) return
+    if (!a) {
+      draftTitle.value = ''
+      draftBody.value = ''
+      return
+    }
     draftTitle.value = a.title
     draftBody.value = a.contentMd
   },
+  { immediate: true },
 )
 
 /** 发起生成。 */
@@ -9702,11 +9718,17 @@ async function onRewrite() {
 
         <n-card title="文章" size="small">
           <n-space vertical size="small">
+            <!--
+              **生成中不许换文章**：`selectArticle` 里已经有一道守卫会开口说话，
+              这里再置灰一道，是为了让「不能点」这件事**看得见**——
+              按钮亮着却点不动，用户只会当它坏了。
+            -->
             <n-button
               v-for="a in art.articles"
               :key="a.id"
               size="small"
               :type="art.current?.id === a.id ? 'primary' : 'default'"
+              :disabled="art.generating"
               style="text-align: left"
               @click="art.selectArticle(a.id)"
             >
@@ -9726,7 +9748,16 @@ async function onRewrite() {
                 生成
               </n-button>
               <n-button size="small" :disabled="!art.generating" @click="onCancel">取消</n-button>
-              <n-button size="small" :loading="saving" :disabled="!art.current" @click="onSave">
+              <!--
+                **生成中不许保存**：`save()` 里也有守卫（会弹一句中文），
+                同样在这里置灰一道。
+              -->
+              <n-button
+                size="small"
+                :loading="saving"
+                :disabled="!art.current || art.generating"
+                @click="onSave"
+              >
                 保存
               </n-button>
               <n-button
