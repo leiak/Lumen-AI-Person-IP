@@ -7830,8 +7830,14 @@ describe('创作台 store', () => {
    * **原样上屏**。Tauri 框架级的错误（参数键不对、命令找不到）会把
    * `"invalid args: missing field ..."` 直接糊在红条上——
    * 与「英文原文只进控制台」的口径冲突。
+   *
+   * **兜底那一句要自带上下文**：光一个「未知原因」用户不知道是什么失败——
+   * 红条上写着「未知原因」、弹出来的也是「未知原因」，两边都只有四个字。
+   * 所以英文兜底拼成「保存草稿失败: 未知原因」。
+   *
+   * **两个通道用同一个字符串**：红条上写什么，弹出来就是什么。
    */
-  it('保存失败时，英文异常只进控制台，界面上说「未知原因」', async () => {
+  it('保存失败时，英文异常只进控制台，界面上说「保存草稿失败: 未知原因」', async () => {
     const store = useArticleStore()
     await store.selectArticle(1)
     api.saveDraft.mockRejectedValue(new Error('invalid args: missing field `kind`'))
@@ -7840,8 +7846,8 @@ describe('创作台 store', () => {
 
     expect(ok).toBe(false)
     expect(store.lastError, '英文原文不许上屏').not.toContain('missing field')
-    expect(store.lastError, '英文异常给一句兜底中文').toBe('未知原因')
-    expect(toast, '英文原文不进界面').toHaveBeenCalledWith('未知原因')
+    expect(store.lastError, '英文异常给一句自带上下文的兜底中文').toBe('保存草稿失败: 未知原因')
+    expect(toast, '英文原文不进界面').toHaveBeenCalledWith('保存草稿失败: 未知原因')
   })
 
   /**
@@ -7935,6 +7941,44 @@ describe('创作台 store', () => {
 
     expect(store.current?.id, '保存响应不许把编辑态拉回 A').toBe(2)
     expect(store.streaming, 'B 的正文不许被 A 覆盖').toBe('B 的正文')
+  })
+
+  /**
+   * **文章不属于当前在看的人设时，保存响应不许写回编辑态。**
+   *
+   * 这是「**还在同一个人设下**」那条纵深检查的护栏：
+   * `current` 还是同一篇（`sameArticle` 成立），但这篇文章属于**别的人设**
+   * ——写回编辑态就等于把别的人设的文章摆到当前人设的界面里。
+   *
+   * **换人设通常走 `loadArticles`**，它会**同步**把 `current` 清成 null，
+   * 于是「还是不是同一篇」那条先拦住了。这条测的是**那个夹缝**：
+   * 文章本身不属于当前人设，而编辑框里还开着它。
+   */
+  it('文章不属于当前在看的人设时，保存响应不许写回编辑态', async () => {
+    const foreign = { ...anArticle(1, 9), contentMd: '原正文' }
+    const saved = { ...anArticle(1, 9), contentMd: '保存后的正文', qualityNote: '{"words":9}' }
+    const newReport = aReport()
+    api.saveDraft.mockResolvedValue(saved)
+    // **按 qualityNote 区分**：打开时那列是空的 → 没有报告；
+    // 保存后后端写回 → 这一列有内容 → 才解析出报告。
+    api.parseQualityReport.mockImplementation((note: string | null) =>
+      (note === saved.qualityNote ? newReport : null),
+    )
+    const store = useArticleStore()
+    // **正在看人设 7**
+    await store.loadArticles(7)
+    // **打开的却是人设 9 的那篇**
+    api.getArticle.mockResolvedValueOnce(foreign)
+    await store.selectArticle(1)
+    expect(store.current?.ipId, '开着的是别的人设的那篇').toBe(9)
+    expect(store.report, '打开时还没有报告').toBeNull()
+
+    const ok = await store.save('标题', '保存后的正文')
+
+    expect(ok, '保存本身是成功的（存回这篇文章自己的人设名下）').toBe(true)
+    expect(store.current?.contentMd, '编辑态不许被写回').toBe('原正文')
+    expect(store.streaming, '流式正文不许被写回').toBe('原正文')
+    expect(store.report, '质检报告不许被写回').toBeNull()
   })
 
   it('取消生成会调后端的取消命令', async () => {
@@ -9059,6 +9103,20 @@ const GENERATE_FAILED = '生成失败，详情见任务中心'
 const TASK_RESULT_NOT_SAVED = '任务结果未能写入数据库'
 
 /**
+ * 保存草稿失败、且**异常是英文**时的兜底文案。
+ *
+ * **要自带上下文**：光一个「未知原因」用户不知道是什么失败——
+ * 红条上写着「未知原因」、弹出来的也是「未知原因」，两边都只有四个字。
+ * 这一句说的是**哪个动作**失败了。
+ *
+ * **错误文案**：冒号用半角「: 」，一条消息里不许两种冒号并存。
+ *
+ * **只用于英文兜底**：后端给了中文就**原样**上屏与弹出，不拼前缀
+ * （后端给的中文原文一律原样保留，见 `failureText` 的说明）。
+ */
+const SAVE_FAILED_UNKNOWN = '保存草稿失败: 未知原因'
+
+/**
  * 错误文案里有没有中文。
  *
  * **与 `api/client.ts` 的 `withToast` 同一口径**：英文原文只进控制台，
@@ -9381,6 +9439,10 @@ export const useArticleStore = defineStore('article', () => {
         // 下一次进页面重订阅时会重新报失败。
         if (gen !== listenGeneration) {
           for (const u of unsubs) u()
+          // **这行恒为 false，是纵深检查**：作废分支只可能在 `stopListening()`
+          // 之后到达（`listenGeneration` 只在那里 bump），而 `stopListening()`
+          // 末尾已经把 `listening` 清成 null 了。
+          // 万一将来别处 bump 了 `listenGeneration` 却没清缓存，这行能兜住。
           if (listening === mine) listening = null
           return false
         }
@@ -9645,9 +9707,15 @@ export const useArticleStore = defineStore('article', () => {
       // Tauri 框架级的错误（参数键不对、命令找不到）是英文，
       // 直接糊在红条上就成了「英文原文进界面」——
       // 英文原文只进控制台，界面上换成一句兜底的中文。
-      lastError.value = hasChinese(raw) ? raw : '未知原因'
+      //
+      // **后端给的中文一律原样保留**（不拼前缀）：那是后端给的准确原因，
+      // 改写它就丢信息了（与 `failureText` 的「后端给的中文优先」同一口径）。
+      // **只有英文兜底才由我们自己拼**：这一句要**自带上下文**——
+      // 光一个「未知原因」用户不知道是什么失败（红条与 toast 都只有四个字）。
+      lastError.value = hasChinese(raw) ? raw : SAVE_FAILED_UNKNOWN
       console.error('[创作台] 保存草稿失败', e)
-      toastError(hasChinese(raw) ? raw : '未知原因')
+      // **两个通道用同一个字符串**：红条上写什么，弹出来就是什么。
+      toastError(hasChinese(raw) ? raw : SAVE_FAILED_UNKNOWN)
       return false
     }
   }
