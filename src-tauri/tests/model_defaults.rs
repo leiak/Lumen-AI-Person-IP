@@ -140,31 +140,3 @@ fn timestamps_are_filled_by_database_default() {
     assert!(!created.is_empty(), "created_at 应由数据库默认值填充，实际: {created:?}");
     assert_eq!(created.len(), 19, "应为 'YYYY-MM-DD HH:MM:SS' 格式，实际: {created:?}");
 }
-
-/// `article.sim_score` 的列默认值是 `0`——省略该列的 INSERT 会存成 `0.0`。
-///
-/// 「没比过」与「比过且相似度为 0」在业务上完全不同，
-/// 所以 `domain::article::insert` 必须**显式列出**该列。
-/// 这条护栏钉的是**列的默认值**：将来有人给 `001_init.sql` 加迁移改了默认值，
-/// 这里会红。
-#[test]
-fn article_sim_score_column_defaults_to_zero() {
-    let dir = tempfile::tempdir().expect("创建临时目录");
-    let pool = db::open(&dir.path().join("sim_score.db")).expect("打开数据库");
-    let conn = db::conn(&pool).expect("取连接");
-    conn.execute_batch("INSERT INTO ip_profile (name, domain, persona) VALUES ('t','d','p');")
-        .expect("插入 ip_profile");
-    conn.execute(
-        "INSERT INTO article (ip_id, title, content_md) VALUES (1, 't', 'c')",
-        [],
-    )
-    .expect("省略 sim_score 插入");
-    let raw: Option<f64> = conn
-        .query_row("SELECT sim_score FROM article WHERE id = 1", [], |r| r.get(0))
-        .expect("读回 sim_score");
-    assert_eq!(
-        raw,
-        Some(0.0),
-        "sim_score 的列默认值是 0——这正是「省略该列会静默变成 0 分」的陷阱来源"
-    );
-}

@@ -99,6 +99,14 @@ pub fn list(
 /// 省掉它的话文章改了也看不出改过。
 ///
 /// **不碰 `status`**：升 `approved` 是 S5 的事，草稿保存不该顺手改状态。
+///
+/// **`sim_score` 与 `quality_note` 一起写**：相似度有**两份**数据——
+/// `sim_score` 列与 `quality_note` 里那份质检报告 JSON。
+/// 两份**必须同源、同一次计算**：只写 JSON 不写列，
+/// 界面读 JSON 显示「最高 25%」、而将来查重/排行读列拿到 80%，
+/// 同一篇文章两套口径。
+/// `None` 写 NULL（「没比过」，与 `Article.sim_score` 的 `Option` 语义一致；
+/// 该列 `sim_score REAL DEFAULT 0` 允许 NULL）。
 pub fn update_draft(
     conn: &DbConn,
     id: i64,
@@ -106,6 +114,7 @@ pub fn update_draft(
     content_md: &str,
     content_words: i64,
     quality_note: Option<&str>,
+    sim_score: Option<f64>,
 ) -> Result<Article, String> {
     if title.trim().is_empty() {
         return Err("文章标题不能为空".to_string());
@@ -113,9 +122,9 @@ pub fn update_draft(
     let n = conn
         .execute(
             "UPDATE article SET title = ?2, content_md = ?3, content_words = ?4,
-             quality_note = ?5, updated_at = datetime('now','localtime')
+             quality_note = ?5, sim_score = ?6, updated_at = datetime('now','localtime')
              WHERE id = ?1",
-            params![id, title.trim(), content_md, content_words, quality_note],
+            params![id, title.trim(), content_md, content_words, quality_note, sim_score],
         )
         .map_err(|e| format!("更新文章失败: {}", brief_db_error(&e)))?;
     if n == 0 {
@@ -254,6 +263,38 @@ mod tests {
         assert!(raw.is_none(), "没比过必须是 NULL，实际: {raw:?}");
     }
 
+    /// `article.sim_score` 的列默认值是 `0`——省略该列的 INSERT 会存成 `0.0`。
+    ///
+    /// 「没比过」与「比过且相似度为 0」在业务上完全不同，
+    /// 所以 `domain::article::insert` 必须**显式列出**该列。
+    /// 这条护栏钉的是**列的默认值**：将来有人给 `001_init.sql` 加迁移改了默认值，
+    /// 这里会红。
+    ///
+    /// **它住在 domain 层**：硬约束是「SQL 只出现在 `domain/<实体>.rs`」，
+    /// 测试里也不许直接写 SQL。
+    #[test]
+    fn article_sim_score_column_defaults_to_zero() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        conn.execute(
+            "INSERT INTO article (ip_id, title, content_md) VALUES (?1, 't', 'c')",
+            params![ip_id],
+        )
+        .expect("省略 sim_score 插入");
+        let id = conn.last_insert_rowid();
+        let raw: Option<f64> = conn
+            .query_row("SELECT sim_score FROM article WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .expect("读回 sim_score");
+        assert_eq!(
+            raw,
+            Some(0.0),
+            "sim_score 的列默认值是 0——这正是「省略该列会静默变成 0 分」的陷阱来源"
+        );
+    }
+
     #[test]
     fn insert_rejects_an_empty_title() {
         let (_dir, pool) = temp_pool();
@@ -279,7 +320,7 @@ mod tests {
         )
         .expect("钉住修改时间");
 
-        let updated = update_draft(&conn, a.id, "新标题", "新正文", 3, Some("{}"))
+        let updated = update_draft(&conn, a.id, "新标题", "新正文", 3, Some("{}"), None)
             .expect("更新");
         assert_eq!(updated.title, "新标题");
         assert_eq!(updated.content_md, "新正文");
@@ -296,8 +337,58 @@ mod tests {
     fn update_draft_of_a_missing_article_fails() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let err = update_draft(&conn, 999, "t", "c", 1, None).expect_err("不存在的文章应报错");
+        let err = update_draft(&conn, 999, "t", "c", 1, None, None).expect_err("不存在的文章应报错");
         assert!(err.contains("不存在"), "实际: {err}");
+    }
+
+    /// **`update_draft` 写进去的 `sim_score` 必须能读回来**。
+    ///
+    /// 相似度有**两份**：列 `sim_score` 与质检报告 JSON 里的那个。
+    /// 以前 `update_draft` 只写 JSON 不写列——
+    /// 用户改稿保存后，后端重算的分数在 JSON 里，
+    /// 列里还留着生成时那一份（或者干脆是 NULL），
+    /// 界面与将来的排行各说各话。
+    #[test]
+    fn update_draft_writes_the_similarity_score_into_the_column() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let a = insert(&conn, &draft(ip_id, "标题")).expect("写入");
+
+        let updated = update_draft(&conn, a.id, "标题", "正文", 2, Some("{}"), Some(0.42))
+            .expect("更新");
+        assert_eq!(updated.sim_score, Some(0.42), "相似度应写进列并能读回来");
+
+        // 直接查库确认列里就是那个值。
+        let raw: Option<f64> = conn
+            .query_row("SELECT sim_score FROM article WHERE id = ?1", params![a.id], |r| {
+                r.get(0)
+            })
+            .expect("读库");
+        assert_eq!(raw, Some(0.42), "库里应存着 0.42，实际: {raw:?}");
+    }
+
+    /// **「没比过」与「打了 0 分」要分得开**。
+    ///
+    /// `None` 要写成 **NULL**，不能变成 `0.0`——
+    /// `0.0` 的意思是「比过，且完全不相似」。
+    #[test]
+    fn update_draft_keeps_none_as_null_not_zero() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&conn);
+        let a = insert(&conn, &draft(ip_id, "标题")).expect("写入");
+
+        let updated = update_draft(&conn, a.id, "标题", "正文", 2, Some("{}"), None)
+            .expect("更新");
+        assert_eq!(updated.sim_score, None, "没比过应读回 None");
+
+        let raw: Option<f64> = conn
+            .query_row("SELECT sim_score FROM article WHERE id = ?1", params![a.id], |r| {
+                r.get(0)
+            })
+            .expect("读库");
+        assert!(raw.is_none(), "库里必须存成 NULL，实际: {raw:?}");
     }
 
     #[test]

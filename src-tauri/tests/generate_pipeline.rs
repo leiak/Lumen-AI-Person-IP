@@ -287,6 +287,10 @@ fn a_second_article_is_scored_against_the_first_one() {
 /// **这里守的是「闸门本身」**：额度用尽时它答「不能」，
 /// 而且文案要说清是**今日次数**超限、带**上限值**。
 ///
+/// **文案里的用途名是「生成与重写」**：整篇生成与局部重写共用
+/// `generate_article` 这**一个计数桶**，
+/// 文案却说「重写」的话，用户会以为重写另有 200 次额度、今天只用了 1 次。
+///
 /// **「一个请求都不发」「连任务记录都不建」那一半不在这里**——
 /// 那由 `commands/article.rs` 的
 /// `the_daily_budget_blocks_before_a_task_record_is_created` 守着：
@@ -304,11 +308,137 @@ fn the_daily_budget_stops_the_next_generation_with_a_clear_message() {
     let t = task_run::start(&c, "generate_article").expect("创建任务");
     task_run::mark_running(&c, t.id).expect("标记运行");
 
-    let err = task_run::ensure_daily_budget(&c, "generate_article", 1, "生成")
+    let err = task_run::ensure_daily_budget(&c, "generate_article", 1, article::BUDGET_USAGE_LABEL)
         .expect_err("超限应被拦住");
     assert!(
-        err.contains("今日生成次数已达上限"),
+        err.contains("今日生成与重写次数已达上限"),
         "错误文案应说清是今日次数超限，实际: {err}"
     );
     assert!(err.contains("1 次"), "错误文案应带上限值，实际: {err}");
+
+    // **生产代码里的两个调用点必须传同一个 label**。
+    //
+    // 整篇生成与局部重写隔着 `tauri::AppHandle`，
+    // 端到端测试**驱动不到**那两个命令（`AppHandle<Wry>`
+    // 没实现 `CommandArg<'_, MockRuntime>`）——
+    // 唯一能守住「两处传的是同一个 label」的办法就是把源码读出来对一遍。
+    assert_all_budget_call_sites_use_the_same_label();
+}
+
+/// **两个调用点的 label 必须一致**（扫源码）。
+///
+/// 传字面量「生成」「重写」的话，两条路径的文案就会各说各话，
+/// 而它们**计的是同一个桶**。
+fn assert_all_budget_call_sites_use_the_same_label() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/article.rs");
+    let src = std::fs::read_to_string(&path).expect("读 commands/article.rs");
+
+    let mut sites = 0usize;
+    let mut rest = src.as_str();
+    while let Some(i) = rest.find("create_generate_task(") {
+        let before = &rest[..i];
+        let after = &rest[i + "create_generate_task(".len()..];
+        // **跳过函数定义本身**（`async fn create_generate_task(`）。
+        if !before.trim_end().ends_with("fn") {
+            let mut depth = 1usize;
+            let mut end = None;
+            for (idx, ch) in after.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(idx);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let end = end.expect("调用点的参数表应是闭合的");
+            let args = &after[..end];
+            assert!(
+                args.contains("BUDGET_USAGE_LABEL"),
+                "create_generate_task 的调用点必须传 BUDGET_USAGE_LABEL（两条路径共用一个计数桶），实际: {args}"
+            );
+            sites += 1;
+        }
+        rest = after;
+    }
+    assert!(sites >= 2, "应至少有两个调用点，实际: {sites}");
+}
+
+/// 一段**够长且互不相同**的正文。
+///
+/// **为什么不用 `good_content()` 重复几遍**：相似度是 shingle 集合的
+/// Jaccard，正文一重复，集合就不再变大——
+/// 末尾多一句就多出几个只属于它的 shingle，
+/// 「相似度 > 0.9」这种断言在重复正文上根本稳不住。
+fn long_distinct_content() -> String {
+    (0..400)
+        .map(|i| char::from_u32(0x4e00 + i as u32).expect("有效码点"))
+        .collect()
+}
+
+/// **改稿保存之后，相似度的两份数据必须同源**。
+///
+/// 相似度存了**两份**：`article.sim_score` 列与质检报告 JSON 里的那个。
+/// 以前 `save_draft` 重算了报告（JSON 里有新分）却**不写列**，
+/// 于是界面显示「最高 25%」、列里还留着生成时那一份——
+/// 同一篇文章两套口径，将来的查重/排行会各说各话。
+#[test]
+fn saving_a_draft_keeps_the_column_and_the_report_in_sync() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let app = mock_app(dir.path());
+    let profile = seed_profile(&app);
+    let pool = app.state::<AppState>().db().clone();
+    let c = db::conn(&pool).expect("取连接");
+
+    // **第一篇**：没有历史可比 → 相似度是「没比过」（None）。
+    //
+    // **正文要够长、且不重复**：相似度是 Jaccard（shingle 集合的交并比）。
+    // 正文一重复，shingle 集合就不再变大——
+    // 末尾多一句就多出几个只属于它的 shingle，短正文上稳不住「> 0.9」。
+    let body_a = long_distinct_content();
+    let (title, content) = generate::split_title_content(&format!("第一篇\n\n{body_a}"));
+    let (first, report) =
+        generate::store_generated(&c, &profile, None, &title, &content, &[]).expect("落库");
+    assert_eq!(first.sim_score, None, "没有历史文章时是「没比过」");
+    assert_eq!(report.sim_score, None, "报告里也是「没比过」");
+
+    // **第二篇**：正文是第一篇的近似 → 相似度很高。
+    let body_b = format!("{body_a}补充一句。");
+    let (title2, content2) = generate::split_title_content(&format!("第二篇\n\n{body_b}"));
+    let history = article_store::history_contents(&c, profile.id, 999, 20).expect("取历史");
+    let (second, report2) =
+        generate::store_generated(&c, &profile, None, &title2, &content2, &history).expect("落库");
+    let s = report2.sim_score.expect("有历史文章就该有相似度");
+    assert!(s > 0.9, "两篇几乎一样，相似度该很高，实际: {s}");
+    assert_eq!(second.sim_score, Some(s), "相似度要落库");
+
+    // **改稿保存第一篇**：正文改成第一篇正文的近似。
+    let new_body = format!("{body_a}改了一版。");
+    let saved = invoke(
+        &app,
+        "save_draft",
+        json!({ "id": first.id, "title": title, "contentMd": new_body }),
+    )
+    .expect("保存应成功");
+
+    // **列里的分数不是 null**：保存时重算过，且有历史可比。
+    let sim = saved["simScore"]
+        .as_f64()
+        .expect("simScore 应是数字（没比过才是 null）");
+    let note: Value = serde_json::from_str(
+        saved["qualityNote"].as_str().expect("保存后应有一份质检报告"),
+    )
+    .expect("质检报告应是合法 JSON");
+    let note_sim = note["simScore"].as_f64().expect("报告里的 simScore 应是数字");
+
+    // **两份必须相等**：同一次计算、同一个口径。
+    assert_eq!(
+        sim, note_sim,
+        "列与报告里的相似度必须同源，实际列 {sim}、报告 {note_sim}"
+    );
+    assert!(sim > 0.9, "相似度该很高，实际: {sim}");
 }

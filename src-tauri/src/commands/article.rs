@@ -21,6 +21,14 @@ use crate::state::AppState;
 /// 成本闸门数的是「今天发出去几次模型请求」，两种都得算。
 pub const JOB_GENERATE: &str = "generate_article";
 
+/// 每日额度超限时文案里的**用途名**。
+///
+/// **两条路径必须用同一个名字**：整篇生成与局部重写共用
+/// `job = generate_article` 这**一个计数桶**，
+/// 文案却说「重写」的话，用户会以为重写另有 200 次额度、今天只用了 1 次——
+/// 而实际上他刚刚被拦下的正是那个共用的桶。
+pub const BUDGET_USAGE_LABEL: &str = "生成与重写";
+
 /// 流式正文事件名。前端靠它边生成边显示。
 pub const STREAM_EVENT: &str = "task://stream";
 
@@ -218,9 +226,12 @@ fn api_key(settings: &Settings) -> Option<String> {
 /// **为什么不分开放回两个命令里**：分开放的话，下次改代码就可能把顺序颠倒，
 /// 而那样的 bug 只有真超了配额才看得见。
 ///
-/// **`label` 是给人看的用途名**（「生成」/「重写」），拼进错误文案里；
+/// **`label` 是给人看的用途名**（`BUDGET_USAGE_LABEL`），拼进错误文案里；
 /// `job_name` 是**计数的口径**（两种都是 `generate_article`——成本闸门数的是
 /// 「今天发出去几次模型请求」，整篇生成与局部重写都得算）。
+///
+/// **文案里的用途名必须与计数口径一致**：两条路径共用一个计数桶，
+/// 文案却说「重写」的话，用户会以为重写另有额度。
 ///
 /// **抽成独立函数是为了能单测**：命令要 `AppHandle`，单测驱动不了；
 /// 而「超限时不留任务记录」这条**零覆盖**的话，把闸门挪到建任务之后
@@ -331,7 +342,7 @@ pub async fn generate_article(
         JOB_GENERATE,
         "创建生成任务",
         settings.max_calls_per_day as i64,
-        "生成",
+        BUDGET_USAGE_LABEL,
     )
     .await?;
 
@@ -469,7 +480,7 @@ pub async fn regenerate_section(
         JOB_GENERATE,
         "创建重写任务",
         settings.max_calls_per_day as i64,
-        "重写",
+        BUDGET_USAGE_LABEL,
     )
     .await?;
 
@@ -687,6 +698,7 @@ pub async fn save_draft(
             &content_md,
             report.words,
             Some(&note),
+            report.sim_score,
         )
     })
     .await
@@ -983,6 +995,7 @@ async fn rewrite_section(
             &new_content,
             report.words,
             Some(&note),
+            report.sim_score,
         )?;
         Ok::<_, String>((updated, report))
     })
@@ -1489,11 +1502,11 @@ mod tests {
         task_run::mark_running(&c, used.id).expect("标记运行");
         let before = task_run::list(&c, Some(100)).expect("列任务").len();
 
-        let err = create_generate_task(&pool, JOB_GENERATE, "创建生成任务", 1, "生成")
+        let err = create_generate_task(&pool, JOB_GENERATE, "创建生成任务", 1, BUDGET_USAGE_LABEL)
             .await
             .expect_err("额度用尽时应该被拦住");
         assert!(
-            err.contains("今日生成次数已达上限"),
+            err.contains("今日生成与重写次数已达上限"),
             "错误文案应说清是今日次数超限，实际: {err}"
         );
 
@@ -1514,7 +1527,7 @@ mod tests {
         let c = conn(&pool).expect("取连接");
         let before = task_run::list(&c, Some(100)).expect("列任务").len();
 
-        let task = create_generate_task(&pool, JOB_GENERATE, "创建生成任务", 5, "生成")
+        let task = create_generate_task(&pool, JOB_GENERATE, "创建生成任务", 5, BUDGET_USAGE_LABEL)
             .await
             .expect("额度够时应该放行");
         assert_eq!(task.status, task_run::STATUS_QUEUED, "新任务是排队中");
@@ -1527,6 +1540,9 @@ mod tests {
     ///
     /// 局部重写同样是一次真实的上百秒模型请求——不问闸门的话，
     /// 用户可以无限次点「重写这一段」，而闸门一次都不拦。
+    ///
+    /// **文案里说的是「生成与重写」**：两条路径共用 `generate_article`
+    /// 这一个计数桶，用户看到的额度就是那一个。
     #[tokio::test]
     async fn a_section_rewrite_also_asks_the_daily_budget() {
         let (_dir, pool) = temp_pool();
@@ -1535,12 +1551,12 @@ mod tests {
         task_run::mark_running(&c, used.id).expect("标记运行");
         let before = task_run::list(&c, Some(100)).expect("列任务").len();
 
-        let err = create_generate_task(&pool, JOB_GENERATE, "创建重写任务", 1, "重写")
+        let err = create_generate_task(&pool, JOB_GENERATE, "创建重写任务", 1, BUDGET_USAGE_LABEL)
             .await
             .expect_err("额度用尽时重写也应该被拦住");
         assert!(
-            err.contains("今日重写次数已达上限"),
-            "错误文案应说清是重写次数超限，实际: {err}"
+            err.contains("今日生成与重写次数已达上限"),
+            "错误文案应说清是今日次数超限，实际: {err}"
         );
         let after = task_run::list(&c, Some(100)).expect("列任务").len();
         assert_eq!(after, before, "重写被拦住时也不该留下任务记录");
@@ -1964,7 +1980,7 @@ mod tests {
 
         // 用户在这十几秒里又保存了草稿：正文变了。
         let changed = "改过的第一段\n第二段原文";
-        article_store::update_draft(&c, article.id, "标题", changed, 8, None).expect("改稿");
+        article_store::update_draft(&c, article.id, "标题", changed, 8, None, None).expect("改稿");
 
         let task_id = seed_task(&pool, next_test_task_id());
         let log = EventLog::new();
