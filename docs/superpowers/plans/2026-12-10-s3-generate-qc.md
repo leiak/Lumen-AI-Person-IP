@@ -7814,7 +7814,7 @@ describe('创作台 store', () => {
     const ok = await store.save('标题', '这里有最好两个字')
 
     expect(ok).toBe(false)
-    expect(store.lastError).toContain('正文包含禁用词')
+    expect(store.lastError, '后端给的中文原因原样留在界面上').toBe('正文包含禁用词: 最好')
     expect(toast, '后端给的中文原因原样弹出来').toHaveBeenCalledWith('正文包含禁用词: 最好')
   })
 
@@ -7826,7 +7826,10 @@ describe('创作台 store', () => {
    * `save()` 自己 try/catch 之后弹的那一句也要走同一道检查，
    * 否则 Tauri 框架产的英文异常会直接糊在界面上。
    *
-   * **`lastError` 仍然保留原文**：那是后端给的准确原因，界面据此标红。
+   * **`lastError` 也走同一道检查**：页面是 `<n-alert>{{ art.lastError }}</n-alert>`，
+   * **原样上屏**。Tauri 框架级的错误（参数键不对、命令找不到）会把
+   * `"invalid args: missing field ..."` 直接糊在红条上——
+   * 与「英文原文只进控制台」的口径冲突。
    */
   it('保存失败时，英文异常只进控制台，界面上说「未知原因」', async () => {
     const store = useArticleStore()
@@ -7836,8 +7839,69 @@ describe('创作台 store', () => {
     const ok = await store.save('标题', '正文')
 
     expect(ok).toBe(false)
-    expect(store.lastError, 'lastError 保留后端原文').toContain('missing field')
+    expect(store.lastError, '英文原文不许上屏').not.toContain('missing field')
+    expect(store.lastError, '英文异常给一句兜底中文').toBe('未知原因')
     expect(toast, '英文原文不进界面').toHaveBeenCalledWith('未知原因')
+  })
+
+  /**
+   * **没有正在编辑的文章时，局部重写也要说一句。**
+   *
+   * 与 `save()` 同一口径（`save()` 会写 `lastError`）——
+   * 同一情形下两套口径不齐，是「这个按钮怎么没反应」的来源。
+   *
+   * **不弹 toast**：页面的 `onRewrite` 自己已经有一道守卫会弹「先打开一篇文章」，
+   * store 再弹一句就是**两条**。
+   */
+  it('没有正在编辑的文章时，局部重写会说一句', async () => {
+    const store = useArticleStore()
+
+    await store.rewriteSection(0, 2)
+
+    expect(store.lastError).toBe('没有正在编辑的文章')
+    expect(api.regenerateSection, '没有文章就不该发请求').not.toHaveBeenCalled()
+    expect(toast, '页面自己有守卫，store 不再弹一句').not.toHaveBeenCalled()
+  })
+
+  /**
+   * **保存响应回来时，不许把编辑态拉回上一篇。**
+   *
+   * 保存期间 `generating` 一直是 false，所以「点保存 → 立刻点另一篇文章」
+   * 是**可达**的：此时 `current` 已经被换成 B，保存响应回来又把编辑态
+   * 拉回 A → 用户选 B 的动作被**静默回滚**、B 里刚敲的字被覆盖。
+   * 跨人设更糟（会把 A 的正文写进 B 的编辑框）。
+   */
+  it('保存响应回来时，不许把编辑态拉回上一篇', async () => {
+    const articleA = { ...anArticle(1), contentMd: 'A 的正文' }
+    const articleB = { ...anArticle(2), contentMd: 'B 的正文' }
+    let resolveSave: (v: unknown) => void = () => {}
+    api.saveDraft.mockReset()
+    api.saveDraft.mockImplementationOnce(
+      () => new Promise((r) => { resolveSave = r }),
+    )
+    const store = useArticleStore()
+    // **先加载人设的列表**：这样「还在同一个人设下」这一条是成立的，
+    // 落下来时只能由「还是不是同一篇」这一条来判——测的才是这一条。
+    await store.loadArticles(7)
+    api.getArticle.mockResolvedValueOnce(articleA)
+    await store.selectArticle(1)
+    expect(store.current?.id).toBe(1)
+
+    // 保存在飞
+    const p = store.save('标题', 'A 的正文')
+    await flush()
+
+    // 用户在保存还在飞的时候点了另一篇
+    api.getArticle.mockResolvedValueOnce(articleB)
+    await store.selectArticle(2)
+    expect(store.current?.id, '已经切到 B 了').toBe(2)
+
+    // 保存的响应这时才回来
+    resolveSave(articleA)
+    await p
+
+    expect(store.current?.id, '保存响应不许把编辑态拉回 A').toBe(2)
+    expect(store.streaming, 'B 的正文不许被 A 覆盖').toBe('B 的正文')
   })
 
   it('取消生成会调后端的取消命令', async () => {
@@ -7928,6 +7992,56 @@ describe('创作台 store', () => {
 
     expect(store.generating).toBe(true)
     expect(store.lastError).toBeNull()
+  })
+
+  /**
+   * **生成中的进度（`done = false`）不许被当成终态。**
+   *
+   * 后端每次生成都会**先发一条 `done = false` 的「正在生成」**，
+   * 之后才是分片与终态进度。`onProgress` 里那句 `if (!p.done) return`
+   * 就是把非终态挡在外面的闸门。
+   *
+   * 去掉它，那条「正在生成」会被当成**失败**：转圈立刻停掉、
+   * 正文永远不流，而界面上只显示「正在生成」四个字——**一句报错都没有**。
+   */
+  it('生成中的进度（done 为 false）不改变状态，正文照常流', async () => {
+    const store = useArticleStore()
+    await store.generate(7, null)
+    await flush()
+
+    emit('task://progress', {
+      job: 'generate_article',
+      taskId: 42,
+      pct: 10,
+      msg: '正在生成',
+      done: false,
+    })
+
+    expect(store.generating, '还在生成，不该停').toBe(true)
+    expect(store.lastError, '非终态进度不许变成错误文案').toBeNull()
+
+    emit('task://stream', { taskId: 42, articleId: null, delta: '第一段', done: false })
+    expect(store.streaming, '正文照常流').toBe('第一段')
+  })
+
+  /**
+   * **生成新文章时，旧的流式正文要清掉。**
+   *
+   * `onChunk` 只做 `streaming.value += c.delta`，它**不认得**缓冲区里
+   * 原来装的是谁的内容。所以发起生成时必须清空——不然第一片分片会
+   * **拼在上一篇的正文后面**，点保存就把这段混合文本写进库里。
+   */
+  it('生成新文章时，旧的流式正文要清掉', async () => {
+    const store = useArticleStore()
+    await store.selectArticle(1)
+    expect(store.streaming, '先打开一篇，编辑框里有正文').toBe('正文')
+
+    await store.generate(7, null)
+
+    expect(store.streaming, '生成新文章，旧正文不许留着').toBe('')
+
+    emit('task://stream', { taskId: 42, articleId: null, delta: '第一段', done: false })
+    expect(store.streaming, '分片不许拼在旧正文后面').toBe('第一段')
   })
 
   /**
@@ -8474,6 +8588,45 @@ describe('创作台 store', () => {
   })
 
   /**
+   * **订阅失败且页面已经离开时，只说「本次生成已取消」。**
+   *
+   * 订阅**既失败又被退订作废**时，本来会弹**两条** toast：
+   * 「订阅生成事件失败: 无法订阅事件」与「本次生成已取消: 页面已离开」。
+   *
+   * **作废要先判**：页面已经走了，「订阅失败」那句话**没有接收者**；
+   * 故障也不会丢——`stopListening()` 已经把 `listening` 缓存清掉，
+   * 下一次进页面重订阅时会重新报失败。
+   */
+  it('订阅失败且页面已经离开时，只说「本次生成已取消」', async () => {
+    // 让失败**晚一点**发生：先退订（页面离开），再让它失败。
+    let release: () => void = () => {}
+    const gate = new Promise<void>((r) => { release = r })
+    vi.mocked(onEvent).mockImplementation(async (name: string) => {
+      if (name === 'task://ready') {
+        await gate
+        throw new Error('无法订阅事件')
+      }
+      return () => {}
+    })
+    const store = useArticleStore()
+    const p = store.generate(7, null)
+    await flush()
+
+    // 页面在订阅装上之前就走了
+    store.stopListening()
+    // 这时订阅才失败
+    release()
+    await p
+
+    expect(toast, '要告诉用户这次没跑起来').toHaveBeenCalledWith('本次生成已取消: 页面已离开')
+    expect(
+      toast,
+      '页面已经走了，订阅失败那句没有接收者',
+    ).not.toHaveBeenCalledWith('订阅生成事件失败: 无法订阅事件')
+    expect(api.generateArticle, '订阅没成就不该发起生成').not.toHaveBeenCalled()
+  })
+
+  /**
    * **换人设时，上一个人设的编辑态要清掉。**
    *
    * 编辑框里若还留着上一个人设那篇的正文，用户改一改点保存 →
@@ -8512,6 +8665,42 @@ describe('创作台 store', () => {
 
     expect(store.current, '刷列表不该把用户正在看的文章抹掉').not.toBeNull()
     expect(store.streaming).toBe('正文')
+  })
+
+  /**
+   * **旧的人设列表响应不许覆盖新人设的列表。**
+   *
+   * 快速切人设时，甲的请求比乙慢、甲的响应后到 → 列表里是**甲**的文章，
+   * 而界面在看**乙**——正是 `stores/material.ts` 的 `materialsSeq`
+   * 防掉的那一类错位。
+   *
+   * 序号守卫只管**请求回填**：「换人设要清空列表与编辑态」那段是**同步**的
+   * （在 await 之前），早一步做掉。
+   */
+  it('旧的人设列表响应不许覆盖新人设的列表', async () => {
+    let resolveFirst: (v: unknown) => void = () => {}
+    api.listArticles.mockReset()
+    // 第一次（甲）：慢
+    api.listArticles.mockImplementationOnce(
+      () => new Promise((r) => { resolveFirst = r }),
+    )
+    // 第二次（乙）：快
+    api.listArticles.mockResolvedValueOnce([anArticle(2, 8)])
+    const store = useArticleStore()
+
+    const p1 = store.loadArticles(7)
+    const p2 = store.loadArticles(8)
+    await p2
+    expect(store.articles.map((a) => a.id), '新人设的列表先到').toEqual([2])
+
+    // 甲的响应后到
+    resolveFirst([anArticle(1, 7)])
+    await p1
+
+    expect(
+      store.articles.map((a) => a.id),
+      '旧响应不许覆盖新列表',
+    ).toEqual([2])
   })
 
   /**
@@ -8815,8 +9004,11 @@ const EARLY_EVENTS_MAX = 64
  * **失败详情在任务行里**（任务中心看），**进度文案本身不带错误详情**——
  * 「生成失败」只有四个字，不带原因。
  *
- * 这里是**错误文案**（不是进度文案）：冒号用半角「: 」，
- * 与 `save_draft` 的错误文案同一口径；一条消息里不许两种冒号并存。
+ * 这里是**错误文案**（不是进度文案）：一条消息里不许两种冒号并存。
+ *
+ * **这一句文案本身不含冒号**：半角「: 」的冒号口径是给**带原因**的
+ * 错误文案用的（「动作: 原因」），而这一句只有一句结论、没有原因
+ * （原因在任务行里，去任务中心看）。
  */
 const GENERATE_FAILED = '生成失败，详情见任务中心'
 
@@ -8861,6 +9053,15 @@ function hasChinese(s: string): boolean {
  * 那就显示「生成已取消」，**不要**改写成「生成失败」（那是倒退：
  * 用户会以为出错了，而他刚刚点的就是取消）。
  * 万一后端哪天给了英文，才退回兜底文案（界面只说中文）。
+ *
+ * **「生成完成」为什么走不到这里**：后端成功时是「**先发完成回执、
+ * 再发终态进度**」，回执已经把这次收尾了（`streamingTaskId` 已清成 null），
+ * 于是「生成完成」到达时走的是「不是自己那个任务」的分支，被**忽略**。
+ * 这个顺序在 Rust 侧**有单测钉着**（后端 `commands/article.rs`）。
+ *
+ * **万一它真的走到了这里**（`streamingTaskId` 还指着这个任务），
+ * 意味着**完成回执丢了**——那这次生成没有文章落到界面上，
+ * 只有一句「生成完成」。那是另一个缺陷，不该由这个函数来补。
  */
 function failureText(msg: string): string {
   if (!hasChinese(msg)) return GENERATE_FAILED
@@ -8938,6 +9139,16 @@ export const useArticleStore = defineStore('article', () => {
    * 所以这条进度是失败时**唯一**的状态收敛点——丢掉它就永远转圈。
    */
   const earlyFailed = new Map<number, string>()
+  /**
+   * 文章列表的**请求序号**：只有最后一次请求的响应才允许写入列表。
+   *
+   * **在途请求序号守卫**（先例见 `stores/material.ts` 的 `materialsSeq`
+   * 与 `stores/ip.ts` 的 `selectSeq`）。
+   *
+   * 快速切人设时，甲的请求比乙慢、甲的响应后到 → 列表里是**甲**的文章，
+   * 而界面在看**乙**。不看序号的话，这个错位**没有任何报错**。
+   */
+  let articlesSeq = 0
 
   /**
    * 记一条早到的事件，并给缓冲封顶。
@@ -9128,6 +9339,18 @@ export const useArticleStore = defineStore('article', () => {
         ])
         // 已经装上的那几个（`allSettled` 保序，与订阅顺序一致）。
         const unsubs = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
+        // **先判「作废」**：退订发生在订阅 resolve 之前 → 这次订阅作废。
+        //
+        // **作废要排在「失败」前面**：订阅**既失败又被退订作废**时，
+        // 「订阅失败」那句话**没有接收者**（页面已经走了），
+        // 而「本次生成已取消」才是用户该看到的那一句。
+        // 故障不会丢——`stopListening()` 已经把 `listening` 缓存清掉，
+        // 下一次进页面重订阅时会重新报失败。
+        if (gen !== listenGeneration) {
+          for (const u of unsubs) u()
+          if (listening === mine) listening = null
+          return false
+        }
         // **任一个订阅失败 → 把已经装上的那几个退掉**：
         // 半装着的监听器会把同一条事件处理两遍。
         if (results.some((r) => r.status === 'rejected')) {
@@ -9138,11 +9361,6 @@ export const useArticleStore = defineStore('article', () => {
           if (listening === mine) listening = null
           // **失败抛出去**：由调用方的 `withToast` 弹一句中文。
           throw new Error('无法订阅事件')
-        }
-        // 退订发生在订阅 resolve 之前 → 这次订阅作废，立刻退掉。
-        if (gen !== listenGeneration) {
-          for (const u of unsubs) u()
-          return false
         }
         unlistenStream = unsubs[0]
         unlistenReady = unsubs[1]
@@ -9168,6 +9386,11 @@ export const useArticleStore = defineStore('article', () => {
    *
    * **同一个人设重复加载不清**：`applyReady()` 刷列表走的就是这条路，
    * 清了会把用户正在看的东西抹掉。
+   *
+   * **在途请求序号守卫**：快速切人设时，甲的请求比乙慢、甲的响应后到 →
+   * 列表里是甲的文章，而界面在看乙。看序号的话，这个错位**没有任何报错**。
+   * 守卫**只管请求回填**——上面那段清空是**同步**的（在 await 之前），
+   * 不受守卫影响。
    */
   async function loadArticles(id: number): Promise<void> {
     if (ipId.value !== id) {
@@ -9177,7 +9400,11 @@ export const useArticleStore = defineStore('article', () => {
       report.value = null
       streaming.value = ''
     }
+    // **序号在请求发出之前取**：晚到的旧响应会发现自己过期（`seq !== articlesSeq`），
+    // 于是**不许**写回列表。
+    const seq = ++articlesSeq
     const list = await withToast(listArticles(id), '读取文章列表')
+    if (seq !== articlesSeq) return
     if (list) articles.value = list
   }
 
@@ -9331,6 +9558,16 @@ export const useArticleStore = defineStore('article', () => {
    * 而页面传给这里的正文跟着 `art.streaming` 走 →
    * 保存下来的是那段**正在生成的正文**，写进了上一篇。
    * 而且生成期间保存的语义本来就不成立：回执一到，正文会被整体换掉。
+   *
+   * **响应落地前先判身份**：保存期间 `generating` 一直是 false，
+   * 所以「点保存 → 立刻点另一篇文章」是**可达**的。
+   * 那时 `current` 已经被换成 B，保存响应回来若无条件写回 →
+   * 用户选 B 的动作被**静默回滚**、B 里刚敲的字被覆盖。跨人设更糟。
+   * 所以要**两个条件都满足**才写回编辑态：
+   * - `current.value?.id === a.id`：还是同一篇；
+   * - `ipId.value === a.ipId`：还在同一个人设下。
+   *
+   * **列表刷新与错误文案清空照旧**：保存确实成功了，列表要跟上。
    */
   async function save(title: string, contentMd: string): Promise<boolean> {
     if (generating.value) {
@@ -9345,22 +9582,27 @@ export const useArticleStore = defineStore('article', () => {
     }
     try {
       const saved = await saveDraft(a.id, title, contentMd)
-      current.value = saved
-      streaming.value = saved.contentMd
-      // **后端在保存时重算了质检**（`save_draft` 会把新报告写回 `quality_note`），
-      // 不重新解析的话，面板显示的还是**保存前**那一份——
-      // 面板在说一件与库里不一致的事。
-      report.value = parseQualityReport(saved.qualityNote)
+      // **判身份**：还是同一篇 **且** 还在同一个人设下，才写回编辑态。
+      if (current.value?.id === a.id && ipId.value === a.ipId) {
+        current.value = saved
+        streaming.value = saved.contentMd
+        // **后端在保存时重算了质检**（`save_draft` 会把新报告写回 `quality_note`），
+        // 不重新解析的话，面板显示的还是**保存前**那一份——
+        // 面板在说一件与库里不一致的事。
+        report.value = parseQualityReport(saved.qualityNote)
+      }
       // 标题也可能在保存时被改过 → 列表要跟上（与 `applyReady` 同一个理由）。
       if (ipId.value !== null) void loadArticles(ipId.value)
       lastError.value = null
       return true
     } catch (e) {
       const raw = e instanceof Error ? e.message : String(e)
-      // **`lastError` 保留后端原文**：那是最准确的原因，界面据此标红。
-      lastError.value = raw
-      // **但 toast 那一句要走中文判定**（与 `api/client.ts` 的 `withToast` 同一口径）：
+      // **`lastError` 走中文判定**（与 `api/client.ts` 的 `withToast` 同一口径）：
+      // 页面是 `<n-alert>{{ art.lastError }}</n-alert>`，**原样上屏**。
+      // Tauri 框架级的错误（参数键不对、命令找不到）是英文，
+      // 直接糊在红条上就成了「英文原文进界面」——
       // 英文原文只进控制台，界面上换成一句兜底的中文。
+      lastError.value = hasChinese(raw) ? raw : '未知原因'
       console.error('[创作台] 保存草稿失败', e)
       toastError(hasChinese(raw) ? raw : '未知原因')
       return false
@@ -9384,7 +9626,15 @@ export const useArticleStore = defineStore('article', () => {
    */
   async function rewriteSection(start: number, end: number): Promise<void> {
     const a = current.value
-    if (!a) return
+    if (!a) {
+      // **与 `save()` 同一口径**（那里也是写 `lastError`）：
+      // 同一情形下两套口径不齐，是「这个按钮怎么没反应」的来源。
+      //
+      // **不弹 toast**：页面的 `onRewrite` 自己已经有一道守卫会弹
+      // 「先打开一篇文章」，store 再弹一句就是**两条**。
+      lastError.value = '没有正在编辑的文章'
+      return
+    }
     // 记下发起时的订阅代：理由与 `generate()` 一样。
     const gen = listenGeneration
     const subscribed = await withToast(ensureListening(), '订阅生成事件')
