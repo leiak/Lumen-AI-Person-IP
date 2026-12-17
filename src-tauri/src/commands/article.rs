@@ -2152,7 +2152,7 @@ mod tests {
     ///
     /// 只钉一种的话，把另一种改掉没有测试会红。
     ///
-    /// **抄自 `commands/material.rs` 的同名护栏**（采集侧），
+    /// **抄自 `commands/material.rs` 的同类护栏**（采集侧），
     /// 文案按**生成侧的实际措辞**改。
     #[tokio::test]
     async fn the_task_row_keeps_half_width_colons_and_the_progress_text_does_not() {
@@ -2190,7 +2190,7 @@ mod tests {
             "任务行是错误文案，不该混进全角冒号，实际: {task_text}"
         );
 
-        // **进度行**：全角（这里整条里一个分句冒号都没有）。
+        // **进度行**：这里整条里一个分句冒号都没有（不嵌错误详情）。
         let log = EventLog::new();
         let (_ready_sink, sink) = sinks(&log);
         finish_task(
@@ -2205,7 +2205,7 @@ mod tests {
         let progress_text = log.last_terminal_progress();
         assert!(
             !progress_text.contains(": "),
-            "进度文案用全角冒号，不该出现半角「: 」，实际: {progress_text}"
+            "进度文案不嵌错误详情，不该出现半角「: 」，实际: {progress_text}"
         );
         assert!(
             !progress_text.contains('：'),
@@ -2215,9 +2215,9 @@ mod tests {
 
     /// **进度文案的后缀不该嵌错误详情**。
     ///
-    /// **错误文案用半角冒号、进度文案用全角**——两者混在同一条消息里，
-    /// 用户看到的就是「一半一半的冒号」。
-    /// 所以失败原因只进**任务行**，进度文案只说「生成失败」。
+    /// **失败原因只进任务行**：进度文案只说「生成失败」。
+    /// 任务行是**错误文案**（分句冒号半角），进度文案**不嵌错误详情**——
+    /// 两者不在同一条消息里，冒号也就不会混。
     ///
     /// **写库失败时进度文案要补一句「结果没记上」**——
     /// 但那**不是错误详情**：它不带原因，只带一个固定的括号后缀。
@@ -2250,7 +2250,7 @@ mod tests {
         let suffix = msg.rsplit_once('（').map(|(_, s)| s).unwrap_or("");
         assert_eq!(
             suffix, "任务结果未能写入数据库）",
-            "进度文案的后缀不该嵌错误详情（错误文案用半角冒号、进度文案用全角，混在一起一条消息里两种冒号并存），实际: {msg}"
+            "进度文案的后缀不该嵌错误详情（详情只在任务行里），实际: {msg}"
         );
     }
 
