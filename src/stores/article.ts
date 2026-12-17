@@ -601,9 +601,16 @@ export const useArticleStore = defineStore('article', () => {
    * 所以「点保存 → 立刻点另一篇文章」是**可达**的。
    * 那时 `current` 已经被换成 B，保存响应回来若无条件写回 →
    * 用户选 B 的动作被**静默回滚**、B 里刚敲的字被覆盖。跨人设更糟。
-   * 所以要**两个条件都满足**才写回编辑态：
-   * - `current.value?.id === a.id`：还是同一篇；
-   * - `ipId.value === a.ipId`：还在同一个人设下。
+   *
+   * 身份判定分**三层**看：
+   * - **还是同一篇吗**（`current.value?.id === a.id`）？
+   *   「换了人设还留着上一篇」这种情况**这一条就拦住了**——
+   *   `loadArticles` 在换人设时会把 `current` 清成 null。
+   * - **还没加载过人设列表**（`ipId.value === null`）？
+   *   这是「**还不知道在看谁**」，**不是**「换了人设」→ **不拦**。
+   *   这时候根本没有「换了人设」这回事。
+   * - **还在同一个人设下**（`ipId.value === a.ipId`）？
+   *   这一条是**多一道**的纵深检查。
    *
    * **列表刷新与错误文案清空照旧**：保存确实成功了，列表要跟上。
    */
@@ -620,8 +627,11 @@ export const useArticleStore = defineStore('article', () => {
     }
     try {
       const saved = await saveDraft(a.id, title, contentMd)
-      // **判身份**：还是同一篇 **且** 还在同一个人设下，才写回编辑态。
-      if (current.value?.id === a.id && ipId.value === a.ipId) {
+      // **判身份**：还是同一篇 **且**（还没加载过人设列表 **或** 还在同一个人设下）。
+      const sameArticle = current.value?.id === a.id
+      // **`ipId` 为 null 不拦**：那是「还不知道在看谁的人设」，不是「换了人设」。
+      const samePersona = ipId.value === null || ipId.value === a.ipId
+      if (sameArticle && samePersona) {
         current.value = saved
         streaming.value = saved.contentMd
         // **后端在保存时重算了质检**（`save_draft` 会把新报告写回 `quality_note`），

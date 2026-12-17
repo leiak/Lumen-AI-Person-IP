@@ -259,6 +259,39 @@ describe('创作台 store', () => {
   })
 
   /**
+   * **还没加载过人设列表时，保存照样要写回编辑态。**
+   *
+   * `ipId` 为 `null` 的意思是「**还不知道在看谁的人设**」，
+   * **不是**「换了人设」——后者是 `ipId.value !== a.ipId`。
+   *
+   * 把两者混为一谈的话：没加载过列表就用 `selectArticle` 打开一篇、
+   * 保存成功后**编辑态不写回**（正文与质检报告都停在保存前那一份），
+   * 而保存本身是成功的——用户看不到任何提示。
+   */
+  it('还没加载过人设列表时，保存照样要写回编辑态', async () => {
+    const newNote = '{"words":9}'
+    const saved = { ...anArticle(1), contentMd: '新正文', qualityNote: newNote }
+    const newReport = aReport()
+    api.saveDraft.mockResolvedValue(saved)
+    // **按 qualityNote 区分**：打开时那一列是空的 → 没有报告；
+    // 保存后后端重算并写回 → 这一列有内容 → 才解析出报告。
+    api.parseQualityReport.mockImplementation((note: string | null) =>
+      (note === newNote ? newReport : null),
+    )
+    const store = useArticleStore()
+    // **不调 `loadArticles`**：`ipId` 还是 null——「还不知道在看谁」
+    await store.selectArticle(1)
+    expect(store.report, '打开时还没有报告').toBeNull()
+
+    const ok = await store.save('标题', '新正文')
+
+    expect(ok).toBe(true)
+    expect(store.current?.contentMd, '保存后那一份要写回').toBe('新正文')
+    expect(store.streaming, '流式正文要写回保存后的新正文').toBe('新正文')
+    expect(store.report, '质检报告要重新解析保存后那一份').toEqual(newReport)
+  })
+
+  /**
    * **保存响应回来时，不许把编辑态拉回上一篇。**
    *
    * 保存期间 `generating` 一直是 false，所以「点保存 → 立刻点另一篇文章」

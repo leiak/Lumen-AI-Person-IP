@@ -7864,6 +7864,39 @@ describe('创作台 store', () => {
   })
 
   /**
+   * **还没加载过人设列表时，保存照样要写回编辑态。**
+   *
+   * `ipId` 为 `null` 的意思是「**还不知道在看谁的人设**」，
+   * **不是**「换了人设」——后者是 `ipId.value !== a.ipId`。
+   *
+   * 把两者混为一谈的话：没加载过列表就用 `selectArticle` 打开一篇、
+   * 保存成功后**编辑态不写回**（正文与质检报告都停在保存前那一份），
+   * 而保存本身是成功的——用户看不到任何提示。
+   */
+  it('还没加载过人设列表时，保存照样要写回编辑态', async () => {
+    const newNote = '{"words":9}'
+    const saved = { ...anArticle(1), contentMd: '新正文', qualityNote: newNote }
+    const newReport = aReport()
+    api.saveDraft.mockResolvedValue(saved)
+    // **按 qualityNote 区分**：打开时那一列是空的 → 没有报告；
+    // 保存后后端重算并写回 → 这一列有内容 → 才解析出报告。
+    api.parseQualityReport.mockImplementation((note: string | null) =>
+      (note === newNote ? newReport : null),
+    )
+    const store = useArticleStore()
+    // **不调 `loadArticles`**：`ipId` 还是 null——「还不知道在看谁」
+    await store.selectArticle(1)
+    expect(store.report, '打开时还没有报告').toBeNull()
+
+    const ok = await store.save('标题', '新正文')
+
+    expect(ok).toBe(true)
+    expect(store.current?.contentMd, '保存后那一份要写回').toBe('新正文')
+    expect(store.streaming, '流式正文要写回保存后的新正文').toBe('新正文')
+    expect(store.report, '质检报告要重新解析保存后那一份').toEqual(newReport)
+  })
+
+  /**
    * **保存响应回来时，不许把编辑态拉回上一篇。**
    *
    * 保存期间 `generating` 一直是 false，所以「点保存 → 立刻点另一篇文章」
@@ -9563,9 +9596,16 @@ export const useArticleStore = defineStore('article', () => {
    * 所以「点保存 → 立刻点另一篇文章」是**可达**的。
    * 那时 `current` 已经被换成 B，保存响应回来若无条件写回 →
    * 用户选 B 的动作被**静默回滚**、B 里刚敲的字被覆盖。跨人设更糟。
-   * 所以要**两个条件都满足**才写回编辑态：
-   * - `current.value?.id === a.id`：还是同一篇；
-   * - `ipId.value === a.ipId`：还在同一个人设下。
+   *
+   * 身份判定分**三层**看：
+   * - **还是同一篇吗**（`current.value?.id === a.id`）？
+   *   「换了人设还留着上一篇」这种情况**这一条就拦住了**——
+   *   `loadArticles` 在换人设时会把 `current` 清成 null。
+   * - **还没加载过人设列表**（`ipId.value === null`）？
+   *   这是「**还不知道在看谁**」，**不是**「换了人设」→ **不拦**。
+   *   这时候根本没有「换了人设」这回事。
+   * - **还在同一个人设下**（`ipId.value === a.ipId`）？
+   *   这一条是**多一道**的纵深检查。
    *
    * **列表刷新与错误文案清空照旧**：保存确实成功了，列表要跟上。
    */
@@ -9582,8 +9622,11 @@ export const useArticleStore = defineStore('article', () => {
     }
     try {
       const saved = await saveDraft(a.id, title, contentMd)
-      // **判身份**：还是同一篇 **且** 还在同一个人设下，才写回编辑态。
-      if (current.value?.id === a.id && ipId.value === a.ipId) {
+      // **判身份**：还是同一篇 **且**（还没加载过人设列表 **或** 还在同一个人设下）。
+      const sameArticle = current.value?.id === a.id
+      // **`ipId` 为 null 不拦**：那是「还不知道在看谁的人设」，不是「换了人设」。
+      const samePersona = ipId.value === null || ipId.value === a.ipId
+      if (sameArticle && samePersona) {
         current.value = saved
         streaming.value = saved.contentMd
         // **后端在保存时重算了质检**（`save_draft` 会把新报告写回 `quality_note`），
