@@ -8054,6 +8054,45 @@ describe('创作台 store', () => {
     expect(store.generating).toBe(false)
   })
 
+  /**
+   * **生成失败后，编辑框里不许留着半截正文。**
+   *
+   * `onProgress` 收到**终态**进度时只清了 `streamingTaskId` 与 `lastError`，
+   * **没动 `streaming`**——而 `streaming` 里此时是**流式吐出来的半截正文**。
+   * 创作台的编辑框是 `watch(() => art.streaming, …)` 喂的，
+   * 于是那半截正文直接进了编辑框。
+   *
+   * 此时的 `current` 还是**上一篇**（生成的是**新**文章）→
+   * 用户一点「保存」，半截正文就被写进**上一篇**——
+   * 上一篇已保存的原文被覆盖。
+   *
+   * **要恢复的不变量**：`streaming` 永远属于 `current`。
+   */
+  it('生成失败后，编辑框回到当前文章的正文，不留半截正文', async () => {
+    const store = useArticleStore()
+    // 先打开一篇：生成的是**新**文章，`current` 仍然是这一篇
+    await store.selectArticle(1)
+    await store.generate(7, null)
+    await flush()
+
+    // 流式吐了几段
+    emit('task://stream', { taskId: 42, articleId: null, delta: '半截正文', done: false })
+    expect(store.streaming, '流式正文先进来').toBe('半截正文')
+
+    // 收到终态失败进度
+    emit('task://progress', {
+      job: 'generate_article',
+      taskId: 42,
+      pct: 100,
+      msg: '生成失败',
+      done: true,
+    })
+
+    expect(store.streaming, '半截正文不许留在编辑框里').toBe(store.current?.contentMd)
+    expect(store.streaming, '要回到当前文章的正文').toBe('正文')
+    expect(store.lastError, '失败原因要留在界面上').toContain('生成失败')
+  })
+
   it('采集任务的进度不影响创作台', async () => {
     const store = useArticleStore()
     await store.generate(7, null)
@@ -9387,6 +9426,11 @@ export const useArticleStore = defineStore('article', () => {
     // **还没收到回执就收到终态进度 = 这次失败了**。
     streamingTaskId.value = null
     lastError.value = failureText(p.msg)
+    // **把编辑框拉回当前文章**：流式吐出来的半截正文**不属于任何一篇**
+    // （生成的是**新**文章，`current` 还是上一篇）。
+    // 不清掉的话，编辑框里留的是半截正文，用户一点「保存」
+    // 就把它写进**上一篇**——已保存的原文被覆盖。
+    streaming.value = current.value?.contentMd ?? ''
   }
 
   /**
@@ -9619,6 +9663,9 @@ export const useArticleStore = defineStore('article', () => {
     // **错误文案在守卫之后才清**：被拒绝的那次调用**不该**把
     // 第一次的错误文案清掉。
     lastError.value = null
+    // **上一次那份质检报告这时已经过期了**：它说的是**上一篇**，
+    // 而屏幕上现在**什么都没有**——留着它就是在说一件不存在的事。
+    report.value = null
     // **`pendingGenerates` 的语义是「已发起但还没拿到任务记录」**：
     // 它同时也是早到事件缓冲的判据（`pendingGenerates > 0` = 正在等任务 id）。
     // 守卫之后、invoke 之前加：这时请求还没发出去，
@@ -9926,6 +9973,46 @@ const qcRows = computed<{ label: string; state: QcState; detail: string }[]>(() 
 })
 
 /**
+ * 质检面板右上角那个标签。
+ *
+ * **它原先在说假话**：只看「有没有禁用词」，
+ * 字数不够、结构不完整、人设跑偏时它照样说「通过」。
+ *
+ * **按 `qcRows` 算**：
+ * - 有禁用词 → `error` / 「有禁用词」；
+ * - 别的行有 `warn` → `warning` / 「需确认」；
+ * - 全都 `ok` → `success` / 「通过」。
+ *
+ * **相似度那一行恒为 `info`**，不算 `warn`（它不判对错）。
+ */
+const qcTag = computed<{ type: 'error' | 'warning' | 'success'; text: string }>(() => {
+  if (art.report?.blocked) return { type: 'error', text: '有禁用词' }
+  if (qcRows.value.some((r) => r.state === 'warn')) return { type: 'warning', text: '需确认' }
+  return { type: 'success', text: '通过' }
+})
+
+/**
+ * 当前编辑框里的内容与库里那篇**是不是不一样**。
+ *
+ * **为什么要它**：局部重写的选区下标是**编辑器内容**里的位置，
+ * 而后端把它当成**库里已保存的正文**里的位置去换算
+ * （`regenerate_section` 用的是 `article.content_md`）。
+ * 两者不一样时，后端改的是**另一段**；
+ * 而重写成功后 store 会把编辑框整体换成后端返回的那篇——
+ * 用户没保存的改动就这样**被静默丢掉**。
+ *
+ * **标题也算**：重写成功后 `applyReady` 会换掉 `current`，
+ * 编辑框里的标题草稿也会跟着回到库里的那个。
+ *
+ * **没有正在编辑的文章时不算脏**：没有东西可丢。
+ */
+const dirty = computed(() => {
+  const a = art.current
+  if (!a) return false
+  return draftTitle.value !== a.title || draftBody.value !== a.contentMd
+})
+
+/**
  * 人设切换时重新拉文章与素材。
  *
  * `immediate: true` 覆盖「打开页面时人设已经选好了」这一种
@@ -9935,8 +10022,12 @@ watch(
   () => ip.currentId,
   async (id) => {
     if (id == null) return
-    await art.loadArticles(id)
-    await mat.loadMaterials(id)
+    // **换人设就把上一个人设的素材收回来**：`materialId` 是素材的 id，
+    // 而素材**属于某一个人设**——换过人设后它还留在那儿，
+    // 点「生成」会被后端拒掉（后端校验素材归属，`load_material_for`）。
+    materialId.value = null
+    // **两次拉取并行**：互不依赖，串行只是白等一轮。
+    await Promise.all([art.loadArticles(id), mat.loadMaterials(id)])
   },
   { immediate: true },
 )
@@ -10023,6 +10114,15 @@ async function onRewrite() {
     toastError('先打开一篇文章')
     return
   }
+  // **有未保存的改动就不许重写**：选区下标是**编辑器内容**里的位置，
+  // 后端却按**库里那篇**的正文去换算 → 改错段；
+  // 而且重写成功后编辑框会被整体换掉，用户没保存的改动**被静默丢掉**。
+  //
+  // 按钮已经置灰，这里再自保一道（函数本身也要经得起直接调用）。
+  if (dirty.value) {
+    toastError('正文有未保存的改动: 先保存，再重写选中段')
+    return
+  }
   const start = el.selectionStart
   const end = el.selectionEnd
   if (start === end) {
@@ -10035,16 +10135,26 @@ async function onRewrite() {
 
 <template>
   <!--
-    **这一层不用 `n-space`**：naive-ui 的 `n-space` 给**每一个**子元素包一层
-    `<div key="1">`——同一个 `n-space` 里有多个子元素时，它们的 key 全是 1。
-    子元素里只要有一个是 `v-if` 条件渲染的，它「不渲染」时是个**注释节点**
-    （naive-ui 不给注释节点包 div），新旧子元素的类型便对不上，
-    Vue 的 keyed diff 就会报「Duplicate keys found during update」。
-    普通 flex 容器没有这层 key 包裹，`v-if` 可以照常用。
+    **这一层用普通 flex 容器，是布局的需要**：创作台要三栏
+    （素材与文章 / 正文 / 质检），中间那栏要能伸展（`flex: 1`），
+    `n-space` 给不了这种控制。
+
+    **顺带把 `n-space` 的重复 key 说清楚**：naive-ui 的 `n-space` 给**每一个**
+    子元素都包一层 `<div key="1">`，所以同一个 `n-space` 里有**两个以上**子元素时，
+    开发模式就会报「Duplicate keys found during update」——
+    **跟 `v-if` 无关**，`v-for` 的子元素也一样重复。
+    那是**全仓既有的、无害的开发期噪音**，不要为了消它改结构。
   -->
   <div style="display: flex; flex-direction: column; gap: 16px">
     <n-alert v-if="art.lastError" type="error" :show-icon="false">
       {{ art.lastError }}
+    </n-alert>
+    <!--
+      **没选人设时要看得见**：不然用户点「生成」只得到一句弹窗，
+      页面看上去一切正常，像按钮坏了。
+    -->
+    <n-alert v-if="ipId === null" type="warning" :show-icon="false">
+      还没有选人设：先到「人设配置」建一个，再回来生成
     </n-alert>
 
     <div style="display: flex; gap: 16px; align-items: flex-start">
@@ -10070,9 +10180,8 @@ async function onRewrite() {
             </n-button>
           </n-space>
           <!--
-            **空状态放在 `n-space` 外面**：`n-space` 里带 `v-if` 的子元素
-            会让 naive-ui 的 key 包裹与 Vue 的 keyed diff 打架
-            （见本文件开头那段说明）。
+            **空状态放在 `n-space` 外面**：让它独占一整行。
+            （`n-space` 的重复 key 警告是全仓既有的开发期噪音，与这里无关。）
           -->
           <n-empty v-if="usableMaterials.length === 0" description="素材库还是空的" size="small" />
         </n-card>
@@ -10096,7 +10205,7 @@ async function onRewrite() {
               {{ a.title }}
             </n-button>
           </n-space>
-          <!-- **空状态放在 `n-space` 外面**，理由同上。 -->
+          <!-- **空状态放在 `n-space` 外面**，理由同上（独占一整行）。 -->
           <n-empty v-if="art.articles.length === 0" description="还没有文章" size="small" />
         </n-card>
       </n-space>
@@ -10121,9 +10230,15 @@ async function onRewrite() {
               >
                 保存
               </n-button>
+              <!--
+                **有未保存的改动就不许重写**：选区下标是编辑器内容里的位置，
+                后端却按库里那篇的正文去换算——改错段；
+                而且重写成功后编辑框会被整体换掉，
+                用户没保存的改动**被静默丢掉**。
+              -->
               <n-button
                 size="small"
-                :disabled="!art.current || art.generating"
+                :disabled="!art.current || art.generating || dirty"
                 @click="onRewrite"
               >
                 重写选中段
@@ -10131,7 +10246,10 @@ async function onRewrite() {
             </n-space>
           </template>
 
-          <!-- **不用 `n-space`**：里面有一个 `v-if` 的子元素（见开头那段说明）。 -->
+          <!--
+            **这里用普通 div**：标题、正文、提示这三块要自己控制间距（`gap: 8px`）。
+            （`n-space` 的重复 key 警告是全仓既有的开发期噪音，与这里无关。）
+          -->
           <div style="display: flex; flex-direction: column; gap: 8px">
             <n-input
               v-model:value="draftTitle"
@@ -10159,13 +10277,16 @@ async function onRewrite() {
             <n-alert v-if="art.report?.blocked" type="error" :show-icon="false">
               命中禁用词「{{ art.report.bannedHits.join('」「') }}」，正文已保存，修改后再发布。
             </n-alert>
+            <n-alert v-if="dirty" type="warning" :show-icon="false">
+              正文有未保存的改动：先保存，再重写选中段。
+            </n-alert>
           </div>
         </n-card>
 
         <n-card title="质检" size="small">
           <template #header-extra>
-            <n-tag v-if="art.report" :type="art.report.blocked ? 'error' : 'success'" size="small">
-              {{ art.report.blocked ? '有禁用词' : '通过' }}
+            <n-tag v-if="art.report" :type="qcTag.type" size="small">
+              {{ qcTag.text }}
             </n-tag>
           </template>
           <n-space v-if="art.report" vertical size="small">
@@ -10225,15 +10346,33 @@ import type { Settings } from '../types/models'
  * 后端只回答「有没有」，明文不回前端，界面也不留。
  */
 const keyInput = ref('')
-/** 有没有配密钥。 */
-const keyPresent = ref(false)
+/**
+ * 密钥的状态。**三态**，不是布尔：
+ * - `true` = 已配置；
+ * - `false` = 确认没有；
+ * - `null` = **还没问到**（还没读，或读失败了）。
+ *
+ * **为什么不能是布尔**：查询失败时后端给的是「不知道」，
+ * 界面却显示「未配置」——那是**假话**，用户会去重新粘一遍密钥。
+ * 与本文件里的 `failed` 约定同一个道理。
+ */
+const keyPresent = ref<boolean | null>(null)
+/** 读密钥状态失败。 */
+const keyFailed = ref(false)
 /** 正在保存密钥。 */
 const keySaving = ref(false)
 
 /** 读密钥的存在状态。 */
 async function loadKeyState() {
+  keyFailed.value = false
   const r = await withToast(hasApiKey(), '查询模型密钥')
-  keyPresent.value = r === true
+  // **读失败时保留原值**：不知道就是不知道，
+  // 不能把「不知道」写成「没有」。
+  if (r === null) {
+    keyFailed.value = true
+    return
+  }
+  keyPresent.value = r
 }
 
 /** 保存密钥。 */
@@ -10273,8 +10412,10 @@ onMounted(() => {
     <n-space vertical size="small">
       <n-space align="center">
         <n-text strong>模型密钥</n-text>
-        <n-tag v-if="keyPresent" type="success" size="small">已配置</n-tag>
-        <n-tag v-else type="default" size="small">未配置</n-tag>
+        <n-tag v-if="keyFailed" type="warning" size="small">读取失败</n-tag>
+        <n-tag v-else-if="keyPresent === true" type="success" size="small">已配置</n-tag>
+        <n-tag v-else-if="keyPresent === false" type="default" size="small">未配置</n-tag>
+        <n-tag v-else type="default" size="small">尚未查询</n-tag>
       </n-space>
       <n-text depth="3">
         密钥只写进系统钥匙串，不落库、不回显。删掉之后需要在模型服务方重新取一次。
@@ -10291,7 +10432,7 @@ onMounted(() => {
         <n-button type="primary" :loading="keySaving" :disabled="keyInput === ''" @click="onSaveKey">
           保存
         </n-button>
-        <n-button :disabled="!keyPresent || keySaving" @click="onDeleteKey">删除</n-button>
+        <n-button :disabled="keyPresent !== true || keySaving" @click="onDeleteKey">删除</n-button>
       </n-space>
     </n-space>
 ```

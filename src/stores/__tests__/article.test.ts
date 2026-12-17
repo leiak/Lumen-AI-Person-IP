@@ -449,6 +449,45 @@ describe('创作台 store', () => {
     expect(store.generating).toBe(false)
   })
 
+  /**
+   * **生成失败后，编辑框里不许留着半截正文。**
+   *
+   * `onProgress` 收到**终态**进度时只清了 `streamingTaskId` 与 `lastError`，
+   * **没动 `streaming`**——而 `streaming` 里此时是**流式吐出来的半截正文**。
+   * 创作台的编辑框是 `watch(() => art.streaming, …)` 喂的，
+   * 于是那半截正文直接进了编辑框。
+   *
+   * 此时的 `current` 还是**上一篇**（生成的是**新**文章）→
+   * 用户一点「保存」，半截正文就被写进**上一篇**——
+   * 上一篇已保存的原文被覆盖。
+   *
+   * **要恢复的不变量**：`streaming` 永远属于 `current`。
+   */
+  it('生成失败后，编辑框回到当前文章的正文，不留半截正文', async () => {
+    const store = useArticleStore()
+    // 先打开一篇：生成的是**新**文章，`current` 仍然是这一篇
+    await store.selectArticle(1)
+    await store.generate(7, null)
+    await flush()
+
+    // 流式吐了几段
+    emit('task://stream', { taskId: 42, articleId: null, delta: '半截正文', done: false })
+    expect(store.streaming, '流式正文先进来').toBe('半截正文')
+
+    // 收到终态失败进度
+    emit('task://progress', {
+      job: 'generate_article',
+      taskId: 42,
+      pct: 100,
+      msg: '生成失败',
+      done: true,
+    })
+
+    expect(store.streaming, '半截正文不许留在编辑框里').toBe(store.current?.contentMd)
+    expect(store.streaming, '要回到当前文章的正文').toBe('正文')
+    expect(store.lastError, '失败原因要留在界面上').toContain('生成失败')
+  })
+
   it('采集任务的进度不影响创作台', async () => {
     const store = useArticleStore()
     await store.generate(7, null)

@@ -50,15 +50,33 @@ async function check() {
  * 后端只回答「有没有」，明文不回前端，界面也不留。
  */
 const keyInput = ref('')
-/** 有没有配密钥。 */
-const keyPresent = ref(false)
+/**
+ * 密钥的状态。**三态**，不是布尔：
+ * - `true` = 已配置；
+ * - `false` = 确认没有；
+ * - `null` = **还没问到**（还没读，或读失败了）。
+ *
+ * **为什么不能是布尔**：查询失败时后端给的是「不知道」，
+ * 界面却显示「未配置」——那是**假话**，用户会去重新粘一遍密钥。
+ * 与本文件里的 `failed` 约定同一个道理。
+ */
+const keyPresent = ref<boolean | null>(null)
+/** 读密钥状态失败。 */
+const keyFailed = ref(false)
 /** 正在保存密钥。 */
 const keySaving = ref(false)
 
 /** 读密钥的存在状态。 */
 async function loadKeyState() {
+  keyFailed.value = false
   const r = await withToast(hasApiKey(), '查询模型密钥')
-  keyPresent.value = r === true
+  // **读失败时保留原值**：不知道就是不知道，
+  // 不能把「不知道」写成「没有」。
+  if (r === null) {
+    keyFailed.value = true
+    return
+  }
+  keyPresent.value = r
 }
 
 /** 保存密钥。 */
@@ -117,8 +135,10 @@ onMounted(() => {
     <n-space vertical size="small">
       <n-space align="center">
         <n-text strong>模型密钥</n-text>
-        <n-tag v-if="keyPresent" type="success" size="small">已配置</n-tag>
-        <n-tag v-else type="default" size="small">未配置</n-tag>
+        <n-tag v-if="keyFailed" type="warning" size="small">读取失败</n-tag>
+        <n-tag v-else-if="keyPresent === true" type="success" size="small">已配置</n-tag>
+        <n-tag v-else-if="keyPresent === false" type="default" size="small">未配置</n-tag>
+        <n-tag v-else type="default" size="small">尚未查询</n-tag>
       </n-space>
       <n-text depth="3">
         密钥只写进系统钥匙串，不落库、不回显。删掉之后需要在模型服务方重新取一次。
@@ -135,7 +155,7 @@ onMounted(() => {
         <n-button type="primary" :loading="keySaving" :disabled="keyInput === ''" @click="onSaveKey">
           保存
         </n-button>
-        <n-button :disabled="!keyPresent || keySaving" @click="onDeleteKey">删除</n-button>
+        <n-button :disabled="keyPresent !== true || keySaving" @click="onDeleteKey">删除</n-button>
       </n-space>
     </n-space>
     <n-text v-if="health" depth="3" style="display: block; margin-top: 12px">健康检查：{{ health }}</n-text>

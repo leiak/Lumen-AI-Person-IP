@@ -348,6 +348,11 @@ export const useArticleStore = defineStore('article', () => {
     // **还没收到回执就收到终态进度 = 这次失败了**。
     streamingTaskId.value = null
     lastError.value = failureText(p.msg)
+    // **把编辑框拉回当前文章**：流式吐出来的半截正文**不属于任何一篇**
+    // （生成的是**新**文章，`current` 还是上一篇）。
+    // 不清掉的话，编辑框里留的是半截正文，用户一点「保存」
+    // 就把它写进**上一篇**——已保存的原文被覆盖。
+    streaming.value = current.value?.contentMd ?? ''
   }
 
   /**
@@ -580,6 +585,9 @@ export const useArticleStore = defineStore('article', () => {
     // **错误文案在守卫之后才清**：被拒绝的那次调用**不该**把
     // 第一次的错误文案清掉。
     lastError.value = null
+    // **上一次那份质检报告这时已经过期了**：它说的是**上一篇**，
+    // 而屏幕上现在**什么都没有**——留着它就是在说一件不存在的事。
+    report.value = null
     // **`pendingGenerates` 的语义是「已发起但还没拿到任务记录」**：
     // 它同时也是早到事件缓冲的判据（`pendingGenerates > 0` = 正在等任务 id）。
     // 守卫之后、invoke 之前加：这时请求还没发出去，
