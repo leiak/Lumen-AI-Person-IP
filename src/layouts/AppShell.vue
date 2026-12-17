@@ -15,6 +15,7 @@ const menuOptions: MenuOption[] = [
   { label: '人设配置', key: '/ip' },
   { label: '素材库', key: '/materials' },
   { label: '创作台', key: '/studio' },
+  { label: '任务中心', key: '/tasks' },
   { label: '发布管理', key: '/publish' },
   { label: '数据看板', key: '/dashboard' },
   { label: '设置', key: '/settings' },
