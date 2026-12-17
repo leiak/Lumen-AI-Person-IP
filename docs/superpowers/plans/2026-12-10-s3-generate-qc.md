@@ -248,6 +248,12 @@ Task 9 的代码审查提了 12 条。8 条是无歧义的缺陷，已经在补�
 抽走的时候容易只抽走「重复的那部分」，把「闸门在建记录之前」、
 「写失败要落终态」这两条**漏在原地**。
 
+### Task 18 复审里剩下的推迟项（本切片**只登记，不改**）
+
+| 推迟项 | 为什么本切片不改 | 什么时候处置 |
+|---|---|---|
+| 流式的**中继段**没有断言：模型吐的 `delta` → `task://stream` 事件（`ChunkSink` → `StreamChunk { task_id, article_id, delta, done }` → `app.emit`）这一截**全仓库无断言**。`commands/article.rs` 自己的单测里那些 `ChunkSink` 全是空实现；`infra/llm.rs` 的测试守**解析侧**，前端 store 的测试守**接收侧**——**中间那截没人守**。而且 Rust 的 payload 形状与前端期待的形状是**跨语言契约**，前端测试**接不住** Rust 那边改字段名 | 那个闭包在 `generate_article` 里面，而它带 `tauri::AppHandle<Wry>` 参数——`AppHandle<Wry>` **没有**实现 `CommandArg<'_, MockRuntime>`，**mock runtime 里注册不了这个命令**。要把中继段拆出来测，就得把 `AppHandle<Wry>` 改成泛型 `AppHandle<R: Runtime>`，还要验证 mock runtime 的事件系统收不收得到 `emit`——那是**改生产代码的签名**，不是补一条测试 | S4：S4 要做平台改写，改写同样要流式输出——那时把「模型输出 → 事件」这一截抽成一条**跨语言都测得到**的通道（Rust 侧钉 payload 形状，前端侧钉收到的形状），一起做 |
+
 ---
 
 ## 文件结构
@@ -6502,6 +6508,58 @@ mod tests {
     fn the_job_name_is_pinned() {
         assert_eq!(JOB_GENERATE, "generate_article", "生成任务名不许漂移");
     }
+
+    /// **生产路径要自己去取历史**——新文章必须跟**库里已有**的文章比相似度。
+    ///
+    /// **为什么这条不能省**：`generate_pipeline.rs` 里那条相似度用例
+    /// **自己**调 `history_contents` 再**手传**给 `store_generated`——
+    /// 那是**测试路径**。生产路径是 `store_new_article` **自己**取历史，
+    /// 那条接线一旦断掉（历史取空），**全仓库没有一条断言会红**。
+    ///
+    /// **所以这条走的是生产入口**：`store_new_article` 两次，
+    /// 第二篇必须拿到相似度——历史是它**自己**取的。
+    #[tokio::test]
+    async fn the_production_path_scores_a_new_article_against_the_stored_ones() {
+        let (_dir, pool) = temp_pool();
+        let profile = seed_profile(&pool);
+        let body = "小步快跑，才是稳稳的进步。\n### 一、先想清楚问题\n### 二、再动手实现\n### 三、回头复盘\n欢迎在评论区留言，一起交流、共同成长！\n";
+
+        // 第一篇：库里还没有别的东西可比。
+        let first = store_new_article(
+            &pool,
+            &profile,
+            None,
+            &format!("第一篇\n\n{body}"),
+            next_test_task_id(),
+        )
+        .await
+        .expect("第一篇应落库");
+        assert!(
+            first.article.sim_score.is_none(),
+            "库里还没有别的文章，第一篇不该有相似度"
+        );
+
+        // 第二篇：正文几乎一样，**生产路径自己**去取历史比。
+        let second = store_new_article(
+            &pool,
+            &profile,
+            None,
+            &format!("第二篇\n\n{body}"),
+            next_test_task_id(),
+        )
+        .await
+        .expect("第二篇应落库");
+        let s = second
+            .article
+            .sim_score
+            .expect("生产路径该自己去取历史比相似度");
+        assert!(s > 0.9, "两篇几乎一样，相似度该很高，实际: {s}");
+        assert!(
+            second.report.notes.iter().any(|n| n.contains("偏高")),
+            "应提示相似度偏高，实际: {:?}",
+            second.report.notes
+        );
+    }
 }
 ```
 
@@ -12209,7 +12267,11 @@ fn seed_profile(app: &tauri::App<MockRuntime>) -> IpProfile {
     .expect("建人设")
 }
 
-/// 一篇**能过质检**的正文：有标题、三个小节、结尾互动段、命中人设口头禅。
+/// 一篇**结构完整、口径干净**的正文：有标题、三个小节、结尾互动段、命中人设口头禅。
+///
+/// **注意它的字数远低于区间**（约 55 字，区间是 1200-2000），
+/// 所以 `words_ok` 是 **false**——本文件**不拿它当「字数达标」的样本**，
+/// 字数那一项在下面由 `wordsOk` 断言显式钉住。
 fn good_content() -> String {
     "小步快跑，才是稳稳的进步。\n### 一、先想清楚问题\n### 二、再动手实现\n### 三、回头复盘\n欢迎在评论区留言，一起交流、共同成长！\n"
         .to_string()
@@ -12247,6 +12309,16 @@ fn the_pipeline_generates_checks_stores_and_saves() {
     assert_eq!(note["words"], report.words, "报告里的字数应与库里对得上");
     assert_eq!(note["blocked"], false, "报告里应标出「没命中禁用词」");
     assert_eq!(note["structureOk"], true);
+
+    // **`wordsOk` 与 `personaOk` 的值也要钉住**：
+    // 这两个字段全仓库**没有别的断言**断过它们的值——
+    // 把 `words_ok` 改成恒 `true`、把 `persona_ok` 改成恒 `false`，
+    // Rust 与前端**都照样全绿**，而界面上的红绿跟着错。
+    //
+    // `good_content()` 只有约 55 字，区间是 1200-2000 → **字数不达标**；
+    // 它带着人设的口头禅「一起交流」→ **人设口径通过**。
+    assert_eq!(note["wordsOk"], false, "55 字低于下限，字数这一项该不通过");
+    assert_eq!(note["personaOk"], true, "正文里有口头禅「一起交流」，人设这一项该通过");
 
     // 界面上的列表能看见它。
     let list = invoke(&app, "list_articles", json!({ "ipId": profile.id }))
@@ -12313,12 +12385,27 @@ fn a_banned_word_is_stored_but_refuses_to_be_saved() {
     let msg = err.to_string();
     assert!(msg.contains("禁用词"), "错误文案应说清是禁用词，实际: {msg}");
     assert!(msg.contains("最好"), "错误文案应点名命中的词，实际: {msg}");
+    // **错误文案用半角分句冒号**——只断「没有全角」的话，
+    // 把文案改成「正文包含禁用词 最好」（干脆不用冒号）这条照样绿。
+    assert!(msg.contains(": "), "错误文案该用半角分句冒号，实际: {msg}");
     assert!(!msg.contains("："), "错误文案不该用全角冒号，实际: {msg}");
 
     // **拒绝时正文一个字都不许动**——否则用户改了一半就丢了。
+    //
+    // **`save_draft` 一次写四列**（正文、标题、字数、质检报告），
+    // 只验前两列的话，「正文不变、字数先更新」这种**部分更新**的 bug
+    // 就溜过去了——字数与报告跟正文对不上，界面显示的是旧数据的口径。
     let again = article_store::get(&c, stored.id).expect("读取");
     assert_eq!(again.content_md, stored.content_md, "拒绝保存时正文不该被改");
     assert_eq!(again.title, stored.title, "拒绝保存时标题不该被改");
+    assert_eq!(
+        again.content_words, stored.content_words,
+        "拒绝保存时字数不该被改"
+    );
+    assert_eq!(
+        again.quality_note, stored.quality_note,
+        "拒绝保存时质检报告不该被改"
+    );
 
     // 改干净了就能存。
     let clean = good_content();
@@ -12379,13 +12466,19 @@ fn a_second_article_is_scored_against_the_first_one() {
     assert_eq!(hist_excluding_first[0], content2);
 }
 
-/// **单日闸门在第 N+1 次拦住**，且**不留任务记录**。
+/// **单日闸门在第 N+1 次拦住**，且**文案说得清**。
 ///
-/// 「一个请求都不发」是命令层的事，这里守的是**它能守的那一半**：
-/// 闸门答「不能」时**连任务记录都不该建**——建了的话界面上会多出
-/// 一条「没跑成」的任务，用户以为模型被叫了、其实没有，白白心疼一次配额。
+/// **这里守的是「闸门本身」**：额度用尽时它答「不能」，
+/// 而且文案要说清是**今日次数**超限、带**上限值**。
+///
+/// **「一个请求都不发」「连任务记录都不建」那一半不在这里**——
+/// 那由 `commands/article.rs` 的
+/// `the_daily_budget_blocks_before_a_task_record_is_created` 守着：
+/// **闸门与建任务记录的顺序只有它能断**——
+/// `ensure_daily_budget` 结构上就没有 INSERT 路径，
+/// 把闸门挪到建记录之后，本文件这些用例**照样全绿**。
 #[test]
-fn the_daily_budget_stops_the_next_generation_and_leaves_no_task_row() {
+fn the_daily_budget_stops_the_next_generation_with_a_clear_message() {
     let dir = tempfile::tempdir().expect("创建临时目录");
     let app = mock_app(dir.path());
     let pool = app.state::<AppState>().db().clone();
@@ -12402,22 +12495,6 @@ fn the_daily_budget_stops_the_next_generation_and_leaves_no_task_row() {
         "错误文案应说清是今日次数超限，实际: {err}"
     );
     assert!(err.contains("1 次"), "错误文案应带上限值，实际: {err}");
-
-    // **拦住时不该多出任务记录**：表里还是那一条。
-    let runs = task_run::list(&c, None).expect("列任务");
-    assert_eq!(runs.len(), 1, "超限的那次不该留下任务记录");
-    assert_eq!(
-        task_run::count_started_today(&c, "generate_article").expect("计数"),
-        1,
-        "今天开始执行的生成任务还是 1 条"
-    );
-
-    // **文章表也是空的**：闸门拦住时一个字都还没生成。
-    let list = invoke(&app, "list_articles", json!({ "ipId": 1 })).expect("list_articles 应成功");
-    assert!(
-        list.as_array().expect("应返回数组").is_empty(),
-        "闸门拦住时不该有文章"
-    );
 }
 ```
 

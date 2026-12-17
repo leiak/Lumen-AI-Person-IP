@@ -2283,4 +2283,56 @@ mod tests {
     fn the_job_name_is_pinned() {
         assert_eq!(JOB_GENERATE, "generate_article", "生成任务名不许漂移");
     }
+
+    /// **生产路径要自己去取历史**——新文章必须跟**库里已有**的文章比相似度。
+    ///
+    /// **为什么这条不能省**：`generate_pipeline.rs` 里那条相似度用例
+    /// **自己**调 `history_contents` 再**手传**给 `store_generated`——
+    /// 那是**测试路径**。生产路径是 `store_new_article` **自己**取历史，
+    /// 那条接线一旦断掉（历史取空），**全仓库没有一条断言会红**。
+    ///
+    /// **所以这条走的是生产入口**：`store_new_article` 两次，
+    /// 第二篇必须拿到相似度——历史是它**自己**取的。
+    #[tokio::test]
+    async fn the_production_path_scores_a_new_article_against_the_stored_ones() {
+        let (_dir, pool) = temp_pool();
+        let profile = seed_profile(&pool);
+        let body = "小步快跑，才是稳稳的进步。\n### 一、先想清楚问题\n### 二、再动手实现\n### 三、回头复盘\n欢迎在评论区留言，一起交流、共同成长！\n";
+
+        // 第一篇：库里还没有别的东西可比。
+        let first = store_new_article(
+            &pool,
+            &profile,
+            None,
+            &format!("第一篇\n\n{body}"),
+            next_test_task_id(),
+        )
+        .await
+        .expect("第一篇应落库");
+        assert!(
+            first.article.sim_score.is_none(),
+            "库里还没有别的文章，第一篇不该有相似度"
+        );
+
+        // 第二篇：正文几乎一样，**生产路径自己**去取历史比。
+        let second = store_new_article(
+            &pool,
+            &profile,
+            None,
+            &format!("第二篇\n\n{body}"),
+            next_test_task_id(),
+        )
+        .await
+        .expect("第二篇应落库");
+        let s = second
+            .article
+            .sim_score
+            .expect("生产路径该自己去取历史比相似度");
+        assert!(s > 0.9, "两篇几乎一样，相似度该很高，实际: {s}");
+        assert!(
+            second.report.notes.iter().any(|n| n.contains("偏高")),
+            "应提示相似度偏高，实际: {:?}",
+            second.report.notes
+        );
+    }
 }

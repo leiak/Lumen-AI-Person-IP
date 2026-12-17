@@ -83,7 +83,11 @@ fn seed_profile(app: &tauri::App<MockRuntime>) -> IpProfile {
     .expect("建人设")
 }
 
-/// 一篇**能过质检**的正文：有标题、三个小节、结尾互动段、命中人设口头禅。
+/// 一篇**结构完整、口径干净**的正文：有标题、三个小节、结尾互动段、命中人设口头禅。
+///
+/// **注意它的字数远低于区间**（约 55 字，区间是 1200-2000），
+/// 所以 `words_ok` 是 **false**——本文件**不拿它当「字数达标」的样本**，
+/// 字数那一项在下面由 `wordsOk` 断言显式钉住。
 fn good_content() -> String {
     "小步快跑，才是稳稳的进步。\n### 一、先想清楚问题\n### 二、再动手实现\n### 三、回头复盘\n欢迎在评论区留言，一起交流、共同成长！\n"
         .to_string()
@@ -121,6 +125,16 @@ fn the_pipeline_generates_checks_stores_and_saves() {
     assert_eq!(note["words"], report.words, "报告里的字数应与库里对得上");
     assert_eq!(note["blocked"], false, "报告里应标出「没命中禁用词」");
     assert_eq!(note["structureOk"], true);
+
+    // **`wordsOk` 与 `personaOk` 的值也要钉住**：
+    // 这两个字段全仓库**没有别的断言**断过它们的值——
+    // 把 `words_ok` 改成恒 `true`、把 `persona_ok` 改成恒 `false`，
+    // Rust 与前端**都照样全绿**，而界面上的红绿跟着错。
+    //
+    // `good_content()` 只有约 55 字，区间是 1200-2000 → **字数不达标**；
+    // 它带着人设的口头禅「一起交流」→ **人设口径通过**。
+    assert_eq!(note["wordsOk"], false, "55 字低于下限，字数这一项该不通过");
+    assert_eq!(note["personaOk"], true, "正文里有口头禅「一起交流」，人设这一项该通过");
 
     // 界面上的列表能看见它。
     let list = invoke(&app, "list_articles", json!({ "ipId": profile.id }))
@@ -187,12 +201,27 @@ fn a_banned_word_is_stored_but_refuses_to_be_saved() {
     let msg = err.to_string();
     assert!(msg.contains("禁用词"), "错误文案应说清是禁用词，实际: {msg}");
     assert!(msg.contains("最好"), "错误文案应点名命中的词，实际: {msg}");
+    // **错误文案用半角分句冒号**——只断「没有全角」的话，
+    // 把文案改成「正文包含禁用词 最好」（干脆不用冒号）这条照样绿。
+    assert!(msg.contains(": "), "错误文案该用半角分句冒号，实际: {msg}");
     assert!(!msg.contains("："), "错误文案不该用全角冒号，实际: {msg}");
 
     // **拒绝时正文一个字都不许动**——否则用户改了一半就丢了。
+    //
+    // **`save_draft` 一次写四列**（正文、标题、字数、质检报告），
+    // 只验前两列的话，「正文不变、字数先更新」这种**部分更新**的 bug
+    // 就溜过去了——字数与报告跟正文对不上，界面显示的是旧数据的口径。
     let again = article_store::get(&c, stored.id).expect("读取");
     assert_eq!(again.content_md, stored.content_md, "拒绝保存时正文不该被改");
     assert_eq!(again.title, stored.title, "拒绝保存时标题不该被改");
+    assert_eq!(
+        again.content_words, stored.content_words,
+        "拒绝保存时字数不该被改"
+    );
+    assert_eq!(
+        again.quality_note, stored.quality_note,
+        "拒绝保存时质检报告不该被改"
+    );
 
     // 改干净了就能存。
     let clean = good_content();
@@ -253,13 +282,19 @@ fn a_second_article_is_scored_against_the_first_one() {
     assert_eq!(hist_excluding_first[0], content2);
 }
 
-/// **单日闸门在第 N+1 次拦住**，且**不留任务记录**。
+/// **单日闸门在第 N+1 次拦住**，且**文案说得清**。
 ///
-/// 「一个请求都不发」是命令层的事，这里守的是**它能守的那一半**：
-/// 闸门答「不能」时**连任务记录都不该建**——建了的话界面上会多出
-/// 一条「没跑成」的任务，用户以为模型被叫了、其实没有，白白心疼一次配额。
+/// **这里守的是「闸门本身」**：额度用尽时它答「不能」，
+/// 而且文案要说清是**今日次数**超限、带**上限值**。
+///
+/// **「一个请求都不发」「连任务记录都不建」那一半不在这里**——
+/// 那由 `commands/article.rs` 的
+/// `the_daily_budget_blocks_before_a_task_record_is_created` 守着：
+/// **闸门与建任务记录的顺序只有它能断**——
+/// `ensure_daily_budget` 结构上就没有 INSERT 路径，
+/// 把闸门挪到建记录之后，本文件这些用例**照样全绿**。
 #[test]
-fn the_daily_budget_stops_the_next_generation_and_leaves_no_task_row() {
+fn the_daily_budget_stops_the_next_generation_with_a_clear_message() {
     let dir = tempfile::tempdir().expect("创建临时目录");
     let app = mock_app(dir.path());
     let pool = app.state::<AppState>().db().clone();
@@ -276,20 +311,4 @@ fn the_daily_budget_stops_the_next_generation_and_leaves_no_task_row() {
         "错误文案应说清是今日次数超限，实际: {err}"
     );
     assert!(err.contains("1 次"), "错误文案应带上限值，实际: {err}");
-
-    // **拦住时不该多出任务记录**：表里还是那一条。
-    let runs = task_run::list(&c, None).expect("列任务");
-    assert_eq!(runs.len(), 1, "超限的那次不该留下任务记录");
-    assert_eq!(
-        task_run::count_started_today(&c, "generate_article").expect("计数"),
-        1,
-        "今天开始执行的生成任务还是 1 条"
-    );
-
-    // **文章表也是空的**：闸门拦住时一个字都还没生成。
-    let list = invoke(&app, "list_articles", json!({ "ipId": 1 })).expect("list_articles 应成功");
-    assert!(
-        list.as_array().expect("应返回数组").is_empty(),
-        "闸门拦住时不该有文章"
-    );
 }
