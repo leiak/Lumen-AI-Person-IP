@@ -4,6 +4,7 @@ use rusqlite::params;
 
 const COLUMNS: &str = "id, name, domain, persona, tone, audience, fixed_views, \
                        catchphrases, ending_tpl, banned_topics, banned_words, \
+                       ending_markers, banned_whole_word, \
                        created_at, updated_at";
 
 /// 必填字段校验。错误文案直接可展示给用户。
@@ -146,9 +147,10 @@ pub fn save(pool: &DbPool, profile: &IpProfile) -> Result<IpProfile, String> {
             .execute(
                 "UPDATE ip_profile SET name = ?1, domain = ?2, persona = ?3, tone = ?4,
                  audience = ?5, fixed_views = ?6, catchphrases = ?7, ending_tpl = ?8,
-                 banned_topics = ?9, banned_words = ?10,
+                 banned_topics = ?9, banned_words = ?10, ending_markers = ?11,
+                 banned_whole_word = ?12,
                  updated_at = datetime('now','localtime')
-                 WHERE id = ?11",
+                 WHERE id = ?13",
                 params![
                     profile.name.trim(),
                     profile.domain.trim(),
@@ -160,6 +162,8 @@ pub fn save(pool: &DbPool, profile: &IpProfile) -> Result<IpProfile, String> {
                     opt(profile.ending_tpl.as_deref()),
                     opt(profile.banned_topics.as_deref()),
                     opt(profile.banned_words.as_deref()),
+                    opt(profile.ending_markers.as_deref()),
+                    profile.banned_whole_word,
                     profile.id,
                 ],
             )
@@ -171,8 +175,9 @@ pub fn save(pool: &DbPool, profile: &IpProfile) -> Result<IpProfile, String> {
     } else {
         conn.execute(
             "INSERT INTO ip_profile (name, domain, persona, tone, audience, fixed_views,
-             catchphrases, ending_tpl, banned_topics, banned_words)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             catchphrases, ending_tpl, banned_topics, banned_words, ending_markers,
+             banned_whole_word)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 profile.name.trim(),
                 profile.domain.trim(),
@@ -184,6 +189,8 @@ pub fn save(pool: &DbPool, profile: &IpProfile) -> Result<IpProfile, String> {
                 opt(profile.ending_tpl.as_deref()),
                 opt(profile.banned_topics.as_deref()),
                 opt(profile.banned_words.as_deref()),
+                opt(profile.ending_markers.as_deref()),
+                profile.banned_whole_word,
             ],
         )
         .map_err(|e| format!("新建人设失败: {}", brief_db_error(&e)))?;
@@ -215,6 +222,8 @@ fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<IpProfile> {
         ending_tpl: row.get("ending_tpl")?,
         banned_topics: row.get("banned_topics")?,
         banned_words: row.get("banned_words")?,
+        ending_markers: row.get("ending_markers")?,
+        banned_whole_word: row.get::<_, i64>("banned_whole_word")? != 0,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -237,6 +246,8 @@ mod tests {
             ending_tpl: None,
             banned_topics: None,
             banned_words: None,
+            ending_markers: None,
+            banned_whole_word: false,
             created_at: None,
             updated_at: None,
         }
@@ -417,6 +428,26 @@ mod tests {
         let saved = save(&pool, &p).expect("保存人设");
         assert_eq!(saved.tone.as_deref(), Some("冷静"), "可空字段应去掉首尾空白");
         assert_eq!(saved.audience, None, "全是空白的可空字段应存成 NULL");
+    }
+
+    /// 两个质检可配项要能**存得住**（写入 → 回读都不丢）。
+    ///
+    /// 这两个字段是 S4 里「人设可配」的入口：结尾标志词与整词匹配开关。
+    /// 它们一旦存不住，用户在界面上调了设置却被悄悄丢掉，
+    /// 质检又按默认值判——「我明明改了」的投诉无从查起。
+    #[test]
+    fn the_two_qc_options_survive_a_round_trip() {
+        let (dir, pool) = temp_pool();
+        let mut p = profile();
+        p.ending_markers = Some("欢迎留言".into());
+        p.banned_whole_word = true;
+        let saved = save(&pool, &p).expect("保存");
+        assert_eq!(saved.ending_markers.as_deref(), Some("欢迎留言"));
+        assert!(saved.banned_whole_word, "整词匹配的开关要存得住");
+        let read = get(&pool, saved.id).expect("回读");
+        assert_eq!(read.ending_markers.as_deref(), Some("欢迎留言"));
+        assert!(read.banned_whole_word);
+        drop(dir);
     }
 
     /// **数据库出错时不能把 SQLite 英文原文漏给用户**。

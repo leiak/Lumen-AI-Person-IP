@@ -18,6 +18,8 @@ export function emptyProfile(): IpProfile {
     endingTpl: null,
     bannedTopics: null,
     bannedWords: null,
+    endingMarkers: null,
+    bannedWholeWord: false,
     createdAt: null,
     updatedAt: null,
   }
@@ -40,6 +42,7 @@ const OPTIONAL_FIELDS = new Set([
   'endingTpl',
   'bannedTopics',
   'bannedWords',
+  'endingMarkers',
 ])
 
 export const useIpStore = defineStore('ip', () => {

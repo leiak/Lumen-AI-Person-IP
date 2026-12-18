@@ -40,6 +40,10 @@ export interface IpProfile {
   endingTpl: string | null
   bannedTopics: string | null
   bannedWords: string | null
+  /** 结尾互动段的标志词。`null` = 用后端的默认那份。 */
+  endingMarkers: string | null
+  /** 禁用词是否按整词匹配。`false` = 子串匹配（既有行为）。 */
+  bannedWholeWord: boolean
   createdAt: string | null
   updatedAt: string | null
 }

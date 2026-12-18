@@ -28,6 +28,8 @@ const DRAFT: IpProfile = {
   endingTpl: null,
   bannedTopics: null,
   bannedWords: null,
+  endingMarkers: null,
+  bannedWholeWord: false,
   createdAt: null,
   updatedAt: null,
 }

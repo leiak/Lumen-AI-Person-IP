@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, watch } from 'vue'
 import {
   NButton, NCard, NForm, NFormItem,
-  NInput, NSelect, NSpace, NSpin, NTag, NText,
+  NInput, NSelect, NSpace, NSpin, NSwitch, NTag, NText,
 } from 'naive-ui'
 import { useIpStore } from '../stores/ip'
 
@@ -31,6 +31,12 @@ const FIELDS = [
   { key: 'endingTpl', label: '结尾模板', type: 'input', placeholder: '例：评论区聊聊你踩过的坑' },
   { key: 'bannedTopics', label: '禁用话题', type: 'input', placeholder: '逗号分隔，例：政治, 娱乐八卦' },
   { key: 'bannedWords', label: '禁用词', type: 'input', placeholder: '逗号分隔，例：最, 第一' },
+  {
+    key: 'endingMarkers',
+    label: '结尾标志词',
+    type: 'input',
+    placeholder: '留空用默认（欢迎、留言、评论…）；一行一个',
+  },
 ] as const
 
 type Field = (typeof FIELDS)[number]
@@ -113,6 +119,22 @@ onUnmounted(() => store.cancelPreview())
               :placeholder="f.placeholder"
               @update:value="(v: string) => onFieldInput(f, v)"
             />
+          </n-form-item>
+          <!--
+            「禁用词按整词匹配」是**开关**，不是文本框，所以**不能**塞进上面的 FIELDS 数组：
+            那组字段的取值一律走 `fieldValue` / `setField`，它们处理的是**字符串**，
+            而开关要的是布尔值。硬塞进去的话，空串→null 那条规则会把它变成 null，
+            后端的 `banned_whole_word: bool` 反序列化直接失败。
+
+            它是这个网格里的**最后一项**：网格是两列，「禁用词」在倒数第二行的右列，
+            于是开关正好落在它**正下方**的那一格里——开关管的就是禁用词，
+            离得远就成了两件不相干的事。
+          -->
+          <n-form-item label="禁用词按整词匹配">
+            <n-switch v-model:value="store.draft.bannedWholeWord" />
+            <n-text depth="3" style="margin-left: 8px">
+              开启后按词匹配，「第一」不会命中「第一步」；词表里可以写 第一* 这样的通配。
+            </n-text>
           </n-form-item>
         </div>
       </n-form>

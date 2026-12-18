@@ -280,6 +280,8 @@ mod tests {
             ending_tpl: Some("评论区聊聊你踩过的坑".into()),
             banned_topics: Some("政治, 娱乐八卦".into()),
             banned_words: Some("最, 第一".into()),
+            ending_markers: None,
+            banned_whole_word: false,
             created_at: None,
             updated_at: None,
         }

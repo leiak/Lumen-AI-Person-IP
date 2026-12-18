@@ -12,6 +12,7 @@ pub type DbConn = r2d2::PooledConnection<SqliteConnectionManager>;
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/001_init.sql")),
     (2, include_str!("../../migrations/002_material_published_at.sql")),
+    (3, include_str!("../../migrations/003_qc_options.sql")),
 ];
 
 /// `schema_version` 建表语句。
@@ -320,6 +321,17 @@ mod tests {
     fn material_columns(conn: &Connection) -> Vec<String> {
         let mut stmt = conn
             .prepare("PRAGMA table_info(material)")
+            .expect("准备 PRAGMA");
+        stmt.query_map([], |r| r.get::<_, String>(1))
+            .expect("执行 PRAGMA")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("读取列名")
+    }
+
+    /// 读 `ip_profile` 表的列名（按物理顺序）。
+    fn profile_columns(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(ip_profile)")
             .expect("准备 PRAGMA");
         stmt.query_map([], |r| r.get::<_, String>(1))
             .expect("执行 PRAGMA")
@@ -933,15 +945,18 @@ mod tests {
         );
     }
 
-    /// 已有 v1 数据库升级到 v2 的路径必须走得通。
+    /// 已有 v1 数据库升级到最新版本的路径必须走得通。
     ///
     /// 其它迁移测试都是从空库起步，把所有迁移一次性应用——
     /// **增量升级路径一次都没被测过**。而每个真实用户升级时走的正是这条路径。
     ///
     /// 漏了这条测试的代价：将来某个迁移只在空库上能跑，
     /// 测试全绿，而所有老用户升级即崩。
+    ///
+    /// **版本号断言会随迁移增加而变**（现在到 v3）：这里断言的是
+    /// 「老库走完**全部**待办迁移」，不是某一个具体版本。
     #[test]
-    fn existing_v1_database_upgrades_to_v2() {
+    fn existing_v1_database_upgrades_through_all_migrations() {
         let dir = tempfile::tempdir().expect("创建临时目录");
         let path = dir.path().join("ip.db");
 
@@ -973,7 +988,23 @@ mod tests {
         let conn = conn(&pool).expect("取连接");
 
         let versions = applied_versions_sorted(&conn).expect("读版本");
-        assert_eq!(versions, vec![1, 2], "应记录版本 1 与 2");
+        assert_eq!(
+            versions,
+            expected_versions(),
+            "应记录全部已应用的迁移版本"
+        );
+
+        // 新增的列必须在**老库**上也加得上（ALTER TABLE 那条路径），
+        // 且老行不受影响：新增列有默认值，老行的读出来是 NULL / 0。
+        let ip_cols = profile_columns(&conn);
+        assert!(
+            ip_cols.iter().any(|c| c == "ending_markers"),
+            "升级后 ip_profile 表应有 ending_markers 列，实际列: {ip_cols:?}"
+        );
+        assert!(
+            ip_cols.iter().any(|c| c == "banned_whole_word"),
+            "升级后 ip_profile 表应有 banned_whole_word 列，实际列: {ip_cols:?}"
+        );
 
         let cols = material_columns(&conn);
         assert!(

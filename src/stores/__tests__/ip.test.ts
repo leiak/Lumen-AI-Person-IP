@@ -63,6 +63,31 @@ describe('ip store', () => {
     expect(store.currentId).toBe(7)
   })
 
+  /**
+   * **两个质检可配项要原样发给后端。**
+   *
+   * `endingMarkers` 与 `bannedWholeWord` 是 S4 新加的字段：
+   * 前端如果漏发，后端反序列化会缺字段报错；
+   * 更糟的是「漏发了但后端给了默认值」——用户在界面上开的开关被悄悄丢掉，
+   * 质检还按默认判，界面却显示「已开启」。
+   */
+  it('保存时两个质检可配项原样发给后端', async () => {
+    saveMock.mockResolvedValue({
+      id: 8,
+      name: '老王',
+      endingMarkers: '欢迎留言',
+      bannedWholeWord: true,
+    })
+    listMock.mockResolvedValue([])
+    const store = useIpStore()
+    store.draft.endingMarkers = '欢迎留言'
+    store.draft.bannedWholeWord = true
+    await store.save()
+    expect(saveMock).toHaveBeenCalledWith(
+      expect.objectContaining({ endingMarkers: '欢迎留言', bannedWholeWord: true }),
+    )
+  })
+
   it('select 会按 id 取回人设并载入草稿', async () => {
     getMock.mockResolvedValue({ id: 5, name: '老李', domain: '前端', persona: '十年前端' })
     const store = useIpStore()

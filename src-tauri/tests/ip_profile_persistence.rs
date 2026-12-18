@@ -35,6 +35,8 @@ fn frontend_camel_case_json_maps_onto_backend_fields() {
         "endingTpl": "评论区聊聊你踩过的坑",
         "bannedTopics": "政治, 娱乐八卦",
         "bannedWords": "最, 第一",
+        "endingMarkers": null,
+        "bannedWholeWord": false,
         "createdAt": null,
         "updatedAt": null
     }"#;
@@ -90,6 +92,19 @@ fn frontend_camel_case_json_maps_onto_backend_fields() {
         );
     }
     assert!(out.get("id").is_some_and(Value::is_i64), "出参 id 应是数字：{out}");
+    // 两个质检可配项的**类型**也要对：标志词是「可空字符串」，
+    // 整词匹配开关是「布尔」。类型错了前端不会编译报错，
+    // 只会在读的时候拿到 undefined。
+    assert_eq!(
+        out.get("endingMarkers"),
+        Some(&Value::Null),
+        "出参 endingMarkers 应是 null（没填标志词）：{out}"
+    );
+    assert_eq!(
+        out.get("bannedWholeWord"),
+        Some(&serde_json::json!(false)),
+        "出参 bannedWholeWord 应是布尔：{out}"
+    );
     assert!(out.get("fixed_views").is_none(), "出参不该出现 snake_case 键：{out}");
 }
 
@@ -110,6 +125,8 @@ fn profile_round_trips_through_real_database() {
         ending_tpl: None,
         banned_topics: None,
         banned_words: None,
+        ending_markers: None,
+        banned_whole_word: false,
         created_at: None,
         updated_at: None,
     };

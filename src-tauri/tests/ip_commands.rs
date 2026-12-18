@@ -77,6 +77,8 @@ fn draft_json() -> Value {
         "endingTpl": "评论区聊聊你踩过的坑",
         "bannedTopics": "政治, 娱乐八卦",
         "bannedWords": "最, 第一",
+        "endingMarkers": null,
+        "bannedWholeWord": false,
         "createdAt": null,
         "updatedAt": null
     })

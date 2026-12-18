@@ -17,6 +17,15 @@ pub struct IpProfile {
     pub ending_tpl: Option<String>,
     pub banned_topics: Option<String>,
     pub banned_words: Option<String>,
+    /// 结尾互动段的标志词。
+    ///
+    /// `None` 或空白 = 用 `domain::qc::ENDING_MARKERS` 那 6 个默认词；
+    /// 非空 = **只用**这一份（替换默认，不是追加）。
+    pub ending_markers: Option<String>,
+    /// 禁用词是否按「整词」匹配。
+    ///
+    /// `false` = 子串匹配（默认，既有行为）；`true` = 按分词结果比对。
+    pub banned_whole_word: bool,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
     /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
