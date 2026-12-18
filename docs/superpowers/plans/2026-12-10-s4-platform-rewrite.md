@@ -1,0 +1,4495 @@
+# S4 平台改写 + 导出 MD + 剪贴板 Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 一稿四版（公众号长文 / 小红书短文案 / 知乎深度 / 头条口语化），**按需生成、缓存复用**；每个平台版本可**复制到剪贴板**、可**导出为 .md 文件**，导出的内容可以直接发布。
+
+**Architecture:** 沿用四层单向依赖（渲染层 → 命令层 → 领域层 → 基础层）。领域层新增 `domain/platform.rs`（平台枚举、四版规格与改写提示词模板）与 `domain/rewrite.rs`（改写提示词组装、模型输出解析、版本存取）；命令层新增 `commands/rewrite.rs`（4 个新命令 + 2 个流式事件）；前端在创作台加「平台版本」卡片，状态放在**新的** `src/stores/variant.ts` 里（**不改** `stores/article.ts`）。改写走**独立事件**（`task://variant` / `task://variant_ready`），不与正文流式共用一条通道——共用会让平台版本的流式片段污染正文编辑框。
+
+**为什么单独开一个 store**：正文流与平台版本流**写的是不同的列**（`article.content_md` vs `article.variants`）、**可以同时在跑**、**用的是不同的事件名**。塞进已有的 `stores/article.ts`（已 930 行）会让两个互不相干的生命周期挤在一个状态里。
+
+**Tech Stack:** Rust 2024（rusqlite 0.43 + r2d2 0.8、reqwest 0.13、tokio 1.54、serde_json、thiserror）+ Tauri 2.13；Vue 3.5 + TS 6 + Naive UI 2.45 + Pinia 4 + vitest 5.1（`environment: 'node'`，**不写组件测试**）；新增依赖 `jieba-rs`（中文分词，整词匹配用）与 `arboard`（Windows 剪贴板）。
+
+---
+
+## 一、本切片已定的决策（不要再讨论，也不要改）
+
+| 决策 | 结论 |
+|---|---|
+| 四版怎么产出 | **按需生成 + 缓存复用**：用户点哪个平台才调一次模型；生成结果存进 `article.variants`，再点同一平台直接复用，不重复调模型 |
+| 版本存哪 | 复用 `article.variants` 这一列（`TEXT`，存 JSON），**不新增表、不新增迁移列**（`variants` 列在 `001_init.sql` 里已有） |
+| 改写依据 | 用**库里那篇的正文**（`article.content_md`），不是编辑框里未保存的草稿。改稿保存后旧版本作废（`save_draft` 清掉 `variants`） |
+| 「导出 MD」 | 弹**保存对话框**（已装的 `tauri-plugin-dialog`）选位置，Rust 侧用 `std::fs` 写 `.md` 文件 |
+| 「复制到剪贴板」 | Rust 命令 `copy_to_clipboard`，用 `arboard` |
+| 质检推迟项 | **4 条全做**（结尾标志词可配置 / 禁用词整词匹配 + 通配 / 人设一致性三档 / 词表切分规则） |
+| 平台改写是否流式 | **流式**（一整篇要几十秒，转圈用户等不住）。独立事件，不复用正文通道 |
+| 改写是否重跑质检 | **不跑**。平台版本是导出物，不落 `article` 表，不参与保存校验；字数按**各平台自己的区间**要求，不走全局字数区间 |
+
+## 二、本切片要消掉的既有技术债（S3 复审登记在 S4 名下）
+
+| 债 | 处置 | 任务 |
+|---|---|---|
+| 「模型输出 → 事件」中继段无断言 | 把载荷构造抽成**纯函数**（`stream_chunk` / `variant_chunk` / `variant_ready`），Rust 侧钉住形状；再落一份**共享 fixture**（`src-tauri/tests/fixtures/stream_contract.json`），前端测试对着它断言——**两侧对同一份文件**，改一边另一边就红 | Task 8 |
+| IPC 参数名跨语言无契约 | 用 Tauri **mock runtime** 真调一次命令：camelCase 键**必须通过**，snake_case 键**必须被拒**（"missing required key"）。前端侧另有一条测试断言 `invoke` 发的键名 | Task 11 |
+| 全仓没有一条断言守住 `Authorization` 头 | 把 `infra/llm.rs` 的 `req.bearer_auth(key)` 钉住：假服务器把请求头也记下来，断言发出去的是 `Bearer <key>` | Task 11 |
+| 结尾互动段只认 6 个硬编码标志词 | 标志词做成 `ip_profile.ending_markers` 列（迁移 003），人设配置页可填；留空回退默认 | Task 1 / 3 |
+| 禁用词是子串匹配（「第一」命中「第一步」） | 加 `ip_profile.banned_whole_word` 开关与 `*` 通配；整词匹配用 `jieba-rs` 分词 | Task 1 / 2 |
+| 质检报告的 `persona_ok` 只有两档 | 加 `persona_checked` 字段：人设没设固定观点与口头禅时是「**未检查**」而不是「一致」 | Task 4 |
+| 禁用词表切分不按空格（「最好 第一个」当成一个词） | 词表切分新规则：中文按标点与顿号切，英文短语按空格保留 | Task 2 |
+| `src-tauri/tests/**` 里的裸 SQL | **本切片不做**——S4 不加表也不加迁移列，没有「一并搬」的时机。推迟到 **S5**（S5 要加 `publish_record` 的写入路径）。**推迟项登记表里那一行要改**（Task 12） | — |
+
+## 三、全局约定（本切片所有任务都遵守）
+
+1. **注释与文案里不许出现「IP」二字**（例外：`ip_id` / `ipId` / `ip_profile` / `IPC` 等标识符与技术术语，以及产品名「个人IP内容闭环系统」）。
+2. **错误文案用半角冒号「: 」，进度文案用全角「：」**；一条消息里不许两种冒号并存；**中性/成功提示不用半角冒号**（用全角逗号或不用冒号）。
+3. **SQL 只出现在 `domain/<实体>.rs`**（测试里也不许直接写 SQL）；`domain/**` **不许** `use tauri::`。
+4. **插 SQL 不写 `created_at` / `updated_at`**（UPDATE 必须显式写 `updated_at`）。
+5. **只用 pnpm**；`vue-tsc` 用 `pnpm exec vue-tsc --noEmit`；vitest 是 `environment: 'node'` → **不许写组件测试**。
+6. **`cargo fmt` 不是门禁**；`cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings` 退出码必须 0。
+7. **变异测试是硬门禁**：每条新测试都要做一次变异验证（改坏生产代码 → 那条测试必须红 → **用 `cp` 备份还原**，**不许 `git checkout --`** → 还原后绿）。**不许删断言让测试变绿**。
+8. Git Bash 里跑任何 cargo 命令前先 `export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"`，并加 `-j 1`（**`-j 1` 必须写在 `--` 前面**）。**一次只跑一个 cargo。**
+9. **一个实现者同时只能跑一个**（共享工作区，避免 `git add` → `index.lock` 竞争）；**审查者只读**。
+10. 计划文档的**代码块**必须与仓库文件逐字一致：`python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s4-platform-rewrite.md --check` 退出码 0。**只有 `Create:` 标记的文件参与同步**（写模式是**计划 ← 仓库**，仓库是唯一真相）；`Modify:` 文件的代码块**不会**自动同步（需手工保持一致）。
+
+## 四、文件地图
+
+| 文件 | 动作 | 职责 |
+|---|---|---|
+| `src-tauri/migrations/003_qc_options.sql` | Create | 给 `ip_profile` 加 `ending_markers` 与 `banned_whole_word` 两列 |
+| `src-tauri/src/models.rs` | Modify | `IpProfile` 加两个字段；`QualityReport` 加 `persona_checked`；新增 `Platform`、`PlatformVariant`、`VariantChunk`、`VariantReady` |
+| `src-tauri/src/domain/ip_profile.rs` | Modify | 两列的读写（COLUMNS / INSERT / UPDATE / 行映射） |
+| `src-tauri/src/domain/qc.rs` | Modify | 词表切分新规则、整词匹配、通配符、结尾标志词可配置、人设一致性三档 |
+| `src-tauri/src/domain/banned.rs` | Create | 禁用词切分、通配匹配、整词匹配（jieba 分词） |
+| `src-tauri/src/domain/platform.rs` | Create | 四版规格（显示名、字数区间、风格要求）+ 改写提示词模板 |
+| `src-tauri/src/domain/rewrite.rs` | Create | 改写提示词组装、模型输出解析、版本存取 |
+| `src-tauri/src/domain/article.rs` | Modify | `save_variant` / `clear_variants` / `get_variants` |
+| `src-tauri/src/commands/rewrite.rs` | Create | 4 个新命令 + 2 个流式事件 |
+| `src-tauri/src/commands/article.rs` | Modify | 5 个 helper 改成 `pub(crate)`；`save_draft` 里清掉 `variants`；加 `stream_chunk` 纯函数 |
+| `src-tauri/src/commands/mod.rs` | Modify | 加 `pub mod rewrite;` |
+| `src-tauri/src/lib.rs` | Modify | 注册 4 个新命令 |
+| `src-tauri/tests/fixtures/stream_contract.json` | Create | 跨语言流式载荷契约（Rust 与前端共读） |
+| `src-tauri/tests/stream_contract.rs` | Create | Rust 侧对着那份 fixture 断言载荷形状 |
+| `src-tauri/tests/ipc_contract.rs` | Create | mock runtime 侧钉 camelCase 参数名 |
+| `src/types/models.ts` | Modify | `Platform` / `PlatformVariant` / `VariantChunk` / `VariantReady` / `QualityReport.personaChecked` / `IpProfile` 两字段 |
+| `src/api/article.ts` | Modify | 4 个新 invoke 封装 + 2 个事件名 + `PLATFORMS` |
+| `src/api/client.ts` | Modify | 不改（复用 `toastInfo` / `toastSuccess` / `withToast`） |
+| `src/stores/article.ts` | Modify | **不改**（平台版本的状态在新的 `stores/variant.ts` 里） |
+| `src/stores/variant.ts` | Create | 平台版本的状态、缓存复用、两条流式事件、复制与导出 |
+| `src/stores/__tests__/variant.test.ts` | Create | 平台版本的 8 条前端单测（缓存复用 / 流式 / 失败终态 / 作废） |
+| `src/pages/Studio.vue` | Modify | 「平台版本」卡片（四 tab + 复制 + 导出 + 重新生成） |
+| `src/pages/IpProfile.vue` | Modify | 结尾标志词输入 + 整词匹配开关 |
+| `src/stores/__tests__/article.test.ts` | Modify | **不改**（平台版本的测试在新的 `stores/__tests__/variant.test.ts` 里） |
+| `src/api/__tests__/article.test.ts` | Modify | 新命令的参数名与载荷形状 |
+| `src/stores/__tests__/ip.test.ts` | Modify | 人设新字段的往返 |
+
+## 五、任务清单
+
+| Task | 内容 | 依赖 |
+|---|---|---|
+| 1 | 迁移 003 + 人设两列（Rust + 前端 + 人设配置页） | — |
+| 2 | 禁用词：切分新规则 + 通配 + 整词匹配（jieba） | 1 |
+| 3 | 结尾互动段标志词可配置 | 1 |
+| 4 | 人设一致性三档（`persona_checked`） | — |
+| 5 | 平台枚举与四版规格 + 改写提示词 | — |
+| 6 | 领域层改写：解析、存取、缓存复用 | 5 |
+| 7 | 命令层：4 个命令 + 2 个流式事件 | 6 |
+| 8 | 流式中继段的可测缝 + 跨语言契约 fixture | 7 |
+| 9 | 前端 API 层 + store（平台版本） | 7 |
+| 10 | 创作台「平台版本」卡片 | 9 |
+| 11 | IPC 参数名契约（mock runtime）+ `Authorization` 头契约 | 7 |
+| 12 | 验收：门禁 + 真机 + 更新总览与推迟项登记 | 1–11 |
+
+---
+
+## Task 1：迁移 003 + 人设的两个新字段
+
+**Files:**
+- Create: `src-tauri/migrations/003_qc_options.sql`
+- Modify: `src-tauri/src/models.rs`（`IpProfile`）
+- Modify: `src-tauri/src/domain/ip_profile.rs`（COLUMNS / INSERT / UPDATE / `row_to_profile`）
+- Modify: `src/types/models.ts`（`IpProfile`）
+- Modify: `src/stores/ip.ts`（`emptyProfile` / `OPTIONAL_FIELDS`）
+- Modify: `src/pages/IpProfile.vue`（两个控件）
+- Test: `src-tauri/src/domain/ip_profile.rs`（`mod tests`）、`src/stores/__tests__/ip.test.ts`
+
+**背景**：质检推迟项里的两条都要「人设上多一个可配的东西」：
+结尾互动段的标志词要能自己定（默认那 6 个里有「欢迎」「留言」这种通用词，正文里随便出现一次就算「有互动段」）；
+禁用词要能选「整词匹配」（子串匹配会把「第一」匹配到「第一步」）。
+
+- [ ] **Step 1：写迁移文件**
+
+`src-tauri/migrations/003_qc_options.sql`：
+
+创建 `src-tauri/migrations/003_qc_options.sql`：
+
+```sql
+-- 003_qc_options.sql
+-- 给 ip_profile 加两列：质检的两个可配开关。
+--
+-- 1) ending_markers：结尾互动段的标志词。
+--    留空 = 用默认那 6 个（见 domain/qc.rs 的 ENDING_MARKERS）；
+--    填了 = **只用**用户填的这一份（替换，不是追加）。
+--    为什么要有这列：默认标志词里有「欢迎」「留言」这类通用词，
+--    正文里出现一次就算「有互动段」，于是结构完整性误判成「完整」。
+--    让用户自己定一份列表，误杀与漏报都由用户自己控制。
+--
+-- 2) banned_whole_word：禁用词是否按「整词」匹配（0 = 子串，1 = 整词）。
+--    子串匹配会把「第一」匹配到「第一步」。中文没有空格，
+--    真正的词边界得靠分词器（jieba-rs）切出来，
+--    所以「整词」模式是拿分词结果去比对，不是拿子串去比对。
+--    默认 0 = 保持既有行为，不给存量用户改语义。
+--
+-- 本次只加列，不加约束：SQLite 不支持 ALTER TABLE ... ADD CONSTRAINT，
+-- 要加约束只能重建表，而 ip_profile 被 material/article 外键引用，重建牵动一大片。
+ALTER TABLE ip_profile ADD COLUMN ending_markers TEXT;
+ALTER TABLE ip_profile ADD COLUMN banned_whole_word INTEGER NOT NULL DEFAULT 0;
+```
+
+- [ ] **Step 2：Rust 模型加两个字段**
+
+`src-tauri/src/models.rs` 的 `IpProfile` 里，在 `banned_words` 之后加：
+
+```rust
+    /// 结尾互动段的标志词。
+    ///
+    /// `None` 或空白 = 用 `domain::qc::ENDING_MARKERS` 那 6 个默认词；
+    /// 非空 = **只用**这一份（替换默认，不是追加）。
+    pub ending_markers: Option<String>,
+    /// 禁用词是否按「整词」匹配。
+    ///
+    /// `false` = 子串匹配（默认，既有行为）；`true` = 按分词结果比对。
+    pub banned_whole_word: bool,
+```
+
+**同步改所有构造 `IpProfile` 的地方**（`models.rs` 里的 `Default` 实现、`domain/ip_profile.rs` 的测试 helper 等），
+否则编译不过。搜 `IpProfile {` 就能找全。
+
+- [ ] **Step 3：domain 层读写这两列**
+
+`src-tauri/src/domain/ip_profile.rs`：
+
+1. `COLUMNS` 改成：
+
+```rust
+const COLUMNS: &str = "id, name, domain, persona, tone, audience, fixed_views, \
+                       catchphrases, ending_tpl, banned_topics, banned_words, \
+                       ending_markers, banned_whole_word, \
+                       created_at, updated_at";
+```
+
+2. `save()` 的 UPDATE 分支（SQL 占位符要整体往后挪一位）：
+
+```rust
+                "UPDATE ip_profile SET name = ?1, domain = ?2, persona = ?3, tone = ?4,
+                 audience = ?5, fixed_views = ?6, catchphrases = ?7, ending_tpl = ?8,
+                 banned_topics = ?9, banned_words = ?10, ending_markers = ?11,
+                 banned_whole_word = ?12,
+                 updated_at = datetime('now','localtime')
+                 WHERE id = ?13",
+                params![
+                    profile.name.trim(),
+                    profile.domain.trim(),
+                    profile.persona.trim(),
+                    opt(profile.tone.as_deref()),
+                    opt(profile.audience.as_deref()),
+                    opt(profile.fixed_views.as_deref()),
+                    opt(profile.catchphrases.as_deref()),
+                    opt(profile.ending_tpl.as_deref()),
+                    opt(profile.banned_topics.as_deref()),
+                    opt(profile.banned_words.as_deref()),
+                    opt(profile.ending_markers.as_deref()),
+                    profile.banned_whole_word,
+                    profile.id,
+                ],
+```
+
+3. `save()` 的 INSERT 分支：
+
+```rust
+            "INSERT INTO ip_profile (name, domain, persona, tone, audience, fixed_views,
+             catchphrases, ending_tpl, banned_topics, banned_words, ending_markers,
+             banned_whole_word)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                profile.name.trim(),
+                profile.domain.trim(),
+                profile.persona.trim(),
+                opt(profile.tone.as_deref()),
+                opt(profile.audience.as_deref()),
+                opt(profile.fixed_views.as_deref()),
+                opt(profile.catchphrases.as_deref()),
+                opt(profile.ending_tpl.as_deref()),
+                opt(profile.banned_topics.as_deref()),
+                opt(profile.banned_words.as_deref()),
+                opt(profile.ending_markers.as_deref()),
+                profile.banned_whole_word,
+            ],
+```
+
+4. `row_to_profile` 里加两行（**按列名取值**，不要按下标）：
+
+```rust
+        ending_markers: row.get("ending_markers")?,
+        banned_whole_word: row.get::<_, i64>("banned_whole_word")? != 0,
+```
+
+- [ ] **Step 4：补一条 Rust 测试（往返）**
+
+在 `src-tauri/src/domain/ip_profile.rs` 的 `mod tests` 里加：
+
+```rust
+    #[test]
+    fn the_two_qc_options_survive_a_round_trip() {
+        let (dir, pool) = temp_pool();
+        let mut p = profile();
+        p.ending_markers = Some("欢迎留言".into());
+        p.banned_whole_word = true;
+        let saved = save(&pool, &p).expect("保存");
+        assert_eq!(saved.ending_markers.as_deref(), Some("欢迎留言"));
+        assert!(saved.banned_whole_word, "整词匹配的开关要存得住");
+        let read = get(&pool, saved.id).expect("回读");
+        assert_eq!(read.ending_markers.as_deref(), Some("欢迎留言"));
+        assert!(read.banned_whole_word);
+        drop(dir);
+    }
+```
+
+（`temp_pool` / `profile()` 用该文件里**已有的** helper，名字不一样就照抄那个文件里的。）
+
+- [ ] **Step 5：前端类型与 store**
+
+`src/types/models.ts` 的 `IpProfile` 里加：
+
+```ts
+  endingMarkers: string | null
+  bannedWholeWord: boolean
+```
+
+`src/stores/ip.ts`：
+- `emptyProfile()` 里加 `endingMarkers: null,` 与 `bannedWholeWord: false,`；
+- `OPTIONAL_FIELDS` 里加 `'endingMarkers'`（**`bannedWholeWord` 不加**：它是布尔值，不是可空串）。
+
+- [ ] **Step 6：人设配置页的两个控件**
+
+`src/pages/IpProfile.vue`：那组字段是**数组驱动**的（`{ key, label, type, placeholder }`）。
+在 `bannedWords` 那一项**之后**加一项：
+
+```ts
+  {
+    key: 'endingMarkers',
+    label: '结尾标志词',
+    type: 'input',
+    placeholder: '留空用默认（欢迎、留言、评论…）；一行一个',
+  },
+```
+
+`bannedWholeWord` 是**开关**，不是文本框——那一组的渲染是按 `type` 分支的，
+所以**不要**往数组里塞它。改成在「禁用词」那一项**下面**单独加一个 `n-switch`：
+
+```html
+<n-form-item label="禁用词按整词匹配" style="margin-top: 8px">
+  <n-switch v-model:value="draft.bannedWholeWord" />
+  <n-text depth="3" style="margin-left: 8px">
+    开启后按词匹配，「第一」不会命中「第一步」；词表里可以写 第一* 这样的通配。
+  </n-text>
+</n-form-item>
+```
+
+（`draft` 在该页面的 script 里已经存在——先读文件确认它叫什么，
+若是 `ip.draft` 就写成 `ip.draft.bannedWholeWord`。）
+
+- [ ] **Step 7：前端测试**
+
+`src/stores/__tests__/ip.test.ts`：加一条「保存时两个新字段原样发给后端」——
+断言 `saveIpProfile` 收到的参数里含 `endingMarkers` 与 `bannedWholeWord`。
+
+- [ ] **Step 8：门禁 + 提交**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
+pnpm test
+pnpm exec vue-tsc --noEmit
+```
+
+**变异验证**：把 `row_to_profile` 里的 `banned_whole_word` 改成恒 `false` → Step 4 那条测试必须红 → `cp` 还原 → 绿。
+
+```bash
+git add src-tauri/migrations/003_qc_options.sql src-tauri/src/models.rs \
+        src-tauri/src/domain/ip_profile.rs src/types/models.ts src/stores/ip.ts \
+        src/pages/IpProfile.vue src/stores/__tests__/ip.test.ts
+git commit -m "feat(qc): 人设加结尾标志词与整词匹配开关"
+```
+
+---
+
+## Task 2：禁用词的切分新规则 + 通配 + 整词匹配
+
+**Files:**
+- Create: `src-tauri/src/domain/banned.rs`
+- Modify: `src-tauri/src/domain/mod.rs`（加 `pub mod banned;`）
+- Modify: `src-tauri/src/domain/qc.rs`（删掉旧的 `split_terms`，`banned_hits` 改用新模块）
+- Modify: `src-tauri/Cargo.toml`（加 `jieba-rs`）
+- Test: `src-tauri/src/domain/banned.rs`（`mod tests`）、`src-tauri/src/domain/qc.rs`（`mod tests`）
+
+**背景**：推迟项登记表里的两条——「禁用词整词匹配」与「禁用词表切分规则」。
+现有 `split_terms` 按 `['\n','\r',',','，','、',';','；']` 切，**空格不是分隔符**，
+于是用户写「最好 第一个」会变成**一个词**「最好 第一个」，永远匹配不上任何东西。
+现有 `banned_hits` 用 `content.contains(&w)`（子串匹配），于是「第一」会命中「第一步」。
+
+**三条新规则**：
+
+| 规则 | 做法 | 为什么 |
+|---|---|---|
+| **切分** | 换行 → 中文标点 → 空白，逐级切；相邻的**纯 ASCII 字母数字**片段**合并**成一个词 | `New York` 是一个词（不能被空格撕开）；`AI 时代` 是两个词（`AI` 与 `时代` 分开管）；`最好 第一个` 是两个词 |
+| **通配** | 词里可写 `*`，匹配任意长度字符 | 用户要禁「第一类」但不想把「第一方案」也误伤时，写 `第一*` |
+| **整词** | 开关打开后按**分词结果**比对：词的**词序列**在正文的词序列里**连续出现**才算命中 | 中文没有空格边界，「第一」不是「第一步」；但「GDP增长」仍要能命中禁用的「GDP」 |
+
+**通配与整词的关系**（必须写进代码注释，别让下一个人猜）：
+**带 `*` 的词一律按通配子串匹配，整词开关对它不生效**——
+`*` 的语义就是「模糊命中」，与「整词」互斥。
+
+- [ ] **Step 1：加依赖**
+
+`src-tauri/Cargo.toml` 的 `[dependencies]` 里加：
+
+```toml
+jieba-rs = "0.12"
+```
+
+（`jieba-rs` 是纯 Rust 实现，默认带内置词典，Windows 上不需要额外运行时。
+版本 0.12 的 API：`Jieba::new()`、`jieba.cut(text, hmm) -> Vec<Token>`，
+`Token` 里有 `word: &str` 字段。）
+
+- [ ] **Step 2：写 `src-tauri/src/domain/banned.rs`**
+
+创建 `src-tauri/src/domain/banned.rs`：
+
+```rust
+//! 禁用词：词表切分、通配匹配、整词匹配。
+//!
+//! **为什么单独一个文件**：禁用词的匹配规则是这套质检里唯一「有算法」的部分。
+//! `qc.rs` 只负责编排五项检查，把规则拆出来，规则能单独测，
+//! 编排逻辑也不用被算法细节撑大。
+//!
+//! **三条规则**：
+//!
+//! 1. **切分**：换行 → 中文标点 → 空白，逐级切；相邻的**纯 ASCII 字母数字**
+//!    片段合并成一个词（`New York` 是一个词，`AI 时代` 是两个词）。
+//! 2. **通配**：词里可以写 `*`，匹配任意长度的字符（`第一*` 命中「第一方案」）。
+//! 3. **整词**：开关打开后按**分词结果**比对，不是按子串比对。
+//!    子串匹配会把「第一」匹配到「第一步」，整词匹配不会。
+//!
+//! **通配与整词互斥**：带 `*` 的词**一律**按通配子串匹配。
+//! `*` 的语义就是「模糊命中」，跟「整词」不是一回事。
+
+use jieba_rs::Jieba;
+use std::sync::OnceLock;
+
+/// 切分禁用词表。
+///
+/// **逐级切**：换行 → 中文标点 → 空白。
+///
+/// **相邻的纯 ASCII 字母数字片段合并成一个词**：
+/// - `New York` → `["New York"]`（合成一个：拆开就永远匹配不上「New York」）；
+/// - `AI 时代` → `["AI", "时代"]`（不合成：`AI` 与 `时代` 是两个要分别管的词）；
+/// - `最好 第一个` → `["最好", "第一个"]`（不合成）。
+pub fn split_terms(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in raw.split(['\n', '\r']) {
+        for piece in line.split(['，', '、', '；', ';', ',']) {
+            let mut buf = String::new();
+            for part in piece.split_whitespace() {
+                // 纯 ASCII 字母数字：并进缓冲区（相邻的会连成 `New York`）。
+                let ascii_word = part.chars().all(|c| c.is_ascii_alphanumeric());
+                if ascii_word {
+                    if !buf.is_empty() {
+                        buf.push(' ');
+                    }
+                    buf.push_str(part);
+                } else {
+                    // 非 ASCII 片段：先把攒着的 ASCII 段收掉，再单独收它。
+                    if !buf.is_empty() {
+                        out.push(std::mem::take(&mut buf));
+                    }
+                    out.push(part.to_string());
+                }
+            }
+            if !buf.is_empty() {
+                out.push(buf);
+            }
+        }
+    }
+    out
+}
+
+/// 通配匹配：`*` 匹配任意长度（含空）的字符序列。
+///
+/// **两段式 DP**：`prev[j]` = 「pattern 的前 i 个字符能否匹配 text 的前 j 个字符」。
+/// 遇到 `*` 时有两种走法：吃掉 0 个字符（`cur[j] = prev[j]`），
+/// 或者吃掉 text 的第 j 个字符（`cur[j] = cur[j-1]`）。
+pub fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    if p.is_empty() {
+        return false;
+    }
+    let mut prev = vec![false; t.len() + 1];
+    let mut cur = vec![false; t.len() + 1];
+    prev[0] = true;
+    for i in 1..=p.len() {
+        for v in cur.iter_mut() {
+            *v = false;
+        }
+        if p[i - 1] == '*' {
+            cur[0] = prev[0];
+            for j in 1..=t.len() {
+                cur[j] = cur[j - 1] || prev[j];
+            }
+        } else {
+            for j in 1..=t.len() {
+                cur[j] = prev[j - 1] && p[i - 1] == t[j - 1];
+            }
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[t.len()]
+}
+
+/// 分词器（全局一份）。
+///
+/// **`Jieba::new()` 要把整本词典读进来**，所以只造一次，全进程复用。
+fn jieba() -> &'static Jieba {
+    static J: OnceLock<Jieba> = OnceLock::new();
+    J.get_or_init(Jieba::new)
+}
+
+/// 切成「词序列」：分词 → 去掉空白 → 英文转小写。
+fn tokenize(text: &str) -> Vec<String> {
+    jieba()
+        .cut(text, true)
+        .into_iter()
+        .map(|t| t.word.trim().to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// 整词匹配：词的词序列在正文的词序列里**连续出现**。
+///
+/// **为什么两边都分词、而不是拿词去和正文比字符串**：
+/// 中文没有空格边界，一个多字词在正文里可能被切成几段（`GDP增长` → `GDP` + `增长`）。
+/// 只比单个 token 会漏掉这种短语；把两边都切成词序列、再找**连续子序列**，
+/// 既能命中短语，又不会把「第一步」误判成「第一」。
+pub fn whole_word_hit(term: &str, content: &str) -> bool {
+    let needle = tokenize(term);
+    if needle.is_empty() {
+        return false;
+    }
+    let hay = tokenize(content);
+    if hay.len() < needle.len() {
+        return false;
+    }
+    hay.windows(needle.len()).any(|w| w == needle.as_slice())
+}
+
+/// 一个禁用词是否命中正文。
+///
+/// **带 `*` 的词一律走通配子串匹配**（`whole_word` 对它不生效）。
+pub fn term_hits(term: &str, content: &str, whole_word: bool) -> bool {
+    if term.contains('*') {
+        wildcard_match(term, content)
+    } else if whole_word {
+        whole_word_hit(term, content)
+    } else {
+        content.contains(term)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spaces_separate_chinese_terms() {
+        assert_eq!(
+            split_terms("最好 第一个"),
+            vec!["最好".to_string(), "第一个".to_string()]
+        );
+    }
+
+    #[test]
+    fn ascii_runs_merge_but_mixed_runs_do_not() {
+        assert_eq!(split_terms("New York"), vec!["New York".to_string()]);
+        assert_eq!(
+            split_terms("AI 时代"),
+            vec!["AI".to_string(), "时代".to_string()]
+        );
+    }
+
+    #[test]
+    fn chinese_punctuation_still_separates() {
+        assert_eq!(
+            split_terms("最好、第一"),
+            vec!["最好".to_string(), "第一".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_star_matches_any_run_of_characters() {
+        assert!(wildcard_match("第一*", "第一方案很好"));
+        assert!(wildcard_match("第一*", "第一"));
+        assert!(!wildcard_match("第一*", "第二方案"));
+    }
+
+    #[test]
+    fn whole_word_does_not_hit_a_longer_word() {
+        // 「第一」不是「第一步」——这正是整词模式存在的理由。
+        assert!(!whole_word_hit("第一", "第一步先做"));
+        assert!(whole_word_hit("第一", "我拿了第一。"));
+    }
+
+    #[test]
+    fn whole_word_still_hits_a_mixed_phrase() {
+        // 「GDP增长」在正文里被切成 `GDP` + `增长`，
+        // 但禁用的「GDP」仍然要能命中——不然整词模式会把人设的用法也一起放过。
+        assert!(whole_word_hit("GDP", "今年GDP增长很快"));
+    }
+
+    #[test]
+    fn a_star_ignores_the_whole_word_switch() {
+        // 带 `*` 的词一律按通配匹配，整词开关对它不生效。
+        assert!(term_hits("第一*", "第一步先做", true));
+        assert!(term_hits("第一*", "第一步先做", false));
+    }
+}
+```
+
+- [ ] **Step 3：`src-tauri/src/domain/mod.rs` 加模块**
+
+```rust
+pub mod banned;
+```
+
+（按字母序插在 `pub mod article;` 之后。）
+
+- [ ] **Step 4：`qc.rs` 改用新模块**
+
+1. **删掉** `qc.rs` 里原来的 `split_terms`（第 28–34 行那个函数）。
+2. 文件顶部加 import：
+
+```rust
+use crate::domain::banned;
+```
+
+3. `banned_hits` 改成：
+
+```rust
+/// 正文里命中的禁用词（去重、保持词表顺序）。
+pub fn banned_hits(profile: &IpProfile, content: &str) -> Vec<String> {
+    let words = banned::split_terms(profile.banned_words.as_deref().unwrap_or(""));
+    let mut hits = Vec::new();
+    for w in words {
+        if banned::term_hits(&w, content, profile.banned_whole_word) && !hits.contains(&w) {
+            hits.push(w);
+        }
+    }
+    hits
+}
+```
+
+- [ ] **Step 5：`qc.rs` 里补两条测试**
+
+在 `qc.rs` 的 `mod tests` 里加：
+
+```rust
+    #[test]
+    fn whole_word_mode_does_not_flag_a_longer_word() {
+        let mut p = profile();
+        p.banned_words = Some("第一".into());
+        p.banned_whole_word = true;
+        assert!(
+            banned_hits(&p, "第一步先做，二步再走").is_empty(),
+            "整词模式下「第一」不该命中「第一步」"
+        );
+        assert_eq!(banned_hits(&p, "我拿了第一。"), vec!["第一".to_string()]);
+    }
+
+    #[test]
+    fn substring_mode_still_flags_a_longer_word() {
+        // 子串模式是默认行为，不能因为加了整词模式就被改掉。
+        let mut p = profile();
+        p.banned_words = Some("第一".into());
+        p.banned_whole_word = false;
+        assert_eq!(banned_hits(&p, "第一步先做"), vec!["第一".to_string()]);
+    }
+```
+
+（`profile()` 是该文件里已有的 helper，名字照抄那个文件里的。）
+
+- [ ] **Step 6：门禁 + 提交**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
+```
+
+**变异验证**（三条都要做）：
+
+1. 把 `split_terms` 里的 `part.split_whitespace()` 改成按整段收（不切空白）→
+   `spaces_separate_chinese_terms` 必须红 → `cp` 备份还原 → 绿。
+2. 把 `whole_word_hit` 改成 `content.contains(term)` →
+   `whole_word_does_not_hit_a_longer_word` 必须红 → 还原 → 绿。
+3. 把 `term_hits` 里的 `if term.contains('*')` 分支删掉 →
+   `a_star_ignores_the_whole_word_switch` 必须红 → 还原 → 绿。
+
+```bash
+git add src-tauri/src/domain/banned.rs src-tauri/src/domain/mod.rs \
+        src-tauri/src/domain/qc.rs src-tauri/Cargo.toml src-tauri/Cargo.lock
+git commit -m "feat(qc): 禁用词支持整词匹配、通配与新的切分规则"
+```
+
+---
+
+## Task 3：结尾互动段的标志词可配置
+
+**Files:**
+- Modify: `src-tauri/src/domain/qc.rs`
+- Test: `src-tauri/src/domain/qc.rs`（`mod tests`）
+
+**背景**：默认的 6 个标志词里有「欢迎」「留言」「评论」这种通用词——
+正文里随便出现一次就算「有互动段」，于是结构完整性会误判成「完整」。
+让用户自己定一份列表，误杀与漏报都由用户自己控制。
+
+**语义**：填了 = **只用**用户填的这一份（**替换**默认，不是追加）。
+留空 = 用默认那 6 个。
+
+- [ ] **Step 1：写实现**
+
+在 `qc.rs` 的 `ENDING_MARKERS` 常量**下面**加：
+
+```rust
+/// 取「结尾互动段的标志词」。
+///
+/// **用户填了就只用用户填的**（替换，不是追加）：
+/// 默认那 6 个词太通用（「欢迎」「留言」正文里随便出现一次就算命中），
+/// 用户既然自己定了，就说明他要的就是那一份。
+///
+/// **留空（`None` 或只有空白）= 用默认那 6 个。**
+pub fn ending_markers(profile: &IpProfile) -> Vec<String> {
+    let custom = profile
+        .ending_markers
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    match custom {
+        Some(raw) => {
+            let mut list: Vec<String> = raw
+                .split(['\n', '\r', ',', '，', '、', ';', '；'])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if list.is_empty() {
+                ENDING_MARKERS.iter().map(|s| s.to_string()).collect()
+            } else {
+                list
+            }
+        }
+        None => ENDING_MARKERS.iter().map(|s| s.to_string()).collect(),
+    }
+}
+```
+
+- [ ] **Step 2：`has_ending_interaction` 改用它**
+
+把 `qc.rs` 里 `has_ending_interaction` 末尾那一行
+`ENDING_MARKERS.iter().any(|m| tail.contains(m))` 换成：
+
+```rust
+    let tail = tail_chars(content, 120);
+    ending_markers(profile).iter().any(|m| tail.contains(m))
+```
+
+- [ ] **Step 3：补测试**
+
+在 `qc.rs` 的 `mod tests` 里加：
+
+```rust
+    #[test]
+    fn a_custom_marker_list_replaces_the_default_one() {
+        let mut p = profile();
+        // 默认词「留言」出现，但用户自己定的是「评论区见」——不该算有互动段。
+        p.ending_markers = Some("评论区见".into());
+        assert!(!has_ending_interaction("正文里提到留言，但没照用户的要求收尾。", &p));
+        assert!(has_ending_interaction("正文讲完了。评论区见", &p));
+    }
+
+    #[test]
+    fn an_empty_marker_list_falls_back_to_the_defaults() {
+        let mut p = profile();
+        p.ending_markers = Some("   ".into());
+        assert_eq!(ending_markers(&p).len(), ENDING_MARKERS.len());
+        assert!(has_ending_interaction("欢迎留言", &p));
+    }
+```
+
+- [ ] **Step 4：门禁 + 提交**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
+```
+
+**变异验证**：把 `ending_markers` 里的自定义分支改成「自定义 + 默认」拼起来 →
+`a_custom_marker_list_replaces_the_default_one` 必须红 → `cp` 备份还原 → 绿。
+
+```bash
+git add src-tauri/src/domain/qc.rs
+git commit -m "feat(qc): 结尾互动段的标志词可配置"
+```
+
+---
+
+## Task 4：人设一致性三档（`persona_checked`）
+
+**Files:**
+- Modify: `src-tauri/src/models.rs`（`QualityReport`）
+- Modify: `src-tauri/src/domain/qc.rs`（`check()`）
+- Modify: `src/types/models.ts`（`QualityReport`）
+- Modify: `src/api/article.ts`（`parseQualityReport`）
+- Modify: `src/pages/Studio.vue`（质检卡片里的人设一致性那一行）
+- Test: `src-tauri/src/domain/qc.rs`、`src/api/__tests__/article.test.ts`
+
+**背景**：现在「人设没设固定观点与口头禅」和「人设一致」都记成 `persona_ok = true`，
+**没检查**与**检查通过**分不开。界面上只会显示「人设一致性 ✓」，
+让人以为系统真的查过了。加一个 `persona_checked` 字段，三档就分开了：
+
+| `persona_checked` | `persona_ok` | 含义 |
+|---|---|---|
+| `false` | `true` | **未检查**（人设没设固定观点与口头禅） |
+| `true` | `true` | 一致（命中了固定观点或口头禅） |
+| `true` | `false` | 不一致（一个都没命中） |
+
+- [ ] **Step 1：Rust 模型加字段**
+
+`src-tauri/src/models.rs` 的 `QualityReport` 里，在 `persona_ok` 之后加：
+
+```rust
+    /// 人设一致性**是否真的检查过**。
+    ///
+    /// **与 `persona_ok` 一起看才有三档**：
+    /// - `false` + `true` = 未检查（人设没设固定观点与口头禅）；
+    /// - `true` + `true` = 一致；
+    /// - `true` + `false` = 不一致。
+    ///
+    /// **为什么要单独一列**：只有 `persona_ok: bool` 时，
+    /// 「没检查」与「检查通过」都是 `true`，界面上分不开，
+    /// 用户会以为系统真按人设查过了。
+    pub persona_checked: bool,
+```
+
+**所有构造 `QualityReport` 的地方都要跟着改**——`qc.rs` 的 `check()` 是主要的一处，
+测试里的构造也要补。搜 `QualityReport {` 找全。
+
+- [ ] **Step 2：`check()` 里分开记两件事**
+
+`qc.rs` 的 `check()` 里，把人设那一段改成：
+
+```rust
+    // 5) 人设一致性
+    let has_persona_terms = !split_lines(input.profile.catchphrases.as_deref().unwrap_or("")).is_empty()
+        || !split_lines(input.profile.fixed_views.as_deref().unwrap_or("")).is_empty();
+    let hits_of_persona = persona_hits(input.profile, input.content);
+    // **「没检查」与「检查通过」必须分开记**：
+    // 只有 persona_ok 一个 bool 时，「人设没设标记」与「完全一致」都是 true，
+    // 界面上分不开，用户会以为系统真按人设查过了。
+    let persona_checked = has_persona_terms;
+    let persona_ok = if !has_persona_terms {
+        notes.push("人设未设置固定观点与口头禅，未做人设一致性检查".to_string());
+        true
+    } else if hits_of_persona.is_empty() {
+        notes.push("正文未命中人设的固定观点或口头禅".to_string());
+        false
+    } else {
+        notes.push(format!("人设一致性命中: {}", hits_of_persona.join("、")));
+        true
+    };
+```
+
+并在 `QualityReport { ... }` 里加 `persona_checked,`（放在 `persona_ok,` 后面）。
+
+- [ ] **Step 3：前端类型**
+
+`src/types/models.ts` 的 `QualityReport` 里加：
+
+```ts
+  /** 人设一致性是否真的检查过。false = 人设没设标记，未检查。 */
+  personaChecked: boolean
+```
+
+- [ ] **Step 4：前端解析要容错**
+
+`src/api/article.ts` 的 `parseQualityReport()` **收的是一段 JSON 原文**
+（`article.qualityNote` 那一列），不是对象。
+它现在要求**八个字段齐全**，缺一个就返回 `null`。
+`personaChecked` 是**新字段**，旧库里存的报告没有它——所以它必须**可缺省**。
+
+**只加三处，不要重写整个函数**（那个函数还有八个字段的逐个校验，
+重写时很容易漏掉一个——漏掉一个，那一个字段就是 `undefined`，
+类型上却会被当成 `boolean`，那是**类型撒谎**）：
+
+1. 在**所有 `if (...) return null` 之后**、`return { ... }` **之前**加：
+
+```ts
+  // 旧报告没有 personaChecked：按「没查过就一定不是查出来的」推定——
+  // personaOk 为 false 说明确实查了而且没过（那 `personaChecked` 必为 true）；
+  // personaOk 为 true 时分不清「没查过」与「查过了且一致」，保守地当成没查过。
+  const personaChecked =
+    typeof v.personaChecked === 'boolean' ? v.personaChecked : !personaOk
+```
+
+（`v` 是那个函数里已经有的 `parsed as Record<string, unknown>`——
+**沿用那个名字**，别再解构一遍。）
+
+2. 在 `return { ... }` 里，`personaOk,` **后面**加一行 `personaChecked,`。
+
+3. **不要动**那八个字段的校验，也不要动 `if (note == null || note.trim() === '') return null`。
+
+- [ ] **Step 5：Studio 页把「未检查」显示出来**
+
+`src/pages/Studio.vue` 的质检面板是**一个 `qcRows` 计算属性**，
+每一行是 `{ label, state, detail }`，`state` 有三档
+（`'ok' | 'warn' | 'info'`，`info` 那一档渲染成灰色标签）。
+
+人设那一行现在只按 `personaOk` 分两档。改成三档：
+
+```ts
+    {
+      label: '人设',
+      state: r.personaChecked ? (r.personaOk ? 'ok' : 'warn') : 'info',
+      detail: r.personaChecked ? (r.personaOk ? '一致' : '跑偏') : '未检查',
+    },
+```
+
+（**替换 `qcRows` 里人设那一行**，其余四行不动。
+`info` 这一档模板里已经渲染成灰色标签（`:type="row.state === 'warn' ? 'error' : row.state === 'ok' ? 'success' : 'default'"`），
+不用改模板。）
+
+- [ ] **Step 6：前端测试**
+
+`src/api/__tests__/article.test.ts` 里加两条
+（**注意：`parseQualityReport` 收的是 JSON 原文，要 `JSON.stringify`**）：
+
+```ts
+  it('旧报告没有 personaChecked 时按未检查处理', () => {
+    const raw = {
+      words: 100, wordsOk: true, blocked: false, bannedHits: [],
+      structureOk: true, simScore: null, personaOk: true, notes: [],
+    }
+    const r = parseQualityReport(JSON.stringify(raw))
+    expect(r).not.toBeNull()
+    expect(r!.personaChecked).toBe(false)
+  })
+
+  it('新报告带 personaChecked 时照它走', () => {
+    const raw = {
+      words: 100, wordsOk: true, blocked: false, bannedHits: [],
+      structureOk: true, simScore: null, personaOk: true, personaChecked: true, notes: [],
+    }
+    const r = parseQualityReport(JSON.stringify(raw))
+    expect(r!.personaChecked).toBe(true)
+  })
+```
+
+- [ ] **Step 7：门禁 + 提交**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
+pnpm test
+pnpm exec vue-tsc --noEmit
+```
+
+**变异验证**（两条都要做）：
+
+1. Rust 侧：把 `check()` 里的 `persona_checked = has_persona_terms` 改成恒 `true` →
+   「没设标记时」那条测试必须红 → `cp` 备份还原 → 绿。
+2. 前端：把 `parseQualityReport` 里的 `!personaOk` 改成恒 `true` →
+   第一条前端测试必须红 → 还原 → 绿。
+
+```bash
+git add src-tauri/src/models.rs src-tauri/src/domain/qc.rs src/types/models.ts \
+        src/api/article.ts src/pages/Studio.vue src/api/__tests__/article.test.ts
+git commit -m "feat(qc): 人设一致性区分未检查与一致"
+```
+
+---
+
+## Task 5：平台枚举与四版规格 + 改写提示词
+
+**Files:**
+- Create: `src-tauri/src/domain/platform.rs`
+- Modify: `src-tauri/src/models.rs`（`Platform` / `PlatformVariant` / `VariantChunk` / `VariantReady`）
+- Modify: `src-tauri/src/domain/mod.rs`（加 `pub mod platform;`）
+- Modify: `src/types/models.ts`（`Platform` / `PLATFORM_LABELS` / `PlatformVariant` / `VariantChunk` / `VariantReady`）
+- Test: `src-tauri/src/domain/platform.rs`（`mod tests`）、`src-tauri/src/models.rs`（现有测试）
+
+**背景**：四版不是「同一篇换个标题」——四个平台的**长度、结构、语气**都不一样。
+公众号要 1200–2000 字的深度长文、小红书要 300–800 字的短文案、
+知乎要论证、头条要口语化。这些是**业务规则**，得有一处说了算。
+
+**分层**：`Platform` 枚举放在 `models.rs`（它是跨层的数据类型；
+`models.rs` 不能反过来依赖 `domain`），四版规格放在 `domain/platform.rs`。
+
+- [ ] **Step 1：`models.rs` 加四个类型**
+
+在 `src-tauri/src/models.rs` 里加：
+
+```rust
+/// 四个发布平台。
+///
+/// **`as_str()` 的取值与 `publish_record.platform` 那一列完全一致**
+/// （`wechat` / `xiaohongshu` / `zhihu` / `toutiao`），
+/// 这样导出与发布记录能对上，不用再做一张映射表。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Platform {
+    Wechat,
+    Xiaohongshu,
+    Zhihu,
+    Toutiao,
+}
+
+impl Platform {
+    /// 四个平台的全集（界面上的四张卡片）。
+    pub const ALL: [Platform; 4] = [
+        Platform::Wechat,
+        Platform::Xiaohongshu,
+        Platform::Zhihu,
+        Platform::Toutiao,
+    ];
+
+    /// 存进 `publish_record.platform` 的字符串。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Platform::Wechat => "wechat",
+            Platform::Xiaohongshu => "xiaohongshu",
+            Platform::Zhihu => "zhihu",
+            Platform::Toutiao => "toutiao",
+        }
+    }
+
+    /// 从字符串解析（读库里的旧值用）。
+    pub fn from_value(s: &str) -> Option<Platform> {
+        match s {
+            "wechat" => Some(Platform::Wechat),
+            "xiaohongshu" => Some(Platform::Xiaohongshu),
+            "zhihu" => Some(Platform::Zhihu),
+            "toutiao" => Some(Platform::Toutiao),
+            _ => None,
+        }
+    }
+}
+
+/// 一个平台的改写版本。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformVariant {
+    /// 平台。
+    pub platform: Platform,
+    /// 标题。
+    pub title: String,
+    /// 正文（Markdown）。
+    pub content_md: String,
+    /// 字数（按 `qc::count_words` 的口径）。
+    pub word_count: i64,
+    /// 生成时间（`YYYY-MM-DD HH:MM:SS`）。
+    pub created_at: String,
+}
+
+/// 平台版本改写的流式分片。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VariantChunk {
+    /// 任务记录 id。
+    pub task_id: i64,
+    /// 被改写的文章 id。
+    pub article_id: i64,
+    /// 平台。
+    pub platform: Platform,
+    /// 这一段文本。
+    pub delta: String,
+    /// 是否是终态分片。
+    pub done: bool,
+}
+
+/// 平台版本改写完成的回执。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VariantReady {
+    /// 任务记录 id。
+    pub task_id: i64,
+    /// 被改写的文章 id。
+    pub article_id: i64,
+    /// 平台。
+    pub platform: Platform,
+    /// 落库的版本。
+    pub variant: PlatformVariant,
+}
+```
+
+- [ ] **Step 2：写 `src-tauri/src/domain/platform.rs`**
+
+创建 `src-tauri/src/domain/platform.rs`：
+
+```rust
+//! 四个发布平台的改写规格。
+//!
+//! **平台枚举在 `models.rs`**（`Platform`）——它是跨层的数据类型，
+//! `models.rs` 不能反过来依赖 `domain`。这里放的是**规格**：
+//! 每个平台要多少字、什么风格、什么结构、怎么开头结尾。
+//!
+//! **四个平台不是「同一篇换个标题」**：公众号要深度长文、小红书要短文案、
+//! 知乎要论证、头条要口语化。长度、结构、语气都不一样，
+//! 所以每个平台一份规格，而不是一份规格加几个形容词。
+
+use crate::models::Platform;
+
+/// 一个平台的改写规格。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlatformSpec {
+    /// 字数下限。
+    pub min_words: i64,
+    /// 字数上限。
+    pub max_words: i64,
+    /// 风格要求（进提示词）。
+    pub style: &'static str,
+    /// 结构要求（进提示词）。
+    pub structure: &'static str,
+    /// 开头要求（进提示词）。
+    pub opening: &'static str,
+    /// 结尾要求（进提示词）。
+    pub ending: &'static str,
+}
+
+/// 取某个平台的规格。
+pub fn spec(platform: Platform) -> PlatformSpec {
+    match platform {
+        Platform::Wechat => PlatformSpec {
+            min_words: 1200,
+            max_words: 2000,
+            style: "深度长文，逻辑清楚，有自己的判断，不写空话",
+            structure: "至少三个小节，每节一个小标题（用 ### 开头）",
+            opening: "开头用一句话点明这篇要解决什么问题",
+            ending: "结尾有一段引导读者在评论区交流的话",
+        },
+        Platform::Xiaohongshu => PlatformSpec {
+            min_words: 300,
+            max_words: 800,
+            style: "轻松口语，像跟朋友聊天，短句多，不端着",
+            structure: "不分小节，用空行分段，每段不超过三行",
+            opening: "开头第一句就要抓住人",
+            ending: "结尾留一个具体的问题邀请读者评论",
+        },
+        Platform::Zhihu => PlatformSpec {
+            min_words: 1000,
+            max_words: 1800,
+            style: "深度论证，先给结论再展开，专业但不堆术语",
+            structure: "至少三个小节，每节一个小标题（用 ### 开头），每节都要有论据",
+            opening: "开头直接给结论",
+            ending: "结尾说明这个结论在什么情况下不适用",
+        },
+        Platform::Toutiao => PlatformSpec {
+            min_words: 600,
+            max_words: 1200,
+            style: "口语化，信息密度高，不绕弯子",
+            structure: "不分小节，用空行分段",
+            opening: "开头直入主题，第一句就说清是什么事",
+            ending: "结尾一句话把要点收回来",
+        },
+    }
+}
+
+/// 平台的中文显示名。
+pub fn display_name(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Wechat => "公众号",
+        Platform::Xiaohongshu => "小红书",
+        Platform::Zhihu => "知乎",
+        Platform::Toutiao => "头条",
+    }
+}
+
+/// 平台改写的提示词模板。
+///
+/// **四段结构**（与 `domain/prompt.rs` 的生成提示词同一口径）：
+/// 系统 / 约束 / 原文 / 输出。
+///
+/// **`{article}` 独占一行**：正文如果与别的文字挤在同一行，
+/// 模型分不清哪句是模板、哪句是原文——这是 `domain/prompt.rs` 里
+/// `{material}` 独占一行的那条防线，在这里同样成立。
+///
+/// **`【】` 是段落标记**：与模板自身的占位符（`{...}`）区分开，
+/// 模型不会把标记当成正文。
+pub const REWRITE_TEMPLATE: &str = "\
+[系统] 你是{persona}，{domain}方向的内容作者。
+[约束] 字数 {min_words}-{max_words} 字。风格：{style}。结构：{structure}。开头：{opening}。结尾：{ending}。
+【原文】
+【标题】{title}
+【正文】
+{article}
+【输出】先输出标题，空一行，再输出正文；纯文本，不要 JSON 包裹。";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_platform_has_its_own_word_range() {
+        // 四个平台的字数区间不能重合成一个——那就等于没做四版。
+        let ranges: Vec<(i64, i64)> = Platform::ALL
+            .iter()
+            .map(|p| {
+                let s = spec(*p);
+                (s.min_words, s.max_words)
+            })
+            .collect();
+        for i in 0..ranges.len() {
+            for j in (i + 1)..ranges.len() {
+                assert_ne!(
+                    ranges[i], ranges[j],
+                    "两个平台的字数区间不能一样，否则改写出来的东西没有区别"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_platform_has_a_display_name() {
+        for p in Platform::ALL {
+            assert!(!display_name(p).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_article_placeholder_owns_its_line() {
+        // `{article}` 必须独占一行——见 REWRITE_TEMPLATE 的注释。
+        let lines: Vec<&str> = REWRITE_TEMPLATE.lines().collect();
+        let idx = lines
+            .iter()
+            .position(|l| l.trim() == "{article}")
+            .expect("模板里要有 {article} 占位");
+        assert!(idx > 0, "{article} 不能是第一行");
+    }
+}
+```
+
+- [ ] **Step 3：`src-tauri/src/domain/mod.rs` 加模块**
+
+```rust
+pub mod platform;
+```
+
+（按字母序插在 `pub mod material;` 之后。）
+
+- [ ] **Step 4：前端类型**
+
+`src/types/models.ts` 里加：
+
+```ts
+/** 四个发布平台。取值与后端 `publish_record.platform` 一致。 */
+export type Platform = 'wechat' | 'xiaohongshu' | 'zhihu' | 'toutiao'
+
+/** 四个平台的中文显示名（界面上的卡片标题）。 */
+export const PLATFORM_LABELS: Record<Platform, string> = {
+  wechat: '公众号',
+  xiaohongshu: '小红书',
+  zhihu: '知乎',
+  toutiao: '头条',
+}
+
+/** 一个平台的改写版本。 */
+export interface PlatformVariant {
+  platform: Platform
+  title: string
+  contentMd: string
+  wordCount: number
+  createdAt: string
+}
+
+/** 平台版本改写的流式分片。 */
+export interface VariantChunk {
+  taskId: number
+  articleId: number
+  platform: Platform
+  delta: string
+  done: boolean
+}
+
+/** 平台版本改写完成的回执。 */
+export interface VariantReady {
+  taskId: number
+  articleId: number
+  platform: Platform
+  variant: PlatformVariant
+}
+```
+
+- [ ] **Step 5：`models.rs` 补一条序列化测试**
+
+`src-tauri/src/models.rs` 的 `mod tests` 里加（**按该文件里现成的测试写法改**）：
+
+```rust
+    #[test]
+    fn the_platform_enum_serializes_to_the_publish_record_values() {
+        // 这四个字符串是 `publish_record.platform` 那一列的取值，
+        // 改了会让已发布记录对不上。
+        assert_eq!(serde_json::to_string(&Platform::Wechat).unwrap(), "\"wechat\"");
+        assert_eq!(
+            serde_json::to_string(&Platform::Xiaohongshu).unwrap(),
+            "\"xiaohongshu\""
+        );
+        assert_eq!(serde_json::to_string(&Platform::Zhihu).unwrap(), "\"zhihu\"");
+        assert_eq!(serde_json::to_string(&Platform::Toutiao).unwrap(), "\"toutiao\"");
+        assert_eq!(Platform::from_value("wechat"), Some(Platform::Wechat));
+        assert_eq!(Platform::from_value("douyin"), None);
+    }
+```
+
+- [ ] **Step 6：门禁 + 提交**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
+pnpm exec vue-tsc --noEmit
+```
+
+**变异验证**（两条都要做）：
+
+1. 把 `Platform::as_str()` 里 `Xiaohongshu` 的返回值改成 `"xhs"` →
+   `the_platform_enum_serializes_to_the_publish_record_values` 必须红 → `cp` 备份还原 → 绿。
+2. 把 `spec()` 里 `Zhihu` 的 `min_words` 改成和 `Toutiao` 一样 →
+   `every_platform_has_its_own_word_range` 必须红 → 还原 → 绿。
+
+```bash
+git add src-tauri/src/domain/platform.rs src-tauri/src/domain/mod.rs \
+        src-tauri/src/models.rs src/types/models.ts
+git commit -m "feat(platform): 四个平台的枚举与改写规格"
+```
+
+---
+
+## Task 6：领域层改写——提示词组装、输出解析、版本存取
+
+**Files:**
+- Create: `src-tauri/src/domain/rewrite.rs`
+- Modify: `src-tauri/src/domain/mod.rs`（加 `pub mod rewrite;`）
+- Modify: `src-tauri/src/domain/article.rs`（`save_variant` / `clear_variants` / `get_variants`）
+- Test: `src-tauri/src/domain/rewrite.rs`（`mod tests`）、`src-tauri/src/domain/article.rs`（`mod tests`）
+
+**背景**：
+- **提示词组装**：四段（系统 / 约束 / 原文 / 输出），按平台规格填空。
+- **输出解析**：模型回的是「标题 + 空行 + 正文」，要拆成 `PlatformVariant`。
+- **版本存取**：版本存在 `article.variants` 这一列（`TEXT`，存 JSON）。
+  **不新增表、不新增迁移列**——`001_init.sql` 里已经有这一列了。
+
+**分层的落点**：`domain/rewrite.rs` 只放**纯逻辑**（不碰数据库、不碰网络）；
+SQL 在 `domain/article.rs`（`variants` 是 `article` 表的一列，SQL 只许出现在实体文件里）。
+
+- [ ] **Step 1：写 `src-tauri/src/domain/rewrite.rs`**
+
+创建 `src-tauri/src/domain/rewrite.rs`：
+
+```rust
+//! 平台改写：提示词组装、模型输出解析、版本的 JSON 编解码。
+//!
+//! **这里只放纯逻辑**（不碰数据库、不碰网络）：
+//! SQL 在 `domain/article.rs`（`variants` 是 `article` 表的一列）。
+//!
+//! **为什么提示词不放在 `domain/prompt.rs`**：那个文件是「整篇生成」的提示词，
+//! 改写是另一回事（没有历史、没有素材，只有原文与平台规格），
+//! 混在一起会让两个文件都变难读。
+
+use crate::domain::generate::split_title_content;
+use crate::domain::platform;
+use crate::domain::qc::count_words;
+use crate::infra::llm::LlmRequest;
+use crate::models::{IpProfile, Platform, PlatformVariant};
+
+/// 组装平台改写的提示词。
+///
+/// **纯函数**：同样的入参永远得到同样的提示词。
+pub fn build_prompt(
+    profile: &IpProfile,
+    title: &str,
+    body: &str,
+    platform: Platform,
+) -> String {
+    let spec = platform::spec(platform);
+    platform::REWRITE_TEMPLATE
+        .replace("{persona}", profile.persona.trim())
+        .replace("{domain}", profile.domain.trim())
+        .replace("{min_words}", &spec.min_words.to_string())
+        .replace("{max_words}", &spec.max_words.to_string())
+        .replace("{style}", spec.style)
+        .replace("{structure}", spec.structure)
+        .replace("{opening}", spec.opening)
+        .replace("{ending}", spec.ending)
+        .replace("{title}", title.trim())
+        .replace("{article}", body)
+}
+
+/// 组装模型请求。
+///
+/// **改写不重跑质检**（见计划「一、本切片已定的决策」）：
+/// 平台版本是导出物，不落 `article` 表，不参与保存校验。
+/// 字数按**各平台自己的区间**要求，不走全局字数区间。
+pub fn build_request(
+    profile: &IpProfile,
+    title: &str,
+    body: &str,
+    platform: Platform,
+    model: &str,
+    temperature: f64,
+    max_tokens: i64,
+) -> LlmRequest {
+    let system = format!(
+        "你是{}，{}方向的内容作者。你只输出改写后的成稿，不解释、不寒暄、不复述要求。",
+        profile.persona.trim(),
+        profile.domain.trim()
+    );
+    LlmRequest {
+        system,
+        user: build_prompt(profile, title, body, platform),
+        model: model.to_string(),
+        temperature,
+        max_tokens,
+    }
+}
+
+/// 解析模型输出：标题 + 正文。
+///
+/// **`created_at` 由调用方传进来**：这个函数保持纯函数，
+/// 同样的入参永远得到同样的结果（时间戳一变就不纯了）。
+pub fn parse_variant(
+    raw: &str,
+    platform: Platform,
+    created_at: &str,
+) -> Result<PlatformVariant, String> {
+    let (title, content) = split_title_content(raw);
+    let title = title.trim().to_string();
+    let content = content.trim().to_string();
+    if title.is_empty() {
+        return Err("平台改写没有产出标题".to_string());
+    }
+    if content.is_empty() {
+        return Err("平台改写没有产出正文".to_string());
+    }
+    Ok(PlatformVariant {
+        platform,
+        word_count: count_words(&content),
+        title,
+        content_md: content,
+        created_at: created_at.to_string(),
+    })
+}
+
+/// 版本列表编码成 JSON（存进 `article.variants` 那一列）。
+///
+/// **空列表存 `None`**（不是 `"[]"`）：那一列本来就允许是 NULL，
+/// 存 `None` 与「没有版本」是同一件事，读回来就不用特判空串。
+pub fn encode_variants(variants: &[PlatformVariant]) -> Option<String> {
+    if variants.is_empty() {
+        return None;
+    }
+    serde_json::to_string(variants).ok()
+}
+
+/// 解码 `article.variants` 那一列。
+///
+/// **坏 JSON 不炸**：解析不出来就当没有版本——那一列是人能改的字符串容器，
+/// 坏掉的时候界面该显示「没有版本」，而不是整个文章都打不开。
+pub fn decode_variants(raw: Option<&str>) -> Vec<PlatformVariant> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<PlatformVariant>>(s).unwrap_or_default()
+}
+
+/// 把一个平台版本并进列表（**同平台覆盖旧版**，别的平台留着）。
+pub fn upsert(variants: &mut Vec<PlatformVariant>, variant: PlatformVariant) {
+    variants.retain(|v| v.platform != variant.platform);
+    variants.push(variant);
+}
+
+/// 导出的 Markdown 正文。
+///
+/// **带标题**：导出物要能直接发布，发布平台上都得先有标题再贴正文。
+pub fn to_markdown(variant: &PlatformVariant) -> String {
+    format!("{}\n\n{}", variant.title.trim(), variant.content_md.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> IpProfile {
+        IpProfile {
+            id: 1,
+            name: "老王".into(),
+            domain: "职场".into(),
+            persona: "十年HR，说人话".into(),
+            ..Default::default()
+        }
+    }
+
+    fn variant(platform: Platform, title: &str) -> PlatformVariant {
+        PlatformVariant {
+            platform,
+            title: title.into(),
+            content_md: "正文".into(),
+            word_count: 2,
+            created_at: "2026-12-14 10:00:00".into(),
+        }
+    }
+
+    #[test]
+    fn the_prompt_carries_the_platform_spec() {
+        let p = build_prompt(&profile(), "原题", "原正文", Platform::Xiaohongshu);
+        assert!(p.contains("300-800"), "小红书的字数区间要进提示词: {p}");
+        assert!(p.contains("原正文"), "原文要进提示词");
+        assert!(p.contains("轻松口语"), "风格要求要进提示词");
+    }
+
+    #[test]
+    fn the_prompt_does_not_leak_the_other_platforms_ranges() {
+        let p = build_prompt(&profile(), "原题", "原正文", Platform::Xiaohongshu);
+        assert!(!p.contains("1200-2000"), "公众号的字数区间不该串进小红书: {p}");
+    }
+
+    #[test]
+    fn a_variant_is_parsed_out_of_the_model_output() {
+        let v = parse_variant("新标题\n\n第一段\n\n第二段", Platform::Wechat, "2026-12-14 10:00:00")
+            .expect("应解析成功");
+        assert_eq!(v.title, "新标题");
+        assert_eq!(v.content_md, "第一段\n\n第二段");
+        assert_eq!(v.platform, Platform::Wechat);
+        assert_eq!(v.created_at, "2026-12-14 10:00:00");
+    }
+
+    #[test]
+    fn a_missing_title_is_an_error() {
+        let err = parse_variant("\n\n只有正文", Platform::Wechat, "t").unwrap_err();
+        assert!(err.contains("标题"), "错误文案要指明缺了什么: {err}");
+    }
+
+    #[test]
+    fn variants_survive_a_json_round_trip() {
+        let vs = vec![variant(Platform::Wechat, "甲"), variant(Platform::Zhihu, "乙")];
+        let raw = encode_variants(&vs).expect("应能编码");
+        let back = decode_variants(Some(&raw));
+        assert_eq!(back, vs);
+    }
+
+    #[test]
+    fn an_empty_list_encodes_to_none() {
+        assert_eq!(encode_variants(&[]), None);
+        assert!(decode_variants(None).is_empty());
+        assert!(decode_variants(Some("")).is_empty());
+    }
+
+    #[test]
+    fn broken_json_reads_as_no_versions() {
+        assert!(decode_variants(Some("{不是 json")).is_empty());
+    }
+
+    #[test]
+    fn upsert_replaces_only_the_same_platform() {
+        let mut vs = vec![variant(Platform::Wechat, "旧"), variant(Platform::Zhihu, "乙")];
+        upsert(&mut vs, variant(Platform::Wechat, "新"));
+        assert_eq!(vs.len(), 2);
+        assert_eq!(vs[0].title, "新");
+        assert_eq!(vs[1].title, "乙");
+    }
+
+    #[test]
+    fn the_markdown_starts_with_the_title() {
+        let md = to_markdown(&variant(Platform::Wechat, "标题"));
+        assert!(md.starts_with("标题\n\n"), "导出的文件要先有标题: {md}");
+    }
+}
+```
+
+**注意**：`IpProfile` 是否实现了 `Default`——**先读 `models.rs` 确认**。
+若没有 `Default`，测试里改成**逐字段构造**（照抄 `qc.rs` 里 `profile()` 那个 helper 的写法）。
+
+- [ ] **Step 2：`domain/mod.rs` 加模块**
+
+```rust
+pub mod rewrite;
+```
+
+- [ ] **Step 3：`domain/article.rs` 加三个存取函数**
+
+`src-tauri/src/domain/article.rs` 里加（**SQL 只许出现在这个文件里**）：
+
+```rust
+/// 读某篇文章已缓存的平台版本。
+pub fn get_variants(conn: &DbConn, article_id: i64) -> Result<Vec<PlatformVariant>, String> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT variants FROM article WHERE id = ?1",
+            params![article_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(crate::domain::rewrite::decode_variants(raw.as_deref()))
+}
+
+/// 把一个平台版本写进某篇文章的 `variants` 列（同平台覆盖旧版）。
+pub fn save_variant(
+    conn: &DbConn,
+    article_id: i64,
+    variant: &PlatformVariant,
+) -> Result<(), String> {
+    let mut variants = get_variants(conn, article_id)?;
+    crate::domain::rewrite::upsert(&mut variants, variant.clone());
+    let raw = crate::domain::rewrite::encode_variants(&variants).unwrap_or_default();
+    conn.execute(
+        "UPDATE article SET variants = ?1, updated_at = datetime('now','localtime')
+         WHERE id = ?2",
+        params![raw, article_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 清掉某篇文章的平台版本。
+///
+/// **改稿保存后必须调它**：正文变了，旧的平台版本就是过期稿，
+/// 留着会让用户以为那几版还是当前这篇的。
+pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
+    conn.execute(
+        "UPDATE article SET variants = NULL, updated_at = datetime('now','localtime')
+         WHERE id = ?2",
+        params![article_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+```
+
+**注意**：
+- `conn.execute` / `conn.query_row` 的用法**照抄该文件里现成的写法**（参数用 `params!` 还是 `&[&dyn ToSql]` 以该文件为准）。
+- **`updated_at` 必须显式写**（见全局约定第 4 条）。
+- `clear_variants` 里 `?2` 的编号要与参数顺序对上——**如果该文件用 `?1` 递增编号，就改成 `?1` / `?2`**。
+
+- [ ] **Step 4：`domain/article.rs` 补测试**
+
+在 `domain/article.rs` 的 `mod tests` 里加（**helper 名字照抄该文件里的**）：
+
+```rust
+    #[test]
+    fn a_variant_survives_a_round_trip_through_the_database() {
+        // 存进去、读出来，必须一模一样。
+        let (dir, pool) = temp_pool();
+        let article = insert_test_article(&pool);
+        let v = PlatformVariant {
+            platform: Platform::Wechat,
+            title: "公众号版标题".into(),
+            content_md: "公众号版正文".into(),
+            word_count: 6,
+            created_at: "2026-12-14 10:00:00".into(),
+        };
+        let c = conn(&pool);
+        save_variant(&c, article.id, &v).expect("应存得住");
+        let back = get_variants(&c, article.id).expect("应读得出");
+        assert_eq!(back, vec![v]);
+        drop(dir);
+    }
+
+    #[test]
+    fn saving_a_new_version_replaces_the_old_one_of_the_same_platform() {
+        let (dir, pool) = temp_pool();
+        let article = insert_test_article(&pool);
+        let c = conn(&pool);
+        for title in ["旧标题", "新标题"] {
+            save_variant(
+                &c,
+                article.id,
+                &PlatformVariant {
+                    platform: Platform::Zhihu,
+                    title: title.into(),
+                    content_md: "正文".into(),
+                    word_count: 2,
+                    created_at: "2026-12-14 10:00:00".into(),
+                },
+            )
+            .expect("应存得住");
+        }
+        let back = get_variants(&c, article.id).expect("应读得出");
+        assert_eq!(back.len(), 1, "同平台只留最新的一版");
+        assert_eq!(back[0].title, "新标题");
+        drop(dir);
+    }
+
+    #[test]
+    fn clearing_removes_every_version() {
+        let (dir, pool) = temp_pool();
+        let article = insert_test_article(&pool);
+        let c = conn(&pool);
+        save_variant(
+            &c,
+            article.id,
+            &PlatformVariant {
+                platform: Platform::Wechat,
+                title: "标题".into(),
+                content_md: "正文".into(),
+                word_count: 2,
+                created_at: "2026-12-14 10:00:00".into(),
+            },
+        )
+        .expect("应存得住");
+        clear_variants(&c, article.id).expect("应清得掉");
+        assert!(get_variants(&c, article.id).expect("应读得出").is_empty());
+        drop(dir);
+    }
+```
+
+（`insert_test_article` 若该文件里没有，就**照着该文件里已有的造文章的写法**补一个 helper。）
+
+- [ ] **Step 5：`save_draft` 里清掉旧版本**
+
+`src-tauri/src/commands/article.rs` 的 `save_draft` 命令里，
+**正文保存成功后**加一行：清掉这篇文章的平台版本。
+（正文改了，旧的平台版本就是过期稿。）
+
+在 `save_draft` 里找到真正 `UPDATE article ... content_md` 的那一段之后，
+追加一次 `article::clear_variants(&c, id)` 调用
+（**连接与参数照该函数里现成的写法**）。
+
+- [ ] **Step 6：门禁 + 提交**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
+```
+
+**变异验证**（四条都要做）：
+
+1. 把 `upsert` 里的 `variants.retain(...)` 删掉 →
+   `saving_a_new_version_replaces_the_old_one_of_the_same_platform` 必须红 → `cp` 还原 → 绿。
+2. 把 `decode_variants` 的 `unwrap_or_default()` 改成 `unwrap_or_else(|_| panic!("坏 JSON"))` →
+   `broken_json_reads_as_no_versions` 必须红 → 还原 → 绿。
+3. 把 `save_variant` 里的 `upsert` 换成 `variants.push(variant.clone())` →
+   同一条测试必须红 → 还原 → 绿。
+4. 把 `save_draft` 里新加的 `clear_variants` 去掉 → **本切片没有测试直接覆盖它**，
+   所以**在报告里明确写出来**（见 Task 12 的「哪些改动没有自动化测试」）。
+
+```bash
+git add src-tauri/src/domain/rewrite.rs src-tauri/src/domain/mod.rs \
+        src-tauri/src/domain/article.rs src-tauri/src/commands/article.rs
+git commit -m "feat(rewrite): 领域层的改写提示词、解析与版本存取"
+```
+
+---
+
+## Task 7：命令层——4 个命令 + 2 条流式事件
+
+**Files:**
+- Create: `src-tauri/src/commands/rewrite.rs`
+- Modify: `src-tauri/src/commands/mod.rs`（加 `pub mod rewrite;`）
+- Modify: `src-tauri/src/commands/article.rs`（把 5 个 helper 改成 `pub(crate)`；加 `stream_chunk` 纯函数）
+- Modify: `src-tauri/src/lib.rs`（注册 4 个新命令）
+- Modify: `src-tauri/Cargo.toml`（加 `arboard`）
+- Test: `src-tauri/src/commands/rewrite.rs`（`mod tests`）
+
+**四个命令**：
+
+| 命令 | 入参 | 返回 | 干什么 |
+|---|---|---|---|
+| `rewrite_article` | `article_id`、`platform` | `TaskRun` | 发起改写，后台跑，流式回分片与回执 |
+| `get_variants` | `article_id` | `Vec<PlatformVariant>` | 读已缓存的版本（**复用**：有就直接显示，不重复调模型） |
+| `export_article` | `article_id`、`platform` | `String`（写成功的路径） | 弹保存对话框，写 `.md` 文件 |
+| `copy_to_clipboard` | `text` | `()` | 复制到系统剪贴板 |
+
+**两条事件**（**独立于正文那条通道**）：
+`task://variant`（分片）与 `task://variant_ready`（完成回执）。
+
+> **为什么必须独立**：正文通道的分片是往**编辑框**里追加的。
+> 平台版本的片段往那儿一跑，用户正在编辑的正文就被平台的稿子冲掉了。
+
+- [ ] **Step 1：加依赖**
+
+`src-tauri/Cargo.toml` 的 `[dependencies]` 里加：
+
+```toml
+arboard = "3.7"
+```
+
+- [ ] **Step 2：`commands/article.rs` 把 5 个 helper 改成 `pub(crate)`**
+
+这几个函数在 `commands/article.rs` 里现在是私有的，平台改写要用。
+**只加 `pub(crate)`，不改实现**：
+
+- `create_generate_task`（第 239 行那个）
+- `finish_task`（第 1018 行那个）
+- `write_task_result`（第 1042 行那个）
+- `emit_terminal_progress`（第 1114 行那个）
+- `api_key`（第 209 行那个）
+
+**每个都加一行注释说明为什么是 `pub(crate)`**，例如：
+
+```rust
+/// **平台改写也走这个闸门**（`commands/rewrite.rs`）——闸门数的是
+/// 「今天发出去几次模型请求」，改写也是模型请求。
+pub(crate) async fn create_generate_task(
+```
+
+- [ ] **Step 2b：给 `finish_task` 与 `emit_terminal_progress` 加一个 `job_name` 参数**
+
+**为什么必须加**：这两个函数现在把进度事件的 `job` **写死成 `JOB_GENERATE`**。
+平台改写也要发终态进度（**失败时全靠它收尾**——失败路径不发完成回执），
+而前端要靠 `Progress.job` 把「平台改写」与「整篇生成」分开。
+
+**不加会怎样**：平台改写的终态进度会带着 `job = "generate_article"` 到达前端，
+于是它落进**整篇生成**的处理器里。那边会把它当成「不是自己那个任务」的
+历史终态丢掉（`pendingGenerates` 此刻是 0，缓冲都不进）→
+**平台改写失败时界面永远转圈**，而且没有任何报错。
+
+**改法**（**签名加一个参数，实现只把写死的常量换成参数**）：
+
+```rust
+/// 给任务收尾：**失败路径**专用——写任务行 + 发终态进度。
+///
+/// **`job_name` 是进度事件的 job 名**：整篇生成传 `JOB_GENERATE`，
+/// 平台改写传 `JOB_REWRITE`（见 `commands/rewrite.rs`）。
+/// **前端靠它把两条流程的终态分开**——共用一个名字的话，
+/// 平台改写的失败进度会被整篇生成的处理器当成「不是自己的」丢掉，
+/// 界面就永远转圈。
+pub(crate) async fn finish_task(
+    pool: &DbPool,
+    job_name: &str,
+    task_id: i64,
+    status: &str,
+    task_message: &str,
+    progress_message: &str,
+    sink: &ProgressSink,
+) {
+    let written = write_task_result(pool, task_id, status, task_message).await;
+    let final_message = if written {
+        progress_message.to_string()
+    } else {
+        format!("{progress_message}（任务结果未能写入数据库）")
+    };
+    emit_terminal_progress(sink, job_name, task_id, &final_message);
+}
+
+/// 发终态进度。
+fn emit_terminal_progress(
+    sink: &ProgressSink,
+    job_name: &str,
+    task_id: i64,
+    progress_message: &str,
+) {
+    sink(Progress {
+        job: job_name.to_string(),
+        task_id,
+        pct: 100,
+        msg: progress_message.to_string(),
+        done: true,
+    });
+}
+```
+
+**所有既有调用点都要跟着加一个参数**（传 `JOB_GENERATE`）：
+`commands/article.rs` 里有 6 处 `finish_task(...)` 与 1 处 `emit_terminal_progress(...)`
+（**行号以该文件现状为准**，用 `grep -n` 找全）。
+
+> **`finish_task` 现在是 7 个参数**：clippy 的 `too_many_arguments` 阈值是 7，
+> **超过 7 才报**。7 个正好不报。
+> （如果实现时改了参数顺序导致超了，就把 `job_name` 与 `task_id` 合成一个
+> 小结构体 `TaskScope { job_name, task_id }`——**不要**加 `#[allow]`。）
+
+- [ ] **Step 3：`commands/article.rs` 加一个纯函数（Task 8 的可测缝）**
+
+在 `commands/article.rs` 里加：
+
+```rust
+/// 构造正文流式分片。**纯函数**：载荷的形状在这里定死。
+///
+/// **为什么要抽成纯函数**：这个中继段（模型输出 → 事件载荷）原先散在命令里，
+/// **没有任何断言**——键名写错、字段漏掉，要等真机上前端才发现。
+/// 抽成纯函数后，跨语言契约 fixture 能对着它断言（见 `tests/stream_contract.rs`）。
+pub fn stream_chunk(
+    task_id: i64,
+    article_id: Option<i64>,
+    delta: &str,
+    done: bool,
+) -> StreamChunk {
+    StreamChunk {
+        task_id,
+        article_id,
+        delta: delta.to_string(),
+        done,
+    }
+}
+```
+
+并把命令里**手写 `StreamChunk { ... }` 的地方**改成调它：
+`generate_article` 的 `chunk_sink` 与 `ready_sink`、`regenerate_section` 的分片。
+
+- [ ] **Step 4：写 `src-tauri/src/commands/rewrite.rs`**
+
+创建 `src-tauri/src/commands/rewrite.rs`：
+
+```rust
+//! 平台改写的命令层。
+//!
+//! **四个命令**：
+//! - `rewrite_article`：发起改写（后台跑，流式回分片与回执）；
+//! - `get_variants`：读已缓存的版本（复用时直接读库，不调模型）；
+//! - `export_article`：弹保存对话框，把某个平台的版本写成 `.md` 文件；
+//! - `copy_to_clipboard`：把文本复制到系统剪贴板。
+//!
+//! **为什么单独一条流式通道**：平台版本的流式片段**不能**混进正文那条通道。
+//! 正文通道的分片是往编辑框里追加的，平台版本的片段往那儿一跑，
+//! 用户正在编辑的正文就被平台的稿子冲掉了。
+
+use crate::commands::article::{
+    api_key, create_generate_task, emit_terminal_progress, finish_task, write_task_result,
+    BUDGET_USAGE_LABEL, JOB_GENERATE,
+};
+use crate::commands::job::{self, ProgressSink};
+use crate::domain::article;
+use crate::domain::ip_profile;
+use crate::domain::platform;
+use crate::domain::rewrite;
+use crate::domain::task_run;
+use crate::infra::db::DbPool;
+use crate::infra::llm::{ChunkSink, LlmRequest, OpenAiCompatClient, TextGenerator};
+use crate::models::{IpProfile, Platform, PlatformVariant, Progress, TaskRun, VariantChunk, VariantReady};
+use crate::state::AppState;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Runtime, State};
+use tauri_plugin_dialog::DialogExt;
+use tokio::sync::oneshot;
+
+/// 平台版本的流式分片事件。
+pub const VARIANT_EVENT: &str = "task://variant";
+
+/// 平台版本完成的回执事件。
+pub const VARIANT_READY_EVENT: &str = "task://variant_ready";
+
+/// 平台改写的 **进度事件 job 名**。
+///
+/// **与任务行里的 job 名不同**：任务行用 `JOB_GENERATE`
+/// （与整篇生成、局部重写**共用同一个每日计数桶**——它们都是模型请求，
+/// 用户设的那一个「每日次数」是同一个；这也与 `regenerate_section`
+/// 的既有做法一致）。
+///
+/// **进度事件用独立名字**：前端要靠 `Progress.job` 把两条流程分开。
+/// 共用一个名字的话，平台改写的终态进度会落进整篇生成的处理器，
+/// 被当成「不是自己那个任务」丢掉——**平台改写失败时界面永远转圈**。
+///
+/// **两条流程可以同时在跑**：平台改写写的是 `article.variants` 那一列，
+/// 不碰正文；整篇生成改的是 `article.content_md`。所以它们**不能共用
+/// 同一个 task id 槽位**，必须各有各的。
+pub const JOB_REWRITE: &str = "rewrite_article";
+
+/// 完成回执的出口。**做成注入的 sink**：这样「先落库、再发回执」的顺序能测。
+pub type VariantReadySink = Arc<dyn Fn(&VariantReady) + Send + Sync>;
+
+/// 构造平台版本的流式分片。**纯函数**：载荷的形状在这里定死。
+///
+/// 跨语言契约 fixture 断言的就是它（见 `tests/stream_contract.rs`）。
+pub fn variant_chunk(
+    task_id: i64,
+    article_id: i64,
+    platform: Platform,
+    delta: &str,
+    done: bool,
+) -> VariantChunk {
+    VariantChunk {
+        task_id,
+        article_id,
+        platform,
+        delta: delta.to_string(),
+        done,
+    }
+}
+
+/// 构造平台版本的完成回执。**纯函数**。
+pub fn variant_ready(
+    task_id: i64,
+    article_id: i64,
+    platform: Platform,
+    variant: PlatformVariant,
+) -> VariantReady {
+    VariantReady {
+        task_id,
+        article_id,
+        platform,
+        variant,
+    }
+}
+
+/// 发起一次平台改写。**立刻返回**任务记录，改写在后台跑。
+///
+/// **改写依据是库里那篇的正文**，不是编辑框里未保存的草稿——
+/// 未保存的草稿随时可能被丢掉，拿它去调模型等于白花钱。
+///
+/// **命令对运行时泛型**（`R: Runtime`）：这样它能进 Tauri 的 mock runtime
+/// 做 IPC 契约测试（`tests/ipc_contract.rs`）——
+/// `AppHandle<Wry>` 在 mock runtime 下不是 `CommandArg`，进不了测试。
+#[tauri::command]
+pub async fn rewrite_article<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    article_id: i64,
+    platform: Platform,
+) -> Result<TaskRun, String> {
+    let pool = state.db().clone();
+    let settings = state.settings()?;
+
+    // **先读文章**：文章不存在就直接拒绝，别白建任务、白调模型。
+    let article = {
+        let p = pool.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let c = crate::infra::db::conn(&p)?;
+            article::get(&c, article_id)
+        })
+        .await
+        .map_err(|e| crate::error::blocked_task_failed("读取文章", &e))??
+    };
+
+    let profile = {
+        let p = pool.clone();
+        let ip_id = article.ip_id;
+        tauri::async_runtime::spawn_blocking(move || {
+            let c = crate::infra::db::conn(&p)?;
+            ip_profile::get(&c, ip_id)
+        })
+        .await
+        .map_err(|e| crate::error::blocked_task_failed("读取人设", &e))??
+    };
+
+    let req = rewrite::build_request(
+        &profile,
+        &article.title,
+        &article.content_md,
+        platform,
+        &settings.llm.model,
+        settings.llm.temperature as f64,
+        settings.max_tokens_per_article as i64,
+    );
+
+    let generator: Arc<dyn TextGenerator> = Arc::new(OpenAiCompatClient::new(
+        settings.llm.base_url.clone(),
+        api_key(&settings),
+        settings.llm.timeout_secs,
+    )?);
+
+    // **闸门 + 建任务记录**：与整篇生成**共用同一个计数桶**
+    // （闸门数的是「今天发出去几次模型请求」，改写也是模型请求）。
+    //
+    // **任务行的 job 名用 `JOB_GENERATE`，进度事件的 job 名用 `JOB_REWRITE`**：
+    // 前者决定**配额算进哪个桶**（同一个桶），后者决定**前端把进度发给谁**
+    // （两条流程同时在跑，不能混）。见 `JOB_REWRITE` 的注释。
+    let task = create_generate_task(
+        &pool,
+        JOB_GENERATE,
+        "创建平台改写任务",
+        settings.max_calls_per_day as i64,
+        BUDGET_USAGE_LABEL,
+    )
+    .await?;
+
+    let work_pool = pool.clone();
+    let task_id = task.id;
+    let emit_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let sink: ProgressSink = Arc::new(move |p: Progress| {
+            let _ = emit_app.emit(job::PROGRESS_EVENT, p);
+        });
+        let emit_app2 = app.clone();
+        let chunk_sink: ChunkSink = Arc::new(move |delta: &str| {
+            let _ = emit_app2.emit(
+                VARIANT_EVENT,
+                variant_chunk(task_id, article_id, platform, delta, false),
+            );
+        });
+        let emit_app3 = app.clone();
+        let ready_sink: VariantReadySink = Arc::new(move |ready: &VariantReady| {
+            let _ = emit_app3.emit(
+                VARIANT_EVENT,
+                variant_chunk(task_id, article_id, platform, "", true),
+            );
+            let _ = emit_app3.emit(VARIANT_READY_EVENT, ready.clone());
+        });
+        // 同一个出口克隆一份给守卫用（`ProgressSink` 是 `Arc`，克隆的是指针）。
+        let panic_sink = sink.clone();
+        let body_pool = work_pool.clone();
+        let body_sink = sink.clone();
+        job::run_guarded(
+            work_pool,
+            JOB_GENERATE,
+            task_id,
+            async move {
+                let outcome = run_rewrite_job(
+                    body_pool.clone(),
+                    generator,
+                    profile,
+                    req,
+                    article_id,
+                    platform,
+                    task_id,
+                    body_sink,
+                    chunk_sink,
+                    ready_sink,
+                )
+                .await;
+                if let Err(e) = outcome {
+                    tracing::error!(error = %e, "平台改写失败");
+                }
+            },
+            panic_sink,
+        )
+        .await;
+    });
+
+    Ok(task)
+}
+
+/// 读某篇文章已缓存的平台版本。
+///
+/// **按需生成的另一半**：用户点「生成公众号版」时，前端先调它——
+/// 有就直接显示（**不重复调模型**），没有才发起改写。
+#[tauri::command]
+pub async fn get_variants(
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> Result<Vec<PlatformVariant>, String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = crate::infra::db::conn(&pool)?;
+        article::get_variants(&c, article_id)
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("读取平台版本", &e))?
+}
+
+/// 导出某个平台的版本为 `.md` 文件。
+///
+/// **弹保存对话框让用户选位置**——不弹框直接往固定目录写，
+/// 用户找不到文件，也不敢让程序替他们决定往哪儿写。
+///
+/// **返回写成功的绝对路径**（界面要回显给用户）。
+#[tauri::command]
+pub async fn export_article<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    article_id: i64,
+    platform: Platform,
+) -> Result<String, String> {
+    let pool = state.db().clone();
+    let variant = {
+        let p = pool.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let c = crate::infra::db::conn(&p)?;
+            let variants = article::get_variants(&c, article_id)?;
+            variants
+                .into_iter()
+                .find(|v| v.platform == platform)
+                .ok_or_else(|| "这篇文章还没有这个平台的版本".to_string())
+        })
+        .await
+        .map_err(|e| crate::error::blocked_task_failed("读取平台版本", &e))??
+    };
+
+    let default_name = format!("{}.md", platform::display_name(platform));
+
+    // **回调式对话框 + oneshot**：
+    // 阻塞式的那版（`blocking_save_file`）在主线程上会 panic，
+    // 而且会把异步运行时的一个 worker 堵住直到用户选完文件。
+    // 回调式的是非阻塞的，等回调时用 oneshot 交接。
+    let (tx, rx) = oneshot::channel::<Option<tauri_plugin_dialog::FilePath>>();
+    app.dialog()
+        .file()
+        .add_filter("Markdown", &["md"])
+        .set_file_name(default_name)
+        .save_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+    let picked = rx
+        .await
+        .ok_or_else(|| "保存对话框没有返回结果".to_string())?
+        .ok_or_else(|| "没有选择保存位置".to_string())?;
+    let path = picked
+        .into_path()
+        .map_err(|e| format!("无法解析保存位置: {e}"))?;
+
+    let md = rewrite::to_markdown(&variant);
+    std::fs::write(&path, md.as_bytes()).map_err(|e| format!("写入文件失败: {e}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// 把文本复制到系统剪贴板。
+///
+/// **空文本直接拒绝**：复制一段空白没有任何意义，用户多半是误点了按钮。
+#[tauri::command]
+pub async fn copy_to_clipboard(text: String) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("要复制的内容不能为空".to_string());
+    }
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| format!("打开系统剪贴板失败: {e}"))?;
+    clipboard
+        .set_text(text)
+        .map_err(|e| format!("写入系统剪贴板失败: {e}"))?;
+    Ok(())
+}
+
+/// 平台改写的任务体。
+///
+/// **顺序**：落库 → 写任务行 → 发回执 → 发终态进度。
+/// 「回执先于终态进度」是前端区分成功与失败的依据。
+async fn run_rewrite_job(
+    pool: DbPool,
+    generator: Arc<dyn TextGenerator>,
+    profile: IpProfile,
+    req: LlmRequest,
+    article_id: i64,
+    platform: Platform,
+    task_id: i64,
+    sink: ProgressSink,
+    chunk_sink: ChunkSink,
+    ready_sink: VariantReadySink,
+) -> Result<(), String> {
+    // 标记开始执行。**写失败不能吞**：吞了这条任务会一直停在「排队中」。
+    if let Err(e) = job::mark_task_running(pool.clone(), task_id).await {
+        tracing::error!(error = %e, "标记平台改写任务开始执行失败");
+    }
+    sink(Progress {
+        job: JOB_REWRITE.to_string(),
+        task_id,
+        pct: 5,
+        msg: "正在改写".to_string(),
+        done: false,
+    });
+
+    let raw = match generator.generate(req, chunk_sink).await {
+        Ok(raw) => raw,
+        Err(e) => {
+            finish_task(
+                &pool,
+                JOB_REWRITE,
+                task_id,
+                task_run::STATUS_FAILED,
+                &e,
+                "平台改写失败",
+                &sink,
+            )
+            .await;
+            return Err(e);
+        }
+    };
+
+    let created_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let variant = match rewrite::parse_variant(&raw, platform, &created_at) {
+        Ok(v) => v,
+        Err(e) => {
+            finish_task(
+                &pool,
+                JOB_REWRITE,
+                task_id,
+                task_run::STATUS_FAILED,
+                &e,
+                "平台改写失败",
+                &sink,
+            )
+            .await;
+            return Err(e);
+        }
+    };
+
+    // **落库**：版本存在 `article.variants` 那一列里。
+    // 存不进去就当失败——界面上的「已生成」必须与库里真的有这版对得上。
+    let saved = tauri::async_runtime::spawn_blocking({
+        let p = pool.clone();
+        let v = variant.clone();
+        move || {
+            let c = crate::infra::db::conn(&p)?;
+            article::save_variant(&c, article_id, &v)
+        }
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("保存平台版本", &e))?;
+    if let Err(e) = saved {
+        finish_task(
+            &pool,
+            JOB_REWRITE,
+            task_id,
+            task_run::STATUS_FAILED,
+            &e,
+            "平台改写失败",
+            &sink,
+        )
+        .await;
+        return Err(e);
+    }
+
+    // **先写任务行，再发回执，最后发终态进度**——与整篇生成同一顺序。
+    let task_message = format!(
+        "平台版本已生成，{} 版共 {} 字",
+        platform::display_name(platform),
+        variant.word_count
+    );
+    let written = write_task_result(&pool, task_id, task_run::STATUS_SUCCESS, &task_message).await;
+    ready_sink(&variant_ready(task_id, article_id, platform, variant));
+    let progress_message = if written {
+        "平台版本已生成".to_string()
+    } else {
+        "平台版本已生成（任务结果未能写入数据库）".to_string()
+    };
+    emit_terminal_progress(&sink, JOB_REWRITE, task_id, &progress_message);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_variant_chunk_has_the_expected_shape() {
+        let c = variant_chunk(12, 7, Platform::Wechat, "片段", false);
+        assert_eq!(c.task_id, 12);
+        assert_eq!(c.article_id, 7);
+        assert_eq!(c.platform, Platform::Wechat);
+        assert_eq!(c.delta, "片段");
+        assert!(!c.done);
+    }
+
+    #[test]
+    fn the_variant_chunk_serializes_with_camel_case_keys() {
+        let c = variant_chunk(12, 7, Platform::Wechat, "片段", false);
+        let v = serde_json::to_value(&c).expect("应能序列化");
+        let obj = v.as_object().expect("应是对象");
+        let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec!["articleId", "delta", "done", "platform", "taskId"]
+        );
+        assert_eq!(obj.get("platform").unwrap(), "wechat");
+    }
+
+    #[test]
+    fn the_ready_payload_carries_the_whole_variant() {
+        let v = PlatformVariant {
+            platform: Platform::Zhihu,
+            title: "标题".into(),
+            content_md: "正文".into(),
+            word_count: 2,
+            created_at: "2026-12-14 10:00:00".into(),
+        };
+        let r = variant_ready(12, 7, Platform::Zhihu, v.clone());
+        assert_eq!(r.variant, v);
+        let obj = serde_json::to_value(&r).expect("应能序列化");
+        assert_eq!(obj.get("platform").unwrap(), "zhihu");
+        assert_eq!(
+            obj.get("variant").unwrap().get("contentMd").unwrap(),
+            "正文"
+        );
+    }
+}
+```
+
+**注意**：`OpenAiCompatClient::new` 的第二个参数是 `Option<String>`（`api_key` 返回 `Option<String>`）——
+**按该文件里现成的调用写法改**。
+
+- [ ] **Step 5：`commands/mod.rs` 加模块**
+
+```rust
+pub mod rewrite;
+```
+
+- [ ] **Step 6：`lib.rs` 注册 4 个命令**
+
+在 `src-tauri/src/lib.rs` 的 `generate_handler!` 里，`commands::article::save_draft,` 之后加：
+
+```rust
+            commands::rewrite::rewrite_article,
+            commands::rewrite::get_variants,
+            commands::rewrite::export_article,
+            commands::rewrite::copy_to_clipboard,
+```
+
+- [ ] **Step 7：门禁 + 提交**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
+```
+
+**变异验证**（两条都要做）：
+
+1. 把 `variant_chunk` 里的 `delta: delta.to_string()` 改成 `delta: String::new()` →
+   `the_variant_chunk_has_the_expected_shape` 必须红 → `cp` 备份还原 → 绿。
+2. 把 `variant_chunk` 结构体里的 `platform` 字段名改成 `plat` →
+   `the_variant_chunk_serializes_with_camel_case_keys` 必须红 → 还原 → 绿。
+
+```bash
+git add src-tauri/src/commands/rewrite.rs src-tauri/src/commands/mod.rs \
+        src-tauri/src/commands/article.rs src-tauri/src/lib.rs \
+        src-tauri/Cargo.toml src-tauri/Cargo.lock
+git commit -m "feat(rewrite): 平台改写的命令层与两条流式事件"
+```
+
+---
+
+## Task 8：流式中继段的可测缝 + 跨语言契约 fixture
+
+**Files:**
+- Create: `src-tauri/tests/fixtures/stream_contract.json`
+- Create: `src-tauri/tests/stream_contract.rs`
+- Modify: `src/api/article.ts`（加 3 个常量：两个事件名 + 改写的 job 名）
+- Modify: `src/api/__tests__/article.test.ts`
+- Test: `src-tauri/tests/stream_contract.rs`、`src/api/__tests__/article.test.ts`
+
+**背景**：S3 复审登记的技术债之一——
+「模型输出 → 事件载荷」这个**中继段没有任何断言**。
+载荷的键名写错、字段漏掉，前端只会在**真机上**发现。
+
+**做法**：载荷的形状由**纯函数**产出（Task 7 的 `stream_chunk` / `variant_chunk` / `variant_ready`），
+再落一份**共享 fixture**——**Rust 与前端读同一个文件**。
+改一边，另一边就红。
+
+- [ ] **Step 1：写 fixture**
+
+`src-tauri/tests/fixtures/stream_contract.json`：
+
+创建 `src-tauri/tests/fixtures/stream_contract.json`：
+
+```json
+{
+  "events": {
+    "stream": "task://stream",
+    "variant": "task://variant",
+    "variantReady": "task://variant_ready",
+    "rewriteJob": "rewrite_article"
+  },
+  "streamChunk": {
+    "taskId": 11,
+    "articleId": 7,
+    "delta": "正文片段",
+    "done": false
+  },
+  "variantChunk": {
+    "taskId": 12,
+    "articleId": 7,
+    "platform": "wechat",
+    "delta": "片段",
+    "done": false
+  },
+  "variantReady": {
+    "taskId": 12,
+    "articleId": 7,
+    "platform": "wechat",
+    "variant": {
+      "platform": "wechat",
+      "title": "标题",
+      "contentMd": "正文",
+      "wordCount": 2,
+      "createdAt": "2026-12-14 10:00:00"
+    }
+  }
+}
+```
+
+**注意**：`articleId` 在正文分片里可以是 `null`（生成中还没落库），
+但契约里用 `7` 是为了让**键的形状**固定下来——键名与值类型才是契约。
+
+- [ ] **Step 2：写 Rust 侧的契约测试**
+
+`src-tauri/tests/stream_contract.rs`：
+
+创建 `src-tauri/tests/stream_contract.rs`：
+
+```rust
+//! 跨语言流式载荷契约：**Rust 与前端对着同一份 fixture**。
+//!
+//! **为什么要有这份 fixture**：「模型输出 → 事件载荷」这个中继段
+//! 原先散在命令里，**没有任何断言**——键名写错要等真机上前端才发现。
+//! 现在载荷的形状由纯函数产出，这里断言它**逐字**等于 fixture 里的形状；
+//! 前端那边（`src/api/__tests__/article.test.ts`）读**同一个文件**。
+//! 改一边，另一边就红。
+
+use ip_desk_lib::commands::article::stream_chunk;
+use ip_desk_lib::commands::rewrite::{
+    variant_chunk, variant_ready, JOB_REWRITE, VARIANT_EVENT, VARIANT_READY_EVENT,
+};
+use ip_desk_lib::models::{Platform, PlatformVariant};
+
+const FIXTURE: &str = include_str!("fixtures/stream_contract.json");
+
+fn fixture() -> serde_json::Value {
+    serde_json::from_str(FIXTURE).expect("fixture 必须是合法 JSON")
+}
+
+#[test]
+fn the_stream_chunk_matches_the_fixture() {
+    let f = fixture();
+    let got = serde_json::to_value(stream_chunk(11, Some(7), "正文片段", false))
+        .expect("应能序列化");
+    assert_eq!(got, f["streamChunk"], "正文流式载荷与契约不一致");
+}
+
+#[test]
+fn the_variant_chunk_matches_the_fixture() {
+    let f = fixture();
+    let got = serde_json::to_value(variant_chunk(12, 7, Platform::Wechat, "片段", false))
+        .expect("应能序列化");
+    assert_eq!(got, f["variantChunk"], "平台版本流式载荷与契约不一致");
+}
+
+#[test]
+fn the_variant_ready_matches_the_fixture() {
+    let f = fixture();
+    let v = PlatformVariant {
+        platform: Platform::Wechat,
+        title: "标题".into(),
+        content_md: "正文".into(),
+        word_count: 2,
+        created_at: "2026-12-14 10:00:00".into(),
+    };
+    let got = serde_json::to_value(variant_ready(12, 7, Platform::Wechat, v))
+        .expect("应能序列化");
+    assert_eq!(got, f["variantReady"], "平台版本回执与契约不一致");
+}
+
+#[test]
+fn the_event_names_match_the_fixture() {
+    let f = fixture();
+    assert_eq!(
+        VARIANT_EVENT,
+        f["events"]["variant"].as_str().expect("应是字符串")
+    );
+    assert_eq!(
+        VARIANT_READY_EVENT,
+        f["events"]["variantReady"].as_str().expect("应是字符串")
+    );
+    assert_eq!(
+        ip_desk_lib::commands::article::STREAM_EVENT,
+        f["events"]["stream"].as_str().expect("应是字符串")
+    );
+    assert_eq!(
+        JOB_REWRITE,
+        f["events"]["rewriteJob"].as_str().expect("应是字符串"),
+        "平台改写的进度 job 名与契约不一致"
+    );
+}
+```
+
+- [ ] **Step 3：前端侧加常量（`src/api/article.ts`）**
+
+**契约的前端那一半需要先有这几个常量**，所以它们在本任务就加
+（Task 9 直接用，不重复定义）：
+
+```ts
+/** 平台版本的流式分片事件名。与后端 `commands::rewrite::VARIANT_EVENT` 一致。 */
+export const VARIANT_EVENT = 'task://variant'
+
+/** 平台版本完成的回执事件名。与后端 `commands::rewrite::VARIANT_READY_EVENT` 一致。 */
+export const VARIANT_READY_EVENT = 'task://variant_ready'
+
+/**
+ * 平台改写的进度事件 job 名。与后端 `commands::rewrite::JOB_REWRITE` 一致。
+ *
+ * **与 `GENERATE_JOB` 分开**：两条流程**可以同时在跑**
+ * （平台改写写的是 `article.variants` 那一列，不碰正文），
+ * 前端要靠 job 名把两条流程的进度分开。
+ */
+export const REWRITE_JOB = 'rewrite_article'
+```
+
+- [ ] **Step 4：前端侧的契约测试**
+
+`src/api/__tests__/article.test.ts` 里加：
+
+```ts
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { REWRITE_JOB, VARIANT_EVENT, VARIANT_READY_EVENT } from '../article'
+
+const CONTRACT_PATH = resolve(
+  process.cwd(),
+  'src-tauri/tests/fixtures/stream_contract.json',
+)
+
+const contract = JSON.parse(readFileSync(CONTRACT_PATH, 'utf-8')) as {
+  events: { stream: string; variant: string; variantReady: string; rewriteJob: string }
+  streamChunk: Record<string, unknown>
+  variantChunk: Record<string, unknown>
+  variantReady: Record<string, unknown>
+}
+
+describe('跨语言流式载荷契约', () => {
+  it('前端的事件名与 Rust 侧一致', () => {
+    expect(STREAM_EVENT).toBe(contract.events.stream)
+    expect(VARIANT_EVENT).toBe(contract.events.variant)
+    expect(VARIANT_READY_EVENT).toBe(contract.events.variantReady)
+    expect(REWRITE_JOB).toBe(contract.events.rewriteJob)
+  })
+
+  it('正文分片的形状与 Rust 侧一致', () => {
+    expect(contract.streamChunk).toEqual({
+      taskId: 11,
+      articleId: 7,
+      delta: '正文片段',
+      done: false,
+    })
+  })
+
+  it('平台版本分片的形状与 Rust 侧一致', () => {
+    expect(contract.variantChunk).toEqual({
+      taskId: 12,
+      articleId: 7,
+      platform: 'wechat',
+      delta: '片段',
+      done: false,
+    })
+  })
+
+  it('平台版本回执的形状与 Rust 侧一致', () => {
+    expect(contract.variantReady).toEqual({
+      taskId: 12,
+      articleId: 7,
+      platform: 'wechat',
+      variant: {
+        platform: 'wechat',
+        title: '标题',
+        contentMd: '正文',
+        wordCount: 2,
+        createdAt: '2026-12-14 10:00:00',
+      },
+    })
+  })
+})
+```
+
+（`STREAM_EVENT` 从 `../article` 导入——**该文件里已经 import 了它**，
+按那个文件的现成写法改，别重复 import 同一个模块。）
+
+- [ ] **Step 5：门禁 + 提交**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
+pnpm test
+```
+
+**变异验证**（两条都要做）：
+
+1. 把 `variant_chunk` 的 `platform` 字段名从 `platform` 改成 `plat` →
+   `the_variant_chunk_matches_the_fixture` 必须红 → `cp` 备份还原 → 绿。
+2. 把 `stream_chunk` 的 `done` 字段去掉 → `the_stream_chunk_matches_the_fixture` 必须红 → 还原 → 绿。
+
+**跨语言那一半的验证**（**必须做**，这是本任务的意义）：
+改 fixture 里的 `"delta": "片段"` 成 `"delta": "别的"` →
+**Rust 侧那条测试必须红** → 还原 fixture → 绿。
+
+```bash
+git add src-tauri/tests/fixtures/stream_contract.json src-tauri/tests/stream_contract.rs \
+        src/api/__tests__/article.test.ts
+git commit -m "test(contract): 流式载荷的跨语言契约 fixture"
+```
+
+---
+
+## Task 9：前端 API 层 + 平台版本的 store
+
+**Files:**
+- Modify: `src/api/article.ts`（4 个命令封装 + `PLATFORMS`）
+- Create: `src/stores/variant.ts`
+- Create: `src/stores/__tests__/variant.test.ts`
+- Test: `src/api/__tests__/article.test.ts`
+
+**背景**：Task 7 把后端的 4 个命令与 2 条事件做出来了，Task 8 钉住了载荷的形状。
+这一任务把**前端那一半**接上：api 封装 + 状态管理。
+
+**为什么单独一个 store，不塞进 `src/stores/article.ts`**：
+
+1. `src/stores/article.ts` 已经有 **930 行**，再加 300 行就是 1200 行；
+2. 平台版本写的是 `article.variants` 那一列，**不碰正文**——
+   它与整篇生成**可以同时在跑**（用户可以一边生成正文、一边改写平台版）；
+3. 正文那条通道的事件名是 `task://stream`，平台版本是 `task://variant`——
+   **两条流程必须分开**，共用一个 store 迟早有人把两个 handler 混在一起。
+
+**两个入口的区别**（产品决定「按需生成 + 缓存复用」）：
+
+| 入口 | 有缓存时 | 没缓存时 |
+|---|---|---|
+| `openPlatform`（切到那个 tab 时） | **直接复用，不调模型** | 调模型 |
+| `regenerate`（点「重新生成」） | **照样调模型** | 调模型 |
+
+- [ ] **Step 1：`src/api/article.ts` 加类型导入**
+
+把文件顶部的类型导入改成（**加两个类型，其余照旧**）：
+
+```ts
+import type {
+  Article,
+  ArticleReady,
+  Platform,
+  PlatformVariant,
+  QualityReport,
+  StreamChunk,
+  TaskRun,
+} from '../types/models'
+```
+
+- [ ] **Step 2：`src/api/article.ts` 加 `PLATFORMS`**
+
+在 `GENERATE_JOB` 常量**下面**加：
+
+```ts
+/**
+ * 四个发布平台。
+ *
+ * **顺序即界面上的顺序**：创作台的「平台版本」卡片按这个顺序排四个 tab。
+ * 后端的 `Platform::ALL` 是同一个顺序（`src-tauri/src/models.rs`）。
+ */
+export const PLATFORMS: Platform[] = ['wechat', 'xiaohongshu', 'zhihu', 'toutiao']
+```
+
+- [ ] **Step 3：`src/api/article.ts` 加 4 个命令封装**
+
+在 `cancelGenerate` 之后加：
+
+```ts
+/**
+ * 读某篇文章已缓存的平台版本。
+ *
+ * **参数名是 camelCase**：Rust 侧形参是 `article_id`，
+ * tauri-macros 默认 `argument_case = ArgumentCase::Camel`，
+ * 所以这里必须传 `articleId`——传 `article_id` 会得到
+ * "missing required key"（运行期才炸，编译期看不出来）。
+ */
+export const listVariants = (articleId: number) =>
+  invokeApi<PlatformVariant[]>('get_variants', { articleId })
+
+/**
+ * 发起平台改写。**立刻返回**任务记录，改写在后台流式产出。
+ *
+ * **改写依据是库里那篇的正文**，不是编辑框里未保存的草稿——
+ * 未保存的草稿随时可能被丢掉，拿它去调模型等于白花钱。
+ */
+export const rewriteArticle = (articleId: number, platform: Platform) =>
+  invokeApi<TaskRun>('rewrite_article', { articleId, platform })
+
+/**
+ * 导出某个平台的版本为 `.md` 文件。返回写成功的绝对路径。
+ *
+ * **后端会弹保存对话框**让用户选位置——不弹框直接往固定目录写，
+ * 用户找不到文件，也不敢让程序替他们决定往哪儿写。
+ */
+export const exportArticle = (articleId: number, platform: Platform) =>
+  invokeApi<string>('export_article', { articleId, platform })
+
+/**
+ * 把文本复制到系统剪贴板。
+ *
+ * **Rust 侧返回 `()`，序列化成 JSON 就是 `null`**——直接透传的话，
+ * 调用方拿到的是 `null`，与「调用失败」撞在一起，分不清
+ * 「复制成功了」和「复制失败了」。这里包一层：成功返回 `true`。
+ */
+export const copyToClipboard = async (text: string): Promise<boolean> => {
+  await invokeApi<null>('copy_to_clipboard', { text })
+  return true
+}
+```
+
+- [ ] **Step 4：写 `src/stores/variant.ts`**
+
+创建 `src/stores/variant.ts`：
+
+```ts
+import { defineStore } from 'pinia'
+import { computed, onScopeDispose, ref } from 'vue'
+import {
+  copyToClipboard,
+  exportArticle,
+  listVariants,
+  REWRITE_JOB,
+  rewriteArticle,
+  VARIANT_EVENT,
+  VARIANT_READY_EVENT,
+} from '../api/article'
+import { PROGRESS_EVENT } from '../api/material'
+import { onEvent } from '../api/events'
+import { toastError, toastInfo, toastSuccess, withToast } from '../api/client'
+import type {
+  Platform,
+  PlatformVariant,
+  Progress,
+  VariantChunk,
+  VariantReady,
+} from '../types/models'
+
+/**
+ * 「早到事件」缓冲的上限。
+ *
+ * 缓冲只用来应对「终态先于 invoke 返回」那一种竞态，用完即可丢。
+ * 应用长时间开着时它会一直涨，所以留个上限。
+ */
+const EARLY_EVENTS_MAX = 64
+
+/**
+ * 平台改写失败时的兜底文案。
+ *
+ * **错误文案**：冒号用半角「: 」，一条消息里不许两种冒号并存。
+ * 这一句**不带原因**（原因在任务行里，去任务中心看），所以它没有冒号。
+ */
+const REWRITE_FAILED = '平台改写失败，详情见任务中心'
+
+/**
+ * 后端在「任务行没写进去」时给终态进度加的后缀。
+ *
+ * **这个后缀必须留着**：它说明**任务行没写进去** → 任务中心里**没有**详情
+ * → **不许**说「详情见任务中心」。
+ */
+const TASK_RESULT_NOT_SAVED = '任务结果未能写入数据库'
+
+/**
+ * 错误文案里有没有中文。
+ *
+ * **与 `api/client.ts` 的 `withToast` 同一口径**：英文原文只进控制台，
+ * 界面上要么显示后端给的中文原因，要么给一句兜底的中文。
+ */
+function hasChinese(s: string): boolean {
+  return /[一-龥]/.test(s)
+}
+
+/**
+ * 把终态进度里的文案变成创作台上的错误文案。
+ *
+ * **统一口径：后端给的中文原文一律原样保留**（含「（任务结果未能写入数据库）」这类后缀）。
+ *
+ * **只有一种例外**：不带后缀的「平台改写失败」——那种情况下任务行**写进去了**，
+ * 失败详情在任务行里（任务中心看），所以补一句「详情见任务中心」。
+ */
+function failureText(msg: string): string {
+  if (!hasChinese(msg)) return REWRITE_FAILED
+  // 带「结果没记上」的后缀 → 任务行**没**写进去 → 任务中心里没有详情 →
+  // **不许**说「详情见任务中心」。后端原文原样保留。
+  if (msg.includes(TASK_RESULT_NOT_SAVED)) return msg
+  // 不带后缀的「平台改写失败」：任务行写进去了 → 详情在任务中心。
+  if (msg.includes('平台改写失败')) return REWRITE_FAILED
+  return msg
+}
+
+export const useVariantStore = defineStore('variant', () => {
+  /** 已缓存的平台版本。 */
+  const variants = ref<PlatformVariant[]>([])
+  /** 这些版本属于哪篇文章。`null` = 还没加载过。 */
+  const articleId = ref<number | null>(null)
+  /** 正在流式产出的正文。 */
+  const streaming = ref('')
+  /** 正在流式产出的版本属于哪篇文章。 */
+  const streamingArticleId = ref<number | null>(null)
+  /** 正在流式产出的版本属于哪个平台。 */
+  const streamingPlatform = ref<Platform | null>(null)
+  /** 正在进行的改写任务 id。`null` = 没在改写。 */
+  const taskId = ref<number | null>(null)
+  /** 最近一次失败的原因（中文）。 */
+  const lastError = ref<string | null>(null)
+  /** 已发起但还没拿到任务记录的改写次数。 */
+  const pending = ref(0)
+
+  /**
+   * 是否正在改写。
+   *
+   * **两条流程各自一套**：整篇生成看 `article` store 的 `generating`，
+   * 平台改写看这个——它们**可以同时在跑**（一个写 `content_md`，一个写 `variants`）。
+   */
+  const rewriting = computed(() => taskId.value !== null || pending.value > 0)
+
+  /** 各事件的退订函数。 */
+  let unlistenVariant: (() => void) | null = null
+  let unlistenReady: (() => void) | null = null
+  let unlistenProgress: (() => void) | null = null
+  /**
+   * **在途的订阅动作**。用来防止并发时重复订阅。
+   *
+   * 守卫「已经订上了没有」只看得到**上一次 await 之后**的状态：
+   * 两个调用在同一个 tick 里进来时，两边都看到「还没订上」→ **各订一遍** →
+   * 同一条分片被两个 handler 各拼一次（版本正文变成双份），
+   * 而且第一套订阅的退订函数被第二套覆盖，**第一套永远退不掉**。
+   *
+   * 缓存在途的 promise，两个调用共用同一个 → 只订一遍。
+   */
+  let listening: Promise<boolean> | null = null
+  /** 订阅的「代」。用来防止并发时重复订阅。 */
+  let listenGeneration = 0
+  /**
+   * **早到的完成回执**：invoke 还没回来，回执就到了。
+   *
+   * 后端 `rewrite_article` 的顺序是「建任务行 → 起后台任务 → 立刻返回任务记录」，
+   * 所以回执完全可能**先于** invoke 的响应到达前端。
+   * 这时还不知道自己的任务 id，回执只能先存着，等任务记录回来再认领。
+   */
+  const earlyReady = new Map<number, VariantReady>()
+  /**
+   * **早到的失败**：invoke 还没回来，终态进度就到了。
+   *
+   * 后端的失败路径**只发终态进度、不发完成回执**（失败详情在任务行里），
+   * 所以这条进度是失败时**唯一**的状态收敛点——丢掉它就永远转圈。
+   */
+  const earlyFailed = new Map<number, string>()
+
+  /**
+   * 取某个平台已缓存的版本。**没有就是 `undefined`**——
+   * 调用方要区分「有那一版」与「没有那一版」，不能用空串顶替。
+   */
+  function variantOf(platform: Platform): PlatformVariant | undefined {
+    return variants.value.find((v) => v.platform === platform)
+  }
+
+  /**
+   * 把一个版本并进列表（**同平台覆盖旧版**，别的平台留着）。
+   */
+  function upsert(variant: PlatformVariant): void {
+    variants.value = [
+      ...variants.value.filter((v) => v.platform !== variant.platform),
+      variant,
+    ]
+  }
+
+  /**
+   * 记一条早到的事件，并给缓冲封顶。
+   *
+   * **满了就丢最早的一条**：缓冲用完即可丢，但应用长时间开着时它会一直涨。
+   */
+  function remember<T>(buf: Map<number, T>, taskId: number, value: T): void {
+    buf.set(taskId, value)
+    while (buf.size > EARLY_EVENTS_MAX) {
+      const oldest = buf.keys().next().value
+      if (oldest === undefined) break
+      buf.delete(oldest)
+    }
+  }
+
+  /**
+   * 处理一块流式分片。
+   *
+   * **只认自己那个任务**：别的事件（别的任务、别的页面）发来的片段不能拼进来。
+   */
+  function onChunk(c: VariantChunk): void {
+    if (c.taskId !== taskId.value) return
+    if (c.articleId !== streamingArticleId.value) return
+    if (c.platform !== streamingPlatform.value) return
+    // **终态分片不带正文**（`delta` 是空的、`done` 是 true）：
+    // 它只说「流结束了」，真正的那一版由 `task://variant_ready` 送来。
+    if (c.done) return
+    streaming.value += c.delta
+  }
+
+  /**
+   * 应用一份完成回执：那一版落进列表，流式正文清掉。
+   *
+   * **回执属于别的文章时不许落进当前列表**：改写期间用户可能切到另一篇。
+   * 这时把版本摆到界面上，用户点「复制」复制到的是**另一篇**的稿子。
+   *
+   * 那份稿子**已经落库了**（后端写的），切回原文章就能看到。
+   */
+  function applyReady(ready: VariantReady): void {
+    if (articleId.value !== null && ready.articleId !== articleId.value) {
+      // **这不是错误**：版本已经生成成功了，只是它属于另一篇文章。
+      // 所以用**中性**提示（不是红色错误条），也不用半角冒号。
+      toastInfo('平台版本已在原文章下生成完成，切回原文章就能看到')
+      return
+    }
+    upsert(ready.variant)
+    streaming.value = ''
+    streamingArticleId.value = null
+    streamingPlatform.value = null
+    lastError.value = null
+  }
+
+  /** 处理「平台版本已生成」回执。 */
+  function onReady(ready: VariantReady): void {
+    if (ready.taskId !== taskId.value) {
+      // **早到**：invoke 还没回来，回执就到了。
+      // 只在「正在等任务 id」时才存着——不在等的时候收到的是别的任务的历史回执。
+      if (pending.value > 0) {
+        remember(earlyReady, ready.taskId, ready)
+      }
+      return
+    }
+    taskId.value = null
+    // **成功回执到了 → 同任务 id 的失败记录作废**：
+    // 后端成功时是「先发回执、再发终态进度」，两条事件会先后到。
+    earlyFailed.delete(ready.taskId)
+    applyReady(ready)
+  }
+
+  /**
+   * 处理平台改写的进度事件。
+   *
+   * **只用它收尾**：失败的详情在**任务行**里（任务中心看），
+   * 进度文案**本身不带错误详情**。
+   *
+   * **成功时这条事件会被忽略**：后端**先发完成回执、再发终态进度**，
+   * 回执已经把 `taskId` 清成 `null` 了。
+   * 于是「终态进度到达时任务 id 还在」= **这次没成**。
+   */
+  function onProgress(p: Progress): void {
+    // **job 名从 api 层 import**（`REWRITE_JOB`），不在这里手抄：
+    // 后端一改名，前端就会**静默丢掉所有终态进度**——
+    // 永久转圈、没有任何报错，而所有测试照样全绿。
+    if (p.job !== REWRITE_JOB) return
+    if (!p.done) return
+    if (p.taskId !== taskId.value) {
+      // **不是自己那个任务**。
+      //
+      // 同一时刻只有一次改写在飞，于是这条终态进度只有两种来路：
+      // - **成功那次的尾巴**：后端**先发完成回执、再发终态进度**，
+      //   回执已经把这次收尾了；
+      // - **早到的失败**：invoke 还没回来，终态进度就到了。
+      if (pending.value > 0) {
+        remember(earlyFailed, p.taskId, p.msg)
+      }
+      return
+    }
+    // **还没收到回执就收到终态进度 = 这次失败了**。
+    taskId.value = null
+    lastError.value = failureText(p.msg)
+    streaming.value = ''
+    streamingArticleId.value = null
+    streamingPlatform.value = null
+  }
+
+  /**
+   * 退订所有事件监听，并**复位状态**。
+   *
+   * 退订 = 这些任务的终态我永远收不到，所以必须复位：
+   * 不清 `taskId` 的话，`rewriting` 会永久为 true——
+   * 用户看到的转圈永远不消失，而且没有任何报错。
+   */
+  function stopListening(): void {
+    listenGeneration += 1
+    taskId.value = null
+    streaming.value = ''
+    streamingArticleId.value = null
+    streamingPlatform.value = null
+    // **缓冲里的回执也作废**：退订之后不会再有新的事件来认领它们。
+    earlyReady.clear()
+    earlyFailed.clear()
+    if (unlistenVariant) {
+      unlistenVariant()
+      unlistenVariant = null
+    }
+    if (unlistenReady) {
+      unlistenReady()
+      unlistenReady = null
+    }
+    if (unlistenProgress) {
+      unlistenProgress()
+      unlistenProgress = null
+    }
+    // **在途的订阅也不算数了**：它 resolve 时会发现自己过期（`listenGeneration` 变了）
+    // 而把自己退掉，所以这里清掉缓存，下次重新订阅。
+    listening = null
+  }
+
+  onScopeDispose(stopListening)
+
+  /**
+   * 订阅三个事件。
+   *
+   * **用 `Promise.allSettled`，不是 `Promise.all`**：
+   * `Promise.all` 里只要有一个 reject，另外两个**已经装上的订阅**的退订函数
+   * 就被整个丢掉 → 它们继续活着，而退订函数仍是 `null` →
+   * 下次再订一遍 → 现场好几个监听器，同一条事件被处理两遍。
+   *
+   * **订阅失败要抛出去**：调用方用 `withToast` 包着，会弹一句**中文**。
+   * 静悄悄返回的话，用户点了「生成」界面毫无动静，像按钮坏了。
+   */
+  async function ensureListening(): Promise<boolean> {
+    if (unlistenVariant && unlistenReady && unlistenProgress) return true
+    if (!listening) {
+      const gen = listenGeneration
+      /**
+       * **这一次订阅的身份**：失败时用它判断「缓存里装的还是不是我」。
+       */
+      let mine: Promise<boolean> | null = null
+      mine = (async () => {
+        const results = await Promise.allSettled([
+          onEvent<VariantChunk>(VARIANT_EVENT, onChunk),
+          onEvent<VariantReady>(VARIANT_READY_EVENT, onReady),
+          onEvent<Progress>(PROGRESS_EVENT, onProgress),
+        ])
+        // 已经装上的那几个（`allSettled` 保序，与订阅顺序一致）。
+        const unsubs = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
+        // **先判「作废」**：退订发生在订阅 resolve 之前 → 这次订阅作废。
+        if (gen !== listenGeneration) {
+          for (const u of unsubs) u()
+          if (listening === mine) listening = null
+          return false
+        }
+        // **任一个订阅失败 → 把已经装上的那几个退掉**：
+        // 半装着的监听器会把同一条事件处理两遍。
+        if (results.some((r) => r.status === 'rejected')) {
+          for (const u of unsubs) u()
+          if (listening === mine) listening = null
+          // **失败抛出去**：由调用方的 `withToast` 弹一句中文。
+          throw new Error('无法订阅事件')
+        }
+        unlistenVariant = unsubs[0]
+        unlistenReady = unsubs[1]
+        unlistenProgress = unsubs[2]
+        return true
+      })()
+      listening = mine
+    }
+    return await listening
+  }
+
+  /**
+   * 读某篇文章已缓存的平台版本。
+   *
+   * **换文章就换列表空间**（先例见 `stores/material.ts` 的 `loadMaterials()`）：
+   * 换文章时把版本列表、流式正文、任务 id **一起清空**。
+   *
+   * **清空要趁在请求之前**：请求失败时列表不会更新，旧行会一直赖着。
+   *
+   * **在途请求守卫**：快速切文章时，甲的请求比乙慢、甲的响应后到 →
+   * 列表里是**甲**的版本，而界面在看**乙**。不看文章 id 的话，
+   * 这个错位**没有任何报错**。
+   */
+  async function loadVariants(id: number): Promise<void> {
+    if (articleId.value !== id) {
+      articleId.value = id
+      variants.value = []
+      streaming.value = ''
+      streamingArticleId.value = null
+      streamingPlatform.value = null
+      // **这次改写的归属作废**：它属于上一篇，继续转圈只会让用户
+      // 以为当前这篇还在生成。迟到的分片也拼不进来了
+      // （`onChunk` 要 `articleId` 与 `streamingArticleId` 都对上）。
+      taskId.value = null
+      lastError.value = null
+    }
+    const list = await withToast(listVariants(id), '读取平台版本')
+    if (!list) return
+    // **在途请求守卫**：晚到的旧响应会发现自己过期。
+    if (articleId.value !== id) return
+    variants.value = list
+  }
+
+  /**
+   * **正文改了，旧的平台版本就是过期稿**——把它们清掉。
+   *
+   * **什么时候调**：保存草稿成功后（后端 `save_draft` 也会清库里的那一列）。
+   * 不清的话，界面显示的还是旧正文改出来的那几版，
+   * 用户一点「复制」复制到的是**已经不对了**的稿子。
+   */
+  function invalidate(): void {
+    variants.value = []
+    streaming.value = ''
+    streamingArticleId.value = null
+    streamingPlatform.value = null
+    lastError.value = null
+  }
+
+  /**
+   * 任务记录回来之后，先看有没有**早到**的事件。
+   *
+   * 有 → 这次改写**已经结束了**：不能再把它算成「正在改写」，
+   * 否则转圈永远不消失，而且没有任何报错。
+   *
+   * @returns 是否已经提前收尾（是的话调用方不要再设 `taskId`）。
+   */
+  function consumeEarly(id: number): boolean {
+    const ready = earlyReady.get(id)
+    if (ready) {
+      earlyReady.delete(id)
+      // 成功回执到了 → 同任务 id 的失败记录作废。
+      earlyFailed.delete(id)
+      applyReady(ready)
+      return true
+    }
+    const failedMsg = earlyFailed.get(id)
+    if (failedMsg !== undefined) {
+      earlyFailed.delete(id)
+      lastError.value = failureText(failedMsg)
+      return true
+    }
+    return false
+  }
+
+  /**
+   * 发起一次平台改写（**内部用**）。
+   *
+   * **订阅失败就不发起**：没有流式事件就看不到正文，
+   * 界面上会是一片空白——比「这次没生成成」更糟。
+   */
+  async function startRewrite(id: number, platform: Platform): Promise<void> {
+    // 记下发起时的订阅代：退订发生在下面 await 的期间时，
+    // 终态事件永远收不到，那时不能再把它算成「正在改写」。
+    const gen = listenGeneration
+    const subscribed = await withToast(ensureListening(), '订阅平台版本事件')
+    if (!subscribed) {
+      // **订阅作废 ≠ 订阅失败**：
+      // - 订阅失败是真正的故障（`ensureListening()` 把失败**抛出去**，
+      //   `withToast` 已经弹过一句中文）；
+      // - 订阅作废是「页面在订阅 resolve 之前就离开了」，那**不是错误**。
+      //
+      // **这是中性提示，不是错误**：页面走了，这次改写本来就没跑起来，
+      // 没有谁做错了什么。所以用 `toastInfo`，也不用半角冒号。
+      if (gen !== listenGeneration) toastInfo('本次平台改写已取消，页面已离开')
+      return
+    }
+    // **入口守卫在订阅之后**：理由与 `stores/article.ts` 的 `generate()` 一样。
+    if (rewriting.value) {
+      toastError('已有平台版本在生成中，请等它结束')
+      return
+    }
+    // **错误文案在守卫之后才清**：被拒绝的那次不该把上次的错误文案清掉。
+    lastError.value = null
+    // **`pending` 的语义是「已发起但还没拿到任务记录」**：
+    // 它同时也是早到事件缓冲的判据（`pending > 0` = 正在等任务 id）。
+    pending.value += 1
+    try {
+      const task = await withToast(rewriteArticle(id, platform), '发起平台改写')
+      if (!task) return
+      // **终态可能比 invoke 返回先到**（后端先起后台任务、再返回任务记录）。
+      if (consumeEarly(task.id)) return
+      if (gen !== listenGeneration) return
+      taskId.value = task.id
+      streamingArticleId.value = id
+      streamingPlatform.value = platform
+      streaming.value = ''
+    } finally {
+      pending.value -= 1
+    }
+  }
+
+  /**
+   * 打开某个平台的版本（**有缓存就不调模型**）。
+   *
+   * **这是「按需生成 + 缓存复用」的前一半**：用户点开小红书这一版就是要它；
+   * 已经有了（用户已经付过一次钱了）→ 直接显示，**不再花钱**。
+   *
+   * **已经在生成时静默跳过**：切 tab 是一个**浏览动作**，不是「发起请求」。
+   * 弹一句「已有平台版本在生成中」会让用户以为出错了。
+   */
+  async function openPlatform(id: number, platform: Platform): Promise<void> {
+    if (articleId.value !== id) {
+      await loadVariants(id)
+      if (articleId.value !== id) return
+    }
+    // **有缓存 → 直接复用，不调模型**。
+    if (variantOf(platform)) return
+    // **已经在生成 → 静默跳过**（另一个平台还在跑）。
+    if (rewriting.value) return
+    await startRewrite(id, platform)
+  }
+
+  /**
+   * 重新生成某个平台的版本（**总是调模型**）。
+   *
+   * **与 `openPlatform` 的区别就在这一条**：用户明确点了「重新生成」，
+   * 那就是要一版新的——有旧版也要重跑。
+   *
+   * **已经在生成时要说一句**：点按钮没反应会让人以为按钮坏了。
+   */
+  async function regenerate(id: number, platform: Platform): Promise<void> {
+    if (rewriting.value) {
+      toastError('已有平台版本在生成中，请等它结束')
+      return
+    }
+    await startRewrite(id, platform)
+  }
+
+  /**
+   * 复制某个平台的版本到系统剪贴板。
+   *
+   * **复制的是「标题 + 空行 + 正文」**：导出的 `.md` 文件也是这个形状，
+   * 复制出来的东西可以直接贴到发布平台上。
+   */
+  async function copyVariant(platform: Platform): Promise<boolean> {
+    const v = variantOf(platform)
+    if (!v) {
+      toastError('这个平台还没有版本')
+      return false
+    }
+    const md = `${v.title}\n\n${v.contentMd}`
+    const ok = await withToast(copyToClipboard(md), '复制到剪贴板')
+    if (!ok) return false
+    // **成功提示不用半角冒号**。
+    toastSuccess('已复制到剪贴板')
+    return true
+  }
+
+  /**
+   * 导出某个平台的版本为 `.md` 文件。
+   *
+   * **后端会弹保存对话框**让用户选位置。
+   */
+  async function exportVariant(id: number, platform: Platform): Promise<boolean> {
+    const path = await withToast(exportArticle(id, platform), '导出 Markdown')
+    if (!path) return false
+    // **不回显路径**：Windows 的路径里有盘符冒号（`D:\…`），
+    // 那是路径不是标点，但成功提示的口径是「不用半角冒号」——
+    // 弹一句「已导出 Markdown 文件」就够，位置保存对话框已经说过了。
+    toastSuccess('已导出 Markdown 文件')
+    return true
+  }
+
+  return {
+    variants,
+    articleId,
+    streaming,
+    streamingArticleId,
+    streamingPlatform,
+    taskId,
+    lastError,
+    pending,
+    rewriting,
+    variantOf,
+    loadVariants,
+    invalidate,
+    openPlatform,
+    regenerate,
+    copyVariant,
+    exportVariant,
+    stopListening,
+  }
+})
+```
+
+- [ ] **Step 5：写 `src/stores/__tests__/variant.test.ts`**
+
+创建 `src/stores/__tests__/variant.test.ts`：
+
+```ts
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+
+/**
+ * **必须用 `vi.hoisted`**：`vi.mock` 的工厂函数会被 vitest 提升到文件顶部，
+ * 而 `import` 语句又比模块体先执行。若把 `vi.fn()` 写在普通 `const` 里，
+ * 工厂在模块体执行**之前**就跑到了 → 变量还在 TDZ。
+ */
+const { api, toast, info, ok } = vi.hoisted(() => ({
+  api: {
+    listVariants: vi.fn(),
+    rewriteArticle: vi.fn(),
+    exportArticle: vi.fn(),
+    copyToClipboard: vi.fn(),
+  },
+  toast: vi.fn(),
+  /**
+   * **中性提示的出口，要与 `toastError` 分开**：
+   * 复用同一个 mock 就分不清「弹的是哪种提示」。
+   */
+  info: vi.fn(),
+  /** 成功提示的出口。 */
+  ok: vi.fn(),
+}))
+
+vi.mock('../../api/article', () => ({
+  VARIANT_EVENT: 'task://variant',
+  VARIANT_READY_EVENT: 'task://variant_ready',
+  REWRITE_JOB: 'rewrite_article',
+  listVariants: api.listVariants,
+  rewriteArticle: api.rewriteArticle,
+  exportArticle: api.exportArticle,
+  copyToClipboard: api.copyToClipboard,
+}))
+
+/**
+ * 必须 mock 掉 `../../api/material`。
+ *
+ * store 从 `../api/material` import `PROGRESS_EVENT`（**不在本地重抄一份**：
+ * 抄的那份会漂移，而漂移的后果是「前端去订阅后端永远不发的事件」）。
+ */
+vi.mock('../../api/material', () => ({
+  PROGRESS_EVENT: 'task://progress',
+}))
+
+/**
+ * 捕获事件订阅的处理器，测试里手动触发。
+ *
+ * **累积式**（同一个事件被订阅几次就有几个处理器）：
+ * 覆盖式会**天然看不见重复订阅**。
+ */
+const handlers: Record<string, Array<(p: unknown) => void>> = {}
+
+/** 触发一次事件：把它的**所有**处理器都叫一遍。 */
+function emit(name: string, payload: unknown): void {
+  for (const h of handlers[name] ?? []) h(payload)
+}
+
+vi.mock('../../api/events', () => ({
+  onEvent: vi.fn(async (name: string, h: (p: unknown) => void) => {
+    ;(handlers[name] ??= []).push(h)
+    return () => {}
+  }),
+}))
+
+/**
+ * 必须 mock 掉 `api/client`：它在模块顶层 import 了 naive-ui 的
+ * `createDiscreteApi`，而本机 vitest 是 `environment: 'node'`（没有 DOM）。
+ *
+ * **语义要跟真的 `withToast` 一致**：失败时返回 `null`，
+ * 而且**弹一句中文**。
+ */
+vi.mock('../../api/client', () => ({
+  withToast: async (p: Promise<unknown>, label: string) => {
+    try {
+      return await p
+    } catch (e) {
+      const raw = e instanceof Error ? e.message : String(e)
+      toast(`${label}失败: ${/[一-龥]/.test(raw) ? raw : '未知原因'}`)
+      return null
+    }
+  },
+  toastError: toast,
+  toastInfo: info,
+  toastSuccess: ok,
+}))
+
+import { useVariantStore } from '../variant'
+import type { PlatformVariant } from '../../types/models'
+
+/** 一个够用的版本。 */
+function aVariant(platform: PlatformVariant['platform'] = 'wechat'): PlatformVariant {
+  return {
+    platform,
+    title: '标题',
+    contentMd: '正文',
+    wordCount: 2,
+    createdAt: '2026-12-14 10:00:00',
+  }
+}
+
+describe('平台版本 store', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    for (const k of Object.keys(handlers)) delete handlers[k]
+    vi.mocked(api.listVariants).mockReset()
+    vi.mocked(api.rewriteArticle).mockReset()
+    vi.mocked(api.exportArticle).mockReset()
+    vi.mocked(api.copyToClipboard).mockReset()
+    toast.mockReset()
+    info.mockReset()
+    ok.mockReset()
+  })
+
+  it('有缓存时打开平台不调模型', async () => {
+    const store = useVariantStore()
+    vi.mocked(api.listVariants).mockResolvedValue([aVariant()])
+    await store.loadVariants(7)
+    vi.mocked(api.rewriteArticle).mockClear()
+
+    await store.openPlatform(7, 'wechat')
+
+    expect(api.rewriteArticle).not.toHaveBeenCalled()
+  })
+
+  it('没有缓存时打开平台会调模型', async () => {
+    const store = useVariantStore()
+    vi.mocked(api.listVariants).mockResolvedValue([])
+    vi.mocked(api.rewriteArticle).mockResolvedValue({ id: 12 } as never)
+    await store.loadVariants(7)
+
+    await store.openPlatform(7, 'wechat')
+
+    expect(api.rewriteArticle).toHaveBeenCalledTimes(1)
+    expect(api.rewriteArticle).toHaveBeenCalledWith(7, 'wechat')
+  })
+
+  it('重新生成总是调模型，即使已经有那一版', async () => {
+    const store = useVariantStore()
+    vi.mocked(api.listVariants).mockResolvedValue([aVariant()])
+    vi.mocked(api.rewriteArticle).mockResolvedValue({ id: 13 } as never)
+    await store.loadVariants(7)
+
+    await store.regenerate(7, 'wechat')
+
+    expect(api.rewriteArticle).toHaveBeenCalledTimes(1)
+  })
+
+  it('流式分片追加到 streaming', async () => {
+    const store = useVariantStore()
+    vi.mocked(api.listVariants).mockResolvedValue([])
+    vi.mocked(api.rewriteArticle).mockResolvedValue({ id: 12 } as never)
+    await store.loadVariants(7)
+    await store.openPlatform(7, 'wechat')
+
+    emit('task://variant', {
+      taskId: 12,
+      articleId: 7,
+      platform: 'wechat',
+      delta: '第一段',
+      done: false,
+    })
+    emit('task://variant', {
+      taskId: 12,
+      articleId: 7,
+      platform: 'wechat',
+      delta: '第二段',
+      done: false,
+    })
+
+    expect(store.streaming).toBe('第一段第二段')
+  })
+
+  it('完成回执把版本并进列表并清掉 streaming', async () => {
+    const store = useVariantStore()
+    vi.mocked(api.listVariants).mockResolvedValue([])
+    vi.mocked(api.rewriteArticle).mockResolvedValue({ id: 12 } as never)
+    await store.loadVariants(7)
+    await store.openPlatform(7, 'wechat')
+    emit('task://variant', {
+      taskId: 12,
+      articleId: 7,
+      platform: 'wechat',
+      delta: '半截',
+      done: false,
+    })
+
+    emit('task://variant_ready', {
+      taskId: 12,
+      articleId: 7,
+      platform: 'wechat',
+      variant: aVariant(),
+    })
+
+    expect(store.variants).toHaveLength(1)
+    expect(store.variantOf('wechat')?.title).toBe('标题')
+    expect(store.streaming).toBe('')
+    expect(store.rewriting).toBe(false)
+  })
+
+  it('平台改写的终态进度记成失败', async () => {
+    const store = useVariantStore()
+    vi.mocked(api.listVariants).mockResolvedValue([])
+    vi.mocked(api.rewriteArticle).mockResolvedValue({ id: 12 } as never)
+    await store.loadVariants(7)
+    await store.openPlatform(7, 'wechat')
+
+    emit('task://progress', {
+      job: 'rewrite_article',
+      taskId: 12,
+      pct: 100,
+      msg: '平台改写失败',
+      done: true,
+    })
+
+    expect(store.lastError).toBe('平台改写失败，详情见任务中心')
+    expect(store.rewriting).toBe(false)
+  })
+
+  it('别的 job 的进度一律忽略', async () => {
+    const store = useVariantStore()
+    vi.mocked(api.listVariants).mockResolvedValue([])
+    vi.mocked(api.rewriteArticle).mockResolvedValue({ id: 12 } as never)
+    await store.loadVariants(7)
+    await store.openPlatform(7, 'wechat')
+
+    emit('task://progress', {
+      job: 'generate_article',
+      taskId: 12,
+      pct: 100,
+      msg: '生成失败',
+      done: true,
+    })
+
+    expect(store.lastError).toBeNull()
+    expect(store.rewriting).toBe(true)
+  })
+
+  it('保存正文后旧版本要作废', async () => {
+    const store = useVariantStore()
+    vi.mocked(api.listVariants).mockResolvedValue([aVariant()])
+    await store.loadVariants(7)
+    expect(store.variants).toHaveLength(1)
+
+    store.invalidate()
+
+    expect(store.variants).toHaveLength(0)
+  })
+})
+```
+
+- [ ] **Step 6：前端契约测试（`src/api/__tests__/article.test.ts`）**
+
+**新增一个 `describe` 块**，不要动上面那个 `callAll()`（它断言的是
+「全部命令的顺序」，把新命令塞进去会动到那条断言）。
+
+在 `src/api/__tests__/article.test.ts` 里加：
+
+```ts
+import {
+  copyToClipboard,
+  exportArticle,
+  listVariants,
+  rewriteArticle,
+} from '../article'
+```
+
+（并把该文件顶部的 `import { describe, expect, it, vi } from 'vitest'`
+改成 `import { beforeEach, describe, expect, it, vi } from 'vitest'`。）
+
+然后在文件末尾加：
+
+```ts
+/**
+ * 平台改写的 IPC 契约：命令名与参数键不得漂移。
+ *
+ * **与上面那个契约测试分开**，是因为上面的 `callAll()` 断言的是
+ * 「全部命令的顺序」——把新命令塞进去会动到那条断言。
+ *
+ * **参数键必须是 camelCase**：Rust 侧写的是 `article_id`，
+ * tauri-macros 默认 `argument_case = ArgumentCase::Camel`——
+ * 前端必须发 `articleId`。传 snake_case 会得到 "missing required key"，
+ * 而那是**运行期**才炸，编译期看不出来。
+ */
+describe('api/article 平台改写的命令契约', () => {
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue([] as never)
+  })
+
+  it('命令名不得漂移', async () => {
+    await listVariants(7)
+    await rewriteArticle(7, 'wechat')
+    await exportArticle(7, 'zhihu')
+    await copyToClipboard('正文')
+
+    expect(vi.mocked(invoke).mock.calls.map((c) => c[0])).toEqual([
+      'get_variants',
+      'rewrite_article',
+      'export_article',
+      'copy_to_clipboard',
+    ])
+  })
+
+  it('参数键必须是 camelCase', async () => {
+    await listVariants(7)
+    await rewriteArticle(7, 'wechat')
+    await exportArticle(7, 'zhihu')
+    await copyToClipboard('正文')
+
+    const calls = vi.mocked(invoke).mock.calls
+    expect(calls[0][1]).toEqual({ articleId: 7 })
+    expect(calls[1][1]).toEqual({ articleId: 7, platform: 'wechat' })
+    expect(calls[2][1]).toEqual({ articleId: 7, platform: 'zhihu' })
+    expect(calls[3][1]).toEqual({ text: '正文' })
+  })
+
+  it('复制成功返回 true', async () => {
+    vi.mocked(invoke).mockResolvedValue(null as never)
+    await expect(copyToClipboard('正文')).resolves.toBe(true)
+  })
+})
+```
+
+- [ ] **Step 7：门禁 + 提交**
+
+```bash
+pnpm test
+pnpm exec vue-tsc --noEmit
+```
+
+**变异验证**（三条都要做）：
+
+1. 把 `openPlatform` 里的 `if (variantOf(platform)) return` 删掉 →
+   `有缓存时打开平台不调模型` 必须红 → `cp` 备份还原 → 绿。
+2. 把 `onProgress` 里的 `if (p.job !== REWRITE_JOB) return` 删掉 →
+   `别的 job 的进度一律忽略` 必须红 → 还原 → 绿。
+3. 把 `applyReady` 里的 `upsert(ready.variant)` 删掉 →
+   `完成回执把版本并进列表并清掉 streaming` 必须红 → 还原 → 绿。
+
+```bash
+git add src/api/article.ts src/stores/variant.ts src/stores/__tests__/variant.test.ts \
+        src/api/__tests__/article.test.ts
+git commit -m "feat(rewrite): 前端的平台版本接口与状态"
+```
+
+---
+
+---
+
+## Task 10：创作台的「平台版本」卡片
+
+**Files:**
+- Modify: `src/pages/Studio.vue`
+
+**背景**：Task 9 把状态做出来了，这一任务把它摆到界面上。
+
+**卡片长什么样**：中间那一栏（正文 / 质检下面）加一张「平台版本」卡片，
+四个 tab（公众号 / 小红书 / 知乎 / 头条），每个 tab 里是那一版的
+标题、字数、正文，以及三个按钮：**复制**、**导出 MD**、**重新生成**。
+
+**不写组件测试**：本仓 vitest 是 `environment: 'node'`（没有 DOM），
+**全局约定第 5 条**明令不许写组件测试。这一任务的验收靠
+`vue-tsc --noEmit`（类型）与 Task 12 的真机验证。
+
+- [ ] **Step 1：加 import**
+
+`src/pages/Studio.vue` 的 `<script setup>` 里加：
+
+```ts
+import { NAlert, NButton, NCard, NEmpty, NInput, NSpace, NTabPane, NTabs, NTag, NText } from 'naive-ui'
+import { PLATFORMS } from '../api/article'
+import { PLATFORM_LABELS } from '../types/models'
+import type { Platform } from '../types/models'
+import { useVariantStore } from '../stores/variant'
+```
+
+（`naive-ui` 那一行是**在现有一行上补两个**：`NTabPane`、`NTabs`。）
+
+并在 `const art = useArticleStore()` 下面加：
+
+```ts
+const varStore = useVariantStore()
+```
+
+- [ ] **Step 2：加状态与计算属性**
+
+在 `<script setup>` 里加（**放在 `qcTag` 之后、`dirty` 之前**那一段即可）：
+
+```ts
+/** 当前选中的平台。 */
+const activePlatform = ref<Platform>('wechat')
+
+/**
+ * 正在生成的那个平台的显示名（**没有在生成时是空串**）。
+ *
+ * **为什么在脚本里算**：模板里写
+ * `PLATFORM_LABELS[varStore.streamingPlatform]` 要先判空再取下标，
+ * 而 `varStore.streamingPlatform` 是 `Platform | null`——
+ * 判空与取下标分成两次属性访问，类型收窄不一定认。
+ */
+const streamingLabel = computed(() =>
+  varStore.streamingPlatform ? PLATFORM_LABELS[varStore.streamingPlatform] : '',
+)
+
+/**
+ * 四个平台各自的展示数据。
+ *
+ * **为什么预先拼好**：模板里直接写 `varStore.variantOf(p)!.title` 会带
+ * 非空断言（`!`），而模板表达式里的 `!` 靠的是 TS 的编译期处理，
+ * 不如在脚本里算干净。**模板里只读普通字段。**
+ */
+const platformCards = computed(() =>
+  PLATFORMS.map((p) => {
+    const v = varStore.variantOf(p)
+    return {
+      platform: p,
+      label: PLATFORM_LABELS[p],
+      /** 这一版已经生成好了。 */
+      hasVersion: v !== undefined,
+      title: v?.title ?? '',
+      contentMd: v?.contentMd ?? '',
+      wordCount: v?.wordCount ?? 0,
+      /** 这一版正在流式产出。 */
+      streaming: varStore.streamingPlatform === p,
+      streamingText: varStore.streamingPlatform === p ? varStore.streaming : '',
+    }
+  }),
+)
+```
+
+- [ ] **Step 3：加动作**
+
+在 `<script setup>` 里加：
+
+```ts
+/**
+ * 打开某个平台的版本（**有缓存就不调模型**）。
+ *
+ * **切 tab 就调它**：产品决定是「点哪个平台才调一次模型」——
+ * 用户点开小红书这一版就是要它。**有缓存就直接复用**（不再花钱）。
+ */
+async function openFor(p: Platform): Promise<void> {
+  const id = art.current?.id
+  if (id == null) return
+  await varStore.openPlatform(id, p)
+}
+
+/**
+ * tab 切换。
+ *
+ * **不用 `v-model:value`**：`n-tabs` 的值类型是 `string | number`，
+ * 而平台是四个字面量的联合类型——用 `v-model` 的话，
+ * 更新事件给回来的是 `string`，赋给 `Ref<Platform>` 过不了类型检查。
+ * 这里改成 `:value` + `@update:value`，并且**只认那四个平台**
+ * （别的值直接忽略，不去硬转）。
+ */
+function onTabChange(v: string): void {
+  const p = PLATFORMS.find((x) => x === v)
+  if (!p) return
+  activePlatform.value = p
+  void openFor(p)
+}
+
+/** 重新生成某个平台的版本（**总是调模型**）。 */
+async function onRegenerate(p: Platform): Promise<void> {
+  const id = art.current?.id
+  if (id == null) {
+    toastError('先打开一篇文章')
+    return
+  }
+  await varStore.regenerate(id, p)
+}
+
+/** 复制某个平台的版本。 */
+async function onCopy(p: Platform): Promise<void> {
+  await varStore.copyVariant(p)
+}
+
+/** 导出某个平台的版本为 `.md` 文件。 */
+async function onExport(p: Platform): Promise<void> {
+  const id = art.current?.id
+  if (id == null) {
+    toastError('先打开一篇文章')
+    return
+  }
+  await varStore.exportVariant(id, p)
+}
+```
+
+- [ ] **Step 4：加 watch**
+
+在 `<script setup>` 里加：
+
+```ts
+/**
+ * 打开文章时读它已缓存的平台版本。
+ *
+ * **为什么读缓存**：点某个平台时如果已经有那一版，**直接显示**，
+ * 不重复调模型（用户已经付过一次钱了）。
+ */
+watch(
+  () => art.current?.id,
+  (id) => {
+    if (id == null) return
+    void varStore.loadVariants(id)
+  },
+  { immediate: true },
+)
+```
+
+- [ ] **Step 5：保存正文后作废旧版本**
+
+`onSave` 改成：
+
+```ts
+/** 保存草稿。 */
+async function onSave() {
+  if (!art.current) {
+    toastError('还没有可保存的文章')
+    return
+  }
+  saving.value = true
+  try {
+    const ok = await art.save(draftTitle.value, draftBody.value)
+    // **保存成功 → 旧的平台版本作废**：
+    // 后端 `save_draft` 会清掉 `article.variants` 那一列（正文变了，
+    // 旧稿就是过期稿）。前端不清的话，界面显示的还是旧正文改出来的那几版，
+    // 用户一点「复制」复制到的是**已经不对了**的稿子。
+    if (ok) varStore.invalidate()
+  } finally {
+    saving.value = false
+  }
+}
+```
+
+- [ ] **Step 6：加卡片模板**
+
+在 `<n-card title="质检" size="small">` **之后**（同一栏里）加：
+
+```vue
+        <n-card title="平台版本" size="small">
+          <template #header-extra>
+            <n-text v-if="varStore.rewriting" depth="3" style="font-size: 12px">
+              正在生成{{ streamingLabel }}版
+            </n-text>
+          </template>
+
+          <!--
+            **这里用普通 div，不用 `n-space`**：`n-space` 给每一个子元素都包一层
+            `<div key="1">`，所有壳子的 key 都一样；条件渲染的子元素会把它变成
+            Comment，打断头尾同步，让剩下的壳子落进重复键检查那条分支 →
+            开发期报「Duplicate keys found during update」。
+            本页正文那一栏也是用普通 div 的，理由相同。
+          -->
+          <n-tabs
+            :value="activePlatform"
+            type="line"
+            size="small"
+            @update:value="onTabChange"
+          >
+            <n-tab-pane
+              v-for="c in platformCards"
+              :key="c.platform"
+              :name="c.platform"
+              :tab="c.label"
+            >
+              <div style="display: flex; flex-direction: column; gap: 8px">
+                <!-- **已经有那一版** -->
+                <template v-if="c.hasVersion">
+                  <div style="display: flex; gap: 8px; align-items: center">
+                    <n-text strong>{{ c.title }}</n-text>
+                    <n-tag size="small">{{ c.wordCount }} 字</n-tag>
+                  </div>
+                  <n-text
+                    depth="3"
+                    style="white-space: pre-wrap; max-height: 320px; overflow: auto"
+                  >{{ c.contentMd }}</n-text>
+                  <div style="display: flex; gap: 8px">
+                    <n-button size="small" @click="onCopy(c.platform)">复制</n-button>
+                    <n-button size="small" @click="onExport(c.platform)">导出 MD</n-button>
+                    <n-button
+                      size="small"
+                      :loading="varStore.rewriting && varStore.streamingPlatform === c.platform"
+                      @click="onRegenerate(c.platform)"
+                    >
+                      重新生成
+                    </n-button>
+                  </div>
+                </template>
+
+                <!-- **正在流式产出这一版** -->
+                <template v-else-if="c.streaming">
+                  <n-text depth="3" style="white-space: pre-wrap">{{ c.streamingText }}</n-text>
+                  <n-text depth="3">正在生成…</n-text>
+                </template>
+
+                <!-- **这一版还没有** -->
+                <template v-else>
+                  <n-text depth="3">这个平台还没有版本</n-text>
+                  <n-button
+                    size="small"
+                    type="primary"
+                    :disabled="varStore.rewriting"
+                    @click="openFor(c.platform)"
+                  >
+                    生成{{ c.label }}版
+                  </n-button>
+                </template>
+              </div>
+            </n-tab-pane>
+          </n-tabs>
+
+          <n-alert v-if="varStore.lastError" type="error" :show-icon="false">
+            {{ varStore.lastError }}
+          </n-alert>
+        </n-card>
+```
+
+- [ ] **Step 7：门禁 + 提交**
+
+```bash
+pnpm exec vue-tsc --noEmit
+pnpm test
+pnpm build
+```
+
+**变异验证**（两条都要做）：
+
+1. 把 `onTabChange` 里的 `void openFor(p)` 删掉 →
+   切 tab 不再生成——**这一条没有自动化测试**（不许写组件测试），
+   所以**在报告里明确写出来**（见 Task 12 的「哪些改动没有自动化测试」）。
+2. 把 `onSave` 里的 `if (ok) varStore.invalidate()` 删掉 →
+   同样**没有自动化测试**，在报告里写出来。
+
+```bash
+git add src/pages/Studio.vue
+git commit -m "feat(rewrite): 创作台的平台版本卡片"
+```
+
+---
+
+---
+
+## Task 11：契约护栏——IPC 参数名（mock runtime）+ `Authorization` 头
+
+**Files:**
+- Create: `src-tauri/tests/ipc_contract.rs`
+- Modify: `src-tauri/tests/llm_client.rs`（假服务器把请求头也记下来；加一条 `Authorization` 断言）
+- Test: `src-tauri/tests/ipc_contract.rs`、`src-tauri/tests/llm_client.rs`
+
+**背景**：S3 复审登记的两条技术债之一——「IPC 参数名跨语言无契约」。
+前端发的是 camelCase（`articleId`），Rust 侧认的形参是 snake_case（`article_id`），
+tauri-macros 默认 `argument_case = ArgumentCase::Camel` 把它转过去。
+
+**转错了不会编译报错**，而是运行期得到
+`command get_variants missing required key articleId`。
+之前两端各钉一半：前端单测钉「发出去的键名」，Rust 侧**没有**钉「认的键名」——
+中间没人钉。这里补上那一半：**真的把命令调起来**，看它收不收这个键。
+
+**另一条**：`Authorization` 头全仓没有一条断言守着。
+把 `infra/llm.rs` 里的 `req.bearer_auth(key)` 删掉，**所有测试照样全绿**——
+而真机上就是「401 未授权」，报错还是英文的。
+
+- [ ] **Step 1：写 `src-tauri/tests/ipc_contract.rs`**
+
+创建 `src-tauri/tests/ipc_contract.rs`：
+
+```rust
+//! IPC 参数名契约：**用 Tauri 的 mock runtime 真调一次命令**。
+//!
+//! **为什么要有这条**：前端发的是 camelCase（`articleId`），
+//! Rust 侧认的形参是 snake_case（`article_id`）——
+//! tauri-macros 默认 `argument_case = ArgumentCase::Camel` 把它转过去。
+//! **转错了不会编译报错**，而是运行期得到
+//! `command get_variants missing required key articleId`。
+//!
+//! 之前两端各钉一半：前端单测钉「发出去的键名」（`src/api/__tests__/article.test.ts`），
+//! Rust 侧**没有**钉「认的键名」——中间没人钉。
+//! 这里补上那一半：**真的把命令调起来**，看它收不收这个键。
+//!
+//! 参照 `src-tauri/tests/ip_commands.rs`——那边是同一套写法。
+
+use ip_desk_lib::commands::rewrite;
+use ip_desk_lib::domain::article;
+use ip_desk_lib::domain::ip_profile;
+use ip_desk_lib::infra::config::SettingsStore;
+use ip_desk_lib::infra::db;
+use ip_desk_lib::models::{Article, IpProfile};
+use ip_desk_lib::state::AppState;
+use serde_json::{Value, json};
+use std::path::Path;
+use tauri::ipc::{CallbackFn, InvokeBody};
+use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context, noop_assets};
+use tauri::webview::InvokeRequest;
+use tauri::{Manager, WebviewWindowBuilder};
+
+/// 造一个带真实 SQLite 的 mock 应用，外加一篇文章的 id。
+///
+/// **为什么要真的建一篇文章**：`get_variants` 是**唯一一条能成功返回**的命令
+/// （它只读库、不调模型、不碰剪贴板、不弹对话框）。
+/// 有它，这条测试才不只是「全都报错」——
+/// 能证明整条链路（webview → 命令 → 领域层 → SQLite）**真的跑通了**。
+fn mock_app(dir: &Path) -> (tauri::App<MockRuntime>, i64) {
+    let pool = db::open(&dir.join("ipc.db")).expect("打开数据库");
+    let store = SettingsStore::new(dir.join("settings.json"));
+
+    // **先建人设与文章**（走领域层的函数，**不写裸 SQL**）。
+    let profile = ip_profile::save(
+        &pool,
+        &IpProfile {
+            name: "测试人设".into(),
+            domain: "职场".into(),
+            persona: "说人话".into(),
+            ..Default::default()
+        },
+    )
+    .expect("存人设");
+    let conn = db::conn(&pool).expect("取连接");
+    let article = article::insert(
+        &conn,
+        &Article {
+            ip_id: profile.id,
+            title: "标题".into(),
+            content_md: "正文".into(),
+            status: "draft".into(),
+            ..Default::default()
+        },
+    )
+    .expect("建文章");
+    drop(conn);
+
+    let app = mock_builder()
+        .manage(AppState::new(pool, store))
+        .invoke_handler(tauri::generate_handler![
+            rewrite::rewrite_article,
+            rewrite::get_variants,
+            rewrite::export_article,
+            rewrite::copy_to_clipboard,
+        ])
+        .build(mock_context(noop_assets()))
+        .expect("构建 mock 应用");
+    // mock_context 里没有默认窗口，invoke 需要一个 webview 来收 IPC 消息
+    WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("创建主窗口");
+    (app, article.id)
+}
+
+/// 发一条 invoke，返回 JSON 结果（成功是 Ok，失败是 Err）。
+fn invoke(app: &tauri::App<MockRuntime>, cmd: &str, body: Value) -> Result<Value, Value> {
+    let webview = app.get_webview_window("main").expect("取主窗口");
+    get_ipc_response(
+        &webview,
+        InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "http://tauri.localhost".parse().unwrap(),
+            body: InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        },
+    )
+    .map(|body| body.deserialize::<Value>().expect("响应应是合法 JSON"))
+}
+
+/// 错误文案里有没有「missing required key」。
+///
+/// **这是 tauri 运行期拒绝参数时的那句话**
+/// （`tauri/src/ipc/command.rs`：`command {name} missing required key {key}`）。
+fn is_missing_key(err: &Value) -> bool {
+    err.to_string().contains("missing required key")
+}
+
+/// camelCase 的键必须被收下。
+///
+/// **断言的是「没有 missing required key」**，不是「成功」——
+/// 这几个命令都会因为业务原因失败（文章不存在、没有版本、文本为空），
+/// 但那说明**键名对上了、命令跑起来了**。
+#[test]
+fn camel_case_keys_are_accepted() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let (app, article_id) = mock_app(dir.path());
+
+    // **唯一一条能成功返回的命令**：这篇还没有任何版本 → 空列表。
+    let list = invoke(&app, "get_variants", json!({ "articleId": article_id }))
+        .expect("get_variants 应成功");
+    assert_eq!(
+        list.as_array().expect("应是数组").len(),
+        0,
+        "刚建的文章还没有平台版本"
+    );
+
+    // **改写用一个不存在的文章 id**：它会在**读文章那一步**就拒绝，
+    // 于是**不会调模型、不会扣当天的次数闸门、不会起后台任务**。
+    // 这条断言要的就是「键名被收下了、命令跑到了业务逻辑里」。
+    let err = invoke(
+        &app,
+        "rewrite_article",
+        json!({ "articleId": 999_999, "platform": "wechat" }),
+    )
+    .expect_err("文章不存在应报错");
+    assert!(
+        !is_missing_key(&err),
+        "camelCase 的 articleId 应被收下，实际错误: {err}"
+    );
+
+    // **导出**：这篇没有那个平台的版本 → 报错。
+    // **这条特别重要**：版本查找在 `app.dialog()` **之前**，
+    // 所以在 mock runtime 里（没装对话框插件）也不会 panic。
+    let err = invoke(
+        &app,
+        "export_article",
+        json!({ "articleId": article_id, "platform": "wechat" }),
+    )
+    .expect_err("没有版本应报错");
+    assert!(
+        !is_missing_key(&err),
+        "camelCase 的 articleId 应被收下，实际错误: {err}"
+    );
+    assert!(
+        err.to_string().contains("没有"),
+        "错误文案要说清缺了什么，实际: {err}"
+    );
+
+    // **复制**：空文本 → 守卫报错（**在碰剪贴板之前**）。
+    let err = invoke(&app, "copy_to_clipboard", json!({ "text": "   " }))
+        .expect_err("空文本应报错");
+    assert!(
+        !is_missing_key(&err),
+        "camelCase 的 text 应被收下，实际错误: {err}"
+    );
+}
+
+/// snake_case 的键必须被拒。
+///
+/// **这是这条测试存在的另一半**：camelCase 通过还不够——
+/// 万一宏的转换坏了、或者哪次重构把形参改名了，
+/// snake_case 也可能被收下（那前端与后端就各说各话了）。
+#[test]
+fn snake_case_keys_are_rejected() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let (app, article_id) = mock_app(dir.path());
+
+    for (cmd, body) in [
+        ("get_variants", json!({ "article_id": article_id })),
+        (
+            "rewrite_article",
+            json!({ "article_id": 999_999, "platform": "wechat" }),
+        ),
+        (
+            "export_article",
+            json!({ "article_id": article_id, "platform": "wechat" }),
+        ),
+        ("copy_to_clipboard", json!({ "txet": "内容" })),
+    ] {
+        let err = invoke(&app, cmd, body).expect_err("snake_case 的键应被拒");
+        assert!(
+            is_missing_key(&err),
+            "{cmd} 收到 snake_case 的键时应报 missing required key，实际: {err}"
+        );
+    }
+}
+```
+
+- [ ] **Step 2：给假服务器加「记请求头」的能力**
+
+`src-tauri/tests/llm_client.rs` 的 `FakeServer` 结构体里，**加一个字段**：
+
+```rust
+    /// 收到的请求头（按到达顺序）。
+    heads: Arc<Mutex<Vec<String>>>,
+```
+
+并在 `impl FakeServer` 里加一个方法：
+
+```rust
+    /// 收到的全部请求头。
+    fn heads(&self) -> Vec<String> {
+        self.heads.lock().expect("锁请求头").clone()
+    }
+```
+
+`start_server` 里，**加一个共享的 heads 缓冲**，并把它一起传进工作线程：
+
+```rust
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let heads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = bodies.clone();
+    let recorded_heads = heads.clone();
+```
+
+工作线程里那一行，**从「只读 body」改成「读头 + 读 body」**：
+
+```rust
+                        // **先读完请求（含 body），再写响应**。
+                        let (head, body) = read_request(&mut stream);
+                        recorded_heads.lock().expect("锁请求头").push(head);
+                        recorded.lock().expect("锁请求体").push(body);
+```
+
+`FakeServer` 的构造处，**多带一个字段**：
+
+```rust
+    FakeServer {
+        addr,
+        heads,
+        bodies,
+        handle,
+    }
+```
+
+- [ ] **Step 3：把 `read_request_body` 改成同时返回请求头**
+
+**把现有的 `read_request_body` 整个换成下面这个**（**函数名也改了**，
+因为它现在返回的不只是 body）：
+
+```rust
+/// 读完一次请求，返回它的**请求头**与 **body**。
+///
+/// **为什么连请求头一起返回**：模型服务的 API Key 走
+/// `Authorization: Bearer <key>` 头（`infra/llm.rs` 的 `req.bearer_auth(key)`），
+/// 而这条头**只在请求头里**——不把头读出来，就没有任何办法断言它。
+///
+/// **早先这条护栏整个仓库都缺**：把 `bearer_auth` 那行删掉，
+/// 所有测试照样全绿，而真机上就是「401 未授权」。
+fn read_request(stream: &mut TcpStream) -> (String, String) {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return (String::new(), String::new()),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+            }
+            Err(_) => return (String::new(), String::new()),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut body = buf[head_end..].to_vec();
+    if let Some(want) = content_length_of(&head) {
+        while body.len() < want {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+    }
+    (
+        head,
+        String::from_utf8_lossy(&body).into_owned(),
+    )
+}
+```
+
+再在 `content_length_of` **下面**加一个取任意请求头的 helper：
+
+```rust
+/// 从请求头里取某个头的值（**大小写不敏感**）。
+fn header_of(head: &str, name: &str) -> Option<String> {
+    // 跳过请求行（它里面也可能带冒号）。
+    head.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case(name) {
+            Some(v.trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+```
+
+- [ ] **Step 4：加 `Authorization` 头的断言**
+
+在 `src-tauri/tests/llm_client.rs` 的**末尾**加：
+
+```rust
+/// **API Key 必须走 `Authorization: Bearer <key>` 头**。
+///
+/// 这条护栏全仓都缺过：把 `infra/llm.rs` 里的 `req.bearer_auth(key)` 删掉，
+/// **所有测试照样全绿**——而真机上就是「401 未授权」，
+/// 而且报错是英文的「Incorrect API key」，用户完全看不懂。
+///
+/// **键用 ASCII**：请求头的值必须是可见 ASCII，
+/// 拿中文当 key 会在 reqwest 那边直接构造不出头值。
+#[tokio::test]
+async fn the_api_key_is_sent_as_a_bearer_token() {
+    let server = start_server(
+        Arc::new(|_| sse_response(&[(&content_line("正文"), Duration::ZERO)])),
+        1,
+    );
+    let client = OpenAiCompatClient::new(
+        server.base_url(),
+        Some("sk-test-123456".to_string()),
+        TIMEOUT_SECS,
+    )
+    .expect("建客户端");
+
+    let (_seen, cb) = sink();
+    let _text = client.stream(&request(), cb).await.expect("流式生成应成功");
+    let heads = server.heads();
+    server.join();
+
+    assert_eq!(heads.len(), 1, "服务端应收到一次请求，实际: {heads:?}");
+    let auth = header_of(&heads[0], "authorization").expect("请求里应带 Authorization 头");
+    assert_eq!(
+        auth, "Bearer sk-test-123456",
+        "API Key 必须以 Bearer 形式发出去"
+    );
+}
+```
+
+- [ ] **Step 5：门禁 + 提交**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
+```
+
+**变异验证**（三条都要做）：
+
+1. 把 `infra/llm.rs` 里 `req = req.bearer_auth(key);` 那一行删掉 →
+   `the_api_key_is_sent_as_a_bearer_token` 必须红 → `cp` 备份还原 → 绿。
+2. 把 `commands/rewrite.rs` 里 `get_variants` 的形参 `article_id` 改成 `aid` →
+   `camel_case_keys_are_accepted` 必须红（变成 "missing required key articleId"）→ 还原 → 绿。
+3. 把 `commands/rewrite.rs` 里 `get_variants` 的形参改成
+   `#[tauri::command(rename_all = "snake_case")] article_id`（**显式覆盖宏的默认值**）→
+   `snake_case_keys_are_rejected` 必须红 → 还原 → 绿。
+
+```bash
+git add src-tauri/tests/ipc_contract.rs src-tauri/tests/llm_client.rs
+git commit -m "test(contract): IPC 参数名与 Authorization 头的契约护栏"
+```
+
+---
+
+---
+
+## Task 12：验收
+
+**Files:**
+- Modify: `docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md`（切片表里 S4 那一行）
+- Modify: `docs/superpowers/plans/2026-12-10-s3-generate-qc.md`（推迟项登记：挂在 S4 的 8 条标成「已处置」；裸 SQL 那条改挂 S5）
+- Modify: `docs/superpowers/plans/2026-12-10-s4-platform-rewrite.md`（本文件：把本任务与前 11 个任务的清单勾上）
+
+- [ ] **Step 1：跑全量 Rust 测试**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
+```
+
+Expected: 全绿，退出码 0。
+
+**记下 Rust 测试的总数**（Step 6 要写进总览计划）。
+
+> `cargo test` 的输出里若有 `ignored`，要确认那不是本切片新增的。
+> 本切片**不允许**有被忽略的测试——每条测试都是护栏，忽略掉等于拆护栏。
+
+- [ ] **Step 2：跑 Rust 门禁**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
+```
+
+Expected: 退出码 0（**一条 warning 都不许有**）。
+
+- [ ] **Step 3：跑前端门禁**
+
+```bash
+pnpm test
+pnpm exec vue-tsc --noEmit
+pnpm build
+```
+
+Expected: 三条命令全部退出码 0。
+
+> **不要写组件测试**——本机 vitest 是 `environment: 'node'`（没有 DOM），
+> 全局约定第 5 条明令不许写组件测试。前端测试只覆盖 store 与 API 封装。
+
+**记下前端测试的总数**（Step 6 要写进总览计划）。
+
+- [ ] **Step 4：计划与仓库对得上**
+
+```bash
+python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s4-platform-rewrite.md --check
+```
+
+Expected: 退出码 0。
+
+> **如果这一步报「块的首行与仓库文件首行不一致」**：
+> 说明 `Create:` 文件在实现时首行被改动过（多半是加了/删了一行文件头注释）。
+> **不要改仓库去迁就计划**——计划里的代码块才是这次实现的**契约**。
+> 把仓库那个文件改成与计划一致（或者反过来把计划改成与仓库一致，但要逐字对）。
+
+- [ ] **Step 5：真机验证（**人工**）**
+
+> **这一步必须由人在真机上做**——它要启 GUI、点按钮、看剪贴板、选保存位置。
+> 自动化代理**做不了**这一步，也不许把它算成「已通过」。
+> 代理应该把它标成**待人工验收**，并在最终报告里如实写明
+> 「Step 5 未执行，需人工在真机上确认」，而不是谎称通过。
+
+```bash
+pnpm tauri dev
+```
+
+按顺序走一遍：
+
+1. 应用能启动，**全程无 panic**；
+2. 打开「创作台」→ 打开一篇已有正文的文章；
+3. 中间那一栏的「平台版本」卡片里，**四个 tab 都在**（公众号 / 小红书 / 知乎 / 头条），
+   点开一个还没生成过的 tab → 出现「生成 XX 版」按钮；
+4. 点「生成公众号版」→ **流式**逐字出现（不是转圈等半天）；
+5. 生成完 → 这一版显示标题、字数、正文，三个按钮（复制 / 导出 MD / 重新生成）；
+6. **再点另一个 tab** → 它也各自生成一版（**四版互不干扰**）；
+7. **切回第一个 tab** → 内容**还在**，**没有重新调模型**（这就是「缓存复用」）；
+8. 点「复制」→ 到记事本里 `Ctrl+V` → **粘出来的就是这一版的正文**；
+9. 点「导出 MD」→ 弹**保存对话框** → 选位置 → 得到一个 `.md` 文件，
+   **打开看内容**：正文完整、可以直接发布；
+10. 点「重新生成」→ **重新调一次模型**（流式再走一遍），内容会变；
+11. 把正文改一个字 → 点「保存」→ **回到「平台版本」卡片，各 tab 回到「还没有版本」**
+    （旧版本作废了——正文变了，旧稿就是过期稿）；
+12. 打开「人设配置」页 → **结尾标志词**与**禁用词整词匹配**两个新设置项都在，
+    改一下 → 回创作台 → 质检结果按新设置走。
+
+第 7 条与第 11 条是本切片的**核心验收点**；
+第 8 条与第 9 条是「导出可直接发布」这条验收标准的落点。
+
+- [ ] **Step 6：更新总览计划的 S4 行**
+
+`docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md` 的切片表里，
+把 S4 那一行的状态从「未开始」改成「✅ 已验收（NN Rust + NN 前端测试）」：
+
+```
+| S4 | `2026-12-10-s4-platform-rewrite.md` | 平台改写 + 导出 MD + 剪贴板 | 一稿四版，导出可直接发布 | ✅ 已验收（NN Rust + NN 前端测试） |
+```
+
+> NN 填 Step 1 与 Step 3 的**实际**数字，不要抄计划里的预估。
+
+**并在总览计划的「推迟项登记」里处置本切片相关的行**：
+
+- 有一条是「终审 P2-13：全仓没有一条断言守住 `Authorization` 头」——
+  它原先挂在 S3 的补充登记里（`2026-12-10-s3-generate-qc.md` 的「补丁包 R 复审里剩下的推迟项」表），
+  **本切片做掉了**（Task 11）。在 S3 计划那张表里把它那行的「什么时候处置」从
+  「S4」改成「**S4 已处置**（`tests/llm_client.rs` 的 `the_api_key_is_sent_as_a_bearer_token`）」。
+
+- 「`src-tauri/tests/**` 里仍有裸 SQL」那一行（同样在 S3 计划的「补丁包 R」表里）：
+  它的「什么时候处置」原本写的是「S4：S4 要加迁移与更多表，那时一并搬」。
+  **本切片不做**——S4 **不加表也不加迁移列**，没有「一并搬」的时机。
+  把那一行改成：
+
+```
+| `src-tauri/tests/**` 里仍有裸 SQL，跨三个文件 | 那是 S0/S2 遗留，不是 S3 引入的；搬它们要跨 5 个实体的 domain 层一起动，是一次独立的搬迁 | **S5**：S5 要加 `publish_record` 的写入路径（`domain/publish_record.rs` 到那时才存在），那时一并搬 |
+```
+
+  > **不许在本切片顺手搬**。搬它要动 5 个实体的 domain 层，
+  > 而 S4 验收标准里没有这一条——中途加进来会让本切片的验收失去意义。
+
+- 「质检审查里剩下的推迟项」那张表里的 4 条（结尾标志词可配置 / 禁用词整词匹配 + 通配 /
+  人设一致性三档 / 词表切分规则）——**本切片做掉了**（Task 2 / 3 / 4）。
+  把这 4 行的「什么时候处置」列都改成「**S4 已处置**」，并在「为什么本切片不改」那一列
+  后面补一句本切片的做法（**不要删掉原来那一列**——那是这段历史的记录）：
+
+| 原行 | 补一句 |
+|---|---|
+| 结尾互动段只认 6 个硬编码标志词 | **S4 已处置**：标志词做成了 `ip_profile.ending_markers` 列（迁移 003），可配置、可留空回退默认；人设配置页有输入框 |
+| 禁用词是子串匹配 | **S4 已处置**：加了 `ip_profile.banned_whole_word` 开关与 `*` 通配；整词匹配用 `jieba-rs` 分词 |
+| `persona_ok` 只有两档 | **S4 已处置**：质检报告加了 `persona_checked` 字段，人设没设固定观点与口头禅时是「未检查」而不是「一致」 |
+| 禁用词表切分不按空格 | **S4 已处置**：词表切分新规则（中文按标点与顿号切，英文短语按空格保留） |
+
+- 「Task 18 复审里剩下的推迟项」表里的「流式的中继段没有断言」那行——
+  **本切片做掉了**（Task 8）。把它的「什么时候处置」列改成
+  「**S4 已处置**（`tests/stream_contract.rs` + `tests/fixtures/stream_contract.json`，
+  两端对着同一份 fixture 断言）」。
+
+- 「Task 19 复审里剩下的推迟项」表里的「`generate_article` 的参数名没有断言」那行——
+  **本切片做掉了**（Task 11）。把它的「什么时候处置」列改成
+  「**S4 已处置**（`tests/ipc_contract.rs`：camelCase 键必须通过、snake_case 键必须被拒）」。
+
+- [ ] **Step 7：如实汇总「哪些改动没有自动化测试」**
+
+在最终报告里**逐条列出**本切片里**没有自动化测试**的改动，并说明为什么。
+本切片至少有以下几条（Task 10 明确交代过）：
+
+| 改动 | 为什么没有自动化测试 |
+|---|---|
+| `src/pages/Studio.vue` 的 tab 切换触发生成（`onTabChange` → `openFor`） | 组件测试被全局约定第 5 条禁掉（本机 vitest 是 `environment: 'node'`，没有 DOM） |
+| `src/pages/Studio.vue` 的保存后作废旧版本（`onSave` → `varStore.invalidate()`） | 同上。**它的语义在 `stores/__tests__/variant.test.ts` 的「保存正文后旧版本要作废」那条里有覆盖**，但那测的是 store 层，不是页面层 |
+| `src/pages/Studio.vue` 的「复制」「导出 MD」按钮的点击绑定 | 同上。命令本身在 `tests/ipc_contract.rs` 里有契约护栏 |
+| `src/pages/IpProfile.vue` 的两个新设置项的输入 | 同上。字段的往返在 `src/stores/__tests__/ip.test.ts` 里有覆盖 |
+| Step 5 的真机点击 | GUI 交互，只能人工做 |
+
+**不许把「没写自动化测试」这件事藏起来。**
+
+- [ ] **Step 8：提交**
+
+```bash
+git add docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md \
+        docs/superpowers/plans/2026-12-10-s3-generate-qc.md \
+        docs/superpowers/plans/2026-12-10-s4-platform-rewrite.md
+git commit -m "docs: S4 切片验收完成"
+```
+
+---

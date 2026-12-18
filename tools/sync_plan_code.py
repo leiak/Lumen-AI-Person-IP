@@ -16,6 +16,11 @@
 - 同一个文件在计划里出现多次（`domain/mod.rs`、`models.rs`……）时，
   各处代码块是**逐步演进**的，全量替换会把「未来状态」抹成「当前状态」。
 
+**每个 Create 文件只有第一个代码块参与同步**：
+Create 标记后面紧跟的那块就是「整个文件」，
+再往后的块多半是「在这个文件里加这段」的局部片段——**局部片段不许被整文件替换掉**。
+（局部片段即使首行碰巧与仓库文件首行相同，也一律跳过。）
+
 安全性：只有当代码块首行与仓库文件首行**完全一致**时才替换，
 否则跳过（宁可不同步，也不要同步错文件）。
 
@@ -96,6 +101,7 @@ def main():
 
     changed = []
     edits = []  # (内容起始行号, 内容结束行号, 新内容)
+    seen_create = set()  # 已经同步过的 Create 文件（每个只认第一块）
 
     for fence_line, cs, ce, lang in blocks:
         # 找前面最近的标记
@@ -110,6 +116,10 @@ def main():
         rel, is_create = cand
         if not is_create:
             continue
+        # 每个 Create 文件只认**第一块**：后面的是局部片段，整文件替换会抹掉它们。
+        if rel in seen_create:
+            continue
+        seen_create.add(rel)
         full = os.path.join(REPO_ROOT, rel)
         if not os.path.isfile(full):
             continue
