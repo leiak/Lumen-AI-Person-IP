@@ -3377,6 +3377,7 @@ git commit -m "feat(rewrite): 领域层的改写提示词、解析与版本存�
 - Modify: `src-tauri/src/commands/article.rs`（把 5 个 helper 改成 `pub(crate)`；加 `stream_chunk` 纯函数）
 - Modify: `src-tauri/src/lib.rs`（注册 4 个新命令）
 - Modify: `src-tauri/Cargo.toml`（加 `arboard`）
+- Modify: `src-tauri/src/infra/config.rs`（把 `io_error` 提成 `pub(crate)`，导出文件失败时用它把系统原因映射成中文）
 - Test: `src-tauri/src/commands/rewrite.rs`（`mod tests`）
 
 **四个命令**：
@@ -3537,6 +3538,35 @@ pub fn stream_chunk(
 并把命令里**手写 `StreamChunk { ... }` 的地方**改成调它：
 `generate_article` 的 `chunk_sink` 与 `ready_sink`、`regenerate_section` 的分片。
 
+- [ ] **Step 3b：`infra/config.rs` 把 `io_error` 提成 `pub(crate)`**
+
+`src-tauri/src/infra/config.rs` 里已经有一个把系统原因映射成中文的私有函数：
+
+```rust
+fn io_error(action: &str, e: &std::io::Error) -> String {
+    tracing::debug!(error = %e, "{}", action);
+    let reason = match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "没有权限",
+        std::io::ErrorKind::NotFound => "路径不存在",
+        std::io::ErrorKind::AlreadyExists => "路径已存在",
+        std::io::ErrorKind::StorageFull => "磁盘空间不足",
+        std::io::ErrorKind::InvalidData => "数据格式不对",
+        _ => "系统错误",
+    };
+    format!("{action}: {reason}")
+}
+```
+
+导出 `.md` 文件时**要的就是这个映射**（「写入文件失败: 没有权限」比
+把 `std::io::Error` 的英文原文甩给用户强），所以把它提成 `pub(crate)`：
+
+```rust
+pub(crate) fn io_error(action: &str, e: &std::io::Error) -> String {
+```
+
+**只改可见性，不改函数体**——函数体是「哪几种原因对应哪句中文」的契约，
+改了它，设置读写那条路径上的文案也跟着变。
+
 - [ ] **Step 4：写 `src-tauri/src/commands/rewrite.rs`**
 
 创建 `src-tauri/src/commands/rewrite.rs`：
@@ -3564,6 +3594,7 @@ use crate::domain::ip_profile;
 use crate::domain::platform;
 use crate::domain::rewrite;
 use crate::domain::task_run;
+use crate::infra::config::io_error;
 use crate::infra::db::DbPool;
 use crate::infra::llm::{ChunkSink, LlmRequest, OpenAiCompatClient, TextGenerator};
 use crate::models::{IpProfile, Platform, PlatformVariant, Progress, TaskRun, VariantChunk, VariantReady};
@@ -3824,12 +3855,16 @@ pub async fn export_article<R: Runtime>(
         .await
         .ok_or_else(|| "保存对话框没有返回结果".to_string())?
         .ok_or_else(|| "没有选择保存位置".to_string())?;
-    let path = picked
-        .into_path()
-        .map_err(|e| format!("无法解析保存位置: {e}"))?;
+    let path = picked.into_path().map_err(|e| {
+        // **英文原文只进日志**：用户看到的是中文，细节留在 `tracing` 里。
+        tracing::debug!(error = %e, "解析保存位置失败");
+        "无法解析保存位置".to_string()
+    })?;
 
     let md = rewrite::to_markdown(&variant);
-    std::fs::write(&path, md.as_bytes()).map_err(|e| format!("写入文件失败: {e}"))?;
+    // **用 `io_error` 把系统原因映射成中文**：裸的 `std::io::Error`
+    // 打印出来是英文（"Access is denied"），用户看不懂。
+    std::fs::write(&path, md.as_bytes()).map_err(|e| io_error("写入文件失败", &e))?;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -3841,11 +3876,16 @@ pub async fn copy_to_clipboard(text: String) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("要复制的内容不能为空".to_string());
     }
-    let mut clipboard =
-        arboard::Clipboard::new().map_err(|e| format!("打开系统剪贴板失败: {e}"))?;
-    clipboard
-        .set_text(text)
-        .map_err(|e| format!("写入系统剪贴板失败: {e}"))?;
+    // **英文原文只进日志**：`arboard` 的错误是英文，
+    // 用户看到的是中文，细节留在 `tracing` 里。
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| {
+        tracing::debug!(error = %e, "打开系统剪贴板失败");
+        "打开系统剪贴板失败".to_string()
+    })?;
+    clipboard.set_text(text).map_err(|e| {
+        tracing::debug!(error = %e, "写入系统剪贴板失败");
+        "写入系统剪贴板失败".to_string()
+    })?;
     Ok(())
 }
 
