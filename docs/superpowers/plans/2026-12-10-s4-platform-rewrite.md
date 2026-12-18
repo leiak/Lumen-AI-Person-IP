@@ -4274,10 +4274,13 @@ mod tests {
 
     #[test]
     fn the_variant_chunk_has_the_expected_shape() {
-        let c = variant_chunk(12, 7, Platform::Wechat, "片段", false);
+        // **平台用 `Zhihu`**：下面那条变异要靠它抓——
+        // 把平台写死成 `Wechat`（看着像那么回事，实际全错），
+        // 用 `Wechat` 当期望值就抓不住了。
+        let c = variant_chunk(12, 7, Platform::Zhihu, "片段", false);
         assert_eq!(c.task_id, 12);
         assert_eq!(c.article_id, 7);
-        assert_eq!(c.platform, Platform::Wechat);
+        assert_eq!(c.platform, Platform::Zhihu);
         assert_eq!(c.delta, "片段");
         assert!(!c.done);
     }
@@ -4320,6 +4323,41 @@ mod tests {
 **注意**：`OpenAiCompatClient::new` 的第二个参数是 `Option<String>`（`api_key` 返回 `Option<String>`）——
 **按该文件里现成的调用写法改**。
 
+- [ ] **Step 4b：给 `run_rewrite_job` 加一条「顺序」测试**
+
+上面那句注释说「完成回执的出口做成注入的 sink：这样『先落库、再发回执』的顺序能测」——
+**不许只留一句注释**：注释里说能测、实际上没有那条测试，下一个人就会以为
+「顺序已经有人守着了」。
+
+**在 `commands/rewrite.rs` 的 `mod tests` 里加**（`#[tokio::test]`）：
+
+- 造临时库：`crate::infra::db::open(&dir.path().join("ip.db"))`
+  （照抄 `commands/article.rs` 测试里 `temp_pool` 的写法）。
+- 造人设：`ip_profile::save(&pool, &profile)`（`IpProfile` 用 `..Default::default()` 补齐）。
+- 造任务行：`task_run::start_with_id(&c, id, JOB_GENERATE)`——
+  **`run_rewrite_job` 不会自己建任务行**，没有它的话
+  `write_task_result` 写不进去，进度文案会变成「（任务结果未能写入数据库）」。
+- 造一篇文章：`article::insert(&c, &Article { ip_id, title, content_md, ..Default::default() })`
+  ——`article::insert` 是**公开 API**，**不许写 SQL**（SQL 只许出现在 `domain/<实体>.rs`）。
+- 造一个假 generator：照抄 `commands/article.rs` 测试里 `FakeGenerator` 的写法
+  （`impl TextGenerator`，能返回固定文本、也能返回失败）。
+
+**断言三件事**：
+
+1. **版本真的落库了**：`article::get_variants(&c, article.id)` 读得到那一版
+   （平台对得上、正文对得上）——「界面说已生成，库里没有」是最坏的那种不一致。
+2. **回执先于终态进度**：把回执与进度记进**同一份日志**（照抄
+   `commands/article.rs` 测试里 `EventLog` 的写法），断言
+   「回执」的位置在「终态进度」之前——**前端靠这个顺序区分成功与失败**
+   （终态进度不带详情）。
+3. **失败路径不发回执、但发终态进度**：让假 generator 返回失败 →
+   断言**没有**回执、**有**终态进度（`done = true`）。
+   少了这条，失败路径漏发终态进度时**界面会永远转圈**。
+
+> **可以照抄 `commands/article.rs` 测试里的写法**（`FakeGenerator` / `EventLog` / `sinks`），
+> 但**不要**去改 `commands/article.rs` 的测试模块的可见性——
+> 那是另一个模块的私有测试工具，动它会让两个模块的测试互相牵扯。
+
 - [ ] **Step 5：`commands/mod.rs` 加模块**
 
 ```rust
@@ -4345,12 +4383,19 @@ cargo test --manifest-path src-tauri/Cargo.toml -j 1
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
 ```
 
-**变异验证**（两条都要做）：
+**变异验证**（三条都要做，每条都是「改了行为 → 对应测试红 → `cp` 备份还原 → 绿」）：
 
 1. 把 `variant_chunk` 里的 `delta: delta.to_string()` 改成 `delta: String::new()` →
-   `the_variant_chunk_has_the_expected_shape` 必须红 → `cp` 备份还原 → 绿。
-2. 把 `variant_chunk` 结构体里的 `platform` 字段名改成 `plat` →
-   `the_variant_chunk_serializes_with_camel_case_keys` 必须红 → 还原 → 绿。
+   `the_variant_chunk_has_the_expected_shape` 必须红。
+2. 把 `variant_chunk` 里的 `task_id` 与 `article_id` **互换** →
+   `the_variant_chunk_has_the_expected_shape` 必须红（两个 id 装错位置，
+   前端会把分片挂到别的文章上）。
+3. 把 `variant_chunk` 里的 `platform: platform` 写成 `platform: Platform::Wechat`
+   （**写死**）→ `the_variant_chunk_has_the_expected_shape` 必须红
+   （那条测试期望的是 `Zhihu`——写死就抓得住）。
+
+> **不许拿「改字段名」当变异**：改字段名会**编译不过**，
+> 那是构建失败，不是「测试变红」——门禁要的是后者。
 
 ```bash
 git add src-tauri/src/commands/rewrite.rs src-tauri/src/commands/mod.rs \
