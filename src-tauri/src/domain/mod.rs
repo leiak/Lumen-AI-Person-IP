@@ -2,6 +2,7 @@ pub mod article;
 pub mod banned;
 pub mod classify;
 pub mod collector;
+pub mod ending;
 pub mod fingerprint;
 pub mod generate;
 pub mod ip_profile;

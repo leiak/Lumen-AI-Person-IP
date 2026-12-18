@@ -1,3 +1,4 @@
+use crate::domain::ending;
 use crate::models::IpProfile;
 use serde::{Deserialize, Serialize};
 
@@ -178,7 +179,7 @@ pub fn build(profile: &IpProfile, options: &PromptOptions<'_>) -> PromptPreview 
 
     let banned_topics = list_text(profile.banned_topics.as_deref(), "无");
     let banned_words = list_text(profile.banned_words.as_deref(), "无");
-    let constraint = render(
+    let mut constraint = render(
         CONSTRAINT_TEMPLATE,
         &[
             ("banned_topics", &banned_topics),
@@ -187,6 +188,24 @@ pub fn build(profile: &IpProfile, options: &PromptOptions<'_>) -> PromptPreview 
             ("structure", DEFAULT_STRUCTURE),
         ],
     );
+
+    // **用户自定义了结尾标志词时，要把那一份告诉模型。**
+    //
+    // **为什么必须告诉**：质检只认用户自己定的那一份（`ending::markers`），
+    // 而模型不知道用户定了什么 → 模型照旧写「欢迎在评论区留言」，
+    // 质检一看「欢迎」「留言」都不在自定义词表里 →
+    // **每一篇都被判成「结构不完整：缺少结尾互动段」**。
+    // 用户想「关掉误杀的默认词」，实际换来了 100% 漏报。
+    //
+    // **只在用户自定义时才加这一行**：默认那 6 个词模型自己就会写
+    // （提示词里已经有「结尾互动段」这个结构要求），
+    // 给所有人加这一行会改变所有人的生成结果——那是另一件事，不在本切片里。
+    if let Some(markers) = ending::custom_markers(profile) {
+        constraint.push_str(&format!(
+            "\n结尾互动段标志词：{}（结尾请用其中之一）",
+            markers.join("、")
+        ));
+    }
 
     let directives = fallback_text(options.directives, NO_DIGEST_HINT);
     let history = render(HISTORY_TEMPLATE, &[("directives", &directives)]);
@@ -351,6 +370,45 @@ mod tests {
         let preview = build(&profile(), &PromptOptions::default());
         assert!(preview.constraint.contains("政治"), "约束段：{}", preview.constraint);
         assert!(preview.constraint.contains("第一"), "约束段：{}", preview.constraint);
+    }
+
+    /// **用户自定义的结尾标志词要进约束段**——
+    /// 模型不知道用户定了什么，就会照旧写默认那几个词，
+    /// 而质检只认用户自己定的那一份，于是每一篇都被判成「结构不完整」。
+    #[test]
+    fn custom_ending_markers_reach_the_constraint_segment() {
+        let mut p = profile();
+        p.ending_markers = Some("评论区见, 欢迎留言".into());
+        let preview = build(&p, &PromptOptions::default());
+        assert!(
+            preview.constraint.contains("评论区见"),
+            "约束段应带上自定义标志词：{}",
+            preview.constraint
+        );
+        assert!(
+            preview.constraint.contains("欢迎留言"),
+            "约束段应带上自定义标志词：{}",
+            preview.constraint
+        );
+        assert!(
+            preview.full.contains("评论区见"),
+            "完整提示词里也应有这一行：{}",
+            preview.full
+        );
+    }
+
+    /// **没自定义时，提示词一个字都不许多**。
+    ///
+    /// 默认那 6 个词模型自己就会写（提示词里已经有「结尾互动段」这个结构要求），
+    /// 给所有人加这一行会改变所有人的生成结果。
+    #[test]
+    fn no_custom_ending_markers_leaves_the_prompt_untouched() {
+        let preview = build(&profile(), &PromptOptions::default());
+        assert!(
+            !preview.constraint.contains("结尾互动段标志词"),
+            "没自定义时约束段不该多这一行：{}",
+            preview.constraint
+        );
     }
 
     /// 四段顺序固定——顺序变了会让「定位问题」这件事失效。

@@ -19,7 +19,7 @@ pub struct IpProfile {
     pub banned_words: Option<String>,
     /// 结尾互动段的标志词。
     ///
-    /// `None` 或空白 = 用 `domain::qc::ENDING_MARKERS` 那 6 个默认词；
+    /// `None` 或空白 = 用 `domain::ending::DEFAULT_MARKERS` 那 6 个默认词；
     /// 非空 = **只用**这一份（替换默认，不是追加）。
     ///
     /// **分隔符**：逗号、顿号、分号、中文逗号/分号，或换行。

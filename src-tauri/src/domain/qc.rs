@@ -1,4 +1,5 @@
 use crate::domain::banned;
+use crate::domain::ending;
 use crate::domain::prompt;
 use crate::domain::similarity;
 use crate::models::{IpProfile, QualityReport};
@@ -17,44 +18,6 @@ pub struct QcInput<'a> {
 
 /// 最少几个小节才算「结构完整」。
 pub const MIN_SECTIONS: usize = 3;
-
-/// 结尾互动段的标志词。
-///
-/// **为什么用标志词而不是「必须以问号结尾」**：实测模型的结尾互动段是
-/// 「欢迎在评论区留言，一起交流、共同成长！」——以感叹号收尾。
-/// 只认问号会把正常的稿子全判成结构残缺。
-pub const ENDING_MARKERS: [&str; 6] = ["欢迎", "留言", "评论", "一起交流", "你怎么看", "求评论"];
-
-/// 取「结尾互动段的标志词」。
-///
-/// **用户填了就只用用户填的**（替换，不是追加）：
-/// 默认那 6 个词太通用（「欢迎」「留言」正文里随便出现一次就算命中），
-/// 用户既然自己定了，就说明他要的就是那一份。
-/// 追加的话，用户永远也关不掉那些误杀的默认词。
-///
-/// **留空（`None` 或只有空白）= 用默认那 6 个。**
-pub fn ending_markers(profile: &IpProfile) -> Vec<String> {
-    let custom = profile
-        .ending_markers
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty());
-    match custom {
-        Some(raw) => {
-            let list: Vec<String> = raw
-                .split(['\n', '\r', ',', '，', '、', ';', '；'])
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if list.is_empty() {
-                ENDING_MARKERS.iter().map(|s| s.to_string()).collect()
-            } else {
-                list
-            }
-        }
-        None => ENDING_MARKERS.iter().map(|s| s.to_string()).collect(),
-    }
-}
 
 /// 只按换行切（口头禅与固定观点是**短语**，不能按顿号切碎）。
 pub fn split_lines(raw: &str) -> Vec<String> {
@@ -186,6 +149,10 @@ fn tail_chars(content: &str, n: usize) -> String {
 ///
 /// **模板命中按整篇正文找**（不是只找末尾 120 字）：
 /// 模板可能比 120 字长，也可能模型把它放在了稍微靠前一点的位置。
+///
+/// **标志词那份判据来自 `ending::markers`**（用户自定义的那一份，或默认那 6 个）——
+/// 它与提示词告诉模型的那一份是**同一个来源**：两边对不上，
+/// 模型写的结尾与这里认的结尾就会错开，于是每一篇都被判成「结构不完整」。
 pub fn has_ending_interaction(content: &str, profile: &IpProfile) -> bool {
     if let Some(tpl) = profile
         .ending_tpl
@@ -197,7 +164,7 @@ pub fn has_ending_interaction(content: &str, profile: &IpProfile) -> bool {
         return true;
     }
     let tail = tail_chars(content, 120);
-    ending_markers(profile).iter().any(|m| tail.contains(m))
+    ending::markers(profile).iter().any(|m| tail.contains(m))
 }
 
 /// 人设一致性：正文里命中的固定观点 / 口头禅。
@@ -666,7 +633,7 @@ mod tests {
     fn an_empty_marker_list_falls_back_to_the_defaults() {
         let mut p = profile();
         p.ending_markers = Some("   ".into());
-        assert_eq!(ending_markers(&p).len(), ENDING_MARKERS.len());
+        assert_eq!(ending::markers(&p).len(), ending::DEFAULT_MARKERS.len());
         assert!(has_ending_interaction("欢迎留言", &p));
     }
 }
