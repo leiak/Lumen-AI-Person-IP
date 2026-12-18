@@ -235,6 +235,10 @@ fn encode_json<T: serde::Serialize + ?Sized>(value: &T, what: &str) -> Result<St
 ///
 /// **但必须留一条日志**：数据坏了没人知道，用户只会看到「没有版本」，
 /// 永远查不到那列 JSON 已经烂了。
+///
+/// **写路径不许用这个**：见 [`decode_variants_strict`]——
+/// 那一列是整列覆盖的，写的时候把坏 JSON 当成「空列表」，
+/// 别的平台的版本就被无声抹掉了。
 pub fn decode_variants(raw: Option<&str>) -> Vec<PlatformVariant> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Vec::new();
@@ -244,6 +248,37 @@ pub fn decode_variants(raw: Option<&str>) -> Vec<PlatformVariant> {
         Err(err) => {
             tracing::warn!(error = %err, "平台版本那一列的 JSON 坏了，按没有版本处理");
             Vec::new()
+        }
+    }
+}
+
+/// **严格**解码 `article.variants` 那一列（**写路径用**）。
+///
+/// **与 [`decode_variants`] 只差一处**：坏 JSON 是**错误**，不是「没有版本」。
+///
+/// **为什么写路径不容忍**：那一列是**整列覆盖**的——
+/// 写路径要读出旧列表、往里加一版、再把整列写回去。
+/// 若把坏 JSON 当成「空列表」，这一写就把**别的平台的版本无声抹掉**，
+/// 而且**没有任何报错**（界面上那些版本卡片直接消失，用户还以为没生成过）。
+/// 读路径容忍是对的（坏数据不该让整篇文章打不开），
+/// **写路径必须知道旧列表是不是真的**。
+///
+/// **`None`（列是 NULL）与空串都算「没有版本」**：那不是「坏数据」，
+/// 只是「还没存过版本」——新文章就是这样，写进去不会丢任何东西。
+///
+/// **失败时只给中文文案**：英文的 serde 原文只进 [`tracing`] 日志。
+/// 文案里带**修复办法**（重新保存草稿会清空旧版本），
+/// 让用户自己能解开这个局面，而不是只看到一句「数据坏了」。
+pub fn decode_variants_strict(raw: Option<&str>) -> Result<Vec<PlatformVariant>, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    match serde_json::from_str::<Vec<PlatformVariant>>(s) {
+        Ok(vs) => Ok(vs),
+        Err(err) => {
+            // **英文原文只进日志**，不进用户可见文案。
+            tracing::error!(error = %err, "平台版本那一列的 JSON 坏了");
+            Err("已有的平台版本数据损坏，请先重新保存草稿以清空旧版本".to_string())
         }
     }
 }
@@ -548,6 +583,47 @@ mod tests {
     #[test]
     fn broken_json_reads_as_no_versions() {
         assert!(decode_variants(Some("{不是 json")).is_empty());
+    }
+
+    /// **严格解码：坏 JSON 是错误，不是「没有版本」。**
+    ///
+    /// **读路径容忍、写路径不容忍**：那一列是**整列覆盖**的——
+    /// 写的时候把坏 JSON 当成「空列表」，别的平台的版本就被无声抹掉。
+    /// 这条测试钉住严格解码的那一侧。
+    ///
+    /// **NULL 与空串不算坏数据**：那只是「还没存过版本」，
+    /// 新文章就是这样——写进去不会丢任何东西。
+    #[test]
+    fn the_strict_decoder_rejects_a_broken_json() {
+        let err = decode_variants_strict(Some("{不是 json")).expect_err("坏 JSON 要报错");
+        assert!(err.contains("数据损坏"), "错误文案要说清是数据坏了: {err}");
+        // **提示要给用户指路**：重新保存草稿会清空旧版本。
+        assert!(
+            err.contains("重新保存草稿"),
+            "错误文案要告诉用户怎么自己解开这个局面: {err}"
+        );
+        // **英文原文不许外泄**：serde 的原文只进日志。
+        assert!(
+            !err.contains("key must be") && !err.contains("expected"),
+            "错误文案不该带英文原文: {err}"
+        );
+
+        // **NULL / 空串 / 全是空白**：都算「没有版本」，不是错误。
+        assert!(decode_variants_strict(None).expect("NULL 不算坏数据").is_empty());
+        assert!(decode_variants_strict(Some("")).expect("空串不算坏数据").is_empty());
+        assert!(
+            decode_variants_strict(Some("   "))
+                .expect("空白不算坏数据")
+                .is_empty()
+        );
+
+        // **合法的 JSON 照旧解出来**：严格不等于「什么都不许解」。
+        let vs = vec![variant(Platform::Wechat, "甲")];
+        let raw = serde_json::to_string(&vs).expect("序列化");
+        assert_eq!(
+            decode_variants_strict(Some(&raw)).expect("合法 JSON 要解得出"),
+            vs
+        );
     }
 
     /// **序列化失败必须是错误，不许退化成空串。**

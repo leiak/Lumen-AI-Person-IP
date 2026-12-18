@@ -150,8 +150,9 @@ fn raw_variants(
     )
 }
 
-/// 读某篇文章已缓存的平台版本（**私有**：读的那一步，`get_variants` 与
-/// `save_variant` 共用）。
+/// 读某篇文章已缓存的平台版本（**私有**：**读路径专用**。
+/// `get_variants` 用它；`save_variant` 走的是 [`read_variants_for_update`]——
+/// 两条路径对「文章不存在」的答案不同，理由见那里）。
 ///
 /// **读不出来就是「没有版本」**：那一列坏掉了（坏 JSON、空串、NULL）
 /// 都不该让整篇文章打不开——界面该显示「没有版本」。
@@ -168,7 +169,8 @@ fn read_variants(
     Ok(crate::domain::rewrite::decode_variants(raw.as_deref()))
 }
 
-/// 读「写之前」的那一份旧版本列表（**文章不存在时按空列表处理**）。
+/// 读「写之前」的那一份旧版本列表（**文章不存在时按空列表处理**，
+/// **坏 JSON 时报错**）。
 ///
 /// **为什么要与 `read_variants` 分开**：两条路径对「文章不存在」的答案不同。
 /// - `get_variants`（只读）：文章不存在 = **错误**
@@ -179,15 +181,25 @@ fn read_variants(
 ///   「文章不存在，可能已被删除」这句话永远说不出口——
 ///   用户看到的是「读取平台版本失败: 记录不存在」，
 ///   与 `update_draft` 的「文章不存在，可能已被删除」**不是同一口径**。
+///
+/// **坏 JSON 在这里必须报错，不能当成「没有版本」**：那一列是**整列覆盖**的——
+/// 旧列表读错成空列表，这一写就把**别的平台的版本无声抹掉**，
+/// 而且**没有任何报错**（界面上那些版本卡片直接消失）。
+/// 所以这里用**严格解码**（[`crate::domain::rewrite::decode_variants_strict`]），
+/// 读路径那个容忍版（[`crate::domain::rewrite::decode_variants`]）留给 `read_variants`。
+///
+/// **错误文案统一用「保存平台版本失败: 」前缀**：同一个函数里两种前缀，
+/// 用户看不出是哪一步挂了（读路径的「读取平台版本失败」是读路径的语义，不动）。
 fn read_variants_for_update(
     conn: &rusqlite::Connection,
     article_id: i64,
 ) -> Result<Vec<PlatformVariant>, String> {
     match raw_variants(conn, article_id) {
-        Ok(raw) => Ok(crate::domain::rewrite::decode_variants(raw.as_deref())),
+        Ok(raw) => crate::domain::rewrite::decode_variants_strict(raw.as_deref())
+            .map_err(|msg| format!("保存平台版本失败: {msg}")),
         // **文章不存在**：按「旧列表为空」处理，结论留给 UPDATE 的影响行数。
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(Vec::new()),
-        Err(e) => Err(format!("读取平台版本失败: {}", brief_db_error(&e))),
+        Err(e) => Err(format!("保存平台版本失败: {}", brief_db_error(&e))),
     }
 }
 
@@ -735,7 +747,10 @@ mod tests {
             },
         )
         .expect_err("不存在的文章应报错");
-        assert!(err.contains("文章不存在"), "实际: {err}");
+        assert!(
+            err.contains("文章不存在，可能已被删除"),
+            "错误文案要与 update_draft 同一口径（**整句**断言：换个说法照样绿就等于没守住）: {err}"
+        );
         assert!(
             !err.contains("记录不存在"),
             "不该是「读取平台版本失败: 记录不存在」那条分支（口径要与 update_draft 一致）: {err}"
@@ -761,6 +776,72 @@ mod tests {
         assert!(
             !err.contains("文章不存在"),
             "读路径不许用写路径那句「文章不存在」（这是『记录不存在』那一条）: {err}"
+        );
+    }
+
+    /// **写路径不许把坏 JSON 当成「没有版本」。**
+    ///
+    /// 那一列是**整列覆盖**的：写路径读出旧列表、往里加一版、再整列写回。
+    /// 若读旧列表时把坏 JSON 当成「空列表」，
+    /// 这一写就把**别的平台的版本无声抹掉**，而且**没有任何报错**——
+    /// 界面上那几张版本卡片直接消失，用户还以为没生成过。
+    ///
+    /// **读路径容忍是对的**（坏数据不该让整篇文章打不开），
+    /// **写路径不容忍**——它必须知道旧列表是不是真的。
+    ///
+    /// **两条断言**：①报错；②**那一列的内容没被改掉**
+    /// （不许被整列覆盖成「只有新加的那一版」）。
+    #[test]
+    fn saving_a_version_over_a_broken_json_fails_and_keeps_the_column() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
+
+        // **把那一列弄坏**：写一段不是 JSON 的字符串。
+        c.execute(
+            "UPDATE article SET variants = ?1, updated_at = datetime('now','localtime')
+             WHERE id = ?2",
+            params!["{这不是 json", article.id],
+        )
+        .expect("写坏 JSON");
+
+        let err = save_variant(
+            &pool,
+            article.id,
+            &PlatformVariant {
+                platform: Platform::Wechat,
+                title: "标题".into(),
+                content_md: "正文".into(),
+                word_count: 2,
+                created_at: "2026-12-14 10:00:00".into(),
+            },
+        )
+        .expect_err("坏 JSON 必须报错，不许当成「没有版本」");
+        // **前缀统一**：同一个函数里两套前缀，用户看不出是哪一步挂了。
+        assert!(
+            err.contains("保存平台版本失败"),
+            "写路径的错误文案统一用「保存平台版本失败」前缀: {err}"
+        );
+        assert!(err.contains("数据损坏"), "实际: {err}");
+        // **提示要给用户指路**：重新保存草稿会清空旧版本。
+        assert!(
+            err.contains("重新保存草稿"),
+            "错误文案要告诉用户怎么自己解开这个局面: {err}"
+        );
+
+        // **那一列不许被改掉**：整列覆盖会把别的平台的版本无声抹掉。
+        let raw: Option<String> = c
+            .query_row(
+                "SELECT variants FROM article WHERE id = ?1",
+                params![article.id],
+                |r| r.get(0),
+            )
+            .expect("读回那一列");
+        assert_eq!(
+            raw.as_deref(),
+            Some("{这不是 json"),
+            "坏数据不许被整列覆盖（那会抹掉别的平台的版本）: {raw:?}"
         );
     }
 
