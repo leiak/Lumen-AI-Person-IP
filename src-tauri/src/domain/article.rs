@@ -133,23 +133,62 @@ pub fn update_draft(
     get(conn, id)
 }
 
+/// 取 `variants` 那一列的原始值。
+///
+/// **`Ok(None)` 有两种含义**：文章不存在（查不到行）与
+/// 那一列是 NULL（文章在，但没存过版本）。
+/// 两者在**「取旧列表」**这件事上可以合并，在**「读版本」**这件事上不能——
+/// 所以这里把「文章不存在」原样交回给调用方去判。
+fn raw_variants(
+    conn: &rusqlite::Connection,
+    article_id: i64,
+) -> Result<Option<String>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT variants FROM article WHERE id = ?1",
+        params![article_id],
+        |row| row.get(0),
+    )
+}
+
 /// 读某篇文章已缓存的平台版本（**私有**：读的那一步，`get_variants` 与
 /// `save_variant` 共用）。
 ///
 /// **读不出来就是「没有版本」**：那一列坏掉了（坏 JSON、空串、NULL）
 /// 都不该让整篇文章打不开——界面该显示「没有版本」。
+///
+/// **文章不存在是错误**：读一篇不存在的文章的版本是个坏请求，
+/// 调用方该知道「这篇文章没了」，而不是拿到一个空列表
+/// （「没有版本」与「文章没了」在界面上是两回事）。
 fn read_variants(
     conn: &rusqlite::Connection,
     article_id: i64,
 ) -> Result<Vec<PlatformVariant>, String> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT variants FROM article WHERE id = ?1",
-            params![article_id],
-            |row| row.get(0),
-        )
+    let raw = raw_variants(conn, article_id)
         .map_err(|e| format!("读取平台版本失败: {}", brief_db_error(&e)))?;
     Ok(crate::domain::rewrite::decode_variants(raw.as_deref()))
+}
+
+/// 读「写之前」的那一份旧版本列表（**文章不存在时按空列表处理**）。
+///
+/// **为什么要与 `read_variants` 分开**：两条路径对「文章不存在」的答案不同。
+/// - `get_variants`（只读）：文章不存在 = **错误**
+///   （「读取平台版本失败: 记录不存在」）——理由见 [`read_variants`]。
+/// - `save_variant`（写）：文章不存在 = **旧列表为空**，
+///   真正的结论交给后面那条 UPDATE 的影响行数来说。
+///   若这一步就报错，UPDATE **根本走不到**，
+///   「文章不存在，可能已被删除」这句话永远说不出口——
+///   用户看到的是「读取平台版本失败: 记录不存在」，
+///   与 `update_draft` 的「文章不存在，可能已被删除」**不是同一口径**。
+fn read_variants_for_update(
+    conn: &rusqlite::Connection,
+    article_id: i64,
+) -> Result<Vec<PlatformVariant>, String> {
+    match raw_variants(conn, article_id) {
+        Ok(raw) => Ok(crate::domain::rewrite::decode_variants(raw.as_deref())),
+        // **文章不存在**：按「旧列表为空」处理，结论留给 UPDATE 的影响行数。
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(Vec::new()),
+        Err(e) => Err(format!("读取平台版本失败: {}", brief_db_error(&e))),
+    }
 }
 
 /// 读某篇文章已缓存的平台版本。
@@ -179,6 +218,10 @@ pub fn get_variants(conn: &DbConn, article_id: i64) -> Result<Vec<PlatformVarian
 ///
 /// **`updated_at` 必须显式写**：版本变了，文章也就变了，
 /// 省掉它的话界面上看不出这篇被改过。
+///
+/// **文章不存在时报「文章不存在，可能已被删除」**：与 `update_draft` 同一口径。
+/// 读旧列表那一步把「文章不存在」按空列表处理，
+/// 真正的结论由 UPDATE 的影响行数给出（见下面 `n == 0` 那段）。
 pub fn save_variant(
     pool: &DbPool,
     article_id: i64,
@@ -186,16 +229,29 @@ pub fn save_variant(
 ) -> Result<(), String> {
     // **全路径调用**：本文件里很多函数的形参就叫 `conn`，
     // 直接 `use crate::infra::db::conn` 会被形参遮蔽。
-    let mut c = crate::infra::db::conn(pool)?;
+    //
+    // **取连接失败也要说清是哪一步**：其余几处都带「保存平台版本」前缀，
+    // 这里空着的话，用户看到的是「取数据库连接失败」，
+    // 猜不出是存平台版本时挂的。
+    let mut c = crate::infra::db::conn(pool)
+        .map_err(|msg| format!("保存平台版本失败: {msg}"))?;
     let tx = c
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("保存平台版本失败: {}", brief_db_error(&e)))?;
-    let mut variants = read_variants(&tx, article_id)?;
+    // **文章不存在时按「旧列表为空」处理**（见 `read_variants_for_update`）：
+    // 这一步若直接报错，UPDATE 根本走不到，
+    // 「文章不存在，可能已被删除」那句话永远说不出口。
+    let mut variants = read_variants_for_update(&tx, article_id)?;
     crate::domain::rewrite::upsert(&mut variants, variant.clone());
     // **序列化失败必须是错误，不许退化成空串**：空串会被
     // `decode_variants` 当成「没有版本」——「保存失败」于是变成
     // 「已存的全部版本被无声抹掉」。
-    let raw = crate::domain::rewrite::encode_variants(&variants)?;
+    //
+    // **补上「保存平台版本」前缀**：内层文案说的是「序列化」这一步，
+    // 外层说的是「保存平台版本」这一步——合成一条给用户，
+    // 免得用户以为是整个保存流程挂了。
+    let raw = crate::domain::rewrite::encode_variants(&variants)
+        .map_err(|msg| format!("保存平台版本失败: {msg}"))?;
     let n = tx
         .execute(
             "UPDATE article SET variants = ?1, updated_at = datetime('now','localtime')
@@ -205,6 +261,9 @@ pub fn save_variant(
         .map_err(|e| format!("保存平台版本失败: {}", brief_db_error(&e)))?;
     // **影响 0 行 = 文章不存在**：报「成功」却没存进去，
     // 界面会显示一版，库里什么都没有（与 `update_draft` 同一口径）。
+    //
+    // **这条分支现在真的可达**：上面读旧列表时，文章不存在是按空列表处理的，
+    // UPDATE 于是照常执行一次——影响 0 行，说明这篇文章真的没了。
     if n == 0 {
         return Err("文章不存在，可能已被删除".to_string());
     }
@@ -279,9 +338,21 @@ mod tests {
     use crate::infra::db::conn;
     use crate::models::Platform;
 
-    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+    /// 建一个临时库，返回**目录、连接池、库文件路径**。
+    ///
+    /// **路径也要给出来**：并发那条测试要**另开一条连接**当「写锁持有者」，
+    /// 它必须连的是**同一个库文件**——另造一个临时目录就连到另一个库上，
+    /// 那条测试就测不到「抢写锁」这回事了。
+    fn temp_pool_with_path() -> (tempfile::TempDir, DbPool, std::path::PathBuf) {
         let dir = tempfile::tempdir().expect("创建临时目录");
-        let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        let path = dir.path().join("ip.db");
+        let pool = crate::infra::db::open(&path).expect("打开数据库");
+        (dir, pool, path)
+    }
+
+    /// 只要连接池时用这个（**路径用不上**）。
+    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+        let (dir, pool, _path) = temp_pool_with_path();
         (dir, pool)
     }
 
@@ -639,11 +710,16 @@ mod tests {
         assert!(get_variants(&c, article.id).expect("应读得出").is_empty());
     }
 
-    /// **写一篇不存在的文章必须报错，不能报成功。**
+    /// **写一篇不存在的文章必须报错，且报错要说清「文章不存在」。**
     ///
     /// `UPDATE` 影响 0 行时若照旧返回 `Ok(())`，
     /// 界面会显示「这一版已生成」，库里却什么都没有——
     /// 与 `update_draft` 同一口径（那边早就有这条检查）。
+    ///
+    /// **断言要能分辨走的是哪条分支**：只断言「含『不存在』」的话，
+    /// 「读取平台版本失败: 记录不存在」也满足——那条错误的含义完全不一样
+    /// （是「文章没了」，还是「那一列读不出来」），用户看到的文案也就不是同一口径。
+    /// 所以这里**两头都断言**：要有「文章不存在」，且**不许**有「记录不存在」。
     #[test]
     fn saving_a_version_for_a_missing_article_fails() {
         let (_dir, pool) = temp_pool();
@@ -659,7 +735,33 @@ mod tests {
             },
         )
         .expect_err("不存在的文章应报错");
-        assert!(err.contains("不存在"), "实际: {err}");
+        assert!(err.contains("文章不存在"), "实际: {err}");
+        assert!(
+            !err.contains("记录不存在"),
+            "不该是「读取平台版本失败: 记录不存在」那条分支（口径要与 update_draft 一致）: {err}"
+        );
+    }
+
+    /// **读一篇不存在的文章仍然是错误**（与 `save_variant` 那条路径**故意不同**）。
+    ///
+    /// 「文章没了」与「没有版本」在界面上是两回事：
+    /// 读的时候若把「文章不存在」当成「空列表」，
+    /// 界面会把一篇已经被删掉的文章显示成「这篇没有平台版本」——
+    /// 用户以为改稿没生效，其实文章早没了。
+    ///
+    /// **它与 `saving_a_version_for_a_missing_article_fails` 是一对**：
+    /// 那条钉住「写的时候要说『文章不存在，可能已被删除』」，
+    /// 这条钉住「读的时候不许说成『没有版本』」。
+    #[test]
+    fn reading_the_variants_of_a_missing_article_fails() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let err = get_variants(&c, 999).expect_err("不存在的文章应报错");
+        assert!(err.contains("读取平台版本失败"), "实际: {err}");
+        assert!(
+            !err.contains("文章不存在"),
+            "读路径不许用写路径那句「文章不存在」（这是『记录不存在』那一条）: {err}"
+        );
     }
 
     /// **并发改写不许丢版本。**
@@ -680,9 +782,7 @@ mod tests {
     /// 事务内的实现则是一份接一份地串行，每个都读得到上一份。
     #[test]
     fn concurrent_saves_do_not_lose_versions() {
-        let dir = tempfile::tempdir().expect("创建临时目录");
-        let path = dir.path().join("ip.db");
-        let pool = crate::infra::db::open(&path).expect("打开数据库");
+        let (_dir, pool, path) = temp_pool_with_path();
         let c = conn(&pool).expect("取连接");
         let ip_id = seed_ip(&c);
         let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
@@ -729,10 +829,14 @@ mod tests {
         let back = get_variants(&c, article_id).expect("应读得出");
         let mut platforms: Vec<&str> = back.iter().map(|v| v.platform.as_str()).collect();
         platforms.sort_unstable();
+        // **期望值从 `Platform::ALL` 取**，不手写四个平台名：
+        // 手写的话，加了第 5 个平台时这条断言会**误报失败**
+        // （仓库在 `infra/db.rs` 里明确写过这个偏好）。
+        let mut expected: Vec<&str> = Platform::ALL.iter().map(|p| p.as_str()).collect();
+        expected.sort_unstable();
         assert_eq!(
-            platforms,
-            vec!["toutiao", "wechat", "xiaohongshu", "zhihu"],
-            "四个平台各自的版本都该在（并发改写不许丢版本）: {back:?}"
+            platforms, expected,
+            "每个平台各自的版本都该在（并发改写不许丢版本）: {back:?}"
         );
     }
 }

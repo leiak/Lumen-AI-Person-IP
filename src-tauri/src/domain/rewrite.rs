@@ -18,7 +18,7 @@ use crate::domain::qc::count_words;
 use crate::infra::llm::LlmRequest;
 use crate::models::{IpProfile, Platform, PlatformVariant};
 
-/// 改写用的系统段。
+/// **平台改写**用的系统段。
 ///
 /// **只是一句「怎么写」的交代**：人设、领域、平台规格全在用户段的模板里。
 /// 系统段**不重复人设**——重复一遍等于白烧 token，
@@ -27,9 +27,15 @@ use crate::models::{IpProfile, Platform, PlatformVariant};
 /// **输出形状写在这里**：模型读到的第一段话就是它，
 /// 而「第一行是标题、其余是正文」这条协议正是 `split_title_content` 依赖的。
 ///
-/// **与 `domain/generate.rs` 里那个同名的常量不是一回事**：那个是
-/// 「局部重写」的系统段（只输出一段正文、不带标题）。别拿混。
-pub const REWRITE_SYSTEM: &str =
+/// **与 `domain/generate.rs` 的 `REWRITE_SYSTEM`（局部重写）刻意不同名**：
+/// 那个是「局部重写」的系统段（只输出一段正文、不带标题、要用 `<<< >>>` 包起来），
+/// 这个是「平台改写」的系统段（只输出标题与正文）。
+/// **两个调用点都是模块限定的，编译器兜不住**（同名不同义要到真用上才报），
+/// 而贴错的**后果不是编译错误，是给模型发错系统段**——
+/// 局部改写那段要求「不要标题、用分隔符包起来」，发给平台改写，
+/// 模型会把标题包进分隔符，后面的拆分随即把标题当正文，产出直接坏掉。
+/// 所以这里的名字带上「平台」二字，与局部重写那个**刻意分开**。
+pub const PLATFORM_REWRITE_SYSTEM: &str =
     "你是一名中文内容改写作者。严格按用户给出的改写要求改写，只输出标题与正文（第一行是标题，其余是正文），不要解释。";
 
 /// 组装平台改写的提示词。
@@ -91,7 +97,7 @@ pub fn build_request(
         // **系统段是常量，不复述人设**：用户段模板的第一行已经写着
         // 「你是{persona}，{domain}方向的内容作者」（见 `platform::REWRITE_TEMPLATE`），
         // 系统段再说一遍就是同一条请求里同一句话出现两次——白烧 token。
-        system: REWRITE_SYSTEM.to_string(),
+        system: PLATFORM_REWRITE_SYSTEM.to_string(),
         user: build_prompt(profile, title, body, platform),
         model: model.to_string(),
         temperature,
@@ -109,6 +115,22 @@ pub fn build_request(
 ///
 /// **只剥标签、保留整行**：「正文：」独占一行时剥完剩一个空行（不是把整行删掉），
 /// 空行由调用方 trim 掉。
+///
+/// **已知形态：标签独占一行（只对标题有后果）**——模型若输出
+/// 「标题：\n真标题」，`split_title_content` 取到的 title 就是「标题：」，
+/// 剥完是空串，于是报「平台改写没有产出标题」。
+/// **这个形态不处理**：模板已经告诉模型「先输出标题，空一行，再输出正文」，
+/// 出现得很少；真要处理，就得让「标签行」与「标题行」分行后重新拼回去，
+/// 那会动到「标题 + 空行 + 正文」这条**与 `domain/prompt.rs` 共用的协议**。
+/// 正文那侧没有这个问题：正文的标签独占一行时，
+/// 剥完剩下的空行会被 trim 掉，标签那行与正文行本来就该分开。
+///
+/// **有意取舍：用户自己的标题若以「标题：」开头，那一层也会被剥掉**
+/// （例：标题就叫「标题：三个技巧」，而模型照着输入的形状把它原样吐了出来，
+/// 剥完就只剩「三个技巧」）。
+/// 这是**故意**的：留着这一层，导出的 `.md` 里就多一行废话；
+/// 而平台改写产出的是**新标题**，模型的输出几乎不会正好以「标题：」开头。
+/// 看到标题被削掉一层时，先想到这是这条取舍，不是 bug。
 fn strip_label(text: &str, label: &str) -> String {
     let Some((first, rest)) = text.split_once('\n') else {
         return strip_label_from_line(text, label);
@@ -174,10 +196,15 @@ pub fn encode_variants(variants: &[PlatformVariant]) -> Result<Option<String>, S
     if variants.is_empty() {
         return Ok(None);
     }
-    encode_json(variants).map(Some)
+    encode_json(variants, "序列化平台版本").map(Some)
 }
 
 /// 把一个值序列化成 JSON（**失败必须是错误，不许退化成空串**）。
+///
+/// **`what` 是「被序列化的东西」的名字**（例如「序列化平台版本」），
+/// 失败文案由它拼出来——**文案不许写死在这个泛型函数里**：
+/// 函数是泛型的，将来被别的东西复用时，写死的文案就会说错
+/// （日志与用户看到的都会指向一个不相干的东西）。
 ///
 /// **为什么单独抽出来**：版本里今天只有 `String`/`i64`/枚举，
 /// `to_string` 根本不会失败——契约写在 [`encode_variants`] 上却没有测试守得住。
@@ -185,13 +212,18 @@ pub fn encode_variants(variants: &[PlatformVariant]) -> Result<Option<String>, S
 /// 元组键编不出来）直接试那条失败路径。
 ///
 /// **失败时只给中文文案**：英文原文只进 [`tracing`] 日志。
-fn encode_json<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, String> {
+fn encode_json<T: serde::Serialize + ?Sized>(value: &T, what: &str) -> Result<String, String> {
     match serde_json::to_string(value) {
         Ok(s) => Ok(s),
         Err(err) => {
             // **英文原文只进日志**，不进用户可见文案。
-            tracing::debug!(error = %err, "序列化平台版本失败");
-            Err("序列化平台版本失败".to_string())
+            //
+            // **用 `error!` 而不是 `debug!`**：序列化失败意味着
+            // 「这一列版本**存不进去**」——**丢数据级**的问题，
+            // 不是「某个值有点怪」。仓库对同一类事件的先例是
+            // `domain/generate.rs` 的「序列化质检报告失败」（`error!`）。
+            tracing::error!(error = %err, "{what}失败");
+            Err(format!("{what}失败"))
         }
     }
 }
@@ -289,8 +321,8 @@ mod tests {
     #[test]
     fn the_assembled_prompt_has_no_ip_when_the_profile_has_none() {
         assert!(
-            !REWRITE_SYSTEM.to_uppercase().contains("IP"),
-            "改写的系统段里出现了「IP」，实测会把模型带偏到网络协议: {REWRITE_SYSTEM}"
+            !PLATFORM_REWRITE_SYSTEM.to_uppercase().contains("IP"),
+            "改写的系统段里出现了「IP」，实测会把模型带偏到网络协议: {PLATFORM_REWRITE_SYSTEM}"
         );
         for p in Platform::ALL {
             let prompt = build_prompt(&profile(), "原题", "原正文", p);
@@ -370,6 +402,54 @@ mod tests {
         );
         // 人设**要**进用户段——那是它该待的地方。
         assert!(req.user.contains("十年HR"), "人设要进用户段: {}", req.user);
+    }
+
+    /// **平台改写的请求必须带「平台改写」那一段系统段。**
+    ///
+    /// **为什么这条要单独钉住**：仓库里有**两段**改写的系统段——
+    /// `domain/generate.rs` 的 `REWRITE_SYSTEM`（**局部重写**：只输出一段正文、
+    /// 用 `<<< >>>` 包起来）与这里的 `PLATFORM_REWRITE_SYSTEM`
+    /// （**平台改写**：只输出标题与正文）。它们**曾经同名**，
+    /// 而两个调用点都是模块限定的，**编译器兜不住**（同名要到真用上才报）。
+    ///
+    /// 贴错的后果**不是编译错误，是给模型发错系统段**：
+    /// 局部重写那段要求「不要标题、用分隔符包起来」，
+    /// 发给平台改写，模型会把标题包进分隔符，
+    /// 后面的拆分随即把标题当正文——**产出直接坏掉，且界面看不出出了什么事**。
+    ///
+    /// 三条断言各钉一件事：
+    /// - **用哪一段**（`build_request` 的接线对不对）；
+    /// - **不是哪一段**（不许是局部重写那一段）；
+    /// - **内容对不对**（没有分隔符协议，且明确要求标题与正文）。
+    #[test]
+    fn the_platform_request_carries_the_platform_system_segment() {
+        let req = build_request(
+            &profile(),
+            "原题",
+            "原正文",
+            Platform::Wechat,
+            "qwen3:14b",
+            0.7,
+            2000,
+        );
+        assert_eq!(
+            req.system, PLATFORM_REWRITE_SYSTEM,
+            "平台改写请求的系统段必须是平台改写那一段"
+        );
+        assert_ne!(
+            req.system, crate::domain::generate::REWRITE_SYSTEM,
+            "不许把局部重写的系统段发给平台改写（那一段要标题包在分隔符里，产出会坏）"
+        );
+        assert!(
+            !req.system.contains("<<<") && !req.system.contains(">>>"),
+            "平台改写的系统段不该带局部重写的分隔符协议: {}",
+            req.system
+        );
+        assert!(
+            req.system.contains("标题") && req.system.contains("正文"),
+            "平台改写的系统段要明确要求输出标题与正文: {}",
+            req.system
+        );
     }
 
     /// **模型参数要原样传下去。**
@@ -481,11 +561,19 @@ mod tests {
     /// （顺带一提：`f64::NAN` 编出来是 `null`——**不报错**，
     ///  所以拿 NaN 当例子是错的。）
     /// **将来给版本加 `f64` 字段时，这条测试就是那天的哨兵。**
+    ///
+    /// **标签用测试自己的**：泛型函数里的文案不许写死，
+    /// 这条断言正是钉住「文案跟着调用方给的标签走」——
+    /// 把 `encode_json` 里的文案改回写死的那一句，这里立刻红。
     #[test]
     fn a_serialization_failure_is_an_error_not_an_empty_string() {
         let mut map = std::collections::HashMap::new();
         map.insert((1_i32, 2_i32), "值".to_string());
-        let err = encode_json(&map).expect_err("元组做键，JSON 编不出来");
+        let err = encode_json(&map, "序列化测试值").expect_err("元组做键，JSON 编不出来");
+        assert_eq!(
+            err, "序列化测试值失败",
+            "错误文案要跟着调用方给的标签走（泛型函数不许把文案写死）"
+        );
         assert!(err.contains("序列化"), "错误文案要说清是序列化失败: {err}");
         // **英文原文不许外泄**：serde 的原文只进日志。
         assert!(
