@@ -293,7 +293,7 @@ const COLUMNS: &str = "id, name, domain, persona, tone, audience, fixed_views, \
 <n-form-item label="禁用词按整词匹配">
   <n-switch v-model:value="draft.bannedWholeWord" />
   <n-text depth="3" style="margin-left: 8px">
-    开启后按词匹配，「第一」不会命中「第一步」；词表里可以写 第一* 这样的通配。
+    开启后按词匹配，「第一」不会命中「第一步」；词表里可以写 第一* 这样的通配（单独的 * 不生效）。多个禁用词之间用逗号隔开。
   </n-text>
 </n-form-item>
 ```
@@ -350,12 +350,32 @@ git commit -m "feat(qc): 人设加结尾标志词与整词匹配开关"
 | 规则 | 做法 | 为什么 |
 |---|---|---|
 | **切分** | 换行 → 中文标点 → 空白，逐级切；相邻的**纯 ASCII 字母数字**片段**合并**成一个词 | `New York` 是一个词（不能被空格撕开）；`AI 时代` 是两个词（`AI` 与 `时代` 分开管）；`最好 第一个` 是两个词 |
-| **通配** | 词里可写 `*`，匹配任意长度字符 | 用户要禁「第一类」但不想把「第一方案」也误伤时，写 `第一*` |
+| **通配** | 词里可写 `*`，匹配任意长度字符；**在正文里搜索**（不是要求正文整篇匹配这个词） | 用户要禁「第一类」但不想把「第一方案」也误伤时，写 `第一*` |
 | **整词** | 开关打开后按**分词结果**比对：词的**词序列**在正文的词序列里**连续出现**才算命中 | 中文没有空格边界，「第一」不是「第一步」；但「GDP增长」仍要能命中禁用的「GDP」 |
 
 **通配与整词的关系**（必须写进代码注释，别让下一个人猜）：
 **带 `*` 的词一律按通配子串匹配，整词开关对它不生效**——
 `*` 的语义就是「模糊命中」，与「整词」互斥。
+
+**另外三条不能忘的边界**（都是实现这一节时踩出来的，写进代码注释）：
+
+1. **通配是「搜索」，不是「整串匹配」**。通配 DP 天然是「pattern 匹配整篇 text」，
+   而用户写 `第一*` 图的是「正文里出现就算」。
+   实现上把模式包成 `*pattern*` 再送进 DP——`*p*` 的语言
+   = { text : text 里存在一处 p 的匹配 }。
+2. **整条都是通配符的词表项（`*`、`**`……）一律忽略**。
+   `*` 能匹配任意字符，一条纯 `*` 的禁用词会命中正文的**每一个位置**——
+   也就是「任何文章都被拦下」，而且是硬失败（存不进草稿）。
+   忽略掉之后要在质检报告的备注里**说出来**，否则用户以为自己写了通配符就该生效。
+3. **整词模式不许改大小写**。子串模式（`content.contains`）是大小写敏感的，
+   整词模式要是把两边都转小写，就等于「开这个开关顺带把大小写也改了」——
+   用户禁了「AI」，结果正文里的「ai 助手」也被拦下。
+   开关只该改**词边界**。
+
+**已知取舍（本切片不改，写进注释让下一个人知道它不是忘了）**：
+整词模式按分词结果比对，所以「禁用词自身被切碎、正文里是整词」时会漏判
+（禁用「增长」、正文「增长势头」——jieba 把「增长势头」当成一个词）。
+这是「按分词结果比对」这条规则本身的性质。
 
 - [ ] **Step 1：加依赖**
 
@@ -589,20 +609,37 @@ pub mod banned;
 use crate::domain::banned;
 ```
 
-3. `banned_hits` 改成：
+3. `banned_hits` 改成（**签名不许变**——`commands/article.rs` 在用它）：
 
 ```rust
 /// 正文里命中的禁用词（去重、保持词表顺序）。
 pub fn banned_hits(profile: &IpProfile, content: &str) -> Vec<String> {
     let words = banned::split_terms(profile.banned_words.as_deref().unwrap_or(""));
-    let mut hits = Vec::new();
-    for w in words {
-        if banned::term_hits(&w, content, profile.banned_whole_word) && !hits.contains(&w) {
-            hits.push(w);
-        }
-    }
-    hits
+    banned::hits(&words, content, profile.banned_whole_word)
 }
+
+/// 词表里被忽略的退化通配项（`*`、`**`……）。
+///
+/// 单独拿来做质检报告的备注——`banned_hits` 只返回命中的词。
+pub fn ignored_wildcards(profile: &IpProfile) -> Vec<String> {
+    let words = banned::split_terms(profile.banned_words.as_deref().unwrap_or(""));
+    banned::ignored_wildcards(&words)
+}
+```
+
+> **为什么把循环挪进 `banned.rs`**：整词模式下每个禁用词都要拿正文比对，
+> 逐词分词等于把 2000 字的正文分词 N 遍。循环挪进去之后，
+> 正文在循环外分词一次，所有词共用同一份词序列。
+
+4. `qc::check()` 的「1) 禁用词」那一段**后面**加一条备注（用**半角冒号**，
+   质检报告里的文案一律半角）：
+
+```rust
+    // 被忽略的退化通配项要**说出来**——否则用户以为自己写了通配符就该生效。
+    let ignored = ignored_wildcards(input.profile);
+    if !ignored.is_empty() {
+        notes.push(format!("已忽略的通配符项: {}", ignored.join("、")));
+    }
 ```
 
 - [ ] **Step 5：`qc.rs` 里补两条测试**
@@ -642,7 +679,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -j 1
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
 ```
 
-**变异验证**（三条都要做）：
+**变异验证**（四条都要做，每条都要 `cp` 备份还原，不许 `git checkout --`）：
 
 1. 把 `split_terms` 里的 `part.split_whitespace()` 改成按整段收（不切空白）→
    `spaces_separate_chinese_terms` 必须红 → `cp` 备份还原 → 绿。
@@ -650,6 +687,13 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warni
    `whole_word_does_not_hit_a_longer_word` 必须红 → 还原 → 绿。
 3. 把 `term_hits` 里的 `if term.contains('*')` 分支删掉 →
    `a_star_ignores_the_whole_word_switch` 必须红 → 还原 → 绿。
+4. **把 `wildcard_search` 里的 `*pattern*` 改回「只包后缀」或直接用整串匹配** →
+   `a_star_finds_the_pattern_anywhere_in_the_text` 必须红 → 还原 → 绿。
+   （这条堵的是「通配变成锚定匹配」那个洞：正文必须以模式开头才算命中。）
+5. 把 `is_degenerate_wildcard` 改成恒 `false` →
+   `a_lone_star_matches_nothing` 必须红 → 还原 → 绿。
+6. 把 `tokenize` 里的 `.to_lowercase()` 加回去 →
+   `whole_word_mode_keeps_the_substring_mode_case_sensitivity` 必须红 → 还原 → 绿。
 
 ```bash
 git add src-tauri/src/domain/banned.rs src-tauri/src/domain/mod.rs \
@@ -4444,6 +4488,16 @@ pnpm tauri dev
   真机上拿一份真实的词表试一遍，确认这个变化可接受；若不可接受，
   整词开关**救不了**它（整词模式下 `AI` 仍然是正文里的一个完整词），
   只能让用户改写成 `AI*时代`。
+
+**Task 2 质量审查里**明确不改**的五条**（本切片已知取舍，最后的汇报里要如实写出来）：
+
+| 取舍 | 表现 |
+|---|---|
+| 整词模式按分词结果比对，禁用词自身被切碎时会漏判 | 禁用「增长」、正文「增长势头」→ jieba 切成一个词 → **不命中** |
+| 整词模式把空格当词边界 | 「第一 步」（带空格）命中、「第一步」不命中 |
+| ASCII 合并规则把相邻的纯英文片段合成一个词 | 词表写 `AI GPT` → 合成一个词 → 两个词都不再单独生效 |
+| 保存路径把禁用词校验跑了两遍 | `commands/article.rs` 的保存前校验 + `qc::check()` 内部那一次 → 一次保存算两遍 |
+| `split_terms` 把词表里的多空格归一成单空格 | 词表 `New  York`（双空格）→ `New York` → 与正文的双空格写法对不上 |
 
 - [ ] **Step 6：更新总览计划的 S4 行**
 
