@@ -127,7 +127,7 @@
 -- 给 ip_profile 加两列：质检的两个可配开关。
 --
 -- 1) ending_markers：结尾互动段的标志词。
---    留空 = 用默认那 6 个（见 domain/qc.rs 的 ENDING_MARKERS）；
+--    留空 = 用默认那 6 个（见 domain/ending.rs 的 DEFAULT_MARKERS）；
 --    填了 = **只用**用户填的这一份（替换，不是追加）。
 --    为什么要有这列：默认标志词里有「欢迎」「留言」这类通用词，
 --    正文里出现一次就算「有互动段」，于是结构完整性误判成「完整」。
@@ -877,8 +877,12 @@ git commit -m "feat(qc): 禁用词支持整词匹配、通配与新的切分规�
 ## Task 3：结尾互动段的标志词可配置
 
 **Files:**
-- Modify: `src-tauri/src/domain/qc.rs`
-- Test: `src-tauri/src/domain/qc.rs`（`mod tests`）
+- Create: `src-tauri/src/domain/ending.rs`
+- Modify: `src-tauri/src/domain/mod.rs`（加 `pub mod ending;`）
+- Modify: `src-tauri/src/domain/qc.rs`（删掉常量与函数，改用 `ending::markers`）
+- Modify: `src-tauri/src/domain/prompt.rs`（把自定义标志词告诉模型）
+- Modify: `src-tauri/src/models.rs`（doc 指向新位置）
+- Test: `src-tauri/src/domain/ending.rs`、`src-tauri/src/domain/qc.rs`、`src-tauri/src/domain/prompt.rs`
 
 **背景**：默认的 6 个标志词里有「欢迎」「留言」「评论」这种通用词——
 正文里随便出现一次就算「有互动段」，于是结构完整性会误判成「完整」。
@@ -887,81 +891,221 @@ git commit -m "feat(qc): 禁用词支持整词匹配、通配与新的切分规�
 **语义**：填了 = **只用**用户填的这一份（**替换**默认，不是追加）。
 留空 = 用默认那 6 个。
 
-- [ ] **Step 1：写实现**
+**两个层都要用这一份词表**：提示词要告诉模型「结尾用这些词」，
+质检要按同一份词表判「有没有互动段」。
+**两边不共用一份真相就会错开**——模型照旧写默认那几个词，
+而质检只认用户自己定的那一份 → **每一篇都被判成「结构不完整：缺少结尾互动段」**。
+用户想「关掉误杀的默认词」，实际换来了 100% 漏报。
 
-在 `qc.rs` 的 `ENDING_MARKERS` 常量**下面**加：
+**所以它单独成一个叶子模块 `domain/ending.rs`**：
+放进 `prompt.rs` 或 `qc.rs` 里都会形成循环依赖
+（`qc.rs` 已经依赖 `prompt.rs` 取默认字数区间）。
+这与 Task 2 建 `domain/banned.rs` 是同一个理由。
+
+- [ ] **Step 1：写 `src-tauri/src/domain/ending.rs`**
+
+创建 `src-tauri/src/domain/ending.rs`：
 
 ```rust
-/// 取「结尾互动段的标志词」。
+//! 结尾互动段的标志词：从哪来、怎么生效。
+//!
+//! **为什么单独一个文件**：`domain/prompt.rs`（把人设变成提示词）与
+//! `domain/qc.rs`（检查正文）**都要用同一份标志词**——
+//! 提示词要告诉模型「结尾用这些词」，质检要按同一份词表判「有没有互动段」。
+//! 两边用同一份真相，模型写出来的结尾与质检的判据才不会对不上。
+//!
+//! **放在 `prompt.rs` 或 `qc.rs` 里都会形成循环依赖**：
+//! `qc.rs` 已经依赖 `prompt.rs`（取默认字数区间），
+//! `prompt.rs` 若反过来依赖 `qc.rs`，就成了环。
+//! 单独一个只依赖 `models` 的叶子模块，两边都往下指。
+//!
+//! **两条规则**：
+//! 1. **用户填了就只用用户填的**（替换，不是追加）——
+//!    默认那 6 个词太通用（「欢迎」「留言」正文里随便出现一次就算命中），
+//!    用户既然自己定了，就说明他要的就是那一份；
+//!    追加的话，用户永远也关不掉那些误杀的默认词。
+//! 2. **留空（`None` 或只有空白）= 用默认那 6 个。**
+
+use crate::models::IpProfile;
+
+/// **默认**的结尾互动段标志词（用户可在人设里替换，见 `markers()`）。
 ///
-/// **用户填了就只用用户填的**（替换，不是追加）：
-/// 默认那 6 个词太通用（「欢迎」「留言」正文里随便出现一次就算命中），
-/// 用户既然自己定了，就说明他要的就是那一份。
+/// **为什么用标志词而不是「必须以问号结尾」**：实测模型的结尾互动段是
+/// 「欢迎在评论区留言，一起交流、共同成长！」——以感叹号收尾。
+/// 只认问号会把正常的稿子全判成结构残缺。
+pub const DEFAULT_MARKERS: [&str; 6] = ["欢迎", "留言", "评论", "一起交流", "你怎么看", "求评论"];
+
+/// 用户自定义的标志词。`None` = **没自定义**，用 `DEFAULT_MARKERS` 那 6 个。
 ///
-/// **留空（`None` 或只有空白）= 用默认那 6 个。**
-pub fn ending_markers(profile: &IpProfile) -> Vec<String> {
-    let custom = profile
-        .ending_markers
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty());
-    match custom {
-        Some(raw) => {
-            let list: Vec<String> = raw
-                .split(['\n', '\r', ',', '，', '、', ';', '；'])
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if list.is_empty() {
-                ENDING_MARKERS.iter().map(|s| s.to_string()).collect()
-            } else {
-                list
-            }
+/// **分隔符**：换行、逗号（中英文）、顿号、分号（中英文）。
+///
+/// **空白项不算**：词表里多写的逗号与空格不会变成一个空标志词——
+/// 空标志词会命中正文的**每一个位置**（那等于「每一篇都算有互动段」）。
+pub fn custom_markers(profile: &IpProfile) -> Option<Vec<String>> {
+    let raw = profile.ending_markers.as_deref()?;
+    let list: Vec<String> = raw
+        .split(['\n', '\r', ',', '，', '、', ';', '；'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if list.is_empty() {
+        None
+    } else {
+        Some(list)
+    }
+}
+
+/// **生效中**的标志词：用户自定义优先，否则默认那 6 个。
+pub fn markers(profile: &IpProfile) -> Vec<String> {
+    match custom_markers(profile) {
+        Some(list) => list,
+        None => DEFAULT_MARKERS.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> IpProfile {
+        IpProfile {
+            ending_markers: None,
+            ..Default::default()
         }
-        None => ENDING_MARKERS.iter().map(|s| s.to_string()).collect(),
+    }
+
+    /// **用户填了就替换默认那 6 个**，不是追加。
+    ///
+    /// 追加的话，用户永远也关不掉那些误杀的默认词——
+    /// 那这份设置就等于没用。
+    #[test]
+    fn a_custom_list_replaces_the_defaults() {
+        let mut p = profile();
+        p.ending_markers = Some("评论区见".into());
+        assert_eq!(markers(&p), vec!["评论区见".to_string()]);
+        assert_eq!(custom_markers(&p), Some(vec!["评论区见".to_string()]));
+    }
+
+    /// **列表要按分隔符切**——界面上的占位符写的是「逗号分隔」，
+    /// 那是主用法（一次写好几个词），不是边角。
+    #[test]
+    fn a_list_is_split_on_separators() {
+        // 界面上占位符写的是「逗号分隔」——这是主路径，必须钉住。
+        let mut p = profile();
+        p.ending_markers = Some("评论区见, 欢迎留言".into());
+        assert_eq!(
+            markers(&p),
+            vec!["评论区见".to_string(), "欢迎留言".to_string()]
+        );
+    }
+
+    /// **全是分隔符 → 回落到默认**。
+    ///
+    /// 不回落的话，空列表会让 `any()` 恒为 false——
+    /// 于是**每一篇**都被判成「结构不完整：缺少结尾互动段」。
+    #[test]
+    fn only_separators_fall_back_to_the_defaults() {
+        let mut p = profile();
+        p.ending_markers = Some(",,,".into());
+        assert!(custom_markers(&p).is_none());
+        assert_eq!(markers(&p).len(), DEFAULT_MARKERS.len());
+    }
+
+    /// **全是空白 → 回落到默认**（与没填一样）。
+    #[test]
+    fn a_blank_list_falls_back_to_the_defaults() {
+        let mut p = profile();
+        p.ending_markers = Some("   ".into());
+        assert!(custom_markers(&p).is_none());
+        assert_eq!(markers(&p).len(), DEFAULT_MARKERS.len());
+    }
+
+    /// **没填 → 用默认那 6 个**。
+    #[test]
+    fn no_custom_list_uses_the_defaults() {
+        let p = profile();
+        assert!(custom_markers(&p).is_none());
+        assert_eq!(markers(&p).len(), DEFAULT_MARKERS.len());
     }
 }
 ```
 
-> **`let list` 前面没有 `mut`**：`list` 绑定之后只被读（`is_empty()` 与整体返回），
-> 从来没被可变借用过。写上 `mut` 会触发 rustc 的 `unused_mut`，
-> 在 `cargo clippy -- -D warnings` 下那是 **error**（退出码非 0）——
-> 照抄规格原文的实现者会在门禁这一步撞上。去掉 `mut` **不改变任何运行时行为**。
+（下面的代码块由 `tools/sync_plan_code.py` 从仓库同步，**以仓库为准**。）
 
-- [ ] **Step 2：`has_ending_interaction` 改用它**
+- [ ] **Step 2：`domain/mod.rs` 加模块**
 
-把 `qc.rs` 里 `has_ending_interaction` 末尾那一行
-`ENDING_MARKERS.iter().any(|m| tail.contains(m))` 换成：
+按字母序插在 `pub mod collector;` 之后、`pub mod fingerprint;` 之前：
+
+```rust
+pub mod ending;
+```
+
+- [ ] **Step 3：`qc.rs` 改用新模块**
+
+- 删掉 `qc.rs` 里的 `pub const ENDING_MARKERS`（**整个常量搬走了**，不要留一份在这儿）。
+- 删掉 `qc.rs` 里的 `ending_markers()` 函数（搬进 `ending.rs` 了）。
+- `use crate::domain::ending;`（按现有 `use` 的字母序插）。
+- `has_ending_interaction` 末尾改成：
 
 ```rust
     let tail = tail_chars(content, 120);
-    ending_markers(profile).iter().any(|m| tail.contains(m))
+    ending::markers(profile).iter().any(|m| tail.contains(m))
 ```
 
-- [ ] **Step 3：补测试**
+- `mod tests` 里用了 `ENDING_MARKERS.len()` 的那条改成 `ending::DEFAULT_MARKERS.len()`。
 
-在 `qc.rs` 的 `mod tests` 里加：
+- [ ] **Step 4：`prompt.rs` 把自定义标志词告诉模型**
+
+`use crate::domain::ending;`（放在 `use crate::models::IpProfile;` 上面——
+仓库里 `crate::domain::*` 一律排在 `crate::models::*` 前面）。
+
+在 `build()` 里，`constraint` 渲染出来之后、`let full = format!(...)` **之前**插入：
 
 ```rust
-    #[test]
-    fn a_custom_marker_list_replaces_the_default_one() {
-        let mut p = profile();
-        // 默认词「留言」出现，但用户自己定的是「评论区见」——不该算有互动段。
-        p.ending_markers = Some("评论区见".into());
-        assert!(!has_ending_interaction("正文里提到留言，但没照用户的要求收尾。", &p));
-        assert!(has_ending_interaction("正文讲完了。评论区见", &p));
-    }
-
-    #[test]
-    fn an_empty_marker_list_falls_back_to_the_defaults() {
-        let mut p = profile();
-        p.ending_markers = Some("   ".into());
-        assert_eq!(ending_markers(&p).len(), ENDING_MARKERS.len());
-        assert!(has_ending_interaction("欢迎留言", &p));
+    // **用户自定义了结尾标志词时，要把那一份告诉模型。**
+    //
+    // **为什么必须告诉**：质检只认用户自己定的那一份（`ending::markers`），
+    // 而模型不知道用户定了什么 → 模型照旧写「欢迎在评论区留言」，
+    // 质检一看「欢迎」「留言」都不在自定义词表里 →
+    // **每一篇都被判成「结构不完整：缺少结尾互动段」**。
+    // 用户想「关掉误杀的默认词」，实际换来了 100% 漏报。
+    //
+    // **只在用户自定义时才加这一行**：默认那 6 个词模型自己就会写
+    // （提示词里已经有「结尾互动段」这个结构要求），
+    // 给所有人加这一行会改变所有人的生成结果——那是另一件事，不在本切片里。
+    if let Some(markers) = ending::custom_markers(profile) {
+        constraint.push_str(&format!(
+            "\n结尾互动段标志词：{}（结尾请用其中之一）",
+            markers.join("、")
+        ));
     }
 ```
 
-- [ ] **Step 4：门禁 + 提交**
+（`constraint` 要改成 `mut`；`full` 的拼接必须在这段**之后**，否则 `full` 里没有这一行。
+提示词里的冒号用**全角**，与 `SYSTEM_TEMPLATE` / `CONSTRAINT_TEMPLATE` 里现成的写法一致。）
+
+- [ ] **Step 5：补测试**
+
+`ending.rs` 的 `mod tests`（**每条都要能杀掉对应的变异**）：
+
+- `a_custom_list_replaces_the_defaults`——填了就替换，不是追加；
+- `a_list_is_split_on_separators`——**界面上占位符写的是「逗号分隔」，那是主路径**；
+- `only_separators_fall_back_to_the_defaults`——全是分隔符 → 空列表 → 回落默认
+  （不回落的��：空列表会让 `any()` 恒 false → 每篇都判缺结尾互动段）；
+- `a_blank_list_falls_back_to_the_defaults`——全空白等同没填；
+- `no_custom_list_uses_the_defaults`——没填用默认那 6 个。
+
+`prompt.rs` 的 `mod tests`（**两条都要**）：
+
+- `custom_ending_markers_reach_the_constraint_segment`——自定义了 → 那一份要进约束段（也在 `full` 里）；
+- `no_custom_ending_markers_leaves_the_prompt_untouched`——没自定义 → 提示词一个字都不许多。
+
+`qc.rs` 的 `mod tests` 保留两条：
+
+- `a_custom_marker_list_replaces_the_default_one`——默认词「留言」出现但用户定的是「评论区见」→ 不算有互动段；
+- `an_empty_marker_list_falls_back_to_the_defaults`——留空回落默认。
+
+- [ ] **Step 6：门禁 + 提交**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -969,11 +1113,19 @@ cargo test --manifest-path src-tauri/Cargo.toml -j 1
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
 ```
 
-**变异验证**：把 `ending_markers` 里的自定义分支改成「自定义 + 默认」拼起来 →
-`a_custom_marker_list_replaces_the_default_one` 必须红 → `cp` 备份还原 → 绿。
+**变异验证**（**三条都要做**，每条都要真的红→绿）：
+
+1. 把 `custom_markers` 的返回改成「自定义 + 默认」拼起来 →
+   `a_custom_list_replaces_the_defaults` 必须红 → `cp` 备份还原 → 绿。
+2. 把 `prompt.rs` 里注入的那段**删掉** →
+   `custom_ending_markers_reach_the_constraint_segment` 必须红 → 还原 → 绿。
+3. 把 `custom_markers` 的分隔符集合改小（去掉 `,`）→
+   `a_list_is_split_on_separators` 必须红 → 还原 → 绿。
 
 ```bash
-git add src-tauri/src/domain/qc.rs
+git add src-tauri/src/domain/ending.rs src-tauri/src/domain/mod.rs \
+        src-tauri/src/domain/qc.rs src-tauri/src/domain/prompt.rs \
+        src-tauri/src/models.rs
 git commit -m "feat(qc): 结尾互动段的标志词可配置"
 ```
 
