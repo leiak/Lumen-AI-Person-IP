@@ -3536,7 +3536,9 @@ pub fn stream_chunk(
 ```
 
 并把命令里**手写 `StreamChunk { ... }` 的地方**改成调它：
-`generate_article` 的 `chunk_sink` 与 `ready_sink`、`regenerate_section` 的分片。
+`generate_article` 里的**两处**——`chunk_sink`（分片）与 `ready_sink`（完成回执）。
+（**只有这两处**：`regenerate_section` 不发流式分片，
+它给的是 `Arc::new(|_: &str| {})` 那个空 sink。）
 
 - [ ] **Step 3b：`infra/config.rs` 把 `io_error` 提成 `pub(crate)`**
 
