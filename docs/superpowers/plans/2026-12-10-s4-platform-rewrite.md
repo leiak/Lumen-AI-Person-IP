@@ -907,7 +907,7 @@ pub fn ending_markers(profile: &IpProfile) -> Vec<String> {
         .filter(|t| !t.is_empty());
     match custom {
         Some(raw) => {
-            let mut list: Vec<String> = raw
+            let list: Vec<String> = raw
                 .split(['\n', '\r', ',', '，', '、', ';', '；'])
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -922,6 +922,11 @@ pub fn ending_markers(profile: &IpProfile) -> Vec<String> {
     }
 }
 ```
+
+> **`let list` 前面没有 `mut`**：`list` 绑定之后只被读（`is_empty()` 与整体返回），
+> 从来没被可变借用过。写上 `mut` 会触发 rustc 的 `unused_mut`，
+> 在 `cargo clippy -- -D warnings` 下那是 **error**（退出码非 0）——
+> 照抄规格原文的实现者会在门禁这一步撞上。去掉 `mut` **不改变任何运行时行为**。
 
 - [ ] **Step 2：`has_ending_interaction` 改用它**
 
