@@ -343,3 +343,40 @@ export interface ArticleReady {
   /** 质检报告。 */
   report: QualityReport
 }
+
+/** 四个发布平台。取值与后端 `publish_record.platform` 一致。 */
+export type Platform = 'wechat' | 'xiaohongshu' | 'zhihu' | 'toutiao'
+
+/** 四个平台的中文显示名（界面上的卡片标题）。 */
+export const PLATFORM_LABELS: Record<Platform, string> = {
+  wechat: '公众号',
+  xiaohongshu: '小红书',
+  zhihu: '知乎',
+  toutiao: '头条',
+}
+
+/** 一个平台的改写版本。 */
+export interface PlatformVariant {
+  platform: Platform
+  title: string
+  contentMd: string
+  wordCount: number
+  createdAt: string
+}
+
+/** 平台版本改写的流式分片。 */
+export interface VariantChunk {
+  taskId: number
+  articleId: number
+  platform: Platform
+  delta: string
+  done: boolean
+}
+
+/** 平台版本改写完成的回执。 */
+export interface VariantReady {
+  taskId: number
+  articleId: number
+  platform: Platform
+  variant: PlatformVariant
+}

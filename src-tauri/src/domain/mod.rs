@@ -7,6 +7,7 @@ pub mod fingerprint;
 pub mod generate;
 pub mod ip_profile;
 pub mod material;
+pub mod platform;
 pub mod prompt;
 pub mod qc;
 pub mod score;

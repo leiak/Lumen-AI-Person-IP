@@ -348,6 +348,97 @@ pub struct ArticleReady {
     pub report: QualityReport,
 }
 
+/// 四个发布平台。
+///
+/// **`as_str()` 的取值与 `publish_record.platform` 那一列完全一致**
+/// （`wechat` / `xiaohongshu` / `zhihu` / `toutiao`），
+/// 这样导出与发布记录能对上，不用再做一张映射表。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Platform {
+    Wechat,
+    Xiaohongshu,
+    Zhihu,
+    Toutiao,
+}
+
+impl Platform {
+    /// 四个平台的全集（界面上的四张卡片）。
+    pub const ALL: [Platform; 4] = [
+        Platform::Wechat,
+        Platform::Xiaohongshu,
+        Platform::Zhihu,
+        Platform::Toutiao,
+    ];
+
+    /// 存进 `publish_record.platform` 的字符串。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Platform::Wechat => "wechat",
+            Platform::Xiaohongshu => "xiaohongshu",
+            Platform::Zhihu => "zhihu",
+            Platform::Toutiao => "toutiao",
+        }
+    }
+
+    /// 从字符串解析（读库里的旧值用）。
+    pub fn from_value(s: &str) -> Option<Platform> {
+        match s {
+            "wechat" => Some(Platform::Wechat),
+            "xiaohongshu" => Some(Platform::Xiaohongshu),
+            "zhihu" => Some(Platform::Zhihu),
+            "toutiao" => Some(Platform::Toutiao),
+            _ => None,
+        }
+    }
+}
+
+/// 一个平台的改写版本。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformVariant {
+    /// 平台。
+    pub platform: Platform,
+    /// 标题。
+    pub title: String,
+    /// 正文（Markdown）。
+    pub content_md: String,
+    /// 字数（按 `qc::count_words` 的口径）。
+    pub word_count: i64,
+    /// 生成时间（`YYYY-MM-DD HH:MM:SS`）。
+    pub created_at: String,
+}
+
+/// 平台版本改写的流式分片。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VariantChunk {
+    /// 任务记录 id。
+    pub task_id: i64,
+    /// 被改写的文章 id。
+    pub article_id: i64,
+    /// 平台。
+    pub platform: Platform,
+    /// 这一段文本。
+    pub delta: String,
+    /// 是否是终态分片。
+    pub done: bool,
+}
+
+/// 平台版本改写完成的回执。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VariantReady {
+    /// 任务记录 id。
+    pub task_id: i64,
+    /// 被改写的文章 id。
+    pub article_id: i64,
+    /// 平台。
+    pub platform: Platform,
+    /// 落库的版本。
+    pub variant: PlatformVariant,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishRecord {
@@ -841,5 +932,31 @@ mod tests {
         assert!(text.contains("\"taskId\""), "实际: {text}");
         assert!(text.contains("\"article\""), "实际: {text}");
         assert!(text.contains("\"report\""), "实际: {text}");
+    }
+
+    /// 四个平台枚举的取值就是 `publish_record.platform` 那一列的取值。
+    ///
+    /// 改了会让已发布的记录对不上：库里存的是 `xiaohongshu`，
+    /// 界面按 `xhs` 去查就查不出来。
+    #[test]
+    fn the_platform_enum_serializes_to_the_publish_record_values() {
+        // 这四个字符串是 `publish_record.platform` 那一列的取值，
+        // 改了会让已发布记录对不上。
+        for (platform, expected) in [
+            (Platform::Wechat, "wechat"),
+            (Platform::Xiaohongshu, "xiaohongshu"),
+            (Platform::Zhihu, "zhihu"),
+            (Platform::Toutiao, "toutiao"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&platform).expect("序列化"),
+                format!("\"{expected}\"")
+            );
+            // `as_str()` 与序列化必须给**同一个**字符串。
+            // 这两处各写一遍，改了一处忘了另一处，发布记录就写错列了。
+            assert_eq!(platform.as_str(), expected);
+            assert_eq!(Platform::from_value(expected), Some(platform));
+        }
+        assert_eq!(Platform::from_value("douyin"), None);
     }
 }

@@ -1846,6 +1846,17 @@ mod tests {
                     ranges[i], ranges[j],
                     "两个平台的字数区间不能一样，否则改写出来的东西没有区别"
                 );
+                // 上下限也要**各自**不同：只查整段区间的话，
+                // 把一个平台的下限挪到另一个平台的下限上（上限仍不同），
+                // 上面那条断言照样绿——规格已经开始重合了却没人拦。
+                assert_ne!(
+                    ranges[i].0, ranges[j].0,
+                    "两个平台的字数下限不能一样，否则改写出来的东西没有区别"
+                );
+                assert_ne!(
+                    ranges[i].1, ranges[j].1,
+                    "两个平台的字数上限不能一样，否则改写出来的东西没有区别"
+                );
             }
         }
     }
@@ -1860,12 +1871,15 @@ mod tests {
     #[test]
     fn the_article_placeholder_owns_its_line() {
         // `{article}` 必须独占一行——见 REWRITE_TEMPLATE 的注释。
+        //
+        // 提示语里的花括号要写成 `{{article}}`：格式串里的单层花括号
+        // 是「隐式捕获变量名」，这里没有同名变量可捕获，直接编译不过。
         let lines: Vec<&str> = REWRITE_TEMPLATE.lines().collect();
         let idx = lines
             .iter()
             .position(|l| l.trim() == "{article}")
-            .expect("模板里要有 {article} 占位");
-        assert!(idx > 0, "{article} 不能是第一行");
+            .expect("模板里要有 {{article}} 占位");
+        assert!(idx > 0, "{{article}} 不能是第一行");
     }
 }
 ```
@@ -1926,18 +1940,29 @@ export interface VariantReady {
 `src-tauri/src/models.rs` 的 `mod tests` 里加（**按该文件里现成的测试写法改**）：
 
 ```rust
+    /// 四个平台枚举的取值就是 `publish_record.platform` 那一列的取值。
+    ///
+    /// 改了会让已发布的记录对不上：库里存的是 `xiaohongshu`，
+    /// 界面按 `xhs` 去查就查不出来。
     #[test]
     fn the_platform_enum_serializes_to_the_publish_record_values() {
         // 这四个字符串是 `publish_record.platform` 那一列的取值，
         // 改了会让已发布记录对不上。
-        assert_eq!(serde_json::to_string(&Platform::Wechat).unwrap(), "\"wechat\"");
-        assert_eq!(
-            serde_json::to_string(&Platform::Xiaohongshu).unwrap(),
-            "\"xiaohongshu\""
-        );
-        assert_eq!(serde_json::to_string(&Platform::Zhihu).unwrap(), "\"zhihu\"");
-        assert_eq!(serde_json::to_string(&Platform::Toutiao).unwrap(), "\"toutiao\"");
-        assert_eq!(Platform::from_value("wechat"), Some(Platform::Wechat));
+        for (platform, expected) in [
+            (Platform::Wechat, "wechat"),
+            (Platform::Xiaohongshu, "xiaohongshu"),
+            (Platform::Zhihu, "zhihu"),
+            (Platform::Toutiao, "toutiao"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&platform).expect("序列化"),
+                format!("\"{expected}\"")
+            );
+            // `as_str()` 与序列化必须给**同一个**字符串。
+            // 这两处各写一遍，改了一处忘了另一处，发布记录就写错列了。
+            assert_eq!(platform.as_str(), expected);
+            assert_eq!(Platform::from_value(expected), Some(platform));
+        }
         assert_eq!(Platform::from_value("douyin"), None);
     }
 ```
