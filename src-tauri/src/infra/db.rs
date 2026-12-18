@@ -340,6 +340,27 @@ mod tests {
             .expect("读取列名")
     }
 
+    /// 从 `publish_record` 的建表 SQL 里解析出 `platform` 的 CHECK 允许值。
+    ///
+    /// **只认 `platform IN ('a','b',...)` 这一种形状**：SQL 的 CHECK 表达式
+    /// 有无数种写法，这里只处理迁移里实际用的那一种。
+    /// 形状变了就**解析不出值**（下面直接 `expect` 炸掉），
+    /// 而不是解析出一个空列表、把断言悄悄放过。
+    fn platform_check_values(ddl: &str) -> Vec<&str> {
+        const MARKER: &str = "platform IN (";
+        let start = ddl
+            .find(MARKER)
+            .expect("publish_record 的建表 SQL 里应有 platform IN (...)")
+            + MARKER.len();
+        let rest = &ddl[start..];
+        let end = rest.find(')').expect("platform IN (...) 没有闭合的右括号");
+        rest[..end]
+            .split(',')
+            .map(|s| s.trim().trim_matches('\''))
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
     #[test]
     fn open_creates_file_and_pool_usable() {
         let (_dir, pool) = temp_db();
@@ -543,7 +564,42 @@ mod tests {
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM publish_record", [], |r| r.get(0))
             .expect("统计发布记录");
-        assert_eq!(n, 4, "四个平台各插一条才对，实际: {n}");
+        // **用 `Platform::ALL.len()` 而不是手写 4**：加了第 5 个平台时，
+        // 这里不用记得跟着改数字（手写的数字会**误报失败**）。
+        assert_eq!(
+            n,
+            Platform::ALL.len() as i64,
+            "每个平台各插一条才对，实际: {n}"
+        );
+    }
+
+    /// `publish_record` 的 CHECK 允许值与 Rust 侧的 `Platform::ALL`
+    /// **必须逐项相等**。
+    ///
+    /// **为什么要有这条**：上一条只连了「Rust → DB」一个方向——
+    /// 有人往迁移里多写一个 `'douyin'`，上一条照样全绿，
+    /// 两份清单仍然是漂移的。这条从 `sqlite_master` 里读出**实际的**建表 SQL，
+    /// 把 CHECK 里允许的值解析出来，与 Rust 侧逐项比对，
+    /// 于是「DB 多了一个值」也会红。
+    ///
+    /// **迁移文件不许改**：这里只读现状。
+    #[test]
+    fn the_platform_check_values_match_the_rust_side() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        let ddl: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='publish_record'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("读 publish_record 的建表 SQL");
+        assert_eq!(
+            platform_check_values(&ddl),
+            Platform::ALL.map(|p| p.as_str()).to_vec(),
+            "publish_record 的 CHECK 允许值与 Rust 侧的 Platform::ALL 不一致：\
+             两份清单要同时改（改迁移 + 改 Platform 枚举 + 改这条断言）"
+        );
     }
 
     #[test]

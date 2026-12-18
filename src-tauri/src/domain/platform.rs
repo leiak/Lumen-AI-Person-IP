@@ -83,7 +83,8 @@ pub fn display_name(platform: Platform) -> &'static str {
 /// - **段标**用 ASCII 方括号（`[系统]` / `[约束]` / `[输出]`）——
 ///   标的是「一段话」。
 /// - **块标**用尖括号（`<<<原文开始>>>` / `<<<原文结束>>>`）——
-///   标的是「一整块用户内容」。
+///   标的是「一整块原文」。**块里并非纯用户内容**：
+///   中间还夹着「标题：」「正文：」两行模板标签。
 ///
 /// **为什么只有两档**：混用两套标记（方括号 + 全角【】）会让模型
 /// 分不清「段」与「块」——它可能把块标当成要输出的内容照抄一遍。
@@ -94,12 +95,17 @@ pub fn display_name(platform: Platform) -> &'static str {
 ///
 /// **必须单遍替换**：插入的值不再参与后续替换。
 /// 链式 `.replace()` 会把**用户内容里**的占位符字面量吃掉——
-/// 例：文章标题写「{domain}」，链式渲染的结果是「后端架构」，
+/// 例：人设描述里写「{domain}」，链式渲染的结果是「后端架构」，
 /// 用户写的字被静默改掉了。单遍渲染只在**原始模板**上找占位符。
 /// （`domain/prompt.rs` 的 `render` 就是单遍的；Task 6 会复用它。）
+///
+/// **链式替换只会吃掉「先插入、后被替换」的值**——
+/// 所以**替换顺序也是契约的一部分**，换个顺序结论就变了。
+/// （上例里被吃掉的是人设描述里的 `{domain}`：人设先插入、领域后替换；
+/// 标题里的 `{domain}` 反而不会被吃掉——领域那一步早就过去了。）
 pub const REWRITE_TEMPLATE: &str = "\
 [系统] 你是{persona}，{domain}方向的内容作者。
-[约束] 字数 {min_words}-{max_words} 字。风格：{style}。结构：{structure}。开头：{opening}。结尾：{ending}。
+[约束] 字数 {min_words}-{max_words} 字。风格：{style}。结构：{structure}。开头：{opening}。结尾：{ending}。`<<<原文开始>>>` 与 `<<<原文结束>>>` 只是边界标记，不要出现在输出里。
 <<<原文开始>>>
 标题：{title}
 正文：
@@ -202,15 +208,31 @@ mod tests {
         );
     }
 
-    /// 铁律护栏：模板常量里不得出现「IP」二字。
+    /// 铁律护栏：模板与平台规格里不得出现「IP」二字。
     ///
     /// 实测 `qwen3:14b` 会把「IP」理解成网络协议里的地址，
     /// 产出「IP数据池」类跑偏内容；把「IP」全部替换后才切题。
+    ///
+    /// **规格文案也要扫**：四个平台的 `style` / `structure` / `opening` / `ending`
+    /// 会被拼进**同一份**提示词，只扫模板等于给了一个「已覆盖」的假象——
+    /// 在中文规格里写「突出 IP 人设」这类话是很自然会犯的错。
     #[test]
     fn template_constants_never_contain_ip() {
-        assert!(
-            !REWRITE_TEMPLATE.to_uppercase().contains("IP"),
-            "模板里出现了「IP」，实测会把模型带偏到网络协议: {REWRITE_TEMPLATE}"
-        );
+        let mut texts: Vec<(String, &str)> = vec![("REWRITE_TEMPLATE".to_string(), REWRITE_TEMPLATE)];
+        for p in Platform::ALL {
+            let s = spec(p);
+            // **带上平台名**：失败时要一眼看出是哪个平台的哪一段文案。
+            let who = p.as_str();
+            texts.push((format!("style/{who}"), s.style));
+            texts.push((format!("structure/{who}"), s.structure));
+            texts.push((format!("opening/{who}"), s.opening));
+            texts.push((format!("ending/{who}"), s.ending));
+        }
+        for (name, tpl) in texts {
+            assert!(
+                !tpl.to_uppercase().contains("IP"),
+                "{name} 里出现了「IP」，实测会把模型带偏到网络协议: {tpl}"
+            );
+        }
     }
 }

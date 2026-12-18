@@ -1725,6 +1725,20 @@ pub struct VariantReady {
 }
 ```
 
+**顺带给 `PublishRecord.platform` 补一行注释**（**不改它的类型**）：
+
+后端这个字段仍是**裸 `String`**，而同文件的 `PlatformVariant.platform` 已经是 `Platform`。
+前端这次把 `PublishRecord.platform` 收紧成了具名 `Platform`，
+但后端这个字段类型上**不承诺任何取值**——前端的 union 因此不是后端类型的忠实投影。
+
+```rust
+    /// **刻意用 `String` 而不是 `Platform`**：这一列直接承载库里的原始值，
+    /// 发布记录那一列的取值清单以 `001_init.sql` 的 CHECK 为准；
+    /// 收紧类型会波及读库那一层（要按 `Platform::from_value` 解析，坏值会报错），
+    /// 留给发布那一节一起改。
+    pub platform: String,
+```
+
 - [ ] **Step 2：写 `src-tauri/src/domain/platform.rs`**
 
 创建 `src-tauri/src/domain/platform.rs`：
@@ -1815,7 +1829,8 @@ pub fn display_name(platform: Platform) -> &'static str {
 /// - **段标**用 ASCII 方括号（`[系统]` / `[约束]` / `[输出]`）——
 ///   标的是「一段话」。
 /// - **块标**用尖括号（`<<<原文开始>>>` / `<<<原文结束>>>`）——
-///   标的是「一整块用户内容」。
+///   标的是「一整块原文」。**块里并非纯用户内容**：
+///   中间还夹着「标题：」「正文：」两行模板标签。
 ///
 /// **为什么只有两档**：混用两套标记（方括号 + 全角【】）会让模型
 /// 分不清「段」与「块」——它可能把块标当成要输出的内容照抄一遍。
@@ -1826,12 +1841,17 @@ pub fn display_name(platform: Platform) -> &'static str {
 ///
 /// **必须单遍替换**：插入的值不再参与后续替换。
 /// 链式 `.replace()` 会把**用户内容里**的占位符字面量吃掉——
-/// 例：文章标题写「{domain}」，链式渲染的结果是「后端架构」，
+/// 例：人设描述里写「{domain}」，链式渲染的结果是「后端架构」，
 /// 用户写的字被静默改掉了。单遍渲染只在**原始模板**上找占位符。
 /// （`domain/prompt.rs` 的 `render` 就是单遍的；Task 6 会复用它。）
+///
+/// **链式替换只会吃掉「先插入、后被替换」的值**——
+/// 所以**替换顺序也是契约的一部分**，换个顺序结论就变了。
+/// （上例里被吃掉的是人设描述里的 `{domain}`：人设先插入、领域后替换；
+/// 标题里的 `{domain}` 反而不会被吃掉——领域那一步早就过去了。）
 pub const REWRITE_TEMPLATE: &str = "\
 [系统] 你是{persona}，{domain}方向的内容作者。
-[约束] 字数 {min_words}-{max_words} 字。风格：{style}。结构：{structure}。开头：{opening}。结尾：{ending}。
+[约束] 字数 {min_words}-{max_words} 字。风格：{style}。结构：{structure}。开头：{opening}。结尾：{ending}。`<<<原文开始>>>` 与 `<<<原文结束>>>` 只是边界标记，不要出现在输出里。
 <<<原文开始>>>
 标题：{title}
 正文：
@@ -1934,16 +1954,32 @@ mod tests {
         );
     }
 
-    /// 铁律护栏：模板常量里不得出现「IP」二字。
+    /// 铁律护栏：模板与平台规格里不得出现「IP」二字。
     ///
     /// 实测 `qwen3:14b` 会把「IP」理解成网络协议里的地址，
     /// 产出「IP数据池」类跑偏内容；把「IP」全部替换后才切题。
+    ///
+    /// **规格文案也要扫**：四个平台的 `style` / `structure` / `opening` / `ending`
+    /// 会被拼进**同一份**提示词，只扫模板等于给了一个「已覆盖」的假象——
+    /// 在中文规格里写「突出 IP 人设」这类话是很自然会犯的错。
     #[test]
     fn template_constants_never_contain_ip() {
-        assert!(
-            !REWRITE_TEMPLATE.to_uppercase().contains("IP"),
-            "模板里出现了「IP」，实测会把模型带偏到网络协议: {REWRITE_TEMPLATE}"
-        );
+        let mut texts: Vec<(String, &str)> = vec![("REWRITE_TEMPLATE".to_string(), REWRITE_TEMPLATE)];
+        for p in Platform::ALL {
+            let s = spec(p);
+            // **带上平台名**：失败时要一眼看出是哪个平台的哪一段文案。
+            let who = p.as_str();
+            texts.push((format!("style/{who}"), s.style));
+            texts.push((format!("structure/{who}"), s.structure));
+            texts.push((format!("opening/{who}"), s.opening));
+            texts.push((format!("ending/{who}"), s.ending));
+        }
+        for (name, tpl) in texts {
+            assert!(
+                !tpl.to_uppercase().contains("IP"),
+                "{name} 里出现了「IP」，实测会把模型带偏到网络协议: {tpl}"
+            );
+        }
     }
 }
 ```
@@ -2053,9 +2089,14 @@ export interface VariantReady {
             );
         }
         // **单独钉住这四个值**就是 `publish_record.platform` 那一列的取值。
+        //
+        // **两边都用切片**：定长数组对定长数组，将来加了第 5 个平台会变成
+        // `[&str; 5]` 对 `[&str; 4]`——直接**编译不过**，
+        // 而不是像注释承诺的那样「以可读的方式被这条测试拦住」。
         assert_eq!(
-            Platform::ALL.map(|p| p.as_str()),
-            ["wechat", "xiaohongshu", "zhihu", "toutiao"]
+            Platform::ALL.map(|p| p.as_str()).as_slice(),
+            ["wechat", "xiaohongshu", "zhihu", "toutiao"].as_slice(),
+            "平台取值与 001_init.sql 的 CHECK 必须同步：加平台要同时改迁移、Rust 侧取值与这条断言"
         );
         assert_eq!(Platform::from_value("douyin"), None);
     }
@@ -2111,11 +2152,76 @@ Rust 侧那三个映射（serde derive / `as_str()` / `from_value()`）被测试
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM publish_record", [], |r| r.get(0))
             .expect("统计发布记录");
-        assert_eq!(n, 4, "四个平台各插一条才对，实际: {n}");
+        // **用 `Platform::ALL.len()` 而不是手写 4**：加了第 5 个平台时，
+        // 这里不用记得跟着改数字（手写的数字会**误报失败**）。
+        assert_eq!(
+            n,
+            Platform::ALL.len() as i64,
+            "每个平台各插一条才对，实际: {n}"
+        );
     }
 ```
 
 （`mod tests` 里还要加 `use crate::models::Platform;`。）
+
+**再补上反向方向**（上面那条只连了「Rust → DB」一个方向）：
+有人往迁移里多写一个 `'douyin'`，上面那条照样全绿，两份清单仍然是漂移的。
+从 `sqlite_master` 读出**实际的**建表 SQL，把 CHECK 里允许的值解析出来，
+与 `Platform::ALL` 逐项相等：
+
+```rust
+    /// 从 `publish_record` 的建表 SQL 里解析出 `platform` 的 CHECK 允许值。
+    ///
+    /// **只认 `platform IN ('a','b',...)` 这一种形状**：SQL 的 CHECK 表达式
+    /// 有无数种写法，这里只处理迁移里实际用的那一种。
+    /// 形状变了就**解析不出值**（下面直接 `expect` 炸掉），
+    /// 而不是解析出一个空列表、把断言悄悄放过。
+    fn platform_check_values(ddl: &str) -> Vec<&str> {
+        const MARKER: &str = "platform IN (";
+        let start = ddl
+            .find(MARKER)
+            .expect("publish_record 的建表 SQL 里应有 platform IN (...)")
+            + MARKER.len();
+        let rest = &ddl[start..];
+        let end = rest.find(')').expect("platform IN (...) 没有闭合的右括号");
+        rest[..end]
+            .split(',')
+            .map(|s| s.trim().trim_matches('\''))
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+```
+
+```rust
+    /// `publish_record` 的 CHECK 允许值与 Rust 侧的 `Platform::ALL`
+    /// **必须逐项相等**。
+    ///
+    /// **为什么要有这条**：上一条只连了「Rust → DB」一个方向——
+    /// 有人往迁移里多写一个 `'douyin'`，上一条照样全绿，
+    /// 两份清单仍然是漂移的。这条从 `sqlite_master` 里读出**实际的**建表 SQL，
+    /// 把 CHECK 里允许的值解析出来，与 Rust 侧逐项比对，
+    /// 于是「DB 多了一个值」也会红。
+    ///
+    /// **迁移文件不许改**：这里只读现状。
+    #[test]
+    fn the_platform_check_values_match_the_rust_side() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        let ddl: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='publish_record'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("读 publish_record 的建表 SQL");
+        assert_eq!(
+            platform_check_values(&ddl),
+            Platform::ALL.map(|p| p.as_str()).to_vec(),
+            "publish_record 的 CHECK 允许值与 Rust 侧的 Platform::ALL 不一致：\
+             两份清单要同时改（改迁移 + 改 Platform 枚举 + 改这条断言）"
+        );
+    }
+```
 
 - [ ] **Step 7：门禁 + 提交**
 
@@ -2139,6 +2245,14 @@ pnpm exec vue-tsc --noEmit
 5. 把 `Platform::as_str()` 里某个值改掉 →
    `the_platform_enum_serializes_to_the_publish_record_values` 与
    `every_platform_value_is_accepted_by_the_publish_record_check` 必须红 → 还原 → 绿。
+6. 把 `spec()` 里**某一个平台**（比如 `Zhihu`）的 `style` 文案里加上「IP」两个字 →
+   `template_constants_never_contain_ip` 必须红 → `cp` 备份还原 → 绿。
+   （这条验证「规格文案也扫到了」——只扫模板的话，红不了。）
+7. 把 `models.rs` 那条断言的右侧改成 `["wechat", "xiaohongshu", "zhihu"]`（少一个）→
+   必须红 → 还原 → 绿。
+8. 把 `REWRITE_TEMPLATE` 的 `[约束]` 段里那句「只是边界标记」删掉 →
+   **本批改动没有测试直接覆盖它**（模板文案不受占位符集合那条护栏管）
+   → 记进 Task 12 的「哪些改动没有自动化测试」清单。
 
 ```bash
 git add src-tauri/src/domain/platform.rs src-tauri/src/domain/mod.rs \
@@ -2150,6 +2264,13 @@ git commit -m "feat(platform): 四个平台的枚举与改写规格"
 统一模板标记、补「必须单遍替换」的说明与三条模板护栏、
 枚举测试改遍历 `Platform::ALL`、前端去掉重复的 `Platform` 定义、
 把 Rust 侧取值与数据库 CHECK 连起来。）
+
+（第二轮复审的改进**再另起一个 commit**：
+「不许出现 IP」那条护栏扩到**四个平台的规格文案**、
+订正「必须单遍替换」那段注释的例子里顺序、
+枚举那条断言改成切片对比并补上断言消息、
+`PublishRecord.platform` 补一行「刻意用 String」的注释、
+数据库那条改成自洽计数并补上**反向**比对（从 `sqlite_master` 读 CHECK 的值）。）
 
 ---
 

@@ -444,6 +444,10 @@ pub struct VariantReady {
 pub struct PublishRecord {
     pub id: i64,
     pub article_id: i64,
+    /// **刻意用 `String` 而不是 `Platform`**：这一列直接承载库里的原始值，
+    /// 发布记录那一列的取值清单以 `001_init.sql` 的 CHECK 为准；
+    /// 收紧类型会波及读库那一层（要按 `Platform::from_value` 解析，坏值会报错），
+    /// 留给发布那一节一起改。
     pub platform: String,
     pub url: Option<String>,
     pub published_at: Option<String>,
@@ -960,9 +964,14 @@ mod tests {
             );
         }
         // **单独钉住这四个值**就是 `publish_record.platform` 那一列的取值。
+        //
+        // **两边都用切片**：定长数组对定长数组，将来加了第 5 个平台会变成
+        // `[&str; 5]` 对 `[&str; 4]`——直接**编译不过**，
+        // 而不是像注释承诺的那样「以可读的方式被这条测试拦住」。
         assert_eq!(
-            Platform::ALL.map(|p| p.as_str()),
-            ["wechat", "xiaohongshu", "zhihu", "toutiao"]
+            Platform::ALL.map(|p| p.as_str()).as_slice(),
+            ["wechat", "xiaohongshu", "zhihu", "toutiao"].as_slice(),
+            "平台取值与 001_init.sql 的 CHECK 必须同步：加平台要同时改迁移、Rust 侧取值与这条断言"
         );
         assert_eq!(Platform::from_value("douyin"), None);
     }
