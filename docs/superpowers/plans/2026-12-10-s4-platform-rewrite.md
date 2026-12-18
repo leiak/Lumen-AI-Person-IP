@@ -3726,6 +3726,12 @@ pub(crate) async fn create_generate_task(
 ```rust
 /// 给任务收尾：**失败路径**专用——写任务行 + 发终态进度。
 ///
+/// **任务行**是错误文案（半角「: 」）；**进度文案不嵌错误详情**
+/// （原因去任务中心看），所以两句话是分开的两个参数。
+///
+/// **成功路径不走这里**：成功要先发完成回执再发终态进度，
+/// 顺序由 `run_generate_job` 自己排（见那里的说明）。
+///
 /// **`job_name` 是进度事件的 job 名**：整篇生成传 `JOB_GENERATE`，
 /// 平台改写传 `JOB_REWRITE`（见 `commands/rewrite.rs`）。
 /// **前端靠它把两条流程的终态分开**——共用一个名字的话，
@@ -3741,6 +3747,10 @@ pub(crate) async fn finish_task(
     sink: &ProgressSink,
 ) {
     let written = write_task_result(pool, task_id, status, task_message).await;
+    // **写库失败时要在进度文案里说清楚「结果没记上」**——
+    // 不能还报喜（用户会以为一切正常，而任务行其实停在 failed）。
+    // **不把原因拼进来**：原因是**错误文案**（半角冒号），
+    // 拼进**进度文案**（全角冒号）会让同一条消息里两种冒号并存。
     let final_message = if written {
         progress_message.to_string()
     } else {
@@ -3748,8 +3758,14 @@ pub(crate) async fn finish_task(
     };
     emit_terminal_progress(sink, job_name, task_id, &final_message);
 }
+```
 
+```rust
 /// 发终态进度。
+///
+/// **`job_name` 是进度事件的 job 名**：整篇生成传 `JOB_GENERATE`，
+/// 平台改写传 `JOB_REWRITE`（见 `commands/rewrite.rs`）。
+/// 前端靠它把「平台改写」的终态与「整篇生成」的终态分开。
 pub(crate) fn emit_terminal_progress(
     sink: &ProgressSink,
     job_name: &str,
@@ -3869,7 +3885,7 @@ use crate::domain::task_run;
 use crate::infra::config::io_error;
 use crate::infra::db::DbPool;
 use crate::infra::llm::{ChunkSink, LlmRequest, OpenAiCompatClient, TextGenerator};
-use crate::models::{IpProfile, Platform, PlatformVariant, Progress, TaskRun, VariantChunk, VariantReady};
+use crate::models::{Platform, PlatformVariant, Progress, TaskRun, VariantChunk, VariantReady};
 use crate::state::AppState;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Runtime, State};
@@ -4039,13 +4055,14 @@ pub async fn rewrite_article<R: Runtime>(
             task_id,
             async move {
                 let outcome = run_rewrite_job(
-                    body_pool.clone(),
-                    generator,
-                    profile,
-                    req,
-                    article_id,
-                    platform,
-                    task_id,
+                    RewriteInput {
+                        pool: body_pool,
+                        generator,
+                        req,
+                        article_id,
+                        platform,
+                        task_id,
+                    },
                     body_sink,
                     chunk_sink,
                     ready_sink,
@@ -4125,7 +4142,7 @@ pub async fn export_article<R: Runtime>(
         });
     let picked = rx
         .await
-        .ok_or_else(|| "保存对话框没有返回结果".to_string())?
+        .map_err(|_| "保存对话框没有返回结果".to_string())?
         .ok_or_else(|| "没有选择保存位置".to_string())?;
     let path = picked.into_path().map_err(|e| {
         // **英文原文只进日志**：用户看到的是中文，细节留在 `tracing` 里。
@@ -4161,22 +4178,45 @@ pub async fn copy_to_clipboard(text: String) -> Result<(), String> {
     Ok(())
 }
 
+/// 一次平台改写要用的东西。
+///
+/// **打包成结构体**：参数一多，函数签名就变成一长串位置参数——
+/// 仓库里已有同样的做法（`commands/article.rs` 的 `GenerateInput`）。
+/// 这里不打散成位置参数，是为了让**参数个数守在 clippy 的上限之内**
+/// （`too_many_arguments` 的阈值是 7）。
+struct RewriteInput {
+    /// 连接池。
+    pool: DbPool,
+    /// 文本生成器（生产是模型客户端，单测是假生成器）。
+    generator: Arc<dyn TextGenerator>,
+    /// 提示词请求（**人设已经在外面组装进提示词了**，这里不再带人设）。
+    req: LlmRequest,
+    /// 被改写的文章 id。
+    article_id: i64,
+    /// 改写成哪个平台。
+    platform: Platform,
+    /// 任务记录 id。
+    task_id: i64,
+}
+
 /// 平台改写的任务体。
 ///
 /// **顺序**：落库 → 写任务行 → 发回执 → 发终态进度。
 /// 「回执先于终态进度」是前端区分成功与失败的依据。
 async fn run_rewrite_job(
-    pool: DbPool,
-    generator: Arc<dyn TextGenerator>,
-    profile: IpProfile,
-    req: LlmRequest,
-    article_id: i64,
-    platform: Platform,
-    task_id: i64,
+    input: RewriteInput,
     sink: ProgressSink,
     chunk_sink: ChunkSink,
     ready_sink: VariantReadySink,
 ) -> Result<(), String> {
+    let RewriteInput {
+        pool,
+        generator,
+        req,
+        article_id,
+        platform,
+        task_id,
+    } = input;
     // 标记开始执行。**写失败不能吞**：吞了这条任务会一直停在「排队中」。
     if let Err(e) = job::mark_task_running(pool.clone(), task_id).await {
         tracing::error!(error = %e, "标记平台改写任务开始执行失败");
@@ -4271,6 +4311,245 @@ async fn run_rewrite_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::models::{Article, IpProfile};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    /// **假模型**：不联网；要么吐一段固定文本，要么直接失败。
+    struct FakeGenerator {
+        /// 成功时返回的整体输出。
+        full: String,
+        /// 失败时返回这句话（`None` 表示成功）。
+        fail: Option<String>,
+    }
+
+    impl FakeGenerator {
+        fn ok(full: &str) -> Self {
+            Self {
+                full: full.to_string(),
+                fail: None,
+            }
+        }
+
+        fn failing(msg: &str) -> Self {
+            Self {
+                full: String::new(),
+                fail: Some(msg.to_string()),
+            }
+        }
+    }
+
+    impl TextGenerator for FakeGenerator {
+        fn generate(
+            &self,
+            _req: LlmRequest,
+            on_chunk: ChunkSink,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+            Box::pin(async move {
+                if let Some(msg) = &self.fail {
+                    return Err(msg.clone());
+                }
+                on_chunk(&self.full);
+                Ok(self.full.clone())
+            })
+        }
+    }
+
+    /// 事件日志：把「回执」与「进度」按**发生顺序**记在一起。
+    ///
+    /// **顺序本身就是被测的东西**：成功时必须**先回执、后终态进度**。
+    /// 前端靠这个顺序区分成功与失败（终态进度不带详情）。
+    ///
+    /// 条目格式：`ready` / `progress:<文案>` / `progress-done:<文案>`。
+    #[derive(Clone)]
+    struct EventLog {
+        entries: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl EventLog {
+        fn new() -> Self {
+            Self {
+                entries: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn push(&self, tag: &str) {
+            self.entries.lock().expect("锁日志").push(tag.to_string());
+        }
+
+        fn tags(&self) -> Vec<String> {
+            self.entries.lock().expect("锁日志").clone()
+        }
+    }
+
+    /// 造一对出口：回执出口与进度出口，**都记进同一份日志**。
+    fn sinks(log: &EventLog) -> (VariantReadySink, ProgressSink) {
+        let l1 = log.clone();
+        let ready: VariantReadySink = Arc::new(move |_r: &VariantReady| l1.push("ready"));
+        let l2 = log.clone();
+        let progress: ProgressSink = Arc::new(move |p: Progress| {
+            if p.done {
+                l2.push(&format!("progress-done:{}", p.msg))
+            } else {
+                l2.push(&format!("progress:{}", p.msg))
+            }
+        });
+        (ready, progress)
+    }
+
+    /// 造一个临时库。
+    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        (dir, pool)
+    }
+
+    /// 造人设、文章与任务行，返回 `(文章 id, 任务 id)`。
+    ///
+    /// **`run_rewrite_job` 不会自己建任务行**：没有它的话
+    /// `write_task_result` 写不进去，进度文案会变成
+    /// 「（任务结果未能写入数据库）」。
+    fn seed(pool: &DbPool) -> (i64, i64) {
+        let c = crate::infra::db::conn(pool).expect("取连接");
+        let profile = ip_profile::save(
+            pool,
+            &IpProfile {
+                name: "测试".into(),
+                domain: "技术".into(),
+                persona: "写技术长文的人".into(),
+                ..Default::default()
+            },
+        )
+        .expect("建人设");
+        let article = article::insert(
+            &c,
+            &Article {
+                ip_id: profile.id,
+                title: "原稿标题".into(),
+                content_md: "原稿正文".into(),
+                ..Default::default()
+            },
+        )
+        .expect("建文章");
+        let task_id = task_run::start_with_id(&c, 9101, JOB_GENERATE)
+            .expect("建任务")
+            .id;
+        (article.id, task_id)
+    }
+
+    /// 造一条提示词请求。**内容无所谓**：这条路径不真调模型。
+    fn fake_request() -> LlmRequest {
+        LlmRequest {
+            system: "系统段".into(),
+            user: "用户段".into(),
+            model: "qwen3:14b".into(),
+            temperature: 0.7,
+            max_tokens: 4096,
+        }
+    }
+
+    /// **成功路径**：版本真的落库了，且**回执先于终态进度**。
+    ///
+    /// 两条断言各守一件会咬人的事：
+    /// - 「界面说已生成、库里没有」是最坏的那种不一致；
+    /// - 回执晚于终态进度的话，前端会在回执到达前就把这次改写判成失败，
+    ///   然后把回执丢掉（终态进度不带详情）。
+    #[tokio::test]
+    async fn a_successful_rewrite_stores_the_variant_and_receipt_precedes_progress() {
+        let (_dir, pool) = temp_pool();
+        let (article_id, task_id) = seed(&pool);
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        let generator: Arc<dyn TextGenerator> =
+            Arc::new(FakeGenerator::ok("知乎版标题\n\n知乎版正文"));
+
+        run_rewrite_job(
+            RewriteInput {
+                pool: pool.clone(),
+                generator,
+                req: fake_request(),
+                article_id,
+                platform: Platform::Zhihu,
+                task_id,
+            },
+            sink,
+            Arc::new(|_: &str| {}),
+            ready_sink,
+        )
+        .await
+        .expect("改写");
+
+        // **版本真的落库了**。
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let variants = article::get_variants(&c, article_id).expect("读版本");
+        assert_eq!(variants.len(), 1, "库里应有一版，实际: {:?}", variants);
+        assert_eq!(variants[0].platform, Platform::Zhihu, "平台要对得上");
+        assert_eq!(variants[0].title, "知乎版标题", "标题要对得上");
+        assert_eq!(variants[0].content_md, "知乎版正文", "正文要对得上");
+        assert!(variants[0].word_count > 0, "字数该算出来");
+
+        // **回执先于终态进度**。
+        let tags = log.tags();
+        let ready_at = tags
+            .iter()
+            .position(|t| t == "ready")
+            .expect("应有回执");
+        let done_at = tags
+            .iter()
+            .position(|t| t.starts_with("progress-done:"))
+            .expect("应有终态进度");
+        assert!(
+            ready_at < done_at,
+            "回执必须先于终态进度（前端靠这个顺序分成功与失败），实际: {tags:?}"
+        );
+    }
+
+    /// **失败路径**：**不发回执**，但**必须发终态进度**。
+    ///
+    /// 少了「必须发终态进度」那条，失败路径漏发时**界面会永远转圈**——
+    /// 用户看不到任何报错，只看到进度条一直在走。
+    #[tokio::test]
+    async fn a_failed_rewrite_emits_no_receipt_but_still_a_terminal_progress() {
+        let (_dir, pool) = temp_pool();
+        let (article_id, task_id) = seed(&pool);
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        let generator: Arc<dyn TextGenerator> =
+            Arc::new(FakeGenerator::failing("模型服务返回状态码 400"));
+
+        let outcome = run_rewrite_job(
+            RewriteInput {
+                pool: pool.clone(),
+                generator,
+                req: fake_request(),
+                article_id,
+                platform: Platform::Zhihu,
+                task_id,
+            },
+            sink,
+            Arc::new(|_: &str| {}),
+            ready_sink,
+        )
+        .await;
+
+        assert!(outcome.is_err(), "失败路径该报错");
+        let tags = log.tags();
+        assert!(
+            !tags.iter().any(|t| t == "ready"),
+            "失败路径不该发回执（回执只表示成功），实际: {tags:?}"
+        );
+        assert!(
+            tags.iter().any(|t| t.starts_with("progress-done:")),
+            "失败路径必须发终态进度，否则界面永远转圈，实际: {tags:?}"
+        );
+
+        // **失败不该留下版本**：库里存了一版，界面却说失败，两边对不上。
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let variants = article::get_variants(&c, article_id).expect("读版本");
+        assert!(variants.is_empty(), "失败不该留下版本，实际: {:?}", variants);
+    }
 
     #[test]
     fn the_variant_chunk_has_the_expected_shape() {
@@ -4400,6 +4679,7 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warni
 ```bash
 git add src-tauri/src/commands/rewrite.rs src-tauri/src/commands/mod.rs \
         src-tauri/src/commands/article.rs src-tauri/src/lib.rs \
+        src-tauri/src/infra/config.rs \
         src-tauri/Cargo.toml src-tauri/Cargo.lock
 git commit -m "feat(rewrite): 平台改写的命令层与两条流式事件"
 ```
