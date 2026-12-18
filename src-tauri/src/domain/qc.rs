@@ -25,6 +25,37 @@ pub const MIN_SECTIONS: usize = 3;
 /// 只认问号会把正常的稿子全判成结构残缺。
 pub const ENDING_MARKERS: [&str; 6] = ["欢迎", "留言", "评论", "一起交流", "你怎么看", "求评论"];
 
+/// 取「结尾互动段的标志词」。
+///
+/// **用户填了就只用用户填的**（替换，不是追加）：
+/// 默认那 6 个词太通用（「欢迎」「留言」正文里随便出现一次就算命中），
+/// 用户既然自己定了，就说明他要的就是那一份。
+/// 追加的话，用户永远也关不掉那些误杀的默认词。
+///
+/// **留空（`None` 或只有空白）= 用默认那 6 个。**
+pub fn ending_markers(profile: &IpProfile) -> Vec<String> {
+    let custom = profile
+        .ending_markers
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    match custom {
+        Some(raw) => {
+            let list: Vec<String> = raw
+                .split(['\n', '\r', ',', '，', '、', ';', '；'])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if list.is_empty() {
+                ENDING_MARKERS.iter().map(|s| s.to_string()).collect()
+            } else {
+                list
+            }
+        }
+        None => ENDING_MARKERS.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
 /// 只按换行切（口头禅与固定观点是**短语**，不能按顿号切碎）。
 pub fn split_lines(raw: &str) -> Vec<String> {
     raw.split(['\n', '\r'])
@@ -166,7 +197,7 @@ pub fn has_ending_interaction(content: &str, profile: &IpProfile) -> bool {
         return true;
     }
     let tail = tail_chars(content, 120);
-    ENDING_MARKERS.iter().any(|m| tail.contains(m))
+    ending_markers(profile).iter().any(|m| tail.contains(m))
 }
 
 /// 人设一致性：正文里命中的固定观点 / 口头禅。
@@ -613,5 +644,29 @@ mod tests {
         for n in &r.notes {
             assert!(!n.contains("："), "笔记里不该出现全角冒号，实际: {n}");
         }
+    }
+
+    /// **用户自定义的标志词是替换默认，不是追加。**
+    ///
+    /// 默认那 6 个词太通用，正文里随便出现一次「留言」就算命中；
+    /// 用户自己定了列表，就说明他要的就是那一份。
+    #[test]
+    fn a_custom_marker_list_replaces_the_default_one() {
+        let mut p = profile();
+        // 默认词「留言」出现，但用户自己定的是「评论区见」——不该算有互动段。
+        p.ending_markers = Some("评论区见".into());
+        assert!(!has_ending_interaction("正文里提到留言，但没照用户的要求收尾。", &p));
+        assert!(has_ending_interaction("正文讲完了。评论区见", &p));
+    }
+
+    /// **留空 = 用默认那 6 个。**
+    ///
+    /// 全是空白跟没设一样——不然用户清空输入框就会把质检的判断一起关掉。
+    #[test]
+    fn an_empty_marker_list_falls_back_to_the_defaults() {
+        let mut p = profile();
+        p.ending_markers = Some("   ".into());
+        assert_eq!(ending_markers(&p).len(), ENDING_MARKERS.len());
+        assert!(has_ending_interaction("欢迎留言", &p));
     }
 }
