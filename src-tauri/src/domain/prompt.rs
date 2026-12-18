@@ -227,7 +227,7 @@ pub fn build(profile: &IpProfile, options: &PromptOptions<'_>) -> PromptPreview 
 /// 例：人设描述填「我的领域其实是 {domain}」，
 /// 链式渲染的结果是「我的领域其实是 后端架构」——用户写的字被静默改掉了。
 /// 单遍渲染只在**原始模板**上找占位符，插入的值原样带出去。
-fn render(tpl: &str, pairs: &[(&str, &str)]) -> String {
+pub(crate) fn render(tpl: &str, pairs: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(tpl.len());
     let mut rest = tpl;
     while let Some(start) = rest.find('{') {

@@ -2304,6 +2304,9 @@ pub fn decode_variants(raw: Option<&str>) -> Vec<PlatformVariant> {
 }
 
 /// 把一个平台版本并进列表（**同平台覆盖旧版**，别的平台留着）。
+///
+/// **覆盖之后新版本排在最后**：旧的那一版被摘掉了，剩下的是别的平台，
+/// 新版本追加在末尾。
 pub fn upsert(variants: &mut Vec<PlatformVariant>, variant: PlatformVariant) {
     variants.retain(|v| v.platform != variant.platform);
     variants.push(variant);
@@ -2413,13 +2416,17 @@ mod tests {
         assert!(decode_variants(Some("{不是 json")).is_empty());
     }
 
+    /// **只换掉同平台的那一版**，别的平台原样留着。
+    ///
+    /// **下标顺序跟着实现走**：`upsert` 是「摘掉旧的那一版、新的追加到末尾」，
+    /// 所以微信那一版落在末尾（知乎那一版留在前面）。
     #[test]
     fn upsert_replaces_only_the_same_platform() {
         let mut vs = vec![variant(Platform::Wechat, "旧"), variant(Platform::Zhihu, "乙")];
         upsert(&mut vs, variant(Platform::Wechat, "新"));
         assert_eq!(vs.len(), 2);
-        assert_eq!(vs[0].title, "新");
-        assert_eq!(vs[1].title, "乙");
+        assert_eq!(vs[0].title, "乙");
+        assert_eq!(vs[1].title, "新");
     }
 
     #[test]
@@ -2432,6 +2439,13 @@ mod tests {
 
 **注意**：`IpProfile` 是否实现了 `Default`——**先读 `models.rs` 确认**。
 若没有 `Default`，测试里改成**逐字段构造**（照抄 `qc.rs` 里 `profile()` 那个 helper 的写法）。
+
+**订正（实现时发现）**：本节原来给的 `upsert` 实现与它自己那条测试**对不上**——
+实现是「摘掉同平台那一版、新的追加到末尾」，而测试断言的是 `vs[0]` 是新版本。
+**按实现为准**：测试里两个下标断言对调（`vs[0]` 是「乙」、`vs[1]` 是「新」），
+断言的条数与语义一条没少（仍是两版、新标题在、旧标题不在）。
+**为什么按实现为准**：变异验证第 1 条（删掉 `variants.retain(...)`）正是冲着这行实现去的，
+改实现会让那条变异验证失去意义；改断言只是把下标对上，测试照样能杀掉同一个变异。
 
 **顺带把 `domain/prompt.rs` 的 `render` 提成 `pub(crate)`**（只改可见性，不改实现）：
 
@@ -2455,6 +2469,9 @@ pub mod rewrite;
 
 ```rust
 /// 读某篇文章已缓存的平台版本。
+///
+/// **读不出来就是「没有版本」**：那一列坏掉了（坏 JSON、空串、NULL）
+/// 都不该让整篇文章打不开——界面该显示「没有版本」。
 pub fn get_variants(conn: &DbConn, article_id: i64) -> Result<Vec<PlatformVariant>, String> {
     let raw: Option<String> = conn
         .query_row(
@@ -2462,11 +2479,14 @@ pub fn get_variants(conn: &DbConn, article_id: i64) -> Result<Vec<PlatformVarian
             params![article_id],
             |row| row.get(0),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("读取平台版本失败: {}", brief_db_error(&e)))?;
     Ok(crate::domain::rewrite::decode_variants(raw.as_deref()))
 }
 
 /// 把一个平台版本写进某篇文章的 `variants` 列（同平台覆盖旧版）。
+///
+/// **`updated_at` 必须显式写**：版本变了，文章也就变了，
+/// 省掉它的话界面上看不出这篇被改过。
 pub fn save_variant(
     conn: &DbConn,
     article_id: i64,
@@ -2480,7 +2500,7 @@ pub fn save_variant(
          WHERE id = ?2",
         params![raw, article_id],
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| format!("保存平台版本失败: {}", brief_db_error(&e)))?;
     Ok(())
 }
 
@@ -2491,18 +2511,22 @@ pub fn save_variant(
 pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
     conn.execute(
         "UPDATE article SET variants = NULL, updated_at = datetime('now','localtime')
-         WHERE id = ?2",
+         WHERE id = ?1",
         params![article_id],
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| format!("清空平台版本失败: {}", brief_db_error(&e)))?;
     Ok(())
 }
 ```
 
 **注意**：
 - `conn.execute` / `conn.query_row` 的用法**照抄该文件里现成的写法**（参数用 `params!` 还是 `&[&dyn ToSql]` 以该文件为准）。
+- **错误文案也照抄该文件里现成的写法**：`format!("……失败: {}", brief_db_error(&e))`。
+  裸的 `e.to_string()` 会把英文的 SQLite 原文透给用户——
+  `infra::db` 里有一条护栏（`domain_layer_does_not_use_raw_sqlite_error_text`）守着这条。
 - **`updated_at` 必须显式写**（见全局约定第 4 条）。
-- `clear_variants` 里 `?2` 的编号要与参数顺序对上——**如果该文件用 `?1` 递增编号，就改成 `?1` / `?2`**。
+- `clear_variants` 里 `?2` 的编号要与参数顺序对上——**该文件用的是 `?1` 递增编号，
+  而 `clear_variants` 只有一个参数，所以那里写的是 `?1`**（`?2` 会绑定不上，直接报错）。
 - 该文件顶上要加 `PlatformVariant` 的 import：
   `use crate::models::{Article, PlatformVariant};`
   （测试里还要 `Platform`——若 `Platform` 只在测试里用，就写进 `mod tests` 的 `use` 里。）
@@ -2524,6 +2548,10 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
 在 `domain/article.rs` 的 `mod tests` 里加：
 
 ```rust
+    /// **版本存进去、读出来，必须一模一样。**
+    ///
+    /// 版本就存在 `article.variants` 这一列里（JSON 字符串），
+    /// 中间少一次序列化往返，界面上的版本就会与模型给出的那版对不上。
     #[test]
     fn a_variant_survives_a_round_trip_through_the_database() {
         // 存进去、读出来，必须一模一样。
@@ -2544,6 +2572,10 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
         assert_eq!(back, vec![v]);
     }
 
+    /// **同平台只留最新的一版。**
+    ///
+    /// 旧版留着的话，界面上会有两个公众号版本，
+    /// 用户分不清哪个是刚才生成的那一版。
     #[test]
     fn saving_a_new_version_replaces_the_old_one_of_the_same_platform() {
         let (_dir, pool) = temp_pool();
@@ -2570,6 +2602,10 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
         assert_eq!(back[0].title, "新标题");
     }
 
+    /// **清掉之后一篇版本都不剩。**
+    ///
+    /// 改稿保存后正文变了，旧的平台版本就是过期稿——
+    /// 留着会让用户以为那几版还是当前这篇的。
     #[test]
     fn clearing_removes_every_version() {
         let (_dir, pool) = temp_pool();
@@ -2629,6 +2665,9 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
             report.sim_score,
         )?;
         // 正文改了，旧的平台版本就是过期稿——留着会让用户以为那几版还是当前这篇的。
+        //
+        // **只有正文真的存成功了才清**：`update_draft` 失败时上面那个 `?`
+        // 直接返回，旧版本保持原样——那是当前这篇的版本，还没过期。
         article_store::clear_variants(&c, id)?;
         Ok(article)
 ```
@@ -2687,6 +2726,24 @@ git commit -m "feat(rewrite): 领域层的改写提示词、解析与版本存�
 
 > **为什么必须独立**：正文通道的分片是往**编辑框**里追加的。
 > 平台版本的片段往那儿一跑，用户正在编辑的正文就被平台的稿子冲掉了。
+
+**已经核对过的既有签名**（**别再猜，照抄**）：
+
+| 东西 | 现状签名 | 在哪 |
+|---|---|---|
+| `JOB_GENERATE` / `BUDGET_USAGE_LABEL` | `pub const`（已是 `pub`，跨模块能直接用，**不必**改可见性） | `commands/article.rs` 顶上 |
+| `api_key` | `fn api_key(settings: &Settings) -> Option<String>` | `commands/article.rs` |
+| `create_generate_task` | `(pool: &DbPool, job_name: &'static str, ctx: &'static str, max_per_day: i64, label: &str) -> Result<TaskRun, String>` | 同上 |
+| `finish_task` | `(pool, task_id: i64, status: &str, task_message: &str, progress_message: &str, sink: &ProgressSink)` **6 个参数** | 同上 |
+| `write_task_result` | `(pool: &DbPool, task_id: i64, status: &str, task_message: &str) -> bool` | 同上 |
+| `emit_terminal_progress` | `(sink: &ProgressSink, task_id: i64, progress_message: &str)` | 同上 |
+| `job::run_guarded` | `(pool: DbPool, job_name: &'static str, task_id: i64, body: impl Future<Output = ()> + Send + 'static, sink: ProgressSink)` | `commands/job.rs` |
+| `job::PROGRESS_EVENT` | `pub const PROGRESS_EVENT: &str = "task://progress"` | 同上 |
+| `OpenAiCompatClient::new` | `(base_url: impl Into<String>, api_key: Option<String>, timeout_secs: u64) -> Result<Self, String>` | `infra/llm.rs` |
+| settings 的类型 | `llm.model: String`、`llm.temperature: f32`、`llm.timeout_secs: u64`、`max_tokens_per_article: u32`、`max_calls_per_day: u32` | `infra/config.rs` |
+
+（`crate::domain::article` 在 `commands/article.rs` 里的别名是 `article_store`；
+在 `commands/rewrite.rs` 里直接 `use crate::domain::article;` 就行，两边不冲突。）
 
 - [ ] **Step 1：加依赖**
 
@@ -2772,11 +2829,16 @@ fn emit_terminal_progress(
 ```
 
 **所有既有调用点都要跟着加一个参数**（传 `JOB_GENERATE`）：
-`commands/article.rs` 里有 6 处 `finish_task(...)` 与 1 处 `emit_terminal_progress(...)`
-（**行号以该文件现状为准**，用 `grep -n` 找全）。
+`commands/article.rs` 里现在有 **5 处 `finish_task(...)` 调用**
+（第 779 / 795 / 814 / 2212 / 2247 行附近）
+与 **2 处 `emit_terminal_progress(...)` 调用**（第 867 行，
+以及 `finish_task` 内部第 1036 行那一处）。
+**行号以该文件现状为准**，用 `grep -n` 找全。
 
-> **`finish_task` 现在是 7 个参数**：clippy 的 `too_many_arguments` 阈值是 7，
-> **超过 7 才报**。7 个正好不报。
+> **`finish_task` 现在是 6 个参数**（`pool` / `task_id` / `status` /
+> `task_message` / `progress_message` / `sink`），
+> 加上 `job_name` 之后**正好 7 个**。
+> clippy 的 `too_many_arguments` 阈值是 7，**超过 7 才报**——7 个不报。
 > （如果实现时改了参数顺序导致超了，就把 `job_name` 与 `task_id` 合成一个
 > 小结构体 `TaskScope { job_name, task_id }`——**不要**加 `#[allow]`。）
 

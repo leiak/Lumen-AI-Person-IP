@@ -691,7 +691,7 @@ pub async fn save_draft(
             tracing::error!(error = %e, "序列化质检报告失败");
             "序列化质检报告失败".to_string()
         })?;
-        article_store::update_draft(
+        let article = article_store::update_draft(
             &c,
             id,
             &title,
@@ -699,7 +699,13 @@ pub async fn save_draft(
             report.words,
             Some(&note),
             report.sim_score,
-        )
+        )?;
+        // 正文改了，旧的平台版本就是过期稿——留着会让用户以为那几版还是当前这篇的。
+        //
+        // **只有正文真的存成功了才清**：`update_draft` 失败时上面那个 `?`
+        // 直接返回，旧版本保持原样——那是当前这篇的版本，还没过期。
+        article_store::clear_variants(&c, id)?;
+        Ok(article)
     })
     .await
     .map_err(|e| crate::error::blocked_task_failed("保存草稿", &e))?

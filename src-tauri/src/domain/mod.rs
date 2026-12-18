@@ -10,6 +10,7 @@ pub mod material;
 pub mod platform;
 pub mod prompt;
 pub mod qc;
+pub mod rewrite;
 pub mod score;
 pub mod similarity;
 pub mod source_config;

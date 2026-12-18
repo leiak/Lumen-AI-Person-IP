@@ -1,5 +1,5 @@
 use crate::infra::db::{brief_db_error, DbConn};
-use crate::models::Article;
+use crate::models::{Article, PlatformVariant};
 use rusqlite::params;
 
 const COLUMNS: &str = "id, ip_id, material_id, prompt_id, title, content_md, variants, \
@@ -133,6 +133,56 @@ pub fn update_draft(
     get(conn, id)
 }
 
+/// 读某篇文章已缓存的平台版本。
+///
+/// **读不出来就是「没有版本」**：那一列坏掉了（坏 JSON、空串、NULL）
+/// 都不该让整篇文章打不开——界面该显示「没有版本」。
+pub fn get_variants(conn: &DbConn, article_id: i64) -> Result<Vec<PlatformVariant>, String> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT variants FROM article WHERE id = ?1",
+            params![article_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("读取平台版本失败: {}", brief_db_error(&e)))?;
+    Ok(crate::domain::rewrite::decode_variants(raw.as_deref()))
+}
+
+/// 把一个平台版本写进某篇文章的 `variants` 列（同平台覆盖旧版）。
+///
+/// **`updated_at` 必须显式写**：版本变了，文章也就变了，
+/// 省掉它的话界面上看不出这篇被改过。
+pub fn save_variant(
+    conn: &DbConn,
+    article_id: i64,
+    variant: &PlatformVariant,
+) -> Result<(), String> {
+    let mut variants = get_variants(conn, article_id)?;
+    crate::domain::rewrite::upsert(&mut variants, variant.clone());
+    let raw = crate::domain::rewrite::encode_variants(&variants).unwrap_or_default();
+    conn.execute(
+        "UPDATE article SET variants = ?1, updated_at = datetime('now','localtime')
+         WHERE id = ?2",
+        params![raw, article_id],
+    )
+    .map_err(|e| format!("保存平台版本失败: {}", brief_db_error(&e)))?;
+    Ok(())
+}
+
+/// 清掉某篇文章的平台版本。
+///
+/// **改稿保存后必须调它**：正文变了，旧的平台版本就是过期稿，
+/// 留着会让用户以为那几版还是当前这篇的。
+pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
+    conn.execute(
+        "UPDATE article SET variants = NULL, updated_at = datetime('now','localtime')
+         WHERE id = ?1",
+        params![article_id],
+    )
+    .map_err(|e| format!("清空平台版本失败: {}", brief_db_error(&e)))?;
+    Ok(())
+}
+
 /// 取某人设最近若干篇文章的正文（用来比相似度）。
 ///
 /// **排除 `exclude_id`**：局部重写时正在改的这一篇不该跟它自己比。
@@ -182,6 +232,7 @@ fn row_to_article(row: &rusqlite::Row<'_>) -> rusqlite::Result<Article> {
 mod tests {
     use super::*;
     use crate::infra::db::{conn, DbPool};
+    use crate::models::Platform;
 
     fn temp_pool() -> (tempfile::TempDir, DbPool) {
         let dir = tempfile::tempdir().expect("创建临时目录");
@@ -460,5 +511,86 @@ mod tests {
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0], "正文");
         let _ = b;
+    }
+
+    /// **版本存进去、读出来，必须一模一样。**
+    ///
+    /// 版本就存在 `article.variants` 这一列里（JSON 字符串），
+    /// 中间少一次序列化往返，界面上的版本就会与模型给出的那版对不上。
+    #[test]
+    fn a_variant_survives_a_round_trip_through_the_database() {
+        // 存进去、读出来，必须一模一样。
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
+
+        let v = PlatformVariant {
+            platform: Platform::Wechat,
+            title: "公众号版标题".into(),
+            content_md: "公众号版正文".into(),
+            word_count: 6,
+            created_at: "2026-12-14 10:00:00".into(),
+        };
+        save_variant(&c, article.id, &v).expect("应存得住");
+        let back = get_variants(&c, article.id).expect("应读得出");
+        assert_eq!(back, vec![v]);
+    }
+
+    /// **同平台只留最新的一版。**
+    ///
+    /// 旧版留着的话，界面上会有两个公众号版本，
+    /// 用户分不清哪个是刚才生成的那一版。
+    #[test]
+    fn saving_a_new_version_replaces_the_old_one_of_the_same_platform() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
+
+        for title in ["旧标题", "新标题"] {
+            save_variant(
+                &c,
+                article.id,
+                &PlatformVariant {
+                    platform: Platform::Zhihu,
+                    title: title.into(),
+                    content_md: "正文".into(),
+                    word_count: 2,
+                    created_at: "2026-12-14 10:00:00".into(),
+                },
+            )
+            .expect("应存得住");
+        }
+        let back = get_variants(&c, article.id).expect("应读得出");
+        assert_eq!(back.len(), 1, "同平台只留最新的一版");
+        assert_eq!(back[0].title, "新标题");
+    }
+
+    /// **清掉之后一篇版本都不剩。**
+    ///
+    /// 改稿保存后正文变了，旧的平台版本就是过期稿——
+    /// 留着会让用户以为那几版还是当前这篇的。
+    #[test]
+    fn clearing_removes_every_version() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
+
+        save_variant(
+            &c,
+            article.id,
+            &PlatformVariant {
+                platform: Platform::Wechat,
+                title: "标题".into(),
+                content_md: "正文".into(),
+                word_count: 2,
+                created_at: "2026-12-14 10:00:00".into(),
+            },
+        )
+        .expect("应存得住");
+        clear_variants(&c, article.id).expect("应清得掉");
+        assert!(get_variants(&c, article.id).expect("应读得出").is_empty());
     }
 }
