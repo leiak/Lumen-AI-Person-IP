@@ -104,7 +104,8 @@ export interface Article {
 export interface PublishRecord {
   id: number
   articleId: number
-  platform: 'wechat' | 'xiaohongshu' | 'zhihu' | 'toutiao'
+  /** 用具名的 `Platform`，不要在这里再写一份内联 union。 */
+  platform: Platform
   url: string | null
   publishedAt: string | null
   views: number

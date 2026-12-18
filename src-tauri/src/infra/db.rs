@@ -309,6 +309,7 @@ pub fn conn(pool: &DbPool) -> Result<DbConn, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::Platform;
 
     fn temp_db() -> (tempfile::TempDir, DbPool) {
         let dir = tempfile::tempdir().expect("创建临时目录");
@@ -508,6 +509,41 @@ mod tests {
             [],
         )
         .expect("合法 status 应通过");
+    }
+
+    /// `Platform::ALL` 的每个 `as_str()` 都必须能**真插进** `publish_record`。
+    ///
+    /// **为什么要有这条**：Rust 侧的取值与数据库的 CHECK 约束
+    /// （`001_init.sql` 里 `platform IN ('wechat','xiaohongshu','zhihu','toutiao')`）
+    /// 是**两份各自写下的清单**，中间没有任何连接。
+    /// 上一条 `check_constraints_reject_invalid_enum` 只验了**非法值被拒**，
+    /// 四个合法值能不能进去没人验——Rust 侧改了取值而迁移没跟着改，
+    /// 插库要到运行时才炸。
+    ///
+    /// **不许改 schema、不许改迁移**：这里只读现状。
+    #[test]
+    fn every_platform_value_is_accepted_by_the_publish_record_check() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        // 外键父行：ip_profile → article → publish_record。
+        conn.execute_batch(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设');
+             INSERT INTO article (ip_id, title, content_md) VALUES (1, 't', 'c');",
+        )
+        .expect("准备外键父行");
+        for platform in Platform::ALL {
+            let value = platform.as_str();
+            conn.execute(
+                "INSERT INTO publish_record (article_id, platform) VALUES (1, ?1)",
+                [value],
+            )
+            .unwrap_or_else(|reason| panic!("平台 {value} 应当被 CHECK 接受: {reason}"));
+        }
+        // 四条都插进去了（唯一索引是 (article_id, platform)，四个平台互不冲突）。
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM publish_record", [], |r| r.get(0))
+            .expect("统计发布记录");
+        assert_eq!(n, 4, "四个平台各插一条才对，实际: {n}");
     }
 
     #[test]

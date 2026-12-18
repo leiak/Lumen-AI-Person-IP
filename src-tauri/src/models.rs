@@ -940,23 +940,30 @@ mod tests {
     /// 界面按 `xhs` 去查就查不出来。
     #[test]
     fn the_platform_enum_serializes_to_the_publish_record_values() {
-        // 这四个字符串是 `publish_record.platform` 那一列的取值，
-        // 改了会让已发布记录对不上。
-        for (platform, expected) in [
-            (Platform::Wechat, "wechat"),
-            (Platform::Xiaohongshu, "xiaohongshu"),
-            (Platform::Zhihu, "zhihu"),
-            (Platform::Toutiao, "toutiao"),
-        ] {
+        // **遍历 `Platform::ALL`**，而不是写死的四元数组：
+        // 将来加了第 5 个平台（`Platform::ALL` 变成 5 个）时，
+        // 写死的数组**完全不会覆盖它**——新平台的取值没有任何护栏，
+        // 而 `001_init.sql` 的 CHECK 只允许 4 个值，插库时会炸。
+        for platform in Platform::ALL {
+            let expected = platform.as_str();
             assert_eq!(
                 serde_json::to_string(&platform).expect("序列化"),
-                format!("\"{expected}\"")
+                format!("\"{expected}\""),
+                "平台 {expected} 的序列化结果与 as_str 不一致"
             );
             // `as_str()` 与序列化必须给**同一个**字符串。
             // 这两处各写一遍，改了一处忘了另一处，发布记录就写错列了。
-            assert_eq!(platform.as_str(), expected);
-            assert_eq!(Platform::from_value(expected), Some(platform));
+            assert_eq!(
+                Platform::from_value(expected),
+                Some(platform),
+                "平台 {expected} 解析不回来"
+            );
         }
+        // **单独钉住这四个值**就是 `publish_record.platform` 那一列的取值。
+        assert_eq!(
+            Platform::ALL.map(|p| p.as_str()),
+            ["wechat", "xiaohongshu", "zhihu", "toutiao"]
+        );
         assert_eq!(Platform::from_value("douyin"), None);
     }
 }

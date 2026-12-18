@@ -1618,7 +1618,8 @@ git commit -m "feat(qc): 人设一致性区分未检查与一致"
 - Modify: `src-tauri/src/models.rs`（`Platform` / `PlatformVariant` / `VariantChunk` / `VariantReady`）
 - Modify: `src-tauri/src/domain/mod.rs`（加 `pub mod platform;`）
 - Modify: `src/types/models.ts`（`Platform` / `PLATFORM_LABELS` / `PlatformVariant` / `VariantChunk` / `VariantReady`）
-- Test: `src-tauri/src/domain/platform.rs`（`mod tests`）、`src-tauri/src/models.rs`（现有测试）
+- Modify: `src-tauri/src/infra/db.rs`（`platform` 的 CHECK 与 Rust 侧取值连起来）
+- Test: `src-tauri/src/domain/platform.rs`（`mod tests`）、`src-tauri/src/models.rs`（现有测试）、`src-tauri/src/infra/db.rs`（现有测试）
 
 **背景**：四版不是「同一篇换个标题」——四个平台的**长度、结构、语气**都不一样。
 公众号要 1200–2000 字的深度长文、小红书要 300–800 字的短文案、
@@ -1808,23 +1809,35 @@ pub fn display_name(platform: Platform) -> &'static str {
 
 /// 平台改写的提示词模板。
 ///
-/// **四段结构**（与 `domain/prompt.rs` 的生成提示词同一口径）：
-/// 系统 / 约束 / 原文 / 输出。
+/// **四段结构**：系统 / 约束 / 原文 / 输出。
+///
+/// **两档标记**（与 `domain/prompt.rs` 同一套）：
+/// - **段标**用 ASCII 方括号（`[系统]` / `[约束]` / `[输出]`）——
+///   标的是「一段话」。
+/// - **块标**用尖括号（`<<<原文开始>>>` / `<<<原文结束>>>`）——
+///   标的是「一整块用户内容」。
+///
+/// **为什么只有两档**：混用两套标记（方括号 + 全角【】）会让模型
+/// 分不清「段」与「块」——它可能把块标当成要输出的内容照抄一遍。
 ///
 /// **`{article}` 独占一行**：正文如果与别的文字挤在同一行，
 /// 模型分不清哪句是模板、哪句是原文——这是 `domain/prompt.rs` 里
 /// `{material}` 独占一行的那条防线，在这里同样成立。
 ///
-/// **`【】` 是段落标记**：与模板自身的占位符（`{...}`）区分开，
-/// 模型不会把标记当成正文。
+/// **必须单遍替换**：插入的值不再参与后续替换。
+/// 链式 `.replace()` 会把**用户内容里**的占位符字面量吃掉——
+/// 例：文章标题写「{domain}」，链式渲染的结果是「后端架构」，
+/// 用户写的字被静默改掉了。单遍渲染只在**原始模板**上找占位符。
+/// （`domain/prompt.rs` 的 `render` 就是单遍的；Task 6 会复用它。）
 pub const REWRITE_TEMPLATE: &str = "\
 [系统] 你是{persona}，{domain}方向的内容作者。
 [约束] 字数 {min_words}-{max_words} 字。风格：{style}。结构：{structure}。开头：{opening}。结尾：{ending}。
-【原文】
-【标题】{title}
-【正文】
+<<<原文开始>>>
+标题：{title}
+正文：
 {article}
-【输出】先输出标题，空一行，再输出正文；纯文本，不要 JSON 包裹。";
+<<<原文结束>>>
+[输出] 先输出标题，空一行，再输出正文；纯文本，不要 JSON 包裹。";
 
 #[cfg(test)]
 mod tests {
@@ -1882,6 +1895,56 @@ mod tests {
             .expect("模板里要有 {article} 占位");
         assert!(idx > 0, "{{article}} 不能是第一行");
     }
+
+    /// 模板里的占位符集合**恰好**是这 10 个。
+    ///
+    /// **为什么要有这条**：Task 6 要按这些占位符逐个替换。
+    /// 模板里多一个 `{tone}` 或少一个 `{ending}`，
+    /// 字面量 `{tone}` 会**原样进到发给模型的提示词里**，而现在没有任何测试会红。
+    #[test]
+    fn the_template_has_exactly_the_expected_placeholders() {
+        let mut found: Vec<&str> = Vec::new();
+        let mut rest = REWRITE_TEMPLATE;
+        while let Some(start) = rest.find('{') {
+            rest = &rest[start + 1..];
+            let Some(end) = rest.find('}') else { break };
+            found.push(&rest[..end]);
+            rest = &rest[end + 1..];
+        }
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            vec![
+                "article", "domain", "ending", "max_words", "min_words", "opening", "persona",
+                "structure", "style", "title",
+            ],
+            "模板的占位符集合变了，替换逻辑要跟着改: {found:?}"
+        );
+    }
+
+    /// `{article}` 只能出现一次。
+    ///
+    /// 出现两次 = 正文被渲染两遍，模型会当成两篇文章。
+    #[test]
+    fn the_article_placeholder_appears_exactly_once() {
+        assert_eq!(
+            REWRITE_TEMPLATE.matches("{article}").count(),
+            1,
+            "{{article}} 只能出现一次: {REWRITE_TEMPLATE}"
+        );
+    }
+
+    /// 铁律护栏：模板常量里不得出现「IP」二字。
+    ///
+    /// 实测 `qwen3:14b` 会把「IP」理解成网络协议里的地址，
+    /// 产出「IP数据池」类跑偏内容；把「IP」全部替换后才切题。
+    #[test]
+    fn template_constants_never_contain_ip() {
+        assert!(
+            !REWRITE_TEMPLATE.to_uppercase().contains("IP"),
+            "模板里出现了「IP」，实测会把模型带偏到网络协议: {REWRITE_TEMPLATE}"
+        );
+    }
 }
 ```
 
@@ -1896,6 +1959,29 @@ pub mod platform;
 - [ ] **Step 4：前端类型**
 
 `src/types/models.ts` 里加：
+
+**同时把 `PublishRecord.platform` 的内联 union 改成具名的 `Platform`**——
+同一个文件里留两份等价的平台取值定义，改一边另一边不跟着改：
+
+```ts
+export interface PublishRecord {
+  id: number
+  articleId: number
+  /** 用具名的 `Platform`，不要在这里再写一份内联 union。 */
+  platform: Platform
+  url: string | null
+  publishedAt: string | null
+  views: number
+  likes: number
+  saves: number
+  shares: number
+  fans: number
+  fetchedAt: string | null
+  createdAt: string | null
+}
+```
+
+（TS 的类型别名会提升，声明在后面不影响前面引用。）
 
 ```ts
 /** 四个发布平台。取值与后端 `publish_record.platform` 一致。 */
@@ -1947,28 +2033,91 @@ export interface VariantReady {
     /// 界面按 `xhs` 去查就查不出来。
     #[test]
     fn the_platform_enum_serializes_to_the_publish_record_values() {
-        // 这四个字符串是 `publish_record.platform` 那一列的取值，
-        // 改了会让已发布记录对不上。
-        for (platform, expected) in [
-            (Platform::Wechat, "wechat"),
-            (Platform::Xiaohongshu, "xiaohongshu"),
-            (Platform::Zhihu, "zhihu"),
-            (Platform::Toutiao, "toutiao"),
-        ] {
+        // **遍历 `Platform::ALL`**，而不是写死的四元数组：
+        // 将来加了第 5 个平台（`Platform::ALL` 变成 5 个）时，
+        // 写死的数组**完全不会覆盖它**——新平台的取值没有任何护栏，
+        // 而 `001_init.sql` 的 CHECK 只允许 4 个值，插库时会炸。
+        for platform in Platform::ALL {
+            let expected = platform.as_str();
             assert_eq!(
                 serde_json::to_string(&platform).expect("序列化"),
-                format!("\"{expected}\"")
+                format!("\"{expected}\""),
+                "平台 {expected} 的序列化结果与 as_str 不一致"
             );
             // `as_str()` 与序列化必须给**同一个**字符串。
             // 这两处各写一遍，改了一处忘了另一处，发布记录就写错列了。
-            assert_eq!(platform.as_str(), expected);
-            assert_eq!(Platform::from_value(expected), Some(platform));
+            assert_eq!(
+                Platform::from_value(expected),
+                Some(platform),
+                "平台 {expected} 解析不回来"
+            );
         }
+        // **单独钉住这四个值**就是 `publish_record.platform` 那一列的取值。
+        assert_eq!(
+            Platform::ALL.map(|p| p.as_str()),
+            ["wechat", "xiaohongshu", "zhihu", "toutiao"]
+        );
         assert_eq!(Platform::from_value("douyin"), None);
     }
 ```
 
-- [ ] **Step 6：门禁 + 提交**
+- [ ] **Step 6：把 Rust 侧的取值和数据库的 CHECK 连起来**
+
+`src-tauri/src/infra/db.rs` 改成：
+
+**真正的权威清单在 `src-tauri/migrations/001_init.sql:100`**：
+
+```sql
+  platform     TEXT NOT NULL CHECK (platform IN ('wechat','xiaohongshu','zhihu','toutiao')),
+```
+
+Rust 侧那三个映射（serde derive / `as_str()` / `from_value()`）被测试钉在一起、
+也对上一份写死的字面量，**但与 SQL 的 CHECK 之间没有任何连接**。
+现有那条 `check_constraints_reject_invalid_enum` 只验了**非法值被拒**，
+没验四个合法值都能进。
+
+**不许改 schema、不许改迁移**：这里只读现状。
+
+```rust
+    /// `Platform::ALL` 的每个 `as_str()` 都必须能**真插进** `publish_record`。
+    ///
+    /// **为什么要有这条**：Rust 侧的取值与数据库的 CHECK 约束
+    /// （`001_init.sql` 里 `platform IN ('wechat','xiaohongshu','zhihu','toutiao')`）
+    /// 是**两份各自写下的清单**，中间没有任何连接。
+    /// 上一条 `check_constraints_reject_invalid_enum` 只验了**非法值被拒**，
+    /// 四个合法值能不能进去没人验——Rust 侧改了取值而迁移没跟着改，
+    /// 插库要到运行时才炸。
+    ///
+    /// **不许改 schema、不许改迁移**：这里只读现状。
+    #[test]
+    fn every_platform_value_is_accepted_by_the_publish_record_check() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        // 外键父行：ip_profile → article → publish_record。
+        conn.execute_batch(
+            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设');
+             INSERT INTO article (ip_id, title, content_md) VALUES (1, 't', 'c');",
+        )
+        .expect("准备外键父行");
+        for platform in Platform::ALL {
+            let value = platform.as_str();
+            conn.execute(
+                "INSERT INTO publish_record (article_id, platform) VALUES (1, ?1)",
+                [value],
+            )
+            .unwrap_or_else(|reason| panic!("平台 {value} 应当被 CHECK 接受: {reason}"));
+        }
+        // 四条都插进去了（唯一索引是 (article_id, platform)，四个平台互不冲突）。
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM publish_record", [], |r| r.get(0))
+            .expect("统计发布记录");
+        assert_eq!(n, 4, "四个平台各插一条才对，实际: {n}");
+    }
+```
+
+（`mod tests` 里还要加 `use crate::models::Platform;`。）
+
+- [ ] **Step 7：门禁 + 提交**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -1977,18 +2126,30 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warni
 pnpm exec vue-tsc --noEmit
 ```
 
-**变异验证**（两条都要做）：
+**变异验证**（都要做）：
 
 1. 把 `Platform::as_str()` 里 `Xiaohongshu` 的返回值改成 `"xhs"` →
    `the_platform_enum_serializes_to_the_publish_record_values` 必须红 → `cp` 备份还原 → 绿。
 2. 把 `spec()` 里 `Zhihu` 的 `min_words` 改成和 `Toutiao` 一样 →
    `every_platform_has_its_own_word_range` 必须红 → 还原 → 绿。
+3. 模板里删掉 `{ending}` 占位符（或多写一个 `{tone}`）→
+   `the_template_has_exactly_the_expected_placeholders` 必须红 → 还原 → 绿。
+4. 模板里把 `{article}` 写成两处 →
+   `the_article_placeholder_appears_exactly_once` 必须红 → 还原 → 绿。
+5. 把 `Platform::as_str()` 里某个值改掉 →
+   `the_platform_enum_serializes_to_the_publish_record_values` 与
+   `every_platform_value_is_accepted_by_the_publish_record_check` 必须红 → 还原 → 绿。
 
 ```bash
 git add src-tauri/src/domain/platform.rs src-tauri/src/domain/mod.rs \
-        src-tauri/src/models.rs src/types/models.ts
+        src-tauri/src/models.rs src/types/models.ts src-tauri/src/infra/db.rs
 git commit -m "feat(platform): 四个平台的枚举与改写规格"
 ```
+
+（复审提出的改进**另起一个 commit**，不要 amend 上面的：
+统一模板标记、补「必须单遍替换」的说明与三条模板护栏、
+枚举测试改遍历 `Platform::ALL`、前端去掉重复的 `Platform` 定义、
+把 Rust 侧取值与数据库 CHECK 连起来。）
 
 ---
 
@@ -1997,6 +2158,7 @@ git commit -m "feat(platform): 四个平台的枚举与改写规格"
 **Files:**
 - Create: `src-tauri/src/domain/rewrite.rs`
 - Modify: `src-tauri/src/domain/mod.rs`（加 `pub mod rewrite;`）
+- Modify: `src-tauri/src/domain/prompt.rs`（`render` 提成 `pub(crate)`，供改写复用）
 - Modify: `src-tauri/src/domain/article.rs`（`save_variant` / `clear_variants` / `get_variants`）
 - Test: `src-tauri/src/domain/rewrite.rs`（`mod tests`）、`src-tauri/src/domain/article.rs`（`mod tests`）
 
@@ -2025,6 +2187,7 @@ SQL 在 `domain/article.rs`（`variants` 是 `article` 表的一列，SQL 只许
 
 use crate::domain::generate::split_title_content;
 use crate::domain::platform;
+use crate::domain::prompt;
 use crate::domain::qc::count_words;
 use crate::infra::llm::LlmRequest;
 use crate::models::{IpProfile, Platform, PlatformVariant};
@@ -2032,6 +2195,12 @@ use crate::models::{IpProfile, Platform, PlatformVariant};
 /// 组装平台改写的提示词。
 ///
 /// **纯函数**：同样的入参永远得到同样的提示词。
+///
+/// **必须单遍替换**：`prompt::render` 只在**原始模板**上找占位符，
+/// 插入的值原样带出去。链式 `.replace()` 是「替换完的整段文本再被下一轮扫描」，
+/// 于是**用户填的内容里若恰好含有占位符，就会被二次替换**——
+/// 例：文章标题写「{domain}」，链式渲染的结果是「后端架构」，
+/// 用户写的字被静默改掉了。
 pub fn build_prompt(
     profile: &IpProfile,
     title: &str,
@@ -2039,17 +2208,22 @@ pub fn build_prompt(
     platform: Platform,
 ) -> String {
     let spec = platform::spec(platform);
-    platform::REWRITE_TEMPLATE
-        .replace("{persona}", profile.persona.trim())
-        .replace("{domain}", profile.domain.trim())
-        .replace("{min_words}", &spec.min_words.to_string())
-        .replace("{max_words}", &spec.max_words.to_string())
-        .replace("{style}", spec.style)
-        .replace("{structure}", spec.structure)
-        .replace("{opening}", spec.opening)
-        .replace("{ending}", spec.ending)
-        .replace("{title}", title.trim())
-        .replace("{article}", body)
+    // `render` 的键是**不带花括号**的占位符名（它自己按 `{`/`}` 切）。
+    prompt::render(
+        platform::REWRITE_TEMPLATE,
+        &[
+            ("persona", profile.persona.trim()),
+            ("domain", profile.domain.trim()),
+            ("min_words", &spec.min_words.to_string()),
+            ("max_words", &spec.max_words.to_string()),
+            ("style", spec.style),
+            ("structure", spec.structure),
+            ("opening", spec.opening),
+            ("ending", spec.ending),
+            ("title", title.trim()),
+            ("article", body),
+        ],
+    )
 }
 
 /// 组装模型请求。
@@ -2180,6 +2354,29 @@ mod tests {
         assert!(!p.contains("1200-2000"), "公众号的字数区间不该串进小红书: {p}");
     }
 
+    /// 用户内容里恰好写着占位符时，**不能被二次替换**。
+    ///
+    /// 链式 `.replace()` 会把用户写的字静默改掉：
+    /// 标题写「{domain}」，链式渲染的结果是「职场」——
+    /// 用户写的字被当成了模板变量，他自己都不知道。
+    #[test]
+    fn user_content_containing_placeholders_is_not_resubstituted() {
+        let p = build_prompt(
+            &profile(),
+            "标题里写了 {domain}",
+            "正文里写了 {persona}",
+            Platform::Wechat,
+        );
+        assert!(
+            p.contains("标题里写了 {domain}"),
+            "用户标题里的占位符字面量要原样保留: {p}"
+        );
+        assert!(
+            p.contains("正文里写了 {persona}"),
+            "用户正文里的占位符字面量要原样保留: {p}"
+        );
+    }
+
     #[test]
     fn a_variant_is_parsed_out_of_the_model_output() {
         let v = parse_variant("新标题\n\n第一段\n\n第二段", Platform::Wechat, "2026-12-14 10:00:00")
@@ -2235,6 +2432,16 @@ mod tests {
 
 **注意**：`IpProfile` 是否实现了 `Default`——**先读 `models.rs` 确认**。
 若没有 `Default`，测试里改成**逐字段构造**（照抄 `qc.rs` 里 `profile()` 那个 helper 的写法）。
+
+**顺带把 `domain/prompt.rs` 的 `render` 提成 `pub(crate)`**（只改可见性，不改实现）：
+
+```rust
+pub(crate) fn render(tpl: &str, pairs: &[(&str, &str)]) -> String {
+```
+
+（它是**单遍**替换的，注释里已经写明了为什么不能链式 `.replace()`。
+`prompt.rs` 是叶子模块（只依赖 `models`），`rewrite.rs` 依赖它**不构成环**。
+不要把 `render` 复制一份到 `rewrite.rs`——两份实现迟早会漂移。）
 
 - [ ] **Step 2：`domain/mod.rs` 加模块**
 
@@ -2296,17 +2503,35 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
 - `conn.execute` / `conn.query_row` 的用法**照抄该文件里现成的写法**（参数用 `params!` 还是 `&[&dyn ToSql]` 以该文件为准）。
 - **`updated_at` 必须显式写**（见全局约定第 4 条）。
 - `clear_variants` 里 `?2` 的编号要与参数顺序对上——**如果该文件用 `?1` 递增编号，就改成 `?1` / `?2`**。
+- 该文件顶上要加 `PlatformVariant` 的 import：
+  `use crate::models::{Article, PlatformVariant};`
+  （测试里还要 `Platform`——若 `Platform` 只在测试里用，就写进 `mod tests` 的 `use` 里。）
 
 - [ ] **Step 4：`domain/article.rs` 补测试**
 
-在 `domain/article.rs` 的 `mod tests` 里加（**helper 名字照抄该文件里的**）：
+**该文件现有的 helper 是这三个**（照抄它们的用法，**不要另造 helper**）：
+
+```rust
+    fn temp_pool() -> (tempfile::TempDir, DbPool) { ... }   // 建临时库
+    fn seed_ip(conn: &DbConn) -> i64 { ... }                 // 建人设，返回 id
+    fn draft(ip_id: i64, title: &str) -> Article { ... }    // 造一篇草稿（不落库）
+```
+
+**造一篇落库的文章**是 `insert(&conn, &draft(ip_id, "标题"))`——
+`insert` 返回带 id 的 `Article`。**该文件里没有 `insert_test_article` 这个 helper。**
+连接是 `conn(&pool)`（`crate::infra::db::conn`），**它返回 `Result`，要 `.expect("取连接")`**。
+
+在 `domain/article.rs` 的 `mod tests` 里加：
 
 ```rust
     #[test]
     fn a_variant_survives_a_round_trip_through_the_database() {
         // 存进去、读出来，必须一模一样。
-        let (dir, pool) = temp_pool();
-        let article = insert_test_article(&pool);
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
+
         let v = PlatformVariant {
             platform: Platform::Wechat,
             title: "公众号版标题".into(),
@@ -2314,18 +2539,18 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
             word_count: 6,
             created_at: "2026-12-14 10:00:00".into(),
         };
-        let c = conn(&pool);
         save_variant(&c, article.id, &v).expect("应存得住");
         let back = get_variants(&c, article.id).expect("应读得出");
         assert_eq!(back, vec![v]);
-        drop(dir);
     }
 
     #[test]
     fn saving_a_new_version_replaces_the_old_one_of_the_same_platform() {
-        let (dir, pool) = temp_pool();
-        let article = insert_test_article(&pool);
-        let c = conn(&pool);
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
+
         for title in ["旧标题", "新标题"] {
             save_variant(
                 &c,
@@ -2343,14 +2568,15 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
         let back = get_variants(&c, article.id).expect("应读得出");
         assert_eq!(back.len(), 1, "同平台只留最新的一版");
         assert_eq!(back[0].title, "新标题");
-        drop(dir);
     }
 
     #[test]
     fn clearing_removes_every_version() {
-        let (dir, pool) = temp_pool();
-        let article = insert_test_article(&pool);
-        let c = conn(&pool);
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
+
         save_variant(
             &c,
             article.id,
@@ -2365,11 +2591,8 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
         .expect("应存得住");
         clear_variants(&c, article.id).expect("应清得掉");
         assert!(get_variants(&c, article.id).expect("应读得出").is_empty());
-        drop(dir);
     }
 ```
-
-（`insert_test_article` 若该文件里没有，就**照着该文件里已有的造文章的写法**补一个 helper。）
 
 - [ ] **Step 5：`save_draft` 里清掉旧版本**
 
@@ -2377,9 +2600,41 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
 **正文保存成功后**加一行：清掉这篇文章的平台版本。
 （正文改了，旧的平台版本就是过期稿。）
 
-在 `save_draft` 里找到真正 `UPDATE article ... content_md` 的那一段之后，
-追加一次 `article::clear_variants(&c, id)` 调用
-（**连接与参数照该函数里现成的写法**）。
+该命令里 `crate::domain::article` 的别名是 **`article_store`**
+（顶上 `use crate::domain::{article as article_store, ...}`），
+`update_draft` 那一段的现状是：
+
+```rust
+        article_store::update_draft(
+            &c,
+            id,
+            &title,
+            &content_md,
+            report.words,
+            Some(&note),
+            report.sim_score,
+        )
+```
+
+它是这条闭包的**最后一个表达式**（值直接被返回）。要加清版本，得把它改成有返回值的写法：
+
+```rust
+        let article = article_store::update_draft(
+            &c,
+            id,
+            &title,
+            &content_md,
+            report.words,
+            Some(&note),
+            report.sim_score,
+        )?;
+        // 正文改了，旧的平台版本就是过期稿——留着会让用户以为那几版还是当前这篇的。
+        article_store::clear_variants(&c, id)?;
+        Ok(article)
+```
+
+（**只有正文真的存成功了才清**：`update_draft` 失败时直接 `?` 返回，
+旧版本保持原样——那是当前这篇的版本，还没过期。）
 
 - [ ] **Step 6：门禁 + 提交**
 
@@ -3094,6 +3349,12 @@ git commit -m "feat(rewrite): 平台改写的命令层与两条流式事件"
     "variantReady": "task://variant_ready",
     "rewriteJob": "rewrite_article"
   },
+  "platformLabels": {
+    "wechat": "公众号",
+    "xiaohongshu": "小红书",
+    "zhihu": "知乎",
+    "toutiao": "头条"
+  },
   "streamChunk": {
     "taskId": 11,
     "articleId": 7,
@@ -3144,6 +3405,7 @@ use ip_desk_lib::commands::article::stream_chunk;
 use ip_desk_lib::commands::rewrite::{
     variant_chunk, variant_ready, JOB_REWRITE, VARIANT_EVENT, VARIANT_READY_EVENT,
 };
+use ip_desk_lib::domain::platform::display_name;
 use ip_desk_lib::models::{Platform, PlatformVariant};
 
 const FIXTURE: &str = include_str!("fixtures/stream_contract.json");
@@ -3204,6 +3466,21 @@ fn the_event_names_match_the_fixture() {
         "平台改写的进度 job 名与契约不一致"
     );
 }
+
+/// 平台的中文显示名**两端各写了一份**（Rust 的 `display_name` 与
+/// 前端的 `PLATFORM_LABELS`），各改一处不会互相报错——这里对着 fixture 钉住。
+#[test]
+fn the_platform_display_names_match_the_fixture() {
+    let f = fixture();
+    for p in Platform::ALL {
+        let key = p.as_str();
+        assert_eq!(
+            display_name(p),
+            f["platformLabels"][key].as_str().expect("应是字符串"),
+            "平台 {key} 的显示名与契约不一致"
+        );
+    }
+}
 ```
 
 - [ ] **Step 3：前端侧加常量（`src/api/article.ts`）**
@@ -3236,6 +3513,7 @@ export const REWRITE_JOB = 'rewrite_article'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { REWRITE_JOB, VARIANT_EVENT, VARIANT_READY_EVENT } from '../article'
+import { PLATFORM_LABELS, type Platform } from '../../types/models'
 
 const CONTRACT_PATH = resolve(
   process.cwd(),
@@ -3244,6 +3522,7 @@ const CONTRACT_PATH = resolve(
 
 const contract = JSON.parse(readFileSync(CONTRACT_PATH, 'utf-8')) as {
   events: { stream: string; variant: string; variantReady: string; rewriteJob: string }
+  platformLabels: Record<Platform, string>
   streamChunk: Record<string, unknown>
   variantChunk: Record<string, unknown>
   variantReady: Record<string, unknown>
@@ -3255,6 +3534,15 @@ describe('跨语言流式载荷契约', () => {
     expect(VARIANT_EVENT).toBe(contract.events.variant)
     expect(VARIANT_READY_EVENT).toBe(contract.events.variantReady)
     expect(REWRITE_JOB).toBe(contract.events.rewriteJob)
+  })
+
+  it('平台的中文显示名与 Rust 侧一致', () => {
+    // 平台显示名**两端各写了一份**（这里的 `PLATFORM_LABELS` 与后端的
+    // `domain::platform::display_name`），各改一处不会互相报错——
+    // 这里对着同一份 fixture 钉住。
+    for (const p of Object.keys(contract.platformLabels) as Platform[]) {
+      expect(PLATFORM_LABELS[p]).toBe(contract.platformLabels[p])
+    }
   })
 
   it('正文分片的形状与 Rust 侧一致', () => {

@@ -77,23 +77,35 @@ pub fn display_name(platform: Platform) -> &'static str {
 
 /// 平台改写的提示词模板。
 ///
-/// **四段结构**（与 `domain/prompt.rs` 的生成提示词同一口径）：
-/// 系统 / 约束 / 原文 / 输出。
+/// **四段结构**：系统 / 约束 / 原文 / 输出。
+///
+/// **两档标记**（与 `domain/prompt.rs` 同一套）：
+/// - **段标**用 ASCII 方括号（`[系统]` / `[约束]` / `[输出]`）——
+///   标的是「一段话」。
+/// - **块标**用尖括号（`<<<原文开始>>>` / `<<<原文结束>>>`）——
+///   标的是「一整块用户内容」。
+///
+/// **为什么只有两档**：混用两套标记（方括号 + 全角【】）会让模型
+/// 分不清「段」与「块」——它可能把块标当成要输出的内容照抄一遍。
 ///
 /// **`{article}` 独占一行**：正文如果与别的文字挤在同一行，
 /// 模型分不清哪句是模板、哪句是原文——这是 `domain/prompt.rs` 里
 /// `{material}` 独占一行的那条防线，在这里同样成立。
 ///
-/// **`【】` 是段落标记**：与模板自身的占位符（`{...}`）区分开，
-/// 模型不会把标记当成正文。
+/// **必须单遍替换**：插入的值不再参与后续替换。
+/// 链式 `.replace()` 会把**用户内容里**的占位符字面量吃掉——
+/// 例：文章标题写「{domain}」，链式渲染的结果是「后端架构」，
+/// 用户写的字被静默改掉了。单遍渲染只在**原始模板**上找占位符。
+/// （`domain/prompt.rs` 的 `render` 就是单遍的；Task 6 会复用它。）
 pub const REWRITE_TEMPLATE: &str = "\
 [系统] 你是{persona}，{domain}方向的内容作者。
 [约束] 字数 {min_words}-{max_words} 字。风格：{style}。结构：{structure}。开头：{opening}。结尾：{ending}。
-【原文】
-【标题】{title}
-【正文】
+<<<原文开始>>>
+标题：{title}
+正文：
 {article}
-【输出】先输出标题，空一行，再输出正文；纯文本，不要 JSON 包裹。";
+<<<原文结束>>>
+[输出] 先输出标题，空一行，再输出正文；纯文本，不要 JSON 包裹。";
 
 #[cfg(test)]
 mod tests {
@@ -150,5 +162,55 @@ mod tests {
             .position(|l| l.trim() == "{article}")
             .expect("模板里要有 {article} 占位");
         assert!(idx > 0, "{{article}} 不能是第一行");
+    }
+
+    /// 模板里的占位符集合**恰好**是这 10 个。
+    ///
+    /// **为什么要有这条**：Task 6 要按这些占位符逐个替换。
+    /// 模板里多一个 `{tone}` 或少一个 `{ending}`，
+    /// 字面量 `{tone}` 会**原样进到发给模型的提示词里**，而现在没有任何测试会红。
+    #[test]
+    fn the_template_has_exactly_the_expected_placeholders() {
+        let mut found: Vec<&str> = Vec::new();
+        let mut rest = REWRITE_TEMPLATE;
+        while let Some(start) = rest.find('{') {
+            rest = &rest[start + 1..];
+            let Some(end) = rest.find('}') else { break };
+            found.push(&rest[..end]);
+            rest = &rest[end + 1..];
+        }
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            vec![
+                "article", "domain", "ending", "max_words", "min_words", "opening", "persona",
+                "structure", "style", "title",
+            ],
+            "模板的占位符集合变了，替换逻辑要跟着改: {found:?}"
+        );
+    }
+
+    /// `{article}` 只能出现一次。
+    ///
+    /// 出现两次 = 正文被渲染两遍，模型会当成两篇文章。
+    #[test]
+    fn the_article_placeholder_appears_exactly_once() {
+        assert_eq!(
+            REWRITE_TEMPLATE.matches("{article}").count(),
+            1,
+            "{{article}} 只能出现一次: {REWRITE_TEMPLATE}"
+        );
+    }
+
+    /// 铁律护栏：模板常量里不得出现「IP」二字。
+    ///
+    /// 实测 `qwen3:14b` 会把「IP」理解成网络协议里的地址，
+    /// 产出「IP数据池」类跑偏内容；把「IP」全部替换后才切题。
+    #[test]
+    fn template_constants_never_contain_ip() {
+        assert!(
+            !REWRITE_TEMPLATE.to_uppercase().contains("IP"),
+            "模板里出现了「IP」，实测会把模型带偏到网络协议: {REWRITE_TEMPLATE}"
+        );
     }
 }
