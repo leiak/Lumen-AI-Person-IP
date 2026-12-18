@@ -277,6 +277,17 @@ pub struct QualityReport {
     /// 但人设**什么都没设**时**不做这项检查**（判过，不是判不过）——
     /// 那时它表达的是「没检查」，不是「一致」。这两种「过」不是一回事。
     pub persona_ok: bool,
+    /// 人设一致性**是否真的检查过**。
+    ///
+    /// **与 `persona_ok` 一起看才有三档**：
+    /// - `false` + `true` = 未检查（人设没设固定观点与口头禅）；
+    /// - `true` + `true` = 一致；
+    /// - `true` + `false` = 不一致。
+    ///
+    /// **为什么要单独一列**：只有 `persona_ok: bool` 时，
+    /// 「没检查」与「检查通过」都是 `true`，界面上分不开，
+    /// 用户会以为系统真按人设查过了。
+    pub persona_checked: bool,
     /// 每一项的人话提示。
     ///
     /// **冒号用半角「: 」**：质检报告是「检查结果 / 问题清单」，
@@ -299,6 +310,9 @@ impl Default for QualityReport {
             structure_ok: true,
             sim_score: None,
             persona_ok: true,
+            // **默认报告是「没查过」**：它从没真的查过人设，
+            // 说「查过了且一致」是撒谎。
+            persona_checked: false,
             notes: Vec::new(),
         }
     }
@@ -792,6 +806,7 @@ mod tests {
             structure_ok: false,
             sim_score: Some(0.42),
             persona_ok: false,
+            persona_checked: true,
             notes: vec!["命中禁用词: 最".to_string()],
         };
         let text = serde_json::to_string(&r).expect("序列化");
@@ -800,6 +815,7 @@ mod tests {
         assert!(text.contains("\"structureOk\""), "实际: {text}");
         assert!(text.contains("\"simScore\""), "实际: {text}");
         assert!(text.contains("\"personaOk\""), "实际: {text}");
+        assert!(text.contains("\"personaChecked\""), "实际: {text}");
     }
 
     /// 流式分片与回执也要 camelCase。

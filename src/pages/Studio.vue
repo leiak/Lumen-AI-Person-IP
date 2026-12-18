@@ -105,7 +105,11 @@ const qcRows = computed<{ label: string; state: QcState; detail: string }[]>(() 
       detail:
         r.simScore === null ? '没有可比的历史文章' : `最高 ${(r.simScore * 100).toFixed(0)}%`,
     },
-    { label: '人设', state: r.personaOk ? 'ok' : 'warn', detail: r.personaOk ? '一致' : '跑偏' },
+    {
+      label: '人设',
+      state: r.personaChecked ? (r.personaOk ? 'ok' : 'warn') : 'info',
+      detail: r.personaChecked ? (r.personaOk ? '一致' : '跑偏') : '未检查',
+    },
   ]
 })
 

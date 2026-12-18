@@ -1183,7 +1183,7 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 人设那一行改成 `info` 之后，标签仍会显示「通过」——
 **与「相似度」那一行的既有处理一致**（它恒为 `info`，也不影响标签）。
 要不要把「没查过」也算成「没通过」，是另一件事（会让没设人设标记的用户永远看不到「通过」），
-**记成推迟项**，在 Task 12 的推迟项登记里写清楚。
+**记成推迟项**，在 Task 12 的推迟项登记里写清楚（**已写**，见 Task 12 里那条「新登记一条推迟项」）。
 
 - [ ] **Step 1：Rust 模型加字段**
 
@@ -1210,10 +1210,29 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
    取 `false`（「没查过」），不是 `true`：
    默认报告是**占位用的干净报告**，它从没真的查过人设，
    说「查过了且一致」是撒谎。
+
+```rust
+            persona_ok: true,
+            // **默认报告是「没查过」**：它从没真的查过人设，
+            // 说「查过了且一致」是撒谎。
+            persona_checked: false,
+            notes: Vec::new(),
+```
+
 3. `models.rs` 的 `quality_report_serializes_camel_case` 那条测试里的字面量——
    它少一个字段就编译不过；顺手在里面加一条断言：
 
 ```rust
+            persona_ok: false,
+            persona_checked: true,
+            notes: vec!["命中禁用词: 最".to_string()],
+        };
+        let text = serde_json::to_string(&r).expect("序列化");
+        assert!(text.contains("\"wordsOk\""), "实际: {text}");
+        assert!(text.contains("\"bannedHits\""), "实际: {text}");
+        assert!(text.contains("\"structureOk\""), "实际: {text}");
+        assert!(text.contains("\"simScore\""), "实际: {text}");
+        assert!(text.contains("\"personaOk\""), "实际: {text}");
         assert!(text.contains("\"personaChecked\""), "实际: {text}");
 ```
 
@@ -1430,6 +1449,12 @@ function aReport(): QualityReport {
 （**注意：`parseQualityReport` 收的是 JSON 原文，要 `JSON.stringify`**）：
 
 ```ts
+  /**
+   * **`personaChecked` 是后加的字段**，旧报告里没有它。
+   *
+   * 它缺省时**不能**当成「查过了」——旧报告里 `personaOk` 为 true 时，
+   * 分不清是「没查过」还是「查过了且一致」，保守地当成没查过。
+   */
   it('旧报告没有 personaChecked 时按未检查处理', () => {
     const raw = {
       words: 100, wordsOk: true, blocked: false, bannedHits: [],
@@ -5043,6 +5068,19 @@ pnpm tauri dev
 | 禁用词是子串匹配 | **S4 已处置**：加了 `ip_profile.banned_whole_word` 开关与 `*` 通配；整词匹配用 `jieba-rs` 分词 |
 | `persona_ok` 只有两档 | **S4 已处置**：质检报告加了 `persona_checked` 字段，人设没设固定观点与口头禅时是「未检查」而不是「一致」 |
 | 禁用词表切分不按空格 | **S4 已处置**：词表切分新规则（中文按标点与顿号切，英文短语按空格保留） |
+
+- **新登记一条推迟项**（Task 4 留下的，**本切片不改**）：
+  「**质检面板右上角的标签在人设「未检查」时仍显示「通过」**——
+  要不要把「没查过」也算成「没通过」」→ **推迟**，
+  理由是**与「相似度」那一行的既有处理一致**（它恒为 `info`，也不影响标签）。
+  把这一条登记进总览计划的「推迟项登记」表：
+  「项」写「质检面板右上角的标签不区分『未检查』」，
+  「问题」写上面那一整句，
+  「挂在」写 **下一个动质检面板的切片**（S5 是发布回填、S6 是评论，都不碰质检面板），
+  「处置要点」写「改 `qcTag`：给『未检查』单独一档文案，或把它算成不通过」。
+
+  > **不许在本切片顺手改**：没设人设标记的用户会永远看不到「通过」，
+  > 那是产品决策，不是缺陷。
 
 - 「Task 18 复审里剩下的推迟项」表里的「流式的中继段没有断言」那行——
   **本切片做掉了**（Task 8）。把它的「什么时候处置」列改成

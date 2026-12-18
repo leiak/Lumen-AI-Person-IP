@@ -306,6 +306,8 @@ export interface QualityReport {
    * 那时它表达的是「没检查」，不是「一致」。这两种「过」不是一回事。
    */
   personaOk: boolean
+  /** 人设一致性是否真的检查过。false = 人设没设标记，未检查。 */
+  personaChecked: boolean
   /**
    * 每一项的人话提示。
    *

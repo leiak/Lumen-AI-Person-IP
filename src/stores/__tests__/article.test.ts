@@ -136,6 +136,7 @@ function aReport(): QualityReport {
     structureOk: true,
     simScore: null,
     personaOk: true,
+    personaChecked: true,
     notes: [],
   }
 }

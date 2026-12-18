@@ -109,6 +109,9 @@ export const cancelGenerate = async (taskId: number): Promise<boolean> => {
  *
  * **`simScore` 的 `null` 是合法值**：它表示「没有可比的历史文章」
  * （这个人设下的第一篇），**不是**「字段缺失」——两者要分清。
+ *
+ * **`personaChecked` 是唯一的例外**：它是后加的字段，旧报告里没有，
+ * 缺省按「未检查」处理（见下面那行推定）。
  */
 export const parseQualityReport = (
   note: string | null | undefined,
@@ -139,6 +142,11 @@ export const parseQualityReport = (
   // （`Vec<String>`），混进别的类型时面板会渲染出乱七八糟的内容。
   if (!bannedHits.every((x) => typeof x === 'string')) return null
   if (!notes.every((x) => typeof x === 'string')) return null
+  // 旧报告没有 personaChecked：按「没查过就一定不是查出来的」推定——
+  // personaOk 为 false 说明确实查了而且没过（那 `personaChecked` 必为 true）；
+  // personaOk 为 true 时分不清「没查过」与「查过了且一致」，保守地当成没查过。
+  const personaChecked =
+    typeof v.personaChecked === 'boolean' ? v.personaChecked : !personaOk
   return {
     words,
     wordsOk,
@@ -147,6 +155,7 @@ export const parseQualityReport = (
     structureOk,
     simScore,
     personaOk,
+    personaChecked,
     notes: notes as string[],
   }
 }

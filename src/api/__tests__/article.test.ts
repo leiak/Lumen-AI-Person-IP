@@ -146,6 +146,7 @@ describe('api/article 质检报告解析', () => {
     structureOk: true,
     simScore: null as number | null,
     personaOk: true,
+    personaChecked: true,
     notes: ['字数合格'],
   }
 
@@ -223,5 +224,30 @@ describe('api/article 质检报告解析', () => {
     expect(parseQualityReport(JSON.stringify({ ...aReport, wordsOk: 'yes' }))).toBeNull()
     expect(parseQualityReport(JSON.stringify({ ...aReport, structureOk: 1 }))).toBeNull()
     expect(parseQualityReport(JSON.stringify({ ...aReport, personaOk: 'yes' }))).toBeNull()
+  })
+
+  /**
+   * **`personaChecked` 是后加的字段**，旧报告里没有它。
+   *
+   * 它缺省时**不能**当成「查过了」——旧报告里 `personaOk` 为 true 时，
+   * 分不清是「没查过」还是「查过了且一致」，保守地当成没查过。
+   */
+  it('旧报告没有 personaChecked 时按未检查处理', () => {
+    const raw = {
+      words: 100, wordsOk: true, blocked: false, bannedHits: [],
+      structureOk: true, simScore: null, personaOk: true, notes: [],
+    }
+    const r = parseQualityReport(JSON.stringify(raw))
+    expect(r).not.toBeNull()
+    expect(r!.personaChecked).toBe(false)
+  })
+
+  it('新报告带 personaChecked 时照它走', () => {
+    const raw = {
+      words: 100, wordsOk: true, blocked: false, bannedHits: [],
+      structureOk: true, simScore: null, personaOk: true, personaChecked: true, notes: [],
+    }
+    const r = parseQualityReport(JSON.stringify(raw))
+    expect(r!.personaChecked).toBe(true)
   })
 })

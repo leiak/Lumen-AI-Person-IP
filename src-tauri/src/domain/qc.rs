@@ -257,6 +257,10 @@ pub fn check(input: &QcInput<'_>) -> QualityReport {
     let has_persona_terms = !split_lines(input.profile.catchphrases.as_deref().unwrap_or("")).is_empty()
         || !split_lines(input.profile.fixed_views.as_deref().unwrap_or("")).is_empty();
     let hits_of_persona = persona_hits(input.profile, input.content);
+    // **「没检查」与「检查通过」必须分开记**：
+    // 只有 persona_ok 一个 bool 时，「人设没设标记」与「完全一致」都是 true，
+    // 界面上分不开，用户会以为系统真按人设查过了。
+    let persona_checked = has_persona_terms;
     let persona_ok = if !has_persona_terms {
         notes.push("人设未设置固定观点与口头禅，未做人设一致性检查".to_string());
         true
@@ -276,6 +280,7 @@ pub fn check(input: &QcInput<'_>) -> QualityReport {
         structure_ok,
         sim_score,
         persona_ok,
+        persona_checked,
         notes,
     }
 }
@@ -517,6 +522,7 @@ mod tests {
         let c = "### 一、换个说法\n### 二、再换个说法\n### 三、还是换个说法\n欢迎留言交流\n";
         let r = check(&input(&p, c, &[]));
         assert!(!r.persona_ok, "没命中人设标记应不通过");
+        assert!(r.persona_checked, "设了标记就说明确实查过");
     }
 
     /// 人设什么都没设 → **不做检查**（判过），而不是判不过。
@@ -529,10 +535,42 @@ mod tests {
         let r = check(&input(&p, &c, &[]));
         assert!(r.persona_ok, "没设标记时不该判不过");
         assert!(
+            !r.persona_checked,
+            "没设标记时不能说查过了——那是「未检查」那一档"
+        );
+        assert!(
             r.notes.iter().any(|n| n.contains("未做人设一致性检查")),
             "应说明没做这项检查，实际: {:?}",
             r.notes
         );
+    }
+
+    /// **三档一次钉住**：未检查 / 一致 / 不一致。
+    ///
+    /// **为什么要有这条**：只看 `persona_ok` 时，
+    /// 「没查过」与「查过了且一致」都是 `true`——分不开。
+    #[test]
+    fn the_three_persona_states_are_distinguishable() {
+        // 1) 没设任何标记 → 未检查
+        let mut bare = profile();
+        bare.catchphrases = None;
+        bare.fixed_views = None;
+        let r1 = check(&input(&bare, &good_content(), &[]));
+        assert!(!r1.persona_checked, "没设标记时是未检查");
+        assert!(r1.persona_ok, "未检查不算跑偏");
+
+        // 2) 设了标记且命中 → 一致
+        let hit = profile();
+        let r2 = check(&input(&hit, &good_content(), &[]));
+        assert!(r2.persona_checked, "设了标记就是查过了");
+        assert!(r2.persona_ok, "命中口头禅应算一致");
+
+        // 3) 设了标记但一个都没命中 → 不一致
+        let p = profile();
+        let c = "### 一、换个说法\n### 二、再换个说法\n### 三、还是换个说法\n欢迎留言交流\n";
+        let r3 = check(&input(&p, c, &[]));
+        assert!(r3.persona_checked, "设了标记就是查过了");
+        assert!(!r3.persona_ok, "一个都没命中应算跑偏");
     }
 
     /// **整词模式**下，「第一」不该命中「第一步」。
