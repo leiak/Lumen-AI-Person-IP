@@ -35,7 +35,7 @@ const FIELDS = [
     key: 'endingMarkers',
     label: '结尾标志词',
     type: 'input',
-    placeholder: '留空用默认（欢迎、留言、评论…）；一行一个',
+    placeholder: '留空用默认（欢迎、留言、评论…）；逗号分隔，例：评论区见, 欢迎留言',
   },
 ] as const
 
@@ -130,7 +130,7 @@ onUnmounted(() => store.cancelPreview())
             于是开关正好落在它**正下方**的那一格里——开关管的就是禁用词，
             离得远就成了两件不相干的事。
           -->
-          <n-form-item label="禁用词按整词匹配">
+          <n-form-item label="禁用词按整词匹配" style="margin-top: 8px">
             <n-switch v-model:value="store.draft.bannedWholeWord" />
             <n-text depth="3" style="margin-left: 8px">
               开启后按词匹配，「第一」不会命中「第一步」；词表里可以写 第一* 这样的通配。

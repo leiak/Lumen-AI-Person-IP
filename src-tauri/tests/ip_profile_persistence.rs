@@ -35,8 +35,8 @@ fn frontend_camel_case_json_maps_onto_backend_fields() {
         "endingTpl": "评论区聊聊你踩过的坑",
         "bannedTopics": "政治, 娱乐八卦",
         "bannedWords": "最, 第一",
-        "endingMarkers": null,
-        "bannedWholeWord": false,
+        "endingMarkers": "欢迎留言",
+        "bannedWholeWord": true,
         "createdAt": null,
         "updatedAt": null
     }"#;
@@ -54,6 +54,18 @@ fn frontend_camel_case_json_maps_onto_backend_fields() {
     assert_eq!(profile.ending_tpl.as_deref(), Some("评论区聊聊你踩过的坑"));
     assert_eq!(profile.banned_topics.as_deref(), Some("政治, 娱乐八卦"));
     assert_eq!(profile.banned_words.as_deref(), Some("最, 第一"));
+    // 两个质检可配项**要用非默认值**来验：入参给 null / false、
+    // 期望值也正好是 null / false 的话，两个字段在这条测试里
+    // 只是「透传默认值」，值丢了、写反了都看不出来。
+    assert_eq!(
+        profile.ending_markers.as_deref(),
+        Some("欢迎留言"),
+        "endingMarkers 应映射到 ending_markers"
+    );
+    assert!(
+        profile.banned_whole_word,
+        "bannedWholeWord 应映射到 banned_whole_word"
+    );
     assert_eq!(profile.created_at, None);
     assert_eq!(profile.updated_at, None);
 
@@ -97,13 +109,13 @@ fn frontend_camel_case_json_maps_onto_backend_fields() {
     // 只会在读的时候拿到 undefined。
     assert_eq!(
         out.get("endingMarkers"),
-        Some(&Value::Null),
-        "出参 endingMarkers 应是 null（没填标志词）：{out}"
+        Some(&serde_json::json!("欢迎留言")),
+        "出参 endingMarkers 应是那条标志词：{out}"
     );
     assert_eq!(
         out.get("bannedWholeWord"),
-        Some(&serde_json::json!(false)),
-        "出参 bannedWholeWord 应是布尔：{out}"
+        Some(&serde_json::json!(true)),
+        "出参 bannedWholeWord 应是布尔 true：{out}"
     );
     assert!(out.get("fixed_views").is_none(), "出参不该出现 snake_case 键：{out}");
 }

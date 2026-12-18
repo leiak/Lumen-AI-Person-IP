@@ -1006,6 +1006,27 @@ mod tests {
             "升级后 ip_profile 表应有 banned_whole_word 列，实际列: {ip_cols:?}"
         );
 
+        // **只看列名存在是不够的**：迁移若把新列写成
+        // `ADD COLUMN ending_markers TEXT NOT NULL DEFAULT 'x'`，
+        // 老行会被**灌进一个凭空的值**（用户从没设过的标志词），
+        // 而「列存在」这条断言照样绿。
+        // 所以要真去读那条老行，看它拿到的是不是「什么都没设」。
+        let (old_markers, old_whole_word): (Option<String>, i64) = conn
+            .query_row(
+                "SELECT ending_markers, banned_whole_word FROM ip_profile WHERE name = '老用户'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("读老用户的新列");
+        assert!(
+            old_markers.is_none(),
+            "老行的 ending_markers 应是 NULL（用户从没设过），实际: {old_markers:?}"
+        );
+        assert_eq!(
+            old_whole_word, 0,
+            "老行的 banned_whole_word 应是 0（列的默认值），实际: {old_whole_word}"
+        );
+
         let cols = material_columns(&conn);
         assert!(
             cols.iter().any(|c| c == "published_at"),

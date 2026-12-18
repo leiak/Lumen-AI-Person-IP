@@ -101,6 +101,13 @@ describe('ip store', () => {
     const store = useIpStore()
     store.setField('tone', '')
     expect(store.draft.tone).toBeNull()
+    // `endingMarkers` 也要逐个覆盖：它若被人从 OPTIONAL_FIELDS 里删掉，
+    // 行为会从「空串 → null」变成「空串 → 空串」，
+    // 而后端的 opt() 会把空串也归一成 NULL —— **连运行期都不炸**，
+    // 只是语义错了：前端把「没填」发成空串，读回来却是 NULL，
+    // 中间那一步没人说得清。这种「不炸但语义错了」最需要护栏。
+    store.setField('endingMarkers', '')
+    expect(store.draft.endingMarkers, 'endingMarkers 是可空字段，空串应存成 null').toBeNull()
     // 必填字段有**三个**，必须逐个覆盖——只测 name 的话，
     // 有人把 domain 加进 OPTIONAL_FIELDS 不会被任何测试发现：
     // 那会让 domain 变 null，而后端 IpProfile.domain 是 String（非 Option），

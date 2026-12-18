@@ -27,7 +27,10 @@ pub fn validate(profile: &IpProfile) -> Result<(), String> {
     Ok(())
 }
 
-/// 把 10 个字段收成「标签 / 上限 / 值」的平铺列表，便于统一校验。
+/// 把**有上限的** 10 个字段收成「标签 / 上限 / 值」的平铺列表，便于统一校验。
+///
+/// 这 10 项是**进提示词**的字段（必填三项 + 语气/读者/固定观点/口头禅/
+/// 结尾模板/禁用话题/禁用词）。
 ///
 /// **为什么要有上限**：这些字段会**原样**进系统段，S3 起整段提示词要发给 LLM。
 /// 用户粘一段 5000 字的自传 → 上下文溢出 → 模型端报 "context length exceeded"，
@@ -35,6 +38,11 @@ pub fn validate(profile: &IpProfile) -> Result<(), String> {
 ///
 /// 上限按 **Unicode 字符数**算（`chars().count()`），不是字节数——
 /// 汉字占 3 字节，按字节算的话 500 字的人设描述就超限了。
+///
+/// **这份名单不是「人设一共有几个可填字段」**：像 `ending_markers`
+/// （结尾标志词）也是用户可填的字符串，但它**不进提示词、只参与质检比对**，
+/// 不占模型上下文，所以**不受这里的字段上限约束**——
+/// 把提示词字段的上限套到它身上，会拦下一次与上下文无关的编辑。
 fn field_values(p: &IpProfile) -> Vec<(&'static str, usize, &str)> {
     /// 可空字段取原值（`None` 视为空串）。
     ///
@@ -437,7 +445,7 @@ mod tests {
     /// 质检又按默认值判——「我明明改了」的投诉无从查起。
     #[test]
     fn the_two_qc_options_survive_a_round_trip() {
-        let (dir, pool) = temp_pool();
+        let (_dir, pool) = temp_pool();
         let mut p = profile();
         p.ending_markers = Some("欢迎留言".into());
         p.banned_whole_word = true;
@@ -446,8 +454,48 @@ mod tests {
         assert!(saved.banned_whole_word, "整词匹配的开关要存得住");
         let read = get(&pool, saved.id).expect("回读");
         assert_eq!(read.ending_markers.as_deref(), Some("欢迎留言"));
-        assert!(read.banned_whole_word);
-        drop(dir);
+        assert!(read.banned_whole_word, "回读时整词匹配的开关也要在");
+    }
+
+    /// **更新路径**也要把两个质检可配项写对。
+    ///
+    /// 上面那条往返测试建的是 `id == 0`，走的是 **INSERT** 分支；
+    /// 而用户真实路径是「建了人设 → 回来打开开关 → 再保存」，走的是 **UPDATE**——
+    /// 那是**另一条语句、另一套占位符**（`ending_markers = ?11`、
+    /// `banned_whole_word = ?12`、`WHERE id = ?13`）。
+    ///
+    /// UPDATE 里少写一列、占位符编号写错（`?11` 写成 `?1`，复制粘贴手误），
+    /// INSERT 那条测试**照样绿**——它根本不碰 UPDATE 语句。
+    /// 而「用户在界面上调了设置却被悄悄丢掉」正是这两个字段最核心的承诺。
+    #[test]
+    fn updating_a_profile_rewrites_the_two_qc_options() {
+        let (_dir, pool) = temp_pool();
+        let mut p = profile();
+        let saved = save(&pool, &p).expect("先建一条");
+        assert!(saved.id > 0, "新建应拿到 id，否则这条测试走的还是 INSERT 分支");
+        assert_eq!(saved.ending_markers, None);
+        assert!(!saved.banned_whole_word);
+
+        // 打开两个开关 → 走 UPDATE 分支
+        p.id = saved.id;
+        p.ending_markers = Some("欢迎留言".into());
+        p.banned_whole_word = true;
+        let updated = save(&pool, &p).expect("更新");
+        assert_eq!(
+            updated.ending_markers.as_deref(),
+            Some("欢迎留言"),
+            "UPDATE 要把结尾标志词写进去"
+        );
+        assert!(updated.banned_whole_word, "UPDATE 要把整词匹配的开关写进去");
+
+        // 再改回默认值：标志词清空 → NULL，开关关掉 → false。
+        // 这一步还顺带钉住「SET 列表里不能漏列」：漏了的话，
+        // 上一步写进去的值会**留在库里**，这里就回不到默认值。
+        p.ending_markers = None;
+        p.banned_whole_word = false;
+        let cleared = save(&pool, &p).expect("改回默认值");
+        assert_eq!(cleared.ending_markers, None, "标志词应能清回 NULL");
+        assert!(!cleared.banned_whole_word, "整词匹配的开关应能关回 false");
     }
 
     /// **数据库出错时不能把 SQLite 英文原文漏给用户**。
