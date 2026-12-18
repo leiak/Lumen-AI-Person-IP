@@ -89,6 +89,23 @@ pub fn variant_ready(
     }
 }
 
+/// 跑平台改写的任务体，**panic 也不丢终态进度**。
+///
+/// **job 名写死在这里**：改写这条流程的进度事件必须带 `JOB_REWRITE`——
+/// 带了 `JOB_GENERATE` 的话，前端按 job 名分流，改写界面**收不到**这条终态，
+/// 进度条会永远转圈（而且这条终态会被整篇生成的处理器误收）。
+///
+/// **为什么单独包一层**：调用点只有一个 job 名可写，写错编译器不管；
+/// 包一层之后，**调用点没有 job 名参数可写错**。
+async fn run_rewrite_guarded(
+    pool: DbPool,
+    task_id: i64,
+    body: impl std::future::Future<Output = ()> + Send + 'static,
+    sink: ProgressSink,
+) {
+    job::run_guarded(pool, JOB_REWRITE, task_id, body, sink).await;
+}
+
 /// 发起一次平台改写。**立刻返回**任务记录，改写在后台跑。
 ///
 /// **改写依据是库里那篇的正文**，不是编辑框里未保存的草稿——
@@ -187,9 +204,8 @@ pub async fn rewrite_article<R: Runtime>(
         let panic_sink = sink.clone();
         let body_pool = work_pool.clone();
         let body_sink = sink.clone();
-        job::run_guarded(
+        run_rewrite_guarded(
             work_pool,
-            JOB_GENERATE,
             task_id,
             async move {
                 let outcome = run_rewrite_job(
@@ -337,10 +353,35 @@ struct RewriteInput {
     task_id: i64,
 }
 
+/// 平台改写失败的统一出口：标任务失败 + 发终态进度。
+///
+/// **所有失败路径都必须走它**：漏掉「发终态进度」的话，界面永远转圈。
+///
+/// **为什么必须收成一个出口**：失败路径本来有四条（模型报错 / 解析失败 /
+/// join 失败 / 落库失败），每条自己写一遍「标失败 + 发终态」的话，
+/// 漏一条就有一条路径会让界面**永远转圈**——而那种 bug 只在真出那条
+/// 路径时才看得见。收成一个出口之后，**漏发在结构上就不可能发生**。
+async fn fail_rewrite(pool: &DbPool, task_id: i64, msg: &str, sink: &ProgressSink) -> String {
+    finish_task(
+        pool,
+        JOB_REWRITE,
+        task_id,
+        task_run::STATUS_FAILED,
+        msg,
+        "平台改写失败",
+        sink,
+    )
+    .await;
+    msg.to_string()
+}
+
 /// 平台改写的任务体。
 ///
 /// **顺序**：落库 → 写任务行 → 发回执 → 发终态进度。
 /// 「回执先于终态进度」是前端区分成功与失败的依据。
+///
+/// **失败路径不许有裸 `?`**：裸 `?` 会绕过 `fail_rewrite`，
+/// 于是那条路径**不发终态进度、也不写任务行**——界面永远转圈。
 async fn run_rewrite_job(
     input: RewriteInput,
     sink: ProgressSink,
@@ -369,42 +410,22 @@ async fn run_rewrite_job(
 
     let raw = match generator.generate(req, chunk_sink).await {
         Ok(raw) => raw,
-        Err(e) => {
-            finish_task(
-                &pool,
-                JOB_REWRITE,
-                task_id,
-                task_run::STATUS_FAILED,
-                &e,
-                "平台改写失败",
-                &sink,
-            )
-            .await;
-            return Err(e);
-        }
+        Err(e) => return Err(fail_rewrite(&pool, task_id, &e, &sink).await),
     };
 
     let created_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let variant = match rewrite::parse_variant(&raw, platform, &created_at) {
         Ok(v) => v,
-        Err(e) => {
-            finish_task(
-                &pool,
-                JOB_REWRITE,
-                task_id,
-                task_run::STATUS_FAILED,
-                &e,
-                "平台改写失败",
-                &sink,
-            )
-            .await;
-            return Err(e);
-        }
+        Err(e) => return Err(fail_rewrite(&pool, task_id, &e, &sink).await),
     };
 
     // **落库**：版本存在 `article.variants` 那一列里。
     // 存不进去就当失败——界面上的「已生成」必须与库里真的有这版对得上。
-    let saved = tauri::async_runtime::spawn_blocking({
+    //
+    // **join 失败也走 `fail_rewrite`**：原来这里是一个裸 `?`，
+    // 它会让整条路径**直接返回**——**绕过**下面那段「标失败 + 发终态进度」。
+    // 于是 blocking 线程一崩，任务行就停在 running、界面永远转圈。
+    let saved = match tauri::async_runtime::spawn_blocking({
         let p = pool.clone();
         let v = variant.clone();
         move || {
@@ -414,19 +435,15 @@ async fn run_rewrite_job(
         }
     })
     .await
-    .map_err(|e| crate::error::blocked_task_failed("保存平台版本", &e))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = crate::error::blocked_task_failed("保存平台版本", &e);
+            return Err(fail_rewrite(&pool, task_id, &msg, &sink).await);
+        }
+    };
     if let Err(e) = saved {
-        finish_task(
-            &pool,
-            JOB_REWRITE,
-            task_id,
-            task_run::STATUS_FAILED,
-            &e,
-            "平台改写失败",
-            &sink,
-        )
-        .await;
-        return Err(e);
+        return Err(fail_rewrite(&pool, task_id, &e, &sink).await);
     }
 
     // **先写任务行，再发回执，最后发终态进度**——与整篇生成同一顺序。
@@ -500,7 +517,11 @@ mod tests {
     /// **顺序本身就是被测的东西**：成功时必须**先回执、后终态进度**。
     /// 前端靠这个顺序区分成功与失败（终态进度不带详情）。
     ///
-    /// 条目格式：`ready` / `progress:<文案>` / `progress-done:<文案>`。
+    /// 条目格式：`ready` / `progress:<文案>` / `progress-done:<job>:<文案>`。
+    ///
+    /// **终态那一项要记 job 名**：前端靠 `Progress.job` 把「平台改写」的终态
+    /// 与「整篇生成」的终态分开——job 名带错了，改写界面**永远转圈**，
+    /// 而日志里只看文案**看不出来**。
     #[derive(Clone)]
     struct EventLog {
         entries: Arc<Mutex<Vec<String>>>,
@@ -529,12 +550,25 @@ mod tests {
         let l2 = log.clone();
         let progress: ProgressSink = Arc::new(move |p: Progress| {
             if p.done {
-                l2.push(&format!("progress-done:{}", p.msg))
+                l2.push(&format!("progress-done:{}:{}", p.job, p.msg))
             } else {
                 l2.push(&format!("progress:{}", p.msg))
             }
         });
         (ready, progress)
+    }
+
+    /// 造一个**记录进度结构体**的出口。
+    ///
+    /// **`sinks()` 那份日志只记文案**；要断言 `job` 与 `done` 这些**字段**，
+    /// 就得把结构体本身留下来。
+    fn progress_recorder() -> (Arc<Mutex<Vec<Progress>>>, ProgressSink) {
+        let seen = Arc::new(Mutex::new(Vec::<Progress>::new()));
+        let s = seen.clone();
+        let sink: ProgressSink = Arc::new(move |p: Progress| {
+            s.lock().expect("锁进度").push(p);
+        });
+        (seen, sink)
     }
 
     /// 造一个临时库。
@@ -642,6 +676,17 @@ mod tests {
             ready_at < done_at,
             "回执必须先于终态进度（前端靠这个顺序分成功与失败），实际: {tags:?}"
         );
+
+        // **终态进度的 job 名必须是改写那个**：前端按 `p.job` 分流，
+        // 带错了的话改写界面**收不到**这条终态——永远转圈。
+        let done_tag = tags
+            .iter()
+            .find(|t| t.starts_with("progress-done:"))
+            .expect("应有终态进度");
+        assert!(
+            done_tag.starts_with(&format!("progress-done:{JOB_REWRITE}:")),
+            "终态进度的 job 名必须是改写那个，实际: {done_tag}"
+        );
     }
 
     /// **失败路径**：**不发回执**，但**必须发终态进度**。
@@ -683,10 +728,114 @@ mod tests {
             "失败路径必须发终态进度，否则界面永远转圈，实际: {tags:?}"
         );
 
+        // **终态进度的 job 名必须是改写那个**：
+        // 前端按 `p.job` 分流——带成整篇生成的名字的话，
+        // 改写界面**收不到**这条终态（永远转圈），
+        // 而整篇生成的处理器反而会收到（污染生成流程）。
+        let done_tag = tags
+            .iter()
+            .find(|t| t.starts_with("progress-done:"))
+            .expect("应有终态进度");
+        assert!(
+            done_tag.starts_with(&format!("progress-done:{JOB_REWRITE}:")),
+            "终态进度的 job 名必须是改写那个，实际: {done_tag}"
+        );
+
         // **失败不该留下版本**：库里存了一版，界面却说失败，两边对不上。
         let c = crate::infra::db::conn(&pool).expect("取连接");
         let variants = article::get_variants(&c, article_id).expect("读版本");
         assert!(variants.is_empty(), "失败不该留下版本，实际: {:?}", variants);
+    }
+
+    /// **panic 路径的终态进度也要带改写的 job 名**。
+    ///
+    /// **测试输出里会看到一行 panic 打印——那是预期的**：
+    /// `run_rewrite_guarded` 把 panic 接成 `JoinError` 吞掉，
+    /// 测试本身**不该失败**。那一行是 tokio 打印的崩溃现场。
+    ///
+    /// **为什么这条要紧**：守卫发的终态进度带着 `job` 名，
+    /// 前端按 `p.job` 分流。带成整篇生成的名字的话，改写界面**收不到**
+    /// 这条终态——**永远转圈**；而整篇生成的处理器反而会收到，
+    /// 把一个外来任务 id 记进缓冲，**污染生成流程**。
+    ///
+    /// **为什么要有这个封装**：调用点只有一个 job 名可写，写错编译器不管。
+    /// 包一层之后，**调用点没有 job 名参数可写错**——
+    /// 而这条测试正是那个封装的护栏。
+    #[tokio::test]
+    async fn a_panicking_rewrite_emits_a_terminal_progress_with_the_rewrite_job_name() {
+        let (_dir, pool) = temp_pool();
+        let (_article_id, task_id) = seed(&pool);
+        let (seen, sink) = progress_recorder();
+
+        run_rewrite_guarded(
+            pool.clone(),
+            task_id,
+            async {
+                panic!("测试用的崩溃");
+            },
+            sink,
+        )
+        .await;
+
+        // **终态进度**：带改写的 job 名、带 done、文案说明是异常中断。
+        let seen = seen.lock().expect("锁进度").clone();
+        let terminal = seen.iter().find(|p| p.done).expect("应有终态进度");
+        assert_eq!(
+            terminal.job, JOB_REWRITE,
+            "panic 的终态进度必须带改写的 job 名（带错了改写界面永远转圈）"
+        );
+        assert!(terminal.done, "终态进度必须带 done");
+        assert_eq!(terminal.msg, "任务异常中断", "文案应说明是异常中断");
+
+        // **任务行也要落到 failed**：panic 之后不能停在 running，
+        // 否则任务中心里那条任务永远转圈、也没有报错。
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let rows = task_run::list(&c, Some(100)).expect("列任务");
+        let row = rows.iter().find(|t| t.id == task_id).expect("任务行");
+        assert_eq!(row.status, task_run::STATUS_FAILED, "任务行应标成失败");
+    }
+
+    /// **`fail_rewrite` 的契约**：标任务失败 + 发终态进度。
+    ///
+    /// 四条失败路径（模型报错 / 解析失败 / join 失败 / 落库失败）**全都走它**，
+    /// 所以这条测的就是「所有失败路径的共同出口」。
+    ///
+    /// **少了「发终态进度」那一半**：界面永远转圈——
+    /// 而且那条路径只在真出那条故障时才看得见。
+    /// **少了「标任务失败」那一半**：任务行停在 running，任务中心没有报错。
+    #[tokio::test]
+    async fn fail_rewrite_marks_the_task_failed_and_emits_a_terminal_progress() {
+        let (_dir, pool) = temp_pool();
+        let (_article_id, task_id) = seed(&pool);
+        let (seen, sink) = progress_recorder();
+
+        let msg = fail_rewrite(&pool, task_id, "模型服务返回状态码 400", &sink).await;
+        assert_eq!(msg, "模型服务返回状态码 400", "返回的应是错误原文");
+
+        // **发了终态进度**，而且带的是**改写那个** job 名。
+        let seen = seen.lock().expect("锁进度").clone();
+        let terminal = seen.iter().find(|p| p.done).expect("应有终态进度");
+        assert_eq!(terminal.job, JOB_REWRITE, "终态进度的 job 名要是改写那个");
+        assert_eq!(
+            terminal.msg, "平台改写失败",
+            "进度文案不该嵌错误详情（原因只进任务行）"
+        );
+        assert!(
+            !terminal.msg.contains("400"),
+            "错误详情只进任务行，进度文案里不该有，实际: {}",
+            terminal.msg
+        );
+
+        // **任务行落到 failed**，原因写在任务行里（错误文案，半角口径）。
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let rows = task_run::list(&c, Some(100)).expect("列任务");
+        let row = rows.iter().find(|t| t.id == task_id).expect("任务行");
+        assert_eq!(row.status, task_run::STATUS_FAILED, "任务行应标成失败");
+        let task_message = row.message.as_deref().expect("失败任务应有说明");
+        assert!(
+            task_message.contains("400"),
+            "原因要进任务行，实际: {task_message}"
+        );
     }
 
     #[test]
