@@ -130,7 +130,7 @@
 --    留空 = 用默认那 6 个（见 domain/ending.rs 的 DEFAULT_MARKERS）；
 --    填了 = **只用**用户填的这一份（替换，不是追加）。
 --    为什么要有这列：默认标志词里有「欢迎」「留言」这类通用词，
---    正文里出现一次就算「有互动段」，于是结构完整性误判成「完整」。
+--    文章结尾 120 字里出现一次就算「有互动段」，于是结构完整性误判成「完整」。
 --    让用户自己定一份列表，误杀与漏报都由用户自己控制。
 --
 -- 2) banned_whole_word：禁用词是否按「整词」匹配（0 = 子串，1 = 整词）。
@@ -152,8 +152,15 @@ ALTER TABLE ip_profile ADD COLUMN banned_whole_word INTEGER NOT NULL DEFAULT 0;
 ```rust
     /// 结尾互动段的标志词。
     ///
-    /// `None` 或空白 = 用 `domain::qc::ENDING_MARKERS` 那 6 个默认词；
+    /// `None` 或空白 = 用 `domain::ending::DEFAULT_MARKERS` 那 6 个默认词；
     /// 非空 = **只用**这一份（替换默认，不是追加）。
+    ///
+    /// **分隔符**：逗号、顿号、分号、中文逗号/分号，或换行。
+    /// 界面上的占位符写的是「逗号分隔」，两边必须对得上。
+    ///
+    /// **别复用 `domain::banned::split_terms` 来切这一份**：
+    /// 那是给禁用词用的规则，它会把相邻的纯 ASCII 片段合并成一个词
+    /// （`New York` → 一个词）；标志词是**短语**，不该合并。
     pub ending_markers: Option<String>,
     /// 禁用词是否按「整词」匹配。
     ///
@@ -885,7 +892,8 @@ git commit -m "feat(qc): 禁用词支持整词匹配、通配与新的切分规�
 - Test: `src-tauri/src/domain/ending.rs`、`src-tauri/src/domain/qc.rs`、`src-tauri/src/domain/prompt.rs`
 
 **背景**：默认的 6 个标志词里有「欢迎」「留言」「评论」这种通用词——
-正文里随便出现一次就算「有互动段」，于是结构完整性会误判成「完整」。
+正文里随便出现一次就算「有互动段」，于是结构完整性会误判成「完整」
+（准确说：只在**文章末尾 120 字里**找）。
 让用户自己定一份列表，误杀与漏报都由用户自己控制。
 
 **语义**：填了 = **只用**用户填的这一份（**替换**默认，不是追加）。
@@ -921,7 +929,7 @@ git commit -m "feat(qc): 禁用词支持整词匹配、通配与新的切分规�
 //!
 //! **两条规则**：
 //! 1. **用户填了就只用用户填的**（替换，不是追加）——
-//!    默认那 6 个词太通用（「欢迎」「留言」正文里随便出现一次就算命中），
+//!    默认那 6 个词太通用（「欢迎」「留言」在**文章末尾 120 字里**出现一次就算命中），
 //!    用户既然自己定了，就说明他要的就是那一份；
 //!    追加的话，用户永远也关不掉那些误杀的默认词。
 //! 2. **留空（`None` 或只有空白）= 用默认那 6 个。**
@@ -996,6 +1004,22 @@ mod tests {
         assert_eq!(
             markers(&p),
             vec!["评论区见".to_string(), "欢迎留言".to_string()]
+        );
+    }
+
+    /// **中文标点也在分隔符集合里**——中文输入法下用户最可能打的就是「，」，
+    /// 只测英文逗号的话，把「，」「、」「；」从集合里去掉都不会有人发现。
+    #[test]
+    fn a_list_is_split_on_chinese_punctuation() {
+        let mut p = profile();
+        p.ending_markers = Some("评论区见，欢迎留言；求评论".into());
+        assert_eq!(
+            markers(&p),
+            vec![
+                "评论区见".to_string(),
+                "欢迎留言".to_string(),
+                "求评论".to_string()
+            ]
         );
     }
 
@@ -1091,7 +1115,7 @@ pub mod ending;
 - `a_custom_list_replaces_the_defaults`——填了就替换，不是追加；
 - `a_list_is_split_on_separators`——**界面上占位符写的是「逗号分隔」，那是主路径**；
 - `only_separators_fall_back_to_the_defaults`——全是分隔符 → 空列表 → 回落默认
-  （不回落的��：空列表会让 `any()` 恒 false → 每篇都判缺结尾互动段）；
+  （不回落后的坏处：空列表会让 `any()` 恒 false → 每篇都判缺结尾互动段）；
 - `a_blank_list_falls_back_to_the_defaults`——全空白等同没填；
 - `no_custom_list_uses_the_defaults`——没填用默认那 6 个。
 
@@ -1134,12 +1158,14 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 ## Task 4：人设一致性三档（`persona_checked`）
 
 **Files:**
-- Modify: `src-tauri/src/models.rs`（`QualityReport`）
-- Modify: `src-tauri/src/domain/qc.rs`（`check()`）
+- Modify: `src-tauri/src/models.rs`（`QualityReport`、它的 `Default`、序列化测试）
+- Modify: `src-tauri/src/domain/qc.rs`（`check()` 与三条人设相关的测试）
 - Modify: `src/types/models.ts`（`QualityReport`）
 - Modify: `src/api/article.ts`（`parseQualityReport`）
 - Modify: `src/pages/Studio.vue`（质检卡片里的人设一致性那一行）
-- Test: `src-tauri/src/domain/qc.rs`、`src/api/__tests__/article.test.ts`
+- Modify: `src/api/__tests__/article.test.ts`（已有 fixture `aReport` 要补字段 + 两条新测试）
+- Modify: `src/stores/__tests__/article.test.ts`（`aReport()` 要补字段）
+- Test: `src-tauri/src/domain/qc.rs`、`src-tauri/src/models.rs`、`src/api/__tests__/article.test.ts`
 
 **背景**：现在「人设没设固定观点与口头禅」和「人设一致」都记成 `persona_ok = true`，
 **没检查**与**检查通过**分不开。界面上只会显示「人设一致性 ✓」，
@@ -1150,6 +1176,14 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 | `false` | `true` | **未检查**（人设没设固定观点与口头禅） |
 | `true` | `true` | 一致（命中了固定观点或口头禅） |
 | `true` | `false` | 不一致（一个都没命中） |
+
+**本任务不做的事**（先说清楚，免得复审时以为是漏了）：
+质检面板右上角那个标签（`qcTag`，`src/pages/Studio.vue`）**不动**。
+它现在是「有禁用词 → error / 有 warn 行 → warning / 否则 success」，
+人设那一行改成 `info` 之后，标签仍会显示「通过」——
+**与「相似度」那一行的既有处理一致**（它恒为 `info`，也不影响标签）。
+要不要把「没查过」也算成「没通过」，是另一件事（会让没设人设标记的用户永远看不到「通过」），
+**记成推迟项**，在 Task 12 的推迟项登记里写清楚。
 
 - [ ] **Step 1：Rust 模型加字段**
 
@@ -1169,8 +1203,19 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
     pub persona_checked: bool,
 ```
 
-**所有构造 `QualityReport` 的地方都要跟着改**——`qc.rs` 的 `check()` 是主要的一处，
-测试里的构造也要补。搜 `QualityReport {` 找全。
+**三处构造都要跟着改**（搜 `QualityReport {` 与 `impl Default for QualityReport` 找全）：
+
+1. `qc.rs` 的 `check()`——主要的一处（Step 2 改）。
+2. `models.rs` 的 `impl Default for QualityReport`——**手写的默认值要补这一列**。
+   取 `false`（「没查过」），不是 `true`：
+   默认报告是**占位用的干净报告**，它从没真的查过人设，
+   说「查过了且一致」是撒谎。
+3. `models.rs` 的 `quality_report_serializes_camel_case` 那条测试里的字面量——
+   它少一个字段就编译不过；顺手在里面加一条断言：
+
+```rust
+        assert!(text.contains("\"personaChecked\""), "实际: {text}");
+```
 
 - [ ] **Step 2：`check()` 里分开记两件事**
 
@@ -1199,7 +1244,79 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 
 并在 `QualityReport { ... }` 里加 `persona_checked,`（放在 `persona_ok,` 后面）。
 
-- [ ] **Step 3：前端类型**
+- [ ] **Step 3：Rust 测试把三档钉住**
+
+`qc.rs` 里已经有两条人设相关的测试，**在它们身上补断言**，别新写一套：
+
+```rust
+    /// 人设的固定观点一个都没命中 → 人设一致性不通过。
+    #[test]
+    fn missing_every_persona_marker_fails_the_persona_check() {
+        let p = profile();
+        let c = "### 一、换个说法\n### 二、再换个说法\n### 三、还是换个说法\n欢迎留言交流\n";
+        let r = check(&input(&p, c, &[]));
+        assert!(!r.persona_ok, "没命中人设标记应不通过");
+        assert!(r.persona_checked, "设了标记就说明确实查过");
+    }
+
+    /// 人设什么都没设 → **不做检查**（判过），而不是判不过。
+    #[test]
+    fn no_persona_markers_means_no_persona_check() {
+        let mut p = profile();
+        p.catchphrases = None;
+        p.fixed_views = None;
+        let c = good_content();
+        let r = check(&input(&p, &c, &[]));
+        assert!(r.persona_ok, "没设标记时不该判不过");
+        assert!(
+            !r.persona_checked,
+            "没设标记时不能说查过了——那是「未检查」那一档"
+        );
+        assert!(
+            r.notes.iter().any(|n| n.contains("未做人设一致性检查")),
+            "应说明没做这项检查，实际: {:?}",
+            r.notes
+        );
+    }
+```
+
+再**新写一条**，把三档一次钉住
+（原来那两条测试都只看 `persona_ok`，分不清「没查过」与「查过了」）：
+
+```rust
+    /// **三档一次钉住**：未检查 / 一致 / 不一致。
+    ///
+    /// **为什么要有这条**：只看 `persona_ok` 时，
+    /// 「没查过」与「查过了且一致」都是 `true`——分不开。
+    #[test]
+    fn the_three_persona_states_are_distinguishable() {
+        // 1) 没设任何标记 → 未检查
+        let mut bare = profile();
+        bare.catchphrases = None;
+        bare.fixed_views = None;
+        let r1 = check(&input(&bare, &good_content(), &[]));
+        assert!(!r1.persona_checked, "没设标记时是未检查");
+        assert!(r1.persona_ok, "未检查不算跑偏");
+
+        // 2) 设了标记且命中 → 一致
+        let hit = profile();
+        let r2 = check(&input(&hit, &good_content(), &[]));
+        assert!(r2.persona_checked, "设了标记就是查过了");
+        assert!(r2.persona_ok, "命中口头禅应算一致");
+
+        // 3) 设了标记但一个都没命中 → 不一致
+        let p = profile();
+        let c = "### 一、换个说法\n### 二、再换个说法\n### 三、还是换个说法\n欢迎留言交流\n";
+        let r3 = check(&input(&p, c, &[]));
+        assert!(r3.persona_checked, "设了标记就是查过了");
+        assert!(!r3.persona_ok, "一个都没命中应算跑偏");
+    }
+```
+
+> **三档靠的是 `persona_checked` 与 `persona_ok` 的组合**——
+> 单独看任何一个 bool 都分不出三档。
+
+- [ ] **Step 4：前端类型**
 
 `src/types/models.ts` 的 `QualityReport` 里加：
 
@@ -1208,7 +1325,7 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
   personaChecked: boolean
 ```
 
-- [ ] **Step 4：前端解析要容错**
+- [ ] **Step 5：前端解析要容错**
 
 `src/api/article.ts` 的 `parseQualityReport()` **收的是一段 JSON 原文**
 （`article.qualityNote` 那一列），不是对象。
@@ -1236,7 +1353,14 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 
 3. **不要动**那八个字段的校验，也不要动 `if (note == null || note.trim() === '') return null`。
 
-- [ ] **Step 5：Studio 页把「未检查」显示出来**
+**另外在这个函数的文档注释里加一句**（它现在只说「八个字段每一个都要验」）：
+
+```
+ * **`personaChecked` 是唯一的例外**：它是后加的字段，旧报告里没有，
+ * 缺省按「未检查」处理（见下面那行推定）。
+```
+
+- [ ] **Step 6：Studio 页把「未检查」显示出来**
 
 `src/pages/Studio.vue` 的质检面板是**一个 `qcRows` 计算属性**，
 每一行是 `{ label, state, detail }`，`state` 有三档
@@ -1256,9 +1380,53 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 `info` 这一档模板里已经渲染成灰色标签（`:type="row.state === 'warn' ? 'error' : row.state === 'ok' ? 'success' : 'default'"`），
 不用改模板。）
 
-- [ ] **Step 6：前端测试**
+- [ ] **Step 7：前端测试**
 
-`src/api/__tests__/article.test.ts` 里加两条
+**先修已有的 fixture**——这一步不做，后面的测试会莫名其妙地红：
+
+`src/api/__tests__/article.test.ts` 里那个 `aReport`：
+
+```ts
+  /** 一份完整的报告（字段与后端 `models::QualityReport` 一一对应）。 */
+  const aReport = {
+    words: 120,
+    wordsOk: true,
+    blocked: false,
+    bannedHits: [] as string[],
+    structureOk: true,
+    simScore: null as number | null,
+    personaOk: true,
+    personaChecked: true,
+    notes: ['字数合格'],
+  }
+```
+
+> **为什么必须改**：有一条现成的测试是
+> `expect(parseQualityReport(JSON.stringify(aReport))).toEqual(aReport)`。
+> `parseQualityReport` 现在多返回一个 `personaChecked`，
+> 而 `aReport` 里没有 → `toEqual` 不相等 → **那条测试会红**。
+> 它红的理由与本次改动无关，是 fixture 漏了新字段。
+
+`src/stores/__tests__/article.test.ts` 里那个 `aReport(): QualityReport` 也一样
+（它是**有类型的**返回值，少一个必填字段 `vue-tsc` 会直接报错）：
+
+```ts
+function aReport(): QualityReport {
+  return {
+    words: 2,
+    wordsOk: true,
+    blocked: false,
+    bannedHits: [],
+    structureOk: true,
+    simScore: null,
+    personaOk: true,
+    personaChecked: true,
+    notes: [],
+  }
+}
+```
+
+**再加两条新测试**
 （**注意：`parseQualityReport` 收的是 JSON 原文，要 `JSON.stringify`**）：
 
 ```ts
@@ -1282,7 +1450,7 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
   })
 ```
 
-- [ ] **Step 7：门禁 + 提交**
+- [ ] **Step 8：门禁 + 提交**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -1295,13 +1463,16 @@ pnpm exec vue-tsc --noEmit
 **变异验证**（两条都要做）：
 
 1. Rust 侧：把 `check()` 里的 `persona_checked = has_persona_terms` 改成恒 `true` →
-   「没设标记时」那条测试必须红 → `cp` 备份还原 → 绿。
+   `no_persona_markers_means_no_persona_check` 与
+   `the_three_persona_states_are_distinguishable` **必须红** →
+   `cp` 备份还原 → 绿。
 2. 前端：把 `parseQualityReport` 里的 `!personaOk` 改成恒 `true` →
    第一条前端测试必须红 → 还原 → 绿。
 
 ```bash
 git add src-tauri/src/models.rs src-tauri/src/domain/qc.rs src/types/models.ts \
-        src/api/article.ts src/pages/Studio.vue src/api/__tests__/article.test.ts
+        src/api/article.ts src/pages/Studio.vue src/api/__tests__/article.test.ts \
+        src/stores/__tests__/article.test.ts
 git commit -m "feat(qc): 人设一致性区分未检查与一致"
 ```
 
@@ -4806,6 +4977,10 @@ pnpm tauri dev
   （这一格刻意没有额外的上边距：网格行间距是 0，单独加 8px 会让两个标签错开）。
 - [ ] 结尾标志词的占位符写的是「逗号分隔，例：评论区见, 欢迎留言」——
   真填一个逗号分隔的词表，质检的「结构完整性」要按**这份**词表走（Task 3）。
+- [ ] **改完结尾标志词之后，旧稿子会报「结构不完整：缺少结尾互动段」**——
+  因为「填了就替换」是**白名单语义**，老稿子的结尾里本来就没有新词。
+  这**不会挡住保存**（结构项只写进报告的 note，硬拦只有禁用词），
+  但用户会看到**报告变红**——真机上确认这条可接受。
 - [ ] 禁用词按整词匹配打开后，「第一」不命中「第一步」，但「我拿了第一」仍然命中；
   词表里写 `第一*` 时按通配命中（Task 2）。
 - [ ] **禁用词切分规则变更（对老用户是行为变化）**：S4 的新切分规则把**空白**也当分隔符，

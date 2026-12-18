@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 pub struct PromptPreview {
     /// [系统] 人设、领域、语气、读者、固定观点、口头禅、结尾模板
     pub system: String,
-    /// [约束] 禁用话题与词表、字数区间、结构模板、禁止编造
+    /// [约束] 禁用话题与词表、字数区间、结构模板、禁止编造；
+    /// 用户自定义了结尾标志词时还会多一行「结尾互动段标志词」
     pub constraint: String,
     /// [历史] 上一周期反馈指令
     pub history: String,
@@ -394,6 +395,16 @@ mod tests {
             preview.full.contains("评论区见"),
             "完整提示词里也应有这一行：{}",
             preview.full
+        );
+        // **整行匹配**：只剩一串孤零零的词，模型不知道那是干什么用的——
+        // 可能当成「要写进正文的主题」，或者干脆不照做。
+        // 「（结尾请用其中之一）」这句才是「模型照做」的全部价值所在。
+        assert!(
+            preview
+                .constraint
+                .contains("结尾互动段标志词：评论区见、欢迎留言（结尾请用其中之一）"),
+            "注入的必须是一句完整的指令，不只是一串词：{}",
+            preview.constraint
         );
     }
 
