@@ -3192,7 +3192,7 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
     .map_err(|e| format!("清空平台版本失败: {}", brief_db_error(&e)))?;
     Ok(())
 }
-``````
+```
 
 **注意**：
 - `conn.execute` / `conn.query_row` 的用法**照抄该文件里现成的写法**（参数用 `params!` 还是 `&[&dyn ToSql]` 以该文件为准）。
@@ -3532,7 +3532,7 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
             "每个平台各自的版本都该在（并发改写不许丢版本）: {back:?}"
         );
     }
-``````
+```
 
 - [ ] **Step 5：`save_draft` 里清掉旧版本**
 
