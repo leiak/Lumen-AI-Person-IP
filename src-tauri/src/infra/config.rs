@@ -226,7 +226,12 @@ pub struct SettingsStore {
 /// **按 `ErrorKind` 分档**给中文：光说「保存失败」用户没法处理，
 /// 得让他知道是权限问题还是磁盘满了。
 /// 原始错误（含路径、错误码）只进 `tracing::debug!`。
-fn io_error(action: &str, e: &std::io::Error) -> String {
+///
+/// **`pub(crate)`**：导出 `.md` 文件那条路径（`commands/rewrite.rs`）也要用
+/// 同一套「哪几种原因对应哪句中文」的映射——裸的 `std::io::Error`
+/// 打印出来是英文，用户看不懂。**函数体是契约，不许改**：
+/// 改了它，设置读写那条路径上的文案也跟着变。
+pub(crate) fn io_error(action: &str, e: &std::io::Error) -> String {
     tracing::debug!(error = %e, "{}", action);
     let reason = match e.kind() {
         std::io::ErrorKind::PermissionDenied => "没有权限",

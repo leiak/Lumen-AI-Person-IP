@@ -206,7 +206,10 @@ struct GenerateInput {
 /// **服务名用 Rust 侧的常量**，不用 `settings.llm.keyring_service`：
 /// 那个字段前端可写，照它取就等于允许 webview 把密钥写进任意凭据条目。
 /// 前端只能配**条目名**（`keyring_user`）。
-fn api_key(settings: &Settings) -> Option<String> {
+///
+/// **`pub(crate)`**：平台改写（`commands/rewrite.rs`）也要调模型，
+/// 取密钥的方式必须**只有这一处**——两处各写一遍，早晚会分叉。
+pub(crate) fn api_key(settings: &Settings) -> Option<String> {
     match keyring::get_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user) {
         Ok(k) if !k.trim().is_empty() => Some(k),
         Ok(_) => None,
@@ -236,7 +239,10 @@ fn api_key(settings: &Settings) -> Option<String> {
 /// **抽成独立函数是为了能单测**：命令要 `AppHandle`，单测驱动不了；
 /// 而「超限时不留任务记录」这条**零覆盖**的话，把闸门挪到建任务之后
 /// 不会有任何测试变红。
-async fn create_generate_task(
+///
+/// **平台改写也走这个闸门**（`commands/rewrite.rs`）——闸门数的是
+/// 「今天发出去几次模型请求」，改写也是模型请求。
+pub(crate) async fn create_generate_task(
     pool: &DbPool,
     job_name: &'static str,
     ctx: &'static str,
@@ -357,12 +363,7 @@ pub async fn generate_article(
         let chunk_sink: ChunkSink = Arc::new(move |delta: &str| {
             let _ = emit_app2.emit(
                 STREAM_EVENT,
-                StreamChunk {
-                    task_id,
-                    article_id: None,
-                    delta: delta.to_string(),
-                    done: false,
-                },
+                stream_chunk(task_id, None, delta, false),
             );
         });
         // 同一个出口克隆一份给守卫用：`ProgressSink` 是 `Arc`，
@@ -380,12 +381,7 @@ pub async fn generate_article(
         let ready_sink: ReadySink = Arc::new(move |ready: &ArticleReady| {
             let _ = emit_app3.emit(
                 STREAM_EVENT,
-                StreamChunk {
-                    task_id,
-                    article_id: Some(ready.article.id),
-                    delta: String::new(),
-                    done: true,
-                },
+                stream_chunk(task_id, Some(ready.article.id), "", true),
             );
             let _ = emit_app3.emit(READY_EVENT, ready.clone());
         });
@@ -802,6 +798,7 @@ async fn run_generate_job(
         Err(e) => {
             finish_task(
                 &pool,
+                JOB_GENERATE,
                 task_id,
                 task_run::STATUS_FAILED,
                 &e,
@@ -818,6 +815,7 @@ async fn run_generate_job(
         let msg = "生成已取消".to_string();
         finish_task(
             &pool,
+            JOB_GENERATE,
             task_id,
             task_run::STATUS_FAILED,
             &msg,
@@ -837,6 +835,7 @@ async fn run_generate_job(
         Err(e) => {
             finish_task(
                 &pool,
+                JOB_GENERATE,
                 task_id,
                 task_run::STATUS_FAILED,
                 &e,
@@ -888,7 +887,7 @@ async fn run_generate_job(
     } else {
         "生成完成（任务结果未能写入数据库）".to_string()
     };
-    emit_terminal_progress(&sink, task_id, &progress_message);
+    emit_terminal_progress(&sink, JOB_GENERATE, task_id, &progress_message);
 
     Ok(ready)
 }
@@ -1039,8 +1038,15 @@ async fn rewrite_section(
 ///
 /// **成功路径不走这里**：成功要先发完成回执再发终态进度，
 /// 顺序由 `run_generate_job` 自己排（见那里的说明）。
-async fn finish_task(
+///
+/// **`job_name` 是进度事件的 job 名**：整篇生成传 `JOB_GENERATE`，
+/// 平台改写传 `JOB_REWRITE`（见 `commands/rewrite.rs`）。
+/// **前端靠它把两条流程的终态分开**——共用一个名字的话，
+/// 平台改写的失败进度会被整篇生成的处理器当成「不是自己的」丢掉，
+/// 界面就永远转圈。
+pub(crate) async fn finish_task(
     pool: &DbPool,
+    job_name: &str,
     task_id: i64,
     status: &str,
     task_message: &str,
@@ -1057,13 +1063,21 @@ async fn finish_task(
     } else {
         format!("{progress_message}（任务结果未能写入数据库）")
     };
-    emit_terminal_progress(sink, task_id, &final_message);
+    emit_terminal_progress(sink, job_name, task_id, &final_message);
 }
 
 /// 只写任务行（**不发终态进度**）。
 ///
 /// 返回 `true` = 写进去了；`false` = 写失败了（已尽力把任务标成失败）。
-async fn write_task_result(pool: &DbPool, task_id: i64, status: &str, task_message: &str) -> bool {
+///
+/// **`pub(crate)`**：平台改写（`commands/rewrite.rs`）也要写任务行，
+/// 成功路径的「先写任务行、再发回执」这个顺序由**同一个函数**保证。
+pub(crate) async fn write_task_result(
+    pool: &DbPool,
+    task_id: i64,
+    status: &str,
+    task_message: &str,
+) -> bool {
     let writer = job::real_task_result_writer();
     write_task_result_with(pool, task_id, status, task_message, &writer).await
 }
@@ -1135,14 +1149,42 @@ async fn write_task_result_with(
 }
 
 /// 发终态进度。
-fn emit_terminal_progress(sink: &ProgressSink, task_id: i64, progress_message: &str) {
+///
+/// **`job_name` 是进度事件的 job 名**：整篇生成传 `JOB_GENERATE`，
+/// 平台改写传 `JOB_REWRITE`（见 `commands/rewrite.rs`）。
+/// 前端靠它把「平台改写」的终态与「整篇生成」的终态分开。
+pub(crate) fn emit_terminal_progress(
+    sink: &ProgressSink,
+    job_name: &str,
+    task_id: i64,
+    progress_message: &str,
+) {
     sink(Progress {
-        job: JOB_GENERATE.to_string(),
+        job: job_name.to_string(),
         task_id,
         pct: 100,
         msg: progress_message.to_string(),
         done: true,
     });
+}
+
+/// 构造正文流式分片。**纯函数**：载荷的形状在这里定死。
+///
+/// **为什么要抽成纯函数**：这个中继段（模型输出 → 事件载荷）原先散在命令里，
+/// **没有任何断言**——键名写错、字段漏掉，要等真机上前端才发现。
+/// 抽成纯函数后，跨语言契约 fixture 能对着它断言（见 `tests/stream_contract.rs`）。
+pub fn stream_chunk(
+    task_id: i64,
+    article_id: Option<i64>,
+    delta: &str,
+    done: bool,
+) -> StreamChunk {
+    StreamChunk {
+        task_id,
+        article_id,
+        delta: delta.to_string(),
+        done,
+    }
 }
 
 #[cfg(test)]
@@ -2235,6 +2277,7 @@ mod tests {
         let (_ready_sink, sink) = sinks(&log);
         finish_task(
             &pool,
+            JOB_GENERATE,
             task.id,
             task_run::STATUS_FAILED,
             "模型服务返回状态码 400",
@@ -2270,6 +2313,7 @@ mod tests {
         // **任务行不存在** → 写不进去 → 进度文案要补上那个后缀。
         finish_task(
             &pool,
+            JOB_GENERATE,
             987654,
             task_run::STATUS_FAILED,
             "模型服务返回状态码 400",

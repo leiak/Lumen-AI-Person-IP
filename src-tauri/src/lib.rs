@@ -75,6 +75,10 @@ pub fn run() {
             commands::article::list_articles,
             commands::article::get_article,
             commands::article::save_draft,
+            commands::rewrite::rewrite_article,
+            commands::rewrite::get_variants,
+            commands::rewrite::export_article,
+            commands::rewrite::copy_to_clipboard,
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");
