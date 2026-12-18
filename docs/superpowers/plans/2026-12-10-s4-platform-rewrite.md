@@ -37,6 +37,7 @@
 | 质检报告的 `persona_ok` 只有两档 | 加 `persona_checked` 字段：人设没设固定观点与口头禅时是「**未检查**」而不是「一致」 | Task 4 |
 | 禁用词表切分不按空格（「最好 第一个」当成一个词） | 词表切分新规则：中文按标点与顿号切，英文短语按空格保留 | Task 2 |
 | `src-tauri/tests/**` 里的裸 SQL | **本切片不做**——S4 不加表也不加迁移列，没有「一并搬」的时机。推迟到 **S5**（S5 要加 `publish_record` 的写入路径）。**推迟项登记表里那一行要改**（Task 12） | — |
+| `domain/article.rs` 的 `mod tests` 里有裸 SQL（造「坏 JSON」用） | **本切片不做**——「测试里怎么造坏数据」该有个统一构造方式，与上一行**一起搬到 S5**。**推迟项登记表里要新登记一行**（Task 12） | Task 6 |
 
 ## 三、全局约定（本切片所有任务都遵守）
 
@@ -2540,6 +2541,10 @@ fn encode_json<T: serde::Serialize + ?Sized>(value: &T, what: &str) -> Result<St
 ///
 /// **但必须留一条日志**：数据坏了没人知道，用户只会看到「没有版本」，
 /// 永远查不到那列 JSON 已经烂了。
+///
+/// **写路径不许用这个**：见 [`decode_variants_strict`]——
+/// 那一列是整列覆盖的，写的时候把坏 JSON 当成「空列表」，
+/// 别的平台的版本就被无声抹掉了。
 pub fn decode_variants(raw: Option<&str>) -> Vec<PlatformVariant> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Vec::new();
@@ -2549,6 +2554,37 @@ pub fn decode_variants(raw: Option<&str>) -> Vec<PlatformVariant> {
         Err(err) => {
             tracing::warn!(error = %err, "平台版本那一列的 JSON 坏了，按没有版本处理");
             Vec::new()
+        }
+    }
+}
+
+/// **严格**解码 `article.variants` 那一列（**写路径用**）。
+///
+/// **与 [`decode_variants`] 只差一处**：坏 JSON 是**错误**，不是「没有版本」。
+///
+/// **为什么写路径不容忍**：那一列是**整列覆盖**的——
+/// 写路径要读出旧列表、往里加一版、再把整列写回去。
+/// 若把坏 JSON 当成「空列表」，这一写就把**别的平台的版本无声抹掉**，
+/// 而且**没有任何报错**（界面上那些版本卡片直接消失，用户还以为没生成过）。
+/// 读路径容忍是对的（坏数据不该让整篇文章打不开），
+/// **写路径必须知道旧列表是不是真的**。
+///
+/// **`None`（列是 NULL）与空串都算「没有版本」**：那不是「坏数据」，
+/// 只是「还没存过版本」——新文章就是这样，写进去不会丢任何东西。
+///
+/// **失败时只给中文文案**：英文的 serde 原文只进 [`tracing`] 日志。
+/// 文案里带**修复办法**（重新保存草稿会清空旧版本），
+/// 让用户自己能解开这个局面，而不是只看到一句「数据坏了」。
+pub fn decode_variants_strict(raw: Option<&str>) -> Result<Vec<PlatformVariant>, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    match serde_json::from_str::<Vec<PlatformVariant>>(s) {
+        Ok(vs) => Ok(vs),
+        Err(err) => {
+            // **英文原文只进日志**，不进用户可见文案。
+            tracing::error!(error = %err, "平台版本那一列的 JSON 坏了");
+            Err("已有的平台版本数据损坏，请先重新保存草稿以清空旧版本".to_string())
         }
     }
 }
@@ -2855,6 +2891,47 @@ mod tests {
         assert!(decode_variants(Some("{不是 json")).is_empty());
     }
 
+    /// **严格解码：坏 JSON 是错误，不是「没有版本」。**
+    ///
+    /// **读路径容忍、写路径不容忍**：那一列是**整列覆盖**的——
+    /// 写的时候把坏 JSON 当成「空列表」，别的平台的版本就被无声抹掉。
+    /// 这条测试钉住严格解码的那一侧。
+    ///
+    /// **NULL 与空串不算坏数据**：那只是「还没存过版本」，
+    /// 新文章就是这样——写进去不会丢任何东西。
+    #[test]
+    fn the_strict_decoder_rejects_a_broken_json() {
+        let err = decode_variants_strict(Some("{不是 json")).expect_err("坏 JSON 要报错");
+        assert!(err.contains("数据损坏"), "错误文案要说清是数据坏了: {err}");
+        // **提示要给用户指路**：重新保存草稿会清空旧版本。
+        assert!(
+            err.contains("重新保存草稿"),
+            "错误文案要告诉用户怎么自己解开这个局面: {err}"
+        );
+        // **英文原文不许外泄**：serde 的原文只进日志。
+        assert!(
+            !err.contains("key must be") && !err.contains("expected"),
+            "错误文案不该带英文原文: {err}"
+        );
+
+        // **NULL / 空串 / 全是空白**：都算「没有版本」，不是错误。
+        assert!(decode_variants_strict(None).expect("NULL 不算坏数据").is_empty());
+        assert!(decode_variants_strict(Some("")).expect("空串不算坏数据").is_empty());
+        assert!(
+            decode_variants_strict(Some("   "))
+                .expect("空白不算坏数据")
+                .is_empty()
+        );
+
+        // **合法的 JSON 照旧解出来**：严格不等于「什么都不许解」。
+        let vs = vec![variant(Platform::Wechat, "甲")];
+        let raw = serde_json::to_string(&vs).expect("序列化");
+        assert_eq!(
+            decode_variants_strict(Some(&raw)).expect("合法 JSON 要解得出"),
+            vs
+        );
+    }
+
     /// **序列化失败必须是错误，不许退化成空串。**
     ///
     /// 空串会被 [`decode_variants`] 当成「没有版本」——
@@ -2967,8 +3044,9 @@ fn raw_variants(
     )
 }
 
-/// 读某篇文章已缓存的平台版本（**私有**：读的那一步，`get_variants` 与
-/// `save_variant` 共用）。
+/// 读某篇文章已缓存的平台版本（**私有**：**读路径专用**。
+/// `get_variants` 用它；`save_variant` 走的是 [`read_variants_for_update`]——
+/// 两条路径对「文章不存在」的答案不同，理由见那里）。
 ///
 /// **读不出来就是「没有版本」**：那一列坏掉了（坏 JSON、空串、NULL）
 /// 都不该让整篇文章打不开——界面该显示「没有版本」。
@@ -2985,7 +3063,8 @@ fn read_variants(
     Ok(crate::domain::rewrite::decode_variants(raw.as_deref()))
 }
 
-/// 读「写之前」的那一份旧版本列表（**文章不存在时按空列表处理**）。
+/// 读「写之前」的那一份旧版本列表（**文章不存在时按空列表处理**，
+/// **坏 JSON 时报错**）。
 ///
 /// **为什么要与 `read_variants` 分开**：两条路径对「文章不存在」的答案不同。
 /// - `get_variants`（只读）：文章不存在 = **错误**
@@ -2996,15 +3075,25 @@ fn read_variants(
 ///   「文章不存在，可能已被删除」这句话永远说不出口——
 ///   用户看到的是「读取平台版本失败: 记录不存在」，
 ///   与 `update_draft` 的「文章不存在，可能已被删除」**不是同一口径**。
+///
+/// **坏 JSON 在这里必须报错，不能当成「没有版本」**：那一列是**整列覆盖**的——
+/// 旧列表读错成空列表，这一写就把**别的平台的版本无声抹掉**，
+/// 而且**没有任何报错**（界面上那些版本卡片直接消失）。
+/// 所以这里用**严格解码**（[`crate::domain::rewrite::decode_variants_strict`]），
+/// 读路径那个容忍版（[`crate::domain::rewrite::decode_variants`]）留给 `read_variants`。
+///
+/// **错误文案统一用「保存平台版本失败: 」前缀**：同一个函数里两种前缀，
+/// 用户看不出是哪一步挂了（读路径的「读取平台版本失败」是读路径的语义，不动）。
 fn read_variants_for_update(
     conn: &rusqlite::Connection,
     article_id: i64,
 ) -> Result<Vec<PlatformVariant>, String> {
     match raw_variants(conn, article_id) {
-        Ok(raw) => Ok(crate::domain::rewrite::decode_variants(raw.as_deref())),
+        Ok(raw) => crate::domain::rewrite::decode_variants_strict(raw.as_deref())
+            .map_err(|msg| format!("保存平台版本失败: {msg}")),
         // **文章不存在**：按「旧列表为空」处理，结论留给 UPDATE 的影响行数。
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(Vec::new()),
-        Err(e) => Err(format!("读取平台版本失败: {}", brief_db_error(&e))),
+        Err(e) => Err(format!("保存平台版本失败: {}", brief_db_error(&e))),
     }
 }
 
@@ -3103,7 +3192,7 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
     .map_err(|e| format!("清空平台版本失败: {}", brief_db_error(&e)))?;
     Ok(())
 }
-```
+``````
 
 **注意**：
 - `conn.execute` / `conn.query_row` 的用法**照抄该文件里现成的写法**（参数用 `params!` 还是 `&[&dyn ToSql]` 以该文件为准）。
@@ -3124,15 +3213,38 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
 「读取平台版本失败: 记录不存在」，**是另一口径**。
 `get_variants` 的语义**不变**：读一篇不存在的文章仍然报「记录不存在」。
 
+**订正（第三轮返工）**：**写路径不许用容忍的解码**。
+`variants` 那一列是**整列覆盖**的：读旧列表时若把坏 JSON 当成「空列表」，
+这一写就把**别的平台的版本无声抹掉**，而且**没有任何报错**——
+界面上那几张版本卡片直接消失，用户还以为没生成过。
+所以 `read_variants_for_update` 改用**严格解码**
+（`domain/rewrite.rs` 的 `decode_variants_strict`）：
+空值 / 空串 = 「没有版本」，**非空但坏 JSON = 报错**。
+读路径仍然用容忍的 `decode_variants`（坏数据不该让整篇文章打不开）——
+**两条路径对「坏数据」的答案不一样，这是故意的**。
+写路径的错误文案统一用「保存平台版本失败: 」前缀（**数据库那一侧的错误也用这个前缀**），
+读路径的「读取平台版本失败: 记录不存在」**保持原样**。
+坏 JSON 的用户可见文案要说清**怎么自己解开**：
+「已有的平台版本数据损坏，请先重新保存草稿以清空旧版本」——
+（`save_draft` 会调 `clear_variants`，重新保存草稿就是把那一列清空。）
+
+
 - [ ] **Step 4：`domain/article.rs` 补测试**
 
-**该文件现有的 helper 是这三个**（照抄它们的用法，**不要另造 helper**）：
+**该文件现有的 helper 是这四个**（照抄它们的用法，**不要另造 helper**）：
 
 ```rust
-    fn temp_pool() -> (tempfile::TempDir, DbPool) { ... }   // 建临时库
-    fn seed_ip(conn: &DbConn) -> i64 { ... }                 // 建人设，返回 id
-    fn draft(ip_id: i64, title: &str) -> Article { ... }    // 造一篇草稿（不落库）
+    fn temp_pool_with_path() -> (tempfile::TempDir, DbPool, std::path::PathBuf) { ... }   // 建临时库，连库文件路径一起给
+    fn temp_pool() -> (tempfile::TempDir, DbPool) { ... }                                 // 只要连接池时用这个
+    fn seed_ip(conn: &DbConn) -> i64 { ... }                                              // 建人设，返回 id
+    fn draft(ip_id: i64, title: &str) -> Article { ... }                                  // 造一篇草稿（不落库）
 ```
+
+**`temp_pool` 现在复用 `temp_pool_with_path`，不是各写一遍建库代码**：
+路径是并发那条测试要的——它要**另开一条连接**当「写锁持有者」，
+那条连接必须连的是**同一个库文件**（另造一个临时目录就连到另一个库上，那条测试就测不到「抢写锁」了）。
+不并发的那几条用不上路径，就由 `temp_pool` 把路径丢掉。
+所以这两个 helper 是**同一个建库动作的两种取法**。
 
 **造一篇落库的文章**是 `insert(&conn, &draft(ip_id, "标题"))`——
 `insert` 返回带 id 的 `Article`。**该文件里没有 `insert_test_article` 这个 helper。**
@@ -3247,7 +3359,10 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
             },
         )
         .expect_err("不存在的文章应报错");
-        assert!(err.contains("文章不存在"), "实际: {err}");
+        assert!(
+            err.contains("文章不存在，可能已被删除"),
+            "错误文案要与 update_draft 同一口径（**整句**断言：换个说法照样绿就等于没守住）: {err}"
+        );
         assert!(
             !err.contains("记录不存在"),
             "不该是「读取平台版本失败: 记录不存在」那条分支（口径要与 update_draft 一致）: {err}"
@@ -3275,7 +3390,149 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
             "读路径不许用写路径那句「文章不存在」（这是『记录不存在』那一条）: {err}"
         );
     }
-```
+
+    /// **写路径不许把坏 JSON 当成「没有版本」。**
+    ///
+    /// 那一列是**整列覆盖**的：写路径读出旧列表、往里加一版、再整列写回。
+    /// 若读旧列表时把坏 JSON 当成「空列表」，
+    /// 这一写就把**别的平台的版本无声抹掉**，而且**没有任何报错**——
+    /// 界面上那几张版本卡片直接消失，用户还以为没生成过。
+    ///
+    /// **读路径容忍是对的**（坏数据不该让整篇文章打不开），
+    /// **写路径不容忍**——它必须知道旧列表是不是真的。
+    ///
+    /// **两条断言**：①报错；②**那一列的内容没被改掉**
+    /// （不许被整列覆盖成「只有新加的那一版」）。
+    #[test]
+    fn saving_a_version_over_a_broken_json_fails_and_keeps_the_column() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
+
+        // **把那一列弄坏**：写一段不是 JSON 的字符串。
+        c.execute(
+            "UPDATE article SET variants = ?1, updated_at = datetime('now','localtime')
+             WHERE id = ?2",
+            params!["{这不是 json", article.id],
+        )
+        .expect("写坏 JSON");
+
+        let err = save_variant(
+            &pool,
+            article.id,
+            &PlatformVariant {
+                platform: Platform::Wechat,
+                title: "标题".into(),
+                content_md: "正文".into(),
+                word_count: 2,
+                created_at: "2026-12-14 10:00:00".into(),
+            },
+        )
+        .expect_err("坏 JSON 必须报错，不许当成「没有版本」");
+        // **前缀统一**：同一个函数里两套前缀，用户看不出是哪一步挂了。
+        assert!(
+            err.contains("保存平台版本失败"),
+            "写路径的错误文案统一用「保存平台版本失败」前缀: {err}"
+        );
+        assert!(err.contains("数据损坏"), "实际: {err}");
+        // **提示要给用户指路**：重新保存草稿会清空旧版本。
+        assert!(
+            err.contains("重新保存草稿"),
+            "错误文案要告诉用户怎么自己解开这个局面: {err}"
+        );
+
+        // **那一列不许被改掉**：整列覆盖会把别的平台的版本无声抹掉。
+        let raw: Option<String> = c
+            .query_row(
+                "SELECT variants FROM article WHERE id = ?1",
+                params![article.id],
+                |r| r.get(0),
+            )
+            .expect("读回那一列");
+        assert_eq!(
+            raw.as_deref(),
+            Some("{这不是 json"),
+            "坏数据不许被整列覆盖（那会抹掉别的平台的版本）: {raw:?}"
+        );
+    }
+
+    /// **并发改写不许丢版本。**
+    ///
+    /// `variants` 是**整列覆盖**的：先读旧列表、加一版、再整列写回。
+    /// 读与写分成两条连接时，中间有一个窗口——
+    /// 同一篇文章的两个平台同时改写，两次都读到同一份旧列表，
+    /// 后写的那次把先写的那一版**整列覆盖掉**（丢版本，且**没有任何报错**）。
+    ///
+    /// **这不是理论上的**：平台改写是**后台任务**（一次模型调用几十秒），
+    /// 用户点公众号、再点知乎，两次改写并发跑——
+    /// 界面上有一张平台卡片永远是空的，库里也确实只剩一版。
+    ///
+    /// **怎么造出这个窗口**：另开一条连接**先持住写锁**——
+    /// 于是四个线程的 UPDATE 全都排队等着（一个都写不进去），
+    /// 而它们的 SELECT **不受写锁影响**（WAL 下读不阻塞写）。
+    /// 于是四个线程一定读到**同一份**旧列表 → 事务外的实现只剩最后一版；
+    /// 事务内的实现则是一份接一份地串行，每个都读得到上一份。
+    #[test]
+    fn concurrent_saves_do_not_lose_versions() {
+        let (_dir, pool, path) = temp_pool_with_path();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
+        let article_id = article.id;
+
+        // **另开一条连接当「写锁持有者」**：它把写锁攥在手里不放，
+        // 四个线程的 UPDATE 全都排队等着。
+        let blocker = rusqlite::Connection::open(&path).expect("打开阻塞连接");
+        blocker
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("持住写锁");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(Platform::ALL.len()));
+        let handles: Vec<_> = Platform::ALL
+            .iter()
+            .map(|platform| {
+                let pool = pool.clone();
+                let barrier = barrier.clone();
+                let platform = *platform;
+                std::thread::spawn(move || {
+                    // **一起出发**：四个线程的 SELECT 尽量落在同一时刻，
+                    // 读到的旧列表才真的会是同一份。
+                    barrier.wait();
+                    let v = PlatformVariant {
+                        platform,
+                        title: format!("{}版标题", platform.as_str()),
+                        content_md: "正文".into(),
+                        word_count: 2,
+                        created_at: "2026-12-14 10:00:00".into(),
+                    };
+                    save_variant(&pool, article_id, &v)
+                })
+            })
+            .collect();
+
+        // **给线程一点时间**：让它们的 SELECT 落在写锁持有期间。
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        blocker.execute_batch("ROLLBACK;").expect("释放写锁");
+
+        for h in handles {
+            h.join().expect("线程不该 panic").expect("应存得住");
+        }
+
+        let back = get_variants(&c, article_id).expect("应读得出");
+        let mut platforms: Vec<&str> = back.iter().map(|v| v.platform.as_str()).collect();
+        platforms.sort_unstable();
+        // **期望值从 `Platform::ALL` 取**，不手写四个平台名：
+        // 手写的话，加了第 5 个平台时这条断言会**误报失败**
+        // （仓库在 `infra/db.rs` 里明确写过这个偏好）。
+        let mut expected: Vec<&str> = Platform::ALL.iter().map(|p| p.as_str()).collect();
+        expected.sort_unstable();
+        assert_eq!(
+            platforms, expected,
+            "每个平台各自的版本都该在（并发改写不许丢版本）: {back:?}"
+        );
+    }
+``````
 
 - [ ] **Step 5：`save_draft` 里清掉旧版本**
 
@@ -3360,6 +3617,19 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warni
    `the_platform_request_carries_the_platform_system_segment` 必须红 → `cp` 还原 → 绿。
 10. **把 `encode_json` 的文案改回写死的那句**（不看传进来的 `what`）→
     `a_serialization_failure_is_an_error_not_an_empty_string` 必须红 → `cp` 还原 → 绿。
+11. **把 `read_variants_for_update` 里的严格解码换回容忍的 `decode_variants`** →
+    `saving_a_version_over_a_broken_json_fails_and_keeps_the_column` 必须红 → `cp` 还原 → 绿。
+12. **把 `decode_variants_strict` 的报错分支改成 `Ok(Vec::new())`**（严格解码退化成容忍）→
+    `the_strict_decoder_rejects_a_broken_json` 必须红 → `cp` 还原 → 绿。
+13. **把 `save_variant` 里「文章不存在，可能已被删除」换个说法** →
+    `saving_a_version_for_a_missing_article_fails` 必须红 → `cp` 还原 → 绿。
+14. **把 `read_variants_for_update` 的前缀改回「读取平台版本失败: 」** →
+    `saving_a_version_over_a_broken_json_fails_and_keeps_the_column` 必须红 → `cp` 还原 → 绿。
+
+**第三轮新增的端到端测试里有裸 SQL**（把 `variants` 那一列写成坏 JSON 用）——
+它住在 `domain/article.rs` 自己的 `mod tests` 里，**「SQL 只出现在 `domain/<实体>.rs`」这条守得住**；
+但「测试里怎么造坏数据」这条约定**推迟到 S5**，与 `src-tauri/tests/**` 里的裸 SQL **一起搬**
+（登记见 Task 12 的「推迟项登记」一节）。
 
 ```bash
 git add src-tauri/src/domain/rewrite.rs src-tauri/src/domain/mod.rs \
@@ -6251,6 +6521,22 @@ pnpm tauri dev
 
   > **不许在本切片顺手搬**。搬它要动 5 个实体的 domain 层，
   > 而 S4 验收标准里没有这一条——中途加进来会让本切片的验收失去意义。
+
+- **新登记一条推迟项**（Task 6 第三轮返工留下的）：
+  「**`domain/article.rs` 的 `mod tests` 里有裸 SQL**——
+  `saving_a_version_over_a_broken_json_fails_and_keeps_the_column`
+  要先把 `variants` 那一列写成坏 JSON，才触发得了写路径的严格解码」→
+  **推迟到 S5**，与上一条 `src-tauri/tests/**` 里的裸 SQL **一起搬**。
+  理由：**「制造坏数据」该有个统一的构造方式**，那是测试基建，
+  不是 S4 该顺手做的事（S4 的验收范围里没有「测试基建」这一项）。
+  把这一条登记进总览计划的「推迟项登记」表：
+  「项」写「`domain/<实体>.rs` 的测试里有裸 SQL（造坏数据用）」，
+  「问题」写上面那一整句，
+  「挂在」写 **S5**（与 `src-tauri/tests/**` 的裸 SQL 一起搬），
+  「处置要点」写「给「造坏数据」配一个测试专用的构造方式，把裸 SQL 收进 domain 层里」。
+
+  > **不许在本切片顺手搬**：这条测试**必须**先把那一列写成坏的，
+  > 而「怎么写坏」正是要搬的那件事。
 
 - 「质检审查里剩下的推迟项」那张表里的 4 条（结尾标志词可配置 / 禁用词整词匹配 + 通配 /
   人设一致性三档 / 词表切分规则）——**本切片做掉了**（Task 2 / 3 / 4）。
