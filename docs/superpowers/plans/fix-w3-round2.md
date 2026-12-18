@@ -500,7 +500,7 @@ fn timestamps_are_filled_by_database_default() {
 | 序列化断言用 `text.contains` 弱 | Nit，接受 |
 | 给实体加 `FromRow` 行映射助手 | 推迟到 S1（届时统一加，避免散落各切片） |
 | `cargo` 的 4 条 `unused_dependencies` 警告 | 接受（`feed-rs`/`scraper`/`sha2`/`tokio-cron-scheduler` 是后续切片预置的依赖，非 rustc lint，`-D warnings` 管不到） |
-| `ping` 之外再加工���健康检查项 | 推迟到 S9 |
+| `ping` 之外再加更多健康检查项 | 推迟到 S9 |
 
 ---
 
