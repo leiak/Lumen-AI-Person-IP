@@ -1163,9 +1163,10 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 - Modify: `src/types/models.ts`（`QualityReport`）
 - Modify: `src/api/article.ts`（`parseQualityReport`）
 - Modify: `src/pages/Studio.vue`（质检卡片里的人设一致性那一行）
-- Modify: `src/api/__tests__/article.test.ts`（已有 fixture `aReport` 要补字段 + 两条新测试）
+- Modify: `src/api/__tests__/article.test.ts`（已有 fixture `aReport` 要补字段 + 四条新测试）
 - Modify: `src/stores/__tests__/article.test.ts`（`aReport()` 要补字段）
-- Test: `src-tauri/src/domain/qc.rs`、`src-tauri/src/models.rs`、`src/api/__tests__/article.test.ts`
+- Modify: `src-tauri/tests/generate_pipeline.rs`（补一条 `note["personaChecked"]` 的断言）
+- Test: `src-tauri/src/domain/qc.rs`、`src-tauri/src/models.rs`、`src/api/__tests__/article.test.ts`、`src-tauri/tests/generate_pipeline.rs`
 
 **背景**：现在「人设没设固定观点与口头禅」和「人设一致」都记成 `persona_ok = true`，
 **没检查**与**检查通过**分不开。界面上只会显示「人设一致性 ✓」，
@@ -1183,7 +1184,8 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 人设那一行改成 `info` 之后，标签仍会显示「通过」——
 **与「相似度」那一行的既有处理一致**（它恒为 `info`，也不影响标签）。
 要不要把「没查过」也算成「没通过」，是另一件事（会让没设人设标记的用户永远看不到「通过」），
-**记成推迟项**，在 Task 12 的推迟项登记里写清楚（**已写**，见 Task 12 里那条「新登记一条推迟项」）。
+**记成推迟项**（本任务已写进 Task 12 的推迟项登记一节；
+**总览计划的「推迟项登记」表要等 Task 12 Step 6 才落地**）。
 
 - [ ] **Step 1：Rust 模型加字段**
 
@@ -1248,6 +1250,13 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
     // **「没检查」与「检查通过」必须分开记**：
     // 只有 persona_ok 一个 bool 时，「人设没设标记」与「完全一致」都是 true，
     // 界面上分不开，用户会以为系统真按人设查过了。
+    //
+    // **口径是「人设设了标记」**，不是「命中了至少一条」——
+    // 设了标记却一条都没命中，那是「不一致」，不是「没查过」。
+    //
+    // **必须与下面 `persona_ok` 的分支条件同源**：
+    // 两者都取 `has_persona_terms`（`persona_hits` 用的也是同两个字段、
+    // 同一个 `split_lines`），否则会出现「查过了却说没查过」的错档。
     let persona_checked = has_persona_terms;
     let persona_ok = if !has_persona_terms {
         notes.push("人设未设置固定观点与口头禅，未做人设一致性检查".to_string());
@@ -1335,6 +1344,26 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 > **三档靠的是 `persona_checked` 与 `persona_ok` 的组合**——
 > 单独看任何一个 bool 都分不出三档。
 
+**再补一处端到端的断言**（`src-tauri/tests/generate_pipeline.rs`）：
+那里是**唯一钉住「库里那份 JSON 的键」的地方**，
+键名拼错（比如写成 `persona_checked`）时前端会把它当「没有这个键」，
+人设那一行永远显示「未检查」，而别处的断言**照样全绿**：
+
+```rust
+    assert_eq!(note["wordsOk"], false, "55 字低于下限，字数这一项该不通过");
+    assert_eq!(note["personaOk"], true, "正文里有口头禅「一起交流」，人设这一项该通过");
+    // **`personaChecked` 这个键也要钉住**：
+    // 这里是**唯一钉住「库里那份 JSON 的键」的地方**——
+    // 键名拼错（比如写成 `persona_checked`）时，
+    // 前端解析会把它当「没有这个键」，人设那一行永远显示「未检查」，
+    // 而别处的断言**照样全绿**。
+    assert_eq!(
+        note["personaChecked"],
+        true,
+        "人设设了标记就说明确实查过了，键名也必须是 personaChecked"
+    );
+```
+
 - [ ] **Step 4：前端类型**
 
 `src/types/models.ts` 的 `QualityReport` 里加：
@@ -1377,6 +1406,20 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 ```
  * **`personaChecked` 是唯一的例外**：它是后加的字段，旧报告里没有，
  * 缺省按「未检查」处理（见下面那行推定）。
+ * **它的值类型不对时按「缺失」处理，不是返回 `null`**——
+ * 它是后加的字段，类型不对的旧数据当「没有这个键」推定即可，
+ * 不该因此把整份报告判成「没有报告」。
+```
+
+**文档注释里那句「八个字段每一个都要验」也要改准**
+（TS 类型里已经是九个必填字段了，`personaChecked` 是唯一可缺省的那个）：
+
+```
+ * **必填字段每一个都要验**（`personaChecked` 除外）：
+ * 报告的类型有**九个**必填字段
+ * （`words` / `wordsOk` / `blocked` / `bannedHits` / `structureOk` /
+ * `simScore` / `personaOk` / `personaChecked` / `notes`），
+ * 其中 **`personaChecked` 是唯一可缺省的一个**（见下面那段）。
 ```
 
 - [ ] **Step 6：Studio 页把「未检查」显示出来**
@@ -1398,6 +1441,24 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 （**替换 `qcRows` 里人设那一行**，其余四行不动。
 `info` 这一档模板里已经渲染成灰色标签（`:type="row.state === 'warn' ? 'error' : row.state === 'ok' ? 'success' : 'default'"`），
 不用改模板。）
+
+**`qcTag` 的文档注释要与代码对上**（它写的是「全都 `ok` → success」，
+代码实际是「**没有 `warn` 行** → success」——现在还有两行恒为 `info`）：
+
+```
+ * **按 `qcRows` 算**：
+ * - 有禁用词 → `error` / 「有禁用词」；
+ * - 别的行有 `warn` → `warning` / 「需确认」；
+ * - **没有 `warn` 行** → `success` / 「通过」。
+ *
+ * **相似度那一行恒为 `info`**，不算 `warn`（它不判对错）；
+ * 人设那一行在「未检查」时也是 `info`——
+ * **「没查过」不算「没通过」**，所以标签这时仍显示「通过」
+ * （**这是已登记的推迟项**，本切片不改 `qcTag` 的行为）。
+```
+
+> **`qcTag` 的行为一个字都不许改**——它在人设「未检查」时仍显示「通过」，
+> 是**已登记的推迟项**（见 Task 12 里那条「新登记一条推迟项」）。
 
 - [ ] **Step 7：前端测试**
 
@@ -1473,7 +1534,48 @@ function aReport(): QualityReport {
     const r = parseQualityReport(JSON.stringify(raw))
     expect(r!.personaChecked).toBe(true)
   })
+
+  /**
+   * **旧报告 + `personaOk: false` → 反推「查过了」**。
+   *
+   * 旧报告里 `personaOk` 只有两种来源：
+   * - 人设没设标记 → 那时它是 `true`（表达的是「没检查」）；
+   * - 人设设了标记但一个都没命中 → 它是 `false`（那必然**查过**了）。
+   *
+   * 所以 `personaOk` 为 false 时，`personaChecked` **必为 true**。
+   * 把它当成「没查过」的话，库里所有旧文章的人设行会从「跑偏」（红）
+   * 悄悄变成「未检查」（灰）——正是这次改动要消灭的那种错类。
+   */
+  it('旧报告里 personaOk 为 false 时反推为查过了', () => {
+    const raw = {
+      words: 100, wordsOk: true, blocked: false, bannedHits: [],
+      structureOk: true, simScore: null, personaOk: false, notes: [],
+    }
+    const r = parseQualityReport(JSON.stringify(raw))
+    expect(r).not.toBeNull()
+    expect(r!.personaChecked).toBe(true)
+  })
+
+  /**
+   * **「不一致」这一档在解析层也要钉住**。
+   *
+   * `personaOk: false` + `personaChecked: true` = 查过了、没命中。
+   */
+  it('新报告里 personaOk 为 false 时 personaChecked 照它走为 true', () => {
+    const raw = {
+      words: 100, wordsOk: true, blocked: false, bannedHits: [],
+      structureOk: true, simScore: null, personaOk: false, personaChecked: true, notes: [],
+    }
+    const r = parseQualityReport(JSON.stringify(raw))
+    expect(r).not.toBeNull()
+    expect(r!.personaChecked).toBe(true)
+  })
 ```
+
+> **为什么 `personaOk: false` 那一条必须有**：
+> 把推定改成「缺省一律当没查过」（`... : false`）或改成 `... : personaOk`，
+> 上面两条测试**照样全绿**——而库里所有旧文章的人设行会从「跑偏」（红）
+> 悄悄变成「未检查」（灰），正是这次改动要消灭的那种错类。
 
 - [ ] **Step 8：门禁 + 提交**
 
@@ -1493,6 +1595,10 @@ pnpm exec vue-tsc --noEmit
    `cp` 备份还原 → 绿。
 2. 前端：把 `parseQualityReport` 里的 `!personaOk` 改成恒 `true` →
    第一条前端测试必须红 → 还原 → 绿。
+3. 前端（**另一侧**）：把 `!personaOk` 改成恒 `false` →
+   「旧报告里 `personaOk` 为 false 时反推为查过了」那条必须红 → 还原 → 绿。
+   > 只验第 2 条的话，把推定改成「缺省一律当没查过」这一侧**没人守**：
+   > 库里所有旧文章的人设行会从「跑偏」（红）悄悄变成「未检查」（灰）。
 
 ```bash
 git add src-tauri/src/models.rs src-tauri/src/domain/qc.rs src/types/models.ts \

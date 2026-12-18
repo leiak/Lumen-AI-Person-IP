@@ -95,9 +95,12 @@ export const cancelGenerate = async (taskId: number): Promise<boolean> => {
  * 旧行里可能躺着别的内容——解析不出来就当「没有报告」，
  * 不该让打开文章这件事整个失败。
  *
- * **八个字段每一个都要验**：报告的类型有八个必填字段
+ * **必填字段每一个都要验**（`personaChecked` 除外）：
+ * 报告的类型有**九个**必填字段
  * （`words` / `wordsOk` / `blocked` / `bannedHits` / `structureOk` /
- * `simScore` / `personaOk` / `notes`）。**少验一个，那一个字段就是
+ * `simScore` / `personaOk` / `personaChecked` / `notes`），
+ * 其中 **`personaChecked` 是唯一可缺省的一个**（见下面那段）。
+ * **少验一个，那一个字段就是
  * `undefined`**——类型上却会被当成 `boolean` / `number | null`，
  * 那是**类型撒谎**。创作台的质检面板会照样渲染它：
  * 「字数合格」显示成不合格、「人设一致」显示成不一致、
@@ -112,6 +115,9 @@ export const cancelGenerate = async (taskId: number): Promise<boolean> => {
  *
  * **`personaChecked` 是唯一的例外**：它是后加的字段，旧报告里没有，
  * 缺省按「未检查」处理（见下面那行推定）。
+ * **它的值类型不对时按「缺失」处理，不是返回 `null`**——
+ * 它是后加的字段，类型不对的旧数据当「没有这个键」推定即可，
+ * 不该因此把整份报告判成「没有报告」。
  */
 export const parseQualityReport = (
   note: string | null | undefined,

@@ -250,4 +250,40 @@ describe('api/article 质检报告解析', () => {
     const r = parseQualityReport(JSON.stringify(raw))
     expect(r!.personaChecked).toBe(true)
   })
+
+  /**
+   * **旧报告 + `personaOk: false` → 反推「查过了」**。
+   *
+   * 旧报告里 `personaOk` 只有两种来源：
+   * - 人设没设标记 → 那时它是 `true`（表达的是「没检查」）；
+   * - 人设设了标记但一个都没命中 → 它是 `false`（那必然**查过**了）。
+   *
+   * 所以 `personaOk` 为 false 时，`personaChecked` **必为 true**。
+   * 把它当成「没查过」的话，库里所有旧文章的人设行会从「跑偏」（红）
+   * 悄悄变成「未检查」（灰）——正是这次改动要消灭的那种错类。
+   */
+  it('旧报告里 personaOk 为 false 时反推为查过了', () => {
+    const raw = {
+      words: 100, wordsOk: true, blocked: false, bannedHits: [],
+      structureOk: true, simScore: null, personaOk: false, notes: [],
+    }
+    const r = parseQualityReport(JSON.stringify(raw))
+    expect(r).not.toBeNull()
+    expect(r!.personaChecked).toBe(true)
+  })
+
+  /**
+   * **「不一致」这一档在解析层也要钉住**。
+   *
+   * `personaOk: false` + `personaChecked: true` = 查过了、没命中。
+   */
+  it('新报告里 personaOk 为 false 时 personaChecked 照它走为 true', () => {
+    const raw = {
+      words: 100, wordsOk: true, blocked: false, bannedHits: [],
+      structureOk: true, simScore: null, personaOk: false, personaChecked: true, notes: [],
+    }
+    const r = parseQualityReport(JSON.stringify(raw))
+    expect(r).not.toBeNull()
+    expect(r!.personaChecked).toBe(true)
+  })
 })

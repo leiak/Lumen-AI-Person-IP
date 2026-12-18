@@ -260,6 +260,13 @@ pub fn check(input: &QcInput<'_>) -> QualityReport {
     // **「没检查」与「检查通过」必须分开记**：
     // 只有 persona_ok 一个 bool 时，「人设没设标记」与「完全一致」都是 true，
     // 界面上分不开，用户会以为系统真按人设查过了。
+    //
+    // **口径是「人设设了标记」**，不是「命中了至少一条」——
+    // 设了标记却一条都没命中，那是「不一致」，不是「没查过」。
+    //
+    // **必须与下面 `persona_ok` 的分支条件同源**：
+    // 两者都取 `has_persona_terms`（`persona_hits` 用的也是同两个字段、
+    // 同一个 `split_lines`），否则会出现「查过了却说没查过」的错档。
     let persona_checked = has_persona_terms;
     let persona_ok = if !has_persona_terms {
         notes.push("人设未设置固定观点与口头禅，未做人设一致性检查".to_string());

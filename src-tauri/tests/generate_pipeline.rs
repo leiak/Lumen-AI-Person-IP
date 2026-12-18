@@ -135,6 +135,16 @@ fn the_pipeline_generates_checks_stores_and_saves() {
     // 它带着人设的口头禅「一起交流」→ **人设口径通过**。
     assert_eq!(note["wordsOk"], false, "55 字低于下限，字数这一项该不通过");
     assert_eq!(note["personaOk"], true, "正文里有口头禅「一起交流」，人设这一项该通过");
+    // **`personaChecked` 这个键也要钉住**：
+    // 这里是**唯一钉住「库里那份 JSON 的键」的地方**——
+    // 键名拼错（比如写成 `persona_checked`）时，
+    // 前端解析会把它当「没有这个键」，人设那一行永远显示「未检查」，
+    // 而别处的断言**照样全绿**。
+    assert_eq!(
+        note["personaChecked"],
+        true,
+        "人设设了标记就说明确实查过了，键名也必须是 personaChecked"
+    );
 
     // 界面上的列表能看见它。
     let list = invoke(&app, "list_articles", json!({ "ipId": profile.id }))

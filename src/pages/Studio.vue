@@ -122,9 +122,12 @@ const qcRows = computed<{ label: string; state: QcState; detail: string }[]>(() 
  * **按 `qcRows` 算**：
  * - 有禁用词 → `error` / 「有禁用词」；
  * - 别的行有 `warn` → `warning` / 「需确认」；
- * - 全都 `ok` → `success` / 「通过」。
+ * - **没有 `warn` 行** → `success` / 「通过」。
  *
- * **相似度那一行恒为 `info`**，不算 `warn`（它不判对错）。
+ * **相似度那一行恒为 `info`**，不算 `warn`（它不判对错）；
+ * 人设那一行在「未检查」时也是 `info`——
+ * **「没查过」不算「没通过」**，所以标签这时仍显示「通过」
+ * （**这是已登记的推迟项**，本切片不改 `qcTag` 的行为）。
  */
 const qcTag = computed<{ type: 'error' | 'warning' | 'success'; text: string }>(() => {
   if (art.report?.blocked) return { type: 'error', text: '有禁用词' }
