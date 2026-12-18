@@ -4672,6 +4672,14 @@ describe('跨语言流式载荷契约', () => {
 （`STREAM_EVENT` 从 `../article` 导入——**该文件里已经 import 了它**，
 按那个文件的现成写法改，别重复 import 同一个模块。）
 
+> **合并到已有的 import 块里**：那个文件顶部已经有
+> `import { describe, expect, it, vi } from 'vitest'` 与
+> `import { …, STREAM_EVENT } from '../article'`——
+> **把新名字加进那两行里**，不要另起一行 import 同一个模块
+> （同一个模块 import 两次会报「重复标识符」）。
+> `PLATFORM_LABELS` 与 `type Platform` 从 `../../types/models` 导入——
+> 那个文件是**新开的一行**（该测试文件目前还没 import 过它）。
+
 - [ ] **Step 5：门禁 + 提交**
 
 ```bash
@@ -4681,11 +4689,17 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warni
 pnpm test
 ```
 
-**变异验证**（两条都要做）：
+**变异验证**（三条都要做，每条都是「改了行为 → 对应测试红 → `cp` 备份还原 → 绿」）：
 
-1. 把 `variant_chunk` 的 `platform` 字段名从 `platform` 改成 `plat` →
-   `the_variant_chunk_matches_the_fixture` 必须红 → `cp` 备份还原 → 绿。
-2. 把 `stream_chunk` 的 `done` 字段去掉 → `the_stream_chunk_matches_the_fixture` 必须红 → 还原 → 绿。
+1. 把 `variant_chunk` 里的 `platform: platform` 写死成 `platform: Platform::Zhihu` →
+   fixture 里期望的是 `"platform": "wechat"` → `the_variant_chunk_matches_the_fixture` 必须红。
+2. 把 `stream_chunk` 里的 `done` 写死成 `true` → fixture 里期望的是 `"done": false` →
+   `the_stream_chunk_matches_the_fixture` 必须红。
+3. 把 `stream_chunk` 里的 `delta` 写成 `String::new()` → fixture 里期望的是
+   `"delta": "正文片段"` → `the_stream_chunk_matches_the_fixture` 必须红。
+
+> **不许拿「改字段名」「删字段」当变异**：那会**编译不过**——
+> 门禁要的是「测试变红」，不是「构建失败」。
 
 **跨语言那一半的验证**（**必须做**，这是本任务的意义）：
 改 fixture 里的 `"delta": "片段"` 成 `"delta": "别的"` →
