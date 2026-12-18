@@ -1825,6 +1825,12 @@ pub fn display_name(platform: Platform) -> &'static str {
 ///
 /// **四段结构**：系统 / 约束 / 原文 / 输出。
 ///
+/// **这里的「系统」是模板里的第一段（人设），不是 LLM 的系统段**——
+/// LLM 的系统段是 `domain/rewrite.rs` 的 `PLATFORM_REWRITE_SYSTEM`，
+/// 两者**不是一回事**：本模板的四段**全在用户段里**，
+/// 系统段只交代「怎么写」（输出形状、不复述人设）。
+/// 读这份模板时别把「[系统]」那行当成系统段。
+///
 /// **两档标记**（与 `domain/prompt.rs` 同一套）：
 /// - **段标**用 ASCII 方括号（`[系统]` / `[约束]` / `[输出]`）——
 ///   标的是「一段话」。
@@ -2317,7 +2323,7 @@ use crate::domain::qc::count_words;
 use crate::infra::llm::LlmRequest;
 use crate::models::{IpProfile, Platform, PlatformVariant};
 
-/// 改写用的系统段。
+/// **平台改写**用的系统段。
 ///
 /// **只是一句「怎么写」的交代**：人设、领域、平台规格全在用户段的模板里。
 /// 系统段**不重复人设**——重复一遍等于白烧 token，
@@ -2326,9 +2332,15 @@ use crate::models::{IpProfile, Platform, PlatformVariant};
 /// **输出形状写在这里**：模型读到的第一段话就是它，
 /// 而「第一行是标题、其余是正文」这条协议正是 `split_title_content` 依赖的。
 ///
-/// **与 `domain/generate.rs` 里那个同名的常量不是一回事**：那个是
-/// 「局部重写」的系统段（只输出一段正文、不带标题）。别拿混。
-pub const REWRITE_SYSTEM: &str =
+/// **与 `domain/generate.rs` 的 `REWRITE_SYSTEM`（局部重写）刻意不同名**：
+/// 那个是「局部重写」的系统段（只输出一段正文、不带标题、要用 `<<< >>>` 包起来），
+/// 这个是「平台改写」的系统段（只输出标题与正文）。
+/// **两个调用点都是模块限定的，编译器兜不住**（同名不同义要到真用上才报），
+/// 而贴错的**后果不是编译错误，是给模型发错系统段**——
+/// 局部改写那段要求「不要标题、用分隔符包起来」，发给平台改写，
+/// 模型会把标题包进分隔符，后面的拆分随即把标题当正文，产出直接坏掉。
+/// 所以这里的名字带上「平台」二字，与局部重写那个**刻意分开**。
+pub const PLATFORM_REWRITE_SYSTEM: &str =
     "你是一名中文内容改写作者。严格按用户给出的改写要求改写，只输出标题与正文（第一行是标题，其余是正文），不要解释。";
 
 /// 组装平台改写的提示词。
@@ -2390,7 +2402,7 @@ pub fn build_request(
         // **系统段是常量，不复述人设**：用户段模板的第一行已经写着
         // 「你是{persona}，{domain}方向的内容作者」（见 `platform::REWRITE_TEMPLATE`），
         // 系统段再说一遍就是同一条请求里同一句话出现两次——白烧 token。
-        system: REWRITE_SYSTEM.to_string(),
+        system: PLATFORM_REWRITE_SYSTEM.to_string(),
         user: build_prompt(profile, title, body, platform),
         model: model.to_string(),
         temperature,
@@ -2408,6 +2420,22 @@ pub fn build_request(
 ///
 /// **只剥标签、保留整行**：「正文：」独占一行时剥完剩一个空行（不是把整行删掉），
 /// 空行由调用方 trim 掉。
+///
+/// **已知形态：标签独占一行（只对标题有后果）**——模型若输出
+/// 「标题：\n真标题」，`split_title_content` 取到的 title 就是「标题：」，
+/// 剥完是空串，于是报「平台改写没有产出标题」。
+/// **这个形态不处理**：模板已经告诉模型「先输出标题，空一行，再输出正文」，
+/// 出现得很少；真要处理，就得让「标签行」与「标题行」分行后重新拼回去，
+/// 那会动到「标题 + 空行 + 正文」这条**与 `domain/prompt.rs` 共用的协议**。
+/// 正文那侧没有这个问题：正文的标签独占一行时，
+/// 剥完剩下的空行会被 trim 掉，标签那行与正文行本来就该分开。
+///
+/// **有意取舍：用户自己的标题若以「标题：」开头，那一层也会被剥掉**
+/// （例：标题就叫「标题：三个技巧」，而模型照着输入的形状把它原样吐了出来，
+/// 剥完就只剩「三个技巧」）。
+/// 这是**故意**的：留着这一层，导出的 `.md` 里就多一行废话；
+/// 而平台改写产出的是**新标题**，模型的输出几乎不会正好以「标题：」开头。
+/// 看到标题被削掉一层时，先想到这是这条取舍，不是 bug。
 fn strip_label(text: &str, label: &str) -> String {
     let Some((first, rest)) = text.split_once('\n') else {
         return strip_label_from_line(text, label);
@@ -2473,10 +2501,15 @@ pub fn encode_variants(variants: &[PlatformVariant]) -> Result<Option<String>, S
     if variants.is_empty() {
         return Ok(None);
     }
-    encode_json(variants).map(Some)
+    encode_json(variants, "序列化平台版本").map(Some)
 }
 
 /// 把一个值序列化成 JSON（**失败必须是错误，不许退化成空串**）。
+///
+/// **`what` 是「被序列化的东西」的名字**（例如「序列化平台版本」），
+/// 失败文案由它拼出来——**文案不许写死在这个泛型函数里**：
+/// 函数是泛型的，将来被别的东西复用时，写死的文案就会说错
+/// （日志与用户看到的都会指向一个不相干的东西）。
 ///
 /// **为什么单独抽出来**：版本里今天只有 `String`/`i64`/枚举，
 /// `to_string` 根本不会失败——契约写在 [`encode_variants`] 上却没有测试守得住。
@@ -2484,13 +2517,18 @@ pub fn encode_variants(variants: &[PlatformVariant]) -> Result<Option<String>, S
 /// 元组键编不出来）直接试那条失败路径。
 ///
 /// **失败时只给中文文案**：英文原文只进 [`tracing`] 日志。
-fn encode_json<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, String> {
+fn encode_json<T: serde::Serialize + ?Sized>(value: &T, what: &str) -> Result<String, String> {
     match serde_json::to_string(value) {
         Ok(s) => Ok(s),
         Err(err) => {
             // **英文原文只进日志**，不进用户可见文案。
-            tracing::debug!(error = %err, "序列化平台版本失败");
-            Err("序列化平台版本失败".to_string())
+            //
+            // **用 `error!` 而不是 `debug!`**：序列化失败意味着
+            // 「这一列版本**存不进去**」——**丢数据级**的问题，
+            // 不是「某个值有点怪」。仓库对同一类事件的先例是
+            // `domain/generate.rs` 的「序列化质检报告失败」（`error!`）。
+            tracing::error!(error = %err, "{what}失败");
+            Err(format!("{what}失败"))
         }
     }
 }
@@ -2588,8 +2626,8 @@ mod tests {
     #[test]
     fn the_assembled_prompt_has_no_ip_when_the_profile_has_none() {
         assert!(
-            !REWRITE_SYSTEM.to_uppercase().contains("IP"),
-            "改写的系统段里出现了「IP」，实测会把模型带偏到网络协议: {REWRITE_SYSTEM}"
+            !PLATFORM_REWRITE_SYSTEM.to_uppercase().contains("IP"),
+            "改写的系统段里出现了「IP」，实测会把模型带偏到网络协议: {PLATFORM_REWRITE_SYSTEM}"
         );
         for p in Platform::ALL {
             let prompt = build_prompt(&profile(), "原题", "原正文", p);
@@ -2669,6 +2707,54 @@ mod tests {
         );
         // 人设**要**进用户段——那是它该待的地方。
         assert!(req.user.contains("十年HR"), "人设要进用户段: {}", req.user);
+    }
+
+    /// **平台改写的请求必须带「平台改写」那一段系统段。**
+    ///
+    /// **为什么这条要单独钉住**：仓库里有**两段**改写的系统段——
+    /// `domain/generate.rs` 的 `REWRITE_SYSTEM`（**局部重写**：只输出一段正文、
+    /// 用 `<<< >>>` 包起来）与这里的 `PLATFORM_REWRITE_SYSTEM`
+    /// （**平台改写**：只输出标题与正文）。它们**曾经同名**，
+    /// 而两个调用点都是模块限定的，**编译器兜不住**（同名要到真用上才报）。
+    ///
+    /// 贴错的后果**不是编译错误，是给模型发错系统段**：
+    /// 局部重写那段要求「不要标题、用分隔符包起来」，
+    /// 发给平台改写，模型会把标题包进分隔符，
+    /// 后面的拆分随即把标题当正文——**产出直接坏掉，且界面看不出出了什么事**。
+    ///
+    /// 三条断言各钉一件事：
+    /// - **用哪一段**（`build_request` 的接线对不对）；
+    /// - **不是哪一段**（不许是局部重写那一段）；
+    /// - **内容对不对**（没有分隔符协议，且明确要求标题与正文）。
+    #[test]
+    fn the_platform_request_carries_the_platform_system_segment() {
+        let req = build_request(
+            &profile(),
+            "原题",
+            "原正文",
+            Platform::Wechat,
+            "qwen3:14b",
+            0.7,
+            2000,
+        );
+        assert_eq!(
+            req.system, PLATFORM_REWRITE_SYSTEM,
+            "平台改写请求的系统段必须是平台改写那一段"
+        );
+        assert_ne!(
+            req.system, crate::domain::generate::REWRITE_SYSTEM,
+            "不许把局部重写的系统段发给平台改写（那一段要标题包在分隔符里，产出会坏）"
+        );
+        assert!(
+            !req.system.contains("<<<") && !req.system.contains(">>>"),
+            "平台改写的系统段不该带局部重写的分隔符协议: {}",
+            req.system
+        );
+        assert!(
+            req.system.contains("标题") && req.system.contains("正文"),
+            "平台改写的系统段要明确要求输出标题与正文: {}",
+            req.system
+        );
     }
 
     /// **模型参数要原样传下去。**
@@ -2780,11 +2866,19 @@ mod tests {
     /// （顺带一提：`f64::NAN` 编出来是 `null`——**不报错**，
     ///  所以拿 NaN 当例子是错的。）
     /// **将来给版本加 `f64` 字段时，这条测试就是那天的哨兵。**
+    ///
+    /// **标签用测试自己的**：泛型函数里的文案不许写死，
+    /// 这条断言正是钉住「文案跟着调用方给的标签走」——
+    /// 把 `encode_json` 里的文案改回写死的那一句，这里立刻红。
     #[test]
     fn a_serialization_failure_is_an_error_not_an_empty_string() {
         let mut map = std::collections::HashMap::new();
         map.insert((1_i32, 2_i32), "值".to_string());
-        let err = encode_json(&map).expect_err("元组做键，JSON 编不出来");
+        let err = encode_json(&map, "序列化测试值").expect_err("元组做键，JSON 编不出来");
+        assert_eq!(
+            err, "序列化测试值失败",
+            "错误文案要跟着调用方给的标签走（泛型函数不许把文案写死）"
+        );
         assert!(err.contains("序列化"), "错误文案要说清是序列化失败: {err}");
         // **英文原文不许外泄**：serde 的原文只进日志。
         assert!(
@@ -2824,6 +2918,17 @@ mod tests {
 **为什么按实现为准**：变异验证第 1 条（删掉 `variants.retain(...)`）正是冲着这行实现去的，
 改实现会让那条变异验证失去意义；改断言只是把下标对上，测试照样能杀掉同一个变异。
 
+**订正（第二轮返工）**：平台改写的系统段**改名** `PLATFORM_REWRITE_SYSTEM`
+（原来叫 `REWRITE_SYSTEM`）。
+`domain/generate.rs` 里有一个**同名不同义**的 `REWRITE_SYSTEM`
+（**局部重写**：只输出一段正文、用 `<<< >>>` 包起来）——
+两个调用点都是模块限定的，**编译器兜不住**，
+而贴错的**后果不是编译错误，是给模型发错系统段**：
+局部改写那段要求「不要标题、用分隔符包起来」，发给平台改写，
+模型会把标题包进分隔符，后面的拆分随即把标题当正文，**产出直接坏掉**。
+**`domain/generate.rs` 那一侧不许动**：它是 s3 计划书的 `Create:` 文件，
+改它会让已完成的 s3 切片的计划书同步检查失败（s3 不属于本切片）。
+
 **顺带把 `domain/prompt.rs` 的 `render` 提成 `pub(crate)`**（只改可见性，不改实现）：
 
 ```rust
@@ -2845,23 +2950,62 @@ pub mod rewrite;
 `src-tauri/src/domain/article.rs` 里加（**SQL 只许出现在这个文件里**）：
 
 ```rust
+/// 取 `variants` 那一列的原始值。
+///
+/// **`Ok(None)` 有两种含义**：文章不存在（查不到行）与
+/// 那一列是 NULL（文章在，但没存过版本）。
+/// 两者在**「取旧列表」**这件事上可以合并，在**「读版本」**这件事上不能——
+/// 所以这里把「文章不存在」原样交回给调用方去判。
+fn raw_variants(
+    conn: &rusqlite::Connection,
+    article_id: i64,
+) -> Result<Option<String>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT variants FROM article WHERE id = ?1",
+        params![article_id],
+        |row| row.get(0),
+    )
+}
+
 /// 读某篇文章已缓存的平台版本（**私有**：读的那一步，`get_variants` 与
 /// `save_variant` 共用）。
 ///
 /// **读不出来就是「没有版本」**：那一列坏掉了（坏 JSON、空串、NULL）
 /// 都不该让整篇文章打不开——界面该显示「没有版本」。
+///
+/// **文章不存在是错误**：读一篇不存在的文章的版本是个坏请求，
+/// 调用方该知道「这篇文章没了」，而不是拿到一个空列表
+/// （「没有版本」与「文章没了」在界面上是两回事）。
 fn read_variants(
     conn: &rusqlite::Connection,
     article_id: i64,
 ) -> Result<Vec<PlatformVariant>, String> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT variants FROM article WHERE id = ?1",
-            params![article_id],
-            |row| row.get(0),
-        )
+    let raw = raw_variants(conn, article_id)
         .map_err(|e| format!("读取平台版本失败: {}", brief_db_error(&e)))?;
     Ok(crate::domain::rewrite::decode_variants(raw.as_deref()))
+}
+
+/// 读「写之前」的那一份旧版本列表（**文章不存在时按空列表处理**）。
+///
+/// **为什么要与 `read_variants` 分开**：两条路径对「文章不存在」的答案不同。
+/// - `get_variants`（只读）：文章不存在 = **错误**
+///   （「读取平台版本失败: 记录不存在」）——理由见 [`read_variants`]。
+/// - `save_variant`（写）：文章不存在 = **旧列表为空**，
+///   真正的结论交给后面那条 UPDATE 的影响行数来说。
+///   若这一步就报错，UPDATE **根本走不到**，
+///   「文章不存在，可能已被删除」这句话永远说不出口——
+///   用户看到的是「读取平台版本失败: 记录不存在」，
+///   与 `update_draft` 的「文章不存在，可能已被删除」**不是同一口径**。
+fn read_variants_for_update(
+    conn: &rusqlite::Connection,
+    article_id: i64,
+) -> Result<Vec<PlatformVariant>, String> {
+    match raw_variants(conn, article_id) {
+        Ok(raw) => Ok(crate::domain::rewrite::decode_variants(raw.as_deref())),
+        // **文章不存在**：按「旧列表为空」处理，结论留给 UPDATE 的影响行数。
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(Vec::new()),
+        Err(e) => Err(format!("读取平台版本失败: {}", brief_db_error(&e))),
+    }
 }
 
 /// 读某篇文章已缓存的平台版本。
@@ -2891,6 +3035,10 @@ pub fn get_variants(conn: &DbConn, article_id: i64) -> Result<Vec<PlatformVarian
 ///
 /// **`updated_at` 必须显式写**：版本变了，文章也就变了，
 /// 省掉它的话界面上看不出这篇被改过。
+///
+/// **文章不存在时报「文章不存在，可能已被删除」**：与 `update_draft` 同一口径。
+/// 读旧列表那一步把「文章不存在」按空列表处理，
+/// 真正的结论由 UPDATE 的影响行数给出（见下面 `n == 0` 那段）。
 pub fn save_variant(
     pool: &DbPool,
     article_id: i64,
@@ -2898,16 +3046,29 @@ pub fn save_variant(
 ) -> Result<(), String> {
     // **全路径调用**：本文件里很多函数的形参就叫 `conn`，
     // 直接 `use crate::infra::db::conn` 会被形参遮蔽。
-    let mut c = crate::infra::db::conn(pool)?;
+    //
+    // **取连接失败也要说清是哪一步**：其余几处都带「保存平台版本」前缀，
+    // 这里空着的话，用户看到的是「取数据库连接失败」，
+    // 猜不出是存平台版本时挂的。
+    let mut c = crate::infra::db::conn(pool)
+        .map_err(|msg| format!("保存平台版本失败: {msg}"))?;
     let tx = c
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("保存平台版本失败: {}", brief_db_error(&e)))?;
-    let mut variants = read_variants(&tx, article_id)?;
+    // **文章不存在时按「旧列表为空」处理**（见 `read_variants_for_update`）：
+    // 这一步若直接报错，UPDATE 根本走不到，
+    // 「文章不存在，可能已被删除」那句话永远说不出口。
+    let mut variants = read_variants_for_update(&tx, article_id)?;
     crate::domain::rewrite::upsert(&mut variants, variant.clone());
     // **序列化失败必须是错误，不许退化成空串**：空串会被
     // `decode_variants` 当成「没有版本」——「保存失败」于是变成
     // 「已存的全部版本被无声抹掉」。
-    let raw = crate::domain::rewrite::encode_variants(&variants)?;
+    //
+    // **补上「保存平台版本」前缀**：内层文案说的是「序列化」这一步，
+    // 外层说的是「保存平台版本」这一步——合成一条给用户，
+    // 免得用户以为是整个保存流程挂了。
+    let raw = crate::domain::rewrite::encode_variants(&variants)
+        .map_err(|msg| format!("保存平台版本失败: {msg}"))?;
     let n = tx
         .execute(
             "UPDATE article SET variants = ?1, updated_at = datetime('now','localtime')
@@ -2917,6 +3078,9 @@ pub fn save_variant(
         .map_err(|e| format!("保存平台版本失败: {}", brief_db_error(&e)))?;
     // **影响 0 行 = 文章不存在**：报「成功」却没存进去，
     // 界面会显示一版，库里什么都没有（与 `update_draft` 同一口径）。
+    //
+    // **这条分支现在真的可达**：上面读旧列表时，文章不存在是按空列表处理的，
+    // UPDATE 于是照常执行一次——影响 0 行，说明这篇文章真的没了。
     if n == 0 {
         return Err("文章不存在，可能已被删除".to_string());
     }
@@ -2952,6 +3116,13 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
 - 该文件顶上要加 `PlatformVariant` 的 import：
   `use crate::models::{Article, PlatformVariant};`
   （测试里还要 `Platform`——若 `Platform` 只在测试里用，就写进 `mod tests` 的 `use` 里。）
+
+**订正（第二轮返工）**：读旧列表那一步，**文章不存在按「旧列表为空」处理**
+（`read_variants_for_update`），真正的结论由 UPDATE 的影响行数给出——
+「文章不存在，可能已被删除」这句话因此**真的说得出口**，与 `update_draft` 同一口径。
+若这一步就报错，UPDATE **根本走不到**，用户看到的是
+「读取平台版本失败: 记录不存在」，**是另一口径**。
+`get_variants` 的语义**不变**：读一篇不存在的文章仍然报「记录不存在」。
 
 - [ ] **Step 4：`domain/article.rs` 补测试**
 
@@ -3050,6 +3221,60 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
         clear_variants(&c, article.id).expect("应清得掉");
         assert!(get_variants(&c, article.id).expect("应读得出").is_empty());
     }
+
+    /// **写一篇不存在的文章必须报错，且报错要说清「文章不存在」。**
+    ///
+    /// `UPDATE` 影响 0 行时若照旧返回 `Ok(())`，
+    /// 界面会显示「这一版已生成」，库里却什么都没有——
+    /// 与 `update_draft` 同一口径（那边早就有这条检查）。
+    ///
+    /// **断言要能分辨走的是哪条分支**：只断言「含『不存在』」的话，
+    /// 「读取平台版本失败: 记录不存在」也满足——那条错误的含义完全不一样
+    /// （是「文章没了」，还是「那一列读不出来」），用户看到的文案也就不是同一口径。
+    /// 所以这里**两头都断言**：要有「文章不存在」，且**不许**有「记录不存在」。
+    #[test]
+    fn saving_a_version_for_a_missing_article_fails() {
+        let (_dir, pool) = temp_pool();
+        let err = save_variant(
+            &pool,
+            999,
+            &PlatformVariant {
+                platform: Platform::Wechat,
+                title: "标题".into(),
+                content_md: "正文".into(),
+                word_count: 2,
+                created_at: "2026-12-14 10:00:00".into(),
+            },
+        )
+        .expect_err("不存在的文章应报错");
+        assert!(err.contains("文章不存在"), "实际: {err}");
+        assert!(
+            !err.contains("记录不存在"),
+            "不该是「读取平台版本失败: 记录不存在」那条分支（口径要与 update_draft 一致）: {err}"
+        );
+    }
+
+    /// **读一篇不存在的文章仍然是错误**（与 `save_variant` 那条路径**故意不同**）。
+    ///
+    /// 「文章没了」与「没有版本」在界面上是两回事：
+    /// 读的时候若把「文章不存在」当成「空列表」，
+    /// 界面会把一篇已经被删掉的文章显示成「这篇没有平台版本」——
+    /// 用户以为改稿没生效，其实文章早没了。
+    ///
+    /// **它与 `saving_a_version_for_a_missing_article_fails` 是一对**：
+    /// 那条钉住「写的时候要说『文章不存在，可能已被删除』」，
+    /// 这条钉住「读的时候不许说成『没有版本』」。
+    #[test]
+    fn reading_the_variants_of_a_missing_article_fails() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let err = get_variants(&c, 999).expect_err("不存在的文章应报错");
+        assert!(err.contains("读取平台版本失败"), "实际: {err}");
+        assert!(
+            !err.contains("文章不存在"),
+            "读路径不许用写路径那句「文章不存在」（这是『记录不存在』那一条）: {err}"
+        );
+    }
 ```
 
 - [ ] **Step 5：`save_draft` 里清掉旧版本**
@@ -3060,21 +3285,11 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
 
 该命令里 `crate::domain::article` 的别名是 **`article_store`**
 （顶上 `use crate::domain::{article as article_store, ...}`），
-`update_draft` 那一段的现状是：
+`update_draft` 那一段**改完之后**是这样（**逐字取自仓库**）：
 
-```rust
-        article_store::update_draft(
-            &c,
-            id,
-            &title,
-            &content_md,
-            report.words,
-            Some(&note),
-            report.sim_score,
-        )
-```
-
-它是这条闭包的**最后一个表达式**（值直接被返回）。要加清版本，得把它改成有返回值的写法：
+`update_draft` 原来是这条闭包的**最后一个表达式**（值直接被返回）；
+要加「清版本」这一步，就得把它改成有返回值的写法
+（`?` 短路、拿到 `article` 才好改它）。
 
 ```rust
         let mut article = article_store::update_draft(
@@ -3094,12 +3309,21 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
         // **清版本失败要说清「草稿已保存」**：草稿这时**已经存进去了**
         // （`update_draft` 已提交），报「保存草稿失败」会让用户以为没保存而重试——
         // 重试一遍只会再存一次，用户白忙一场。
+        //
+        // **只说一遍**：`msg` 已经是「清空平台版本失败: 数据库操作失败」，
+        // 再补一句「清理旧的平台版本失败」就是把同一句话说两遍。
         if let Err(msg) = article_store::clear_variants(&c, id) {
-            return Err(format!("草稿已保存，但清理旧的平台版本失败: {msg}"));
+            return Err(format!("草稿已保存，但{msg}"));
         }
         // **返回值里的 `variants` 要与库里一致**：库里的版本刚被清空，
         // 返回值却还带着旧的 JSON——界面拿到的与库里存的不是一回事。
         article.variants = None;
+        // **`updated_at` 与库里的值差一截，这里不管**：上面 `clear_variants`
+        // 在返回前又写了一次 `updated_at`（版本被清空也是一次改动），
+        // 而返回值里的是**草稿保存那一刻**的时间。
+        // 差一截（同一秒内通常是同一个值）是可接受的：
+        // 界面拿它显示「最近修改于」，差几百毫秒没人看得出来；
+        // 为了对齐它而多查一次库，反而多一处可能出错的地方。
         Ok(article)
 ```
 
@@ -3130,6 +3354,12 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warni
    `the_system_segment_does_not_repeat_the_persona` 必须红 → 还原 → 绿。
 7. 把 `save_draft` 里新加的 `clear_variants` 去掉 → **本切片没有测试直接覆盖它**，
    所以**在报告里明确写出来**（见 Task 12 的「哪些改动没有自动化测试」）。
+8. **把 `read_variants_for_update` 的「文章不存在 → 空列表」改回直接报错** →
+   `saving_a_version_for_a_missing_article_fails` 必须红 → `cp` 还原 → 绿。
+9. **把 `build_request` 的系统段换成 `generate::REWRITE_SYSTEM`**（贴错系统段）→
+   `the_platform_request_carries_the_platform_system_segment` 必须红 → `cp` 还原 → 绿。
+10. **把 `encode_json` 的文案改回写死的那句**（不看传进来的 `what`）→
+    `a_serialization_failure_is_an_error_not_an_empty_string` 必须红 → `cp` 还原 → 绿。
 
 ```bash
 git add src-tauri/src/domain/rewrite.rs src-tauri/src/domain/mod.rs \
