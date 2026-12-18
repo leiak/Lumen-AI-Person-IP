@@ -1872,13 +1872,14 @@ mod tests {
     fn the_article_placeholder_owns_its_line() {
         // `{article}` 必须独占一行——见 REWRITE_TEMPLATE 的注释。
         //
-        // 提示语里的花括号要写成 `{{article}}`：格式串里的单层花括号
-        // 是「隐式捕获变量名」，这里没有同名变量可捕获，直接编译不过。
+        // 提示语里的花括号要分两处处理：`assert!` 的提示语是**格式串**，
+        // 单层花括号会被当成「隐式捕获变量名」，这里没有同名变量可捕获，直接编译不过；
+        // 而 `expect` 的提示语**不做格式化**，原样显示，所以那里保持单层花括号。
         let lines: Vec<&str> = REWRITE_TEMPLATE.lines().collect();
         let idx = lines
             .iter()
             .position(|l| l.trim() == "{article}")
-            .expect("模板里要有 {{article}} 占位");
+            .expect("模板里要有 {article} 占位");
         assert!(idx > 0, "{{article}} 不能是第一行");
     }
 }
