@@ -21,8 +21,13 @@ use crate::models::{IpProfile, Platform, PlatformVariant};
 /// **必须单遍替换**：`prompt::render` 只在**原始模板**上找占位符，
 /// 插入的值原样带出去。链式 `.replace()` 是「替换完的整段文本再被下一轮扫描」，
 /// 于是**用户填的内容里若恰好含有占位符，就会被二次替换**——
-/// 例：文章标题写「{domain}」，链式渲染的结果是「后端架构」，
+/// 例：人设描述（`persona`）里写「{domain}」，链式渲染的结果是「后端架构」，
 /// 用户写的字被静默改掉了。
+///
+/// **链式替换只会吃掉「先插入、后被替换」的值**——
+/// 所以**替换顺序也是契约的一部分**，换个顺序结论就变了。
+/// （本模板的顺序是 persona → domain → … → title → article：
+/// 标题里的字面量 `{domain}` 恰好**不会**被吃掉——domain 那一步早就过去了。）
 pub fn build_prompt(
     profile: &IpProfile,
     title: &str,
@@ -179,21 +184,57 @@ mod tests {
         assert!(!p.contains("1200-2000"), "公众号的字数区间不该串进小红书: {p}");
     }
 
+    /// 组装出来的改写提示词里也不能有「IP」——前提是用户自己的字段里没有。
+    ///
+    /// **为什么要扫组装后的整条**：模板常量干净不代表拼出来的提示词干净。
+    /// 平台规格（风格、结构、开头、结尾）也是我们自己写死的文案，
+    /// 它们会被拼进同一份提示词——漏扫就是漏扫。
+    ///
+    /// **四个平台都要过**：四个平台的规格文案各不相同，
+    /// 只测一个平台的话，另外三个平台里的「IP」照样漏过去。
+    #[test]
+    fn the_assembled_prompt_has_no_ip_when_the_profile_has_none() {
+        for p in Platform::ALL {
+            let prompt = build_prompt(&profile(), "原题", "原正文", p);
+            assert!(
+                !prompt.to_uppercase().contains("IP"),
+                "改写提示词里出现了「IP」，实测会把模型带偏到网络协议: {prompt}"
+            );
+        }
+    }
+
     /// 用户内容里恰好写着占位符时，**不能被二次替换**。
     ///
     /// 链式 `.replace()` 会把用户写的字静默改掉：
-    /// 标题写「{domain}」，链式渲染的结果是「职场」——
+    /// 人设描述写「{domain}」，链式渲染的结果是「职场」——
     /// 用户写的字被当成了模板变量，他自己都不知道。
+    ///
+    /// **例子必须挑「先插入、后被替换」的那一个**：
+    /// 替换顺序是 persona → domain → … → title → article，
+    /// 所以「标题里写 `{domain}`」恰好**不会**被吃掉（domain 那一步早就过去了），
+    /// 「正文里写 `{persona}`」也不会（正文是最后插进去的，后面没有替换了）。
+    /// 拿它们当例子，链式实现照样全绿——这条护栏就白写了。
+    ///
+    /// 真正会被吃掉的是：**人设描述里的 `{domain}`**（persona 先、domain 后）
+    /// 与**标题里的 `{article}`**（title 先、article 后）。
     #[test]
     fn user_content_containing_placeholders_is_not_resubstituted() {
+        let mut prof = profile();
+        // 人设描述里写着 `{domain}`：persona 先插入、domain 后替换——
+        // 链式渲染会把它吃掉。
+        prof.persona = "我的领域其实是 {domain}".into();
         let p = build_prompt(
-            &profile(),
-            "标题里写了 {domain}",
+            &prof,
+            "标题里写了 {article}",
             "正文里写了 {persona}",
             Platform::Wechat,
         );
         assert!(
-            p.contains("标题里写了 {domain}"),
+            p.contains("我的领域其实是 {domain}"),
+            "用户人设描述里的占位符字面量要原样保留: {p}"
+        );
+        assert!(
+            p.contains("标题里写了 {article}"),
             "用户标题里的占位符字面量要原样保留: {p}"
         );
         assert!(
