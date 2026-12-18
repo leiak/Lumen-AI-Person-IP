@@ -1,3 +1,4 @@
+use crate::domain::banned;
 use crate::domain::prompt;
 use crate::domain::similarity;
 use crate::models::{IpProfile, QualityReport};
@@ -23,14 +24,6 @@ pub const MIN_SECTIONS: usize = 3;
 /// 「欢迎在评论区留言，一起交流、共同成长！」——以感叹号收尾。
 /// 只认问号会把正常的稿子全判成结构残缺。
 pub const ENDING_MARKERS: [&str; 6] = ["欢迎", "留言", "评论", "一起交流", "你怎么看", "求评论"];
-
-/// 按换行与逗号切词表（禁用词）。
-pub fn split_terms(raw: &str) -> Vec<String> {
-    raw.split(['\n', '\r', ',', '，', '、', ';', '；'])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
 
 /// 只按换行切（口头禅与固定观点是**短语**，不能按顿号切碎）。
 pub fn split_lines(raw: &str) -> Vec<String> {
@@ -115,10 +108,10 @@ fn digit_runs(spec: &str) -> Vec<i64> {
 
 /// 正文里命中的禁用词（去重、保持词表顺序）。
 pub fn banned_hits(profile: &IpProfile, content: &str) -> Vec<String> {
-    let words = split_terms(profile.banned_words.as_deref().unwrap_or(""));
+    let words = banned::split_terms(profile.banned_words.as_deref().unwrap_or(""));
     let mut hits = Vec::new();
     for w in words {
-        if content.contains(&w) && !hits.contains(&w) {
+        if banned::term_hits(&w, content, profile.banned_whole_word) && !hits.contains(&w) {
             hits.push(w);
         }
     }
@@ -535,6 +528,28 @@ mod tests {
             "应说明没做这项检查，实际: {:?}",
             r.notes
         );
+    }
+
+    /// **整词模式**下，「第一」不该命中「第一步」。
+    #[test]
+    fn whole_word_mode_does_not_flag_a_longer_word() {
+        let mut p = profile();
+        p.banned_words = Some("第一".into());
+        p.banned_whole_word = true;
+        assert!(
+            banned_hits(&p, "第一步先做，二步再走").is_empty(),
+            "整词模式下「第一」不该命中「第一步」"
+        );
+        assert_eq!(banned_hits(&p, "我拿了第一。"), vec!["第一".to_string()]);
+    }
+
+    /// **子串模式是默认行为**，不能因为加了整词模式就被改掉。
+    #[test]
+    fn substring_mode_still_flags_a_longer_word() {
+        let mut p = profile();
+        p.banned_words = Some("第一".into());
+        p.banned_whole_word = false;
+        assert_eq!(banned_hits(&p, "第一步先做"), vec!["第一".to_string()]);
     }
 
     /// 拦截文案用**半角冒号**，与后端所有错误文案同口径。

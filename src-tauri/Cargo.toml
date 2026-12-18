@@ -48,6 +48,9 @@ tauri-plugin-updater = "2.14.1"
 # 单实例锁：避免双击开两个进程同时写库。插件装配在 Task 7 落地，依赖先加上。
 tauri-plugin-single-instance = "2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "charset"] }
+# 中文分词：禁用词的「整词匹配」要比对分词后的词序列，
+# 「第一」不该命中「第一步」。纯 Rust 实现，自带内置词典，无需额外运行时。
+jieba-rs = "0.12"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
