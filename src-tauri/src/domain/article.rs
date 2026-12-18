@@ -1,4 +1,4 @@
-use crate::infra::db::{brief_db_error, DbConn};
+use crate::infra::db::{brief_db_error, DbConn, DbPool};
 use crate::models::{Article, PlatformVariant};
 use rusqlite::params;
 
@@ -133,11 +133,15 @@ pub fn update_draft(
     get(conn, id)
 }
 
-/// 读某篇文章已缓存的平台版本。
+/// 读某篇文章已缓存的平台版本（**私有**：读的那一步，`get_variants` 与
+/// `save_variant` 共用）。
 ///
 /// **读不出来就是「没有版本」**：那一列坏掉了（坏 JSON、空串、NULL）
 /// 都不该让整篇文章打不开——界面该显示「没有版本」。
-pub fn get_variants(conn: &DbConn, article_id: i64) -> Result<Vec<PlatformVariant>, String> {
+fn read_variants(
+    conn: &rusqlite::Connection,
+    article_id: i64,
+) -> Result<Vec<PlatformVariant>, String> {
     let raw: Option<String> = conn
         .query_row(
             "SELECT variants FROM article WHERE id = ?1",
@@ -148,24 +152,65 @@ pub fn get_variants(conn: &DbConn, article_id: i64) -> Result<Vec<PlatformVarian
     Ok(crate::domain::rewrite::decode_variants(raw.as_deref()))
 }
 
+/// 读某篇文章已缓存的平台版本。
+///
+/// **只读，不需要事务**：读不写、拿不到写锁。
+pub fn get_variants(conn: &DbConn, article_id: i64) -> Result<Vec<PlatformVariant>, String> {
+    read_variants(conn, article_id)
+}
+
 /// 把一个平台版本写进某篇文章的 `variants` 列（同平台覆盖旧版）。
+///
+/// **读-改-写必须放进同一条 IMMEDIATE 事务**：
+/// 这一列是「整列覆盖」——先读出旧列表、往里加一版、再整列写回去。
+/// 读与写分成两条连接时，中间有一个窗口：
+/// 同一篇文章的两个平台同时改写，两次都读到同一份旧列表，
+/// 后写的那次把先写的那一版**整列覆盖掉**——**丢版本，且没有任何报错**。
+///
+/// **这不是理论上的**：平台改写是**后台任务**（一次模型调用几十秒），
+/// 用户点公众号、再点知乎，两次改写并发跑，
+/// 界面上有一张平台卡片永远是空的，库里也确实只剩一版。
+///
+/// **用 IMMEDIATE**：一上来就拿写锁，避免「先读快照、后升级写锁」
+/// 撞上别的写者时冒出 `SQLITE_BUSY_SNAPSHOT`（那种错误 `busy_timeout` 等不来）。
+///
+/// **为什么收连接池而不是连接**：`transaction_with_behavior` 要 `&mut Connection`，
+/// 而 `DbConn`（`PooledConnection`）只能 deref 到 `&Connection`、拿不到 `&mut`。
 ///
 /// **`updated_at` 必须显式写**：版本变了，文章也就变了，
 /// 省掉它的话界面上看不出这篇被改过。
 pub fn save_variant(
-    conn: &DbConn,
+    pool: &DbPool,
     article_id: i64,
     variant: &PlatformVariant,
 ) -> Result<(), String> {
-    let mut variants = get_variants(conn, article_id)?;
+    // **全路径调用**：本文件里很多函数的形参就叫 `conn`，
+    // 直接 `use crate::infra::db::conn` 会被形参遮蔽。
+    let mut c = crate::infra::db::conn(pool)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("保存平台版本失败: {}", brief_db_error(&e)))?;
+    let mut variants = read_variants(&tx, article_id)?;
     crate::domain::rewrite::upsert(&mut variants, variant.clone());
-    let raw = crate::domain::rewrite::encode_variants(&variants).unwrap_or_default();
-    conn.execute(
-        "UPDATE article SET variants = ?1, updated_at = datetime('now','localtime')
-         WHERE id = ?2",
-        params![raw, article_id],
-    )
-    .map_err(|e| format!("保存平台版本失败: {}", brief_db_error(&e)))?;
+    // **序列化失败必须是错误，不许退化成空串**：空串会被
+    // `decode_variants` 当成「没有版本」——「保存失败」于是变成
+    // 「已存的全部版本被无声抹掉」。
+    let raw = crate::domain::rewrite::encode_variants(&variants)?;
+    let n = tx
+        .execute(
+            "UPDATE article SET variants = ?1, updated_at = datetime('now','localtime')
+             WHERE id = ?2",
+            params![raw, article_id],
+        )
+        .map_err(|e| format!("保存平台版本失败: {}", brief_db_error(&e)))?;
+    // **影响 0 行 = 文章不存在**：报「成功」却没存进去，
+    // 界面会显示一版，库里什么都没有（与 `update_draft` 同一口径）。
+    if n == 0 {
+        return Err("文章不存在，可能已被删除".to_string());
+    }
+    // **出错时 `Transaction` 析构自动回滚**，不留半截状态。
+    tx.commit()
+        .map_err(|e| format!("保存平台版本失败: {}", brief_db_error(&e)))?;
     Ok(())
 }
 
@@ -231,7 +276,7 @@ fn row_to_article(row: &rusqlite::Row<'_>) -> rusqlite::Result<Article> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::infra::db::{conn, DbPool};
+    use crate::infra::db::conn;
     use crate::models::Platform;
 
     fn temp_pool() -> (tempfile::TempDir, DbPool) {
@@ -532,7 +577,7 @@ mod tests {
             word_count: 6,
             created_at: "2026-12-14 10:00:00".into(),
         };
-        save_variant(&c, article.id, &v).expect("应存得住");
+        save_variant(&pool, article.id, &v).expect("应存得住");
         let back = get_variants(&c, article.id).expect("应读得出");
         assert_eq!(back, vec![v]);
     }
@@ -550,7 +595,7 @@ mod tests {
 
         for title in ["旧标题", "新标题"] {
             save_variant(
-                &c,
+                &pool,
                 article.id,
                 &PlatformVariant {
                     platform: Platform::Zhihu,
@@ -579,7 +624,7 @@ mod tests {
         let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
 
         save_variant(
-            &c,
+            &pool,
             article.id,
             &PlatformVariant {
                 platform: Platform::Wechat,
@@ -592,5 +637,102 @@ mod tests {
         .expect("应存得住");
         clear_variants(&c, article.id).expect("应清得掉");
         assert!(get_variants(&c, article.id).expect("应读得出").is_empty());
+    }
+
+    /// **写一篇不存在的文章必须报错，不能报成功。**
+    ///
+    /// `UPDATE` 影响 0 行时若照旧返回 `Ok(())`，
+    /// 界面会显示「这一版已生成」，库里却什么都没有——
+    /// 与 `update_draft` 同一口径（那边早就有这条检查）。
+    #[test]
+    fn saving_a_version_for_a_missing_article_fails() {
+        let (_dir, pool) = temp_pool();
+        let err = save_variant(
+            &pool,
+            999,
+            &PlatformVariant {
+                platform: Platform::Wechat,
+                title: "标题".into(),
+                content_md: "正文".into(),
+                word_count: 2,
+                created_at: "2026-12-14 10:00:00".into(),
+            },
+        )
+        .expect_err("不存在的文章应报错");
+        assert!(err.contains("不存在"), "实际: {err}");
+    }
+
+    /// **并发改写不许丢版本。**
+    ///
+    /// `variants` 是**整列覆盖**的：先读旧列表、加一版、再整列写回。
+    /// 读与写分成两条连接时，中间有一个窗口——
+    /// 同一篇文章的两个平台同时改写，两次都读到同一份旧列表，
+    /// 后写的那次把先写的那一版**整列覆盖掉**（丢版本，且**没有任何报错**）。
+    ///
+    /// **这不是理论上的**：平台改写是**后台任务**（一次模型调用几十秒），
+    /// 用户点公众号、再点知乎，两次改写并发跑——
+    /// 界面上有一张平台卡片永远是空的，库里也确实只剩一版。
+    ///
+    /// **怎么造出这个窗口**：另开一条连接**先持住写锁**——
+    /// 于是四个线程的 UPDATE 全都排队等着（一个都写不进去），
+    /// 而它们的 SELECT **不受写锁影响**（WAL 下读不阻塞写）。
+    /// 于是四个线程一定读到**同一份**旧列表 → 事务外的实现只剩最后一版；
+    /// 事务内的实现则是一份接一份地串行，每个都读得到上一份。
+    #[test]
+    fn concurrent_saves_do_not_lose_versions() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("ip.db");
+        let pool = crate::infra::db::open(&path).expect("打开数据库");
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
+        let article_id = article.id;
+
+        // **另开一条连接当「写锁持有者」**：它把写锁攥在手里不放，
+        // 四个线程的 UPDATE 全都排队等着。
+        let blocker = rusqlite::Connection::open(&path).expect("打开阻塞连接");
+        blocker
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("持住写锁");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(Platform::ALL.len()));
+        let handles: Vec<_> = Platform::ALL
+            .iter()
+            .map(|platform| {
+                let pool = pool.clone();
+                let barrier = barrier.clone();
+                let platform = *platform;
+                std::thread::spawn(move || {
+                    // **一起出发**：四个线程的 SELECT 尽量落在同一时刻，
+                    // 读到的旧列表才真的会是同一份。
+                    barrier.wait();
+                    let v = PlatformVariant {
+                        platform,
+                        title: format!("{}版标题", platform.as_str()),
+                        content_md: "正文".into(),
+                        word_count: 2,
+                        created_at: "2026-12-14 10:00:00".into(),
+                    };
+                    save_variant(&pool, article_id, &v)
+                })
+            })
+            .collect();
+
+        // **给线程一点时间**：让它们的 SELECT 落在写锁持有期间。
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        blocker.execute_batch("ROLLBACK;").expect("释放写锁");
+
+        for h in handles {
+            h.join().expect("线程不该 panic").expect("应存得住");
+        }
+
+        let back = get_variants(&c, article_id).expect("应读得出");
+        let mut platforms: Vec<&str> = back.iter().map(|v| v.platform.as_str()).collect();
+        platforms.sort_unstable();
+        assert_eq!(
+            platforms,
+            vec!["toutiao", "wechat", "xiaohongshu", "zhihu"],
+            "四个平台各自的版本都该在（并发改写不许丢版本）: {back:?}"
+        );
     }
 }

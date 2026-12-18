@@ -691,7 +691,7 @@ pub async fn save_draft(
             tracing::error!(error = %e, "序列化质检报告失败");
             "序列化质检报告失败".to_string()
         })?;
-        let article = article_store::update_draft(
+        let mut article = article_store::update_draft(
             &c,
             id,
             &title,
@@ -704,7 +704,16 @@ pub async fn save_draft(
         //
         // **只有正文真的存成功了才清**：`update_draft` 失败时上面那个 `?`
         // 直接返回，旧版本保持原样——那是当前这篇的版本，还没过期。
-        article_store::clear_variants(&c, id)?;
+        //
+        // **清版本失败要说清「草稿已保存」**：草稿这时**已经存进去了**
+        // （`update_draft` 已提交），报「保存草稿失败」会让用户以为没保存而重试——
+        // 重试一遍只会再存一次，用户白忙一场。
+        if let Err(msg) = article_store::clear_variants(&c, id) {
+            return Err(format!("草稿已保存，但清理旧的平台版本失败: {msg}"));
+        }
+        // **返回值里的 `variants` 要与库里一致**：库里的版本刚被清空，
+        // 返回值却还带着旧的 JSON——界面拿到的与库里存的不是一回事。
+        article.variants = None;
         Ok(article)
     })
     .await
