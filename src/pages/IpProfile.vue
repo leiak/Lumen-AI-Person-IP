@@ -130,7 +130,14 @@ onUnmounted(() => store.cancelPreview())
             于是开关正好落在它**正下方**的那一格里——开关管的就是禁用词，
             离得远就成了两件不相干的事。
           -->
-          <n-form-item label="禁用词按整词匹配" style="margin-top: 8px">
+          <!--
+            **这里不加额外的上边距**：这个网格的行间距是 0（`gap: 0 24px` 只给了列间距），
+            naive-ui 的 `.n-form-item` 自己也没有下边距——所以表单里每一行都是紧挨着的。
+            给这一格单独加 8px，会让它的标签比同一行左边的「结尾标志词」低 8px，
+            同一行的两个标签基线就对不齐了。
+            开关是药丸状的控件、旁边还跟着一行灰色说明文字，不会被误认成上面那个输入框。
+          -->
+          <n-form-item label="禁用词按整词匹配">
             <n-switch v-model:value="store.draft.bannedWholeWord" />
             <n-text depth="3" style="margin-left: 8px">
               开启后按词匹配，「第一」不会命中「第一步」；词表里可以写 第一* 这样的通配。
