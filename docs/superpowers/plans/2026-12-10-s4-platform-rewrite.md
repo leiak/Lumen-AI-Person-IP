@@ -417,12 +417,18 @@ jieba-rs = "0.12"
 //! 也就是「任何文章都被拦下」，而且是硬失败（存不进草稿）。
 //! 用户手滑打成 `*` 的概率不低，忽略掉比让整篇稿子发不出去强。
 //!
-//! **整词模式的已知取舍**（不是 bug，是「按分词结果比对」这条规则本身的性质）：
+//! **拦截发生在词表入口**（`term_hits` 与 `hits` 这两处），
+//! `wildcard_search` 这一层**不拦**——它只管「怎么匹配」，
+//! 不管「这个词表项合不合法」。要判断一个词表项合不合法，
+//! 先问 `is_degenerate_wildcard`。
 //!
-//! - **系统性漏判**：禁用词「增长」vs 正文「增长势头」——jieba 把「增长势头」
+//! **已知取舍**（不是 bug，是这三条规则本身的性质）：
+//!
+//! - **整词 · 系统性漏判**：禁用词「增长」vs 正文「增长势头」——jieba 把「增长势头」
 //!   切成一个词，整词模式就不命中。规格就是「按分词结果比对」，实现严格照做。
-//! - **空格被当成词边界**：「第一 步」会命中、「第一步」不命中。
-//! - **ASCII 片段合并**：`AI GPT` 会被合并成一个词（规格明确选定）。
+//! - **整词 · 空格被当成词边界**：「第一 步」会命中、「第一步」不命中。
+//! - **切分 · ASCII 片段合并**：`AI GPT` 会被合并成一个词（规格明确选定）。
+//!   这条与整词模式无关，子串模式下同样生效。
 //!
 //! 这三条写在这里，是为了让下一个人知道它们**是已知的取舍**，不是忘了做。
 
@@ -440,7 +446,7 @@ use std::sync::OnceLock;
 /// 不切的话整条会变成**一个**词「第一。第二个」，于是 `content.contains` 恒为 false——
 /// 跟「词表里的一个词永远匹配不上」是同一个 bug。
 ///
-/// **为什么不含英文的 `.`**：小数与缩写会被切碎（`3.14` → `3` 与 `14`）。
+/// **为什么不含英文的 `.`**：切了的话小数与缩写会被切碎（`3.14` 会变成 `3` 与 `14`）。
 ///
 /// **相邻的纯 ASCII 字母数字片段合并成一个词**：
 /// - `New York` → `["New York"]`（合成一个：拆开就永远匹配不上「New York」）；
@@ -620,13 +626,12 @@ pub fn term_hits(term: &str, content: &str, whole_word: bool) -> bool {
 ///
 /// **退化的通配项（纯 `*`）直接跳过**，它们不算命中。
 pub fn hits(words: &[String], content: &str, whole_word: bool) -> Vec<String> {
-    // **整词模式才需要分词**：子串与通配都直接看原文。
-    let hay: Vec<String> = if whole_word {
-        tokenize(content)
-    } else {
-        Vec::new()
-    };
     let mut out: Vec<String> = Vec::new();
+    // **正文按需分词**：只有真的走进「整词比对」那条分支时才分词。
+    // 子串模式与通配模式都只看原文，一次都不用分。
+    // 用 `Option` 记住「分过了没有」——词表里第一条非通配词就会触发分词，
+    // 后面的词直接复用，不会把整篇正文分词 N 遍。
+    let mut hay: Option<Vec<String>> = None;
     for w in words {
         if is_degenerate_wildcard(w) {
             continue;
@@ -634,7 +639,8 @@ pub fn hits(words: &[String], content: &str, whole_word: bool) -> Vec<String> {
         let hit = if w.contains('*') {
             wildcard_search(w, content)
         } else if whole_word {
-            whole_word_hit_in(&tokenize(w), &hay)
+            let hay = hay.get_or_insert_with(|| tokenize(content));
+            whole_word_hit_in(&tokenize(w), hay)
         } else {
             content.contains(w)
         };
