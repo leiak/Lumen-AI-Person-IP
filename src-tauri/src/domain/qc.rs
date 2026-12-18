@@ -109,13 +109,15 @@ fn digit_runs(spec: &str) -> Vec<i64> {
 /// 正文里命中的禁用词（去重、保持词表顺序）。
 pub fn banned_hits(profile: &IpProfile, content: &str) -> Vec<String> {
     let words = banned::split_terms(profile.banned_words.as_deref().unwrap_or(""));
-    let mut hits = Vec::new();
-    for w in words {
-        if banned::term_hits(&w, content, profile.banned_whole_word) && !hits.contains(&w) {
-            hits.push(w);
-        }
-    }
-    hits
+    banned::hits(&words, content, profile.banned_whole_word)
+}
+
+/// 词表里被忽略的退化通配项（`*`、`**`……）。
+///
+/// 单独拿来做质检报告的备注——`banned_hits` 只返回命中的词。
+pub fn ignored_wildcards(profile: &IpProfile) -> Vec<String> {
+    let words = banned::split_terms(profile.banned_words.as_deref().unwrap_or(""));
+    banned::ignored_wildcards(&words)
 }
 
 /// 小节数：正文里以 `###` 开头的行数。
@@ -198,6 +200,11 @@ pub fn check(input: &QcInput<'_>) -> QualityReport {
         notes.push(format!("命中禁用词: {}", hits.join("、")));
     } else {
         notes.push("未命中禁用词".to_string());
+    }
+    // 被忽略的退化通配项要**说出来**——否则用户以为自己写了通配符就该生效。
+    let ignored = ignored_wildcards(input.profile);
+    if !ignored.is_empty() {
+        notes.push(format!("已忽略的通配符项: {}", ignored.join("、")));
     }
 
     // 2) 字数区间
@@ -550,6 +557,43 @@ mod tests {
         p.banned_words = Some("第一".into());
         p.banned_whole_word = false;
         assert_eq!(banned_hits(&p, "第一步先做"), vec!["第一".to_string()]);
+    }
+
+    /// **退化通配项（`*`）要被忽略，而且要说出来**。
+    ///
+    /// 一条纯 `*` 的禁用词会命中正文的每一个位置——
+    /// 也就是「任何文章都被拦下」，而且是硬失败（存不进草稿）。
+    /// 忽略它还不够，还得**在报告里说清楚**，
+    /// 否则用户以为自己写了通配符就该生效。
+    #[test]
+    fn a_degenerate_wildcard_is_ignored_and_reported() {
+        let mut p = profile();
+        p.banned_words = Some("*".into());
+        p.banned_whole_word = false;
+        let r = check(&input(&p, "这是我的方案", &[]));
+        assert!(
+            !r.blocked,
+            "纯 `*` 不该把文章拦下来，实际: {:?}",
+            r.notes
+        );
+        assert!(r.banned_hits.is_empty(), "不该报出任何命中的禁用词");
+        let note = r
+            .notes
+            .iter()
+            .find(|n| n.contains("已忽略的通配符项"))
+            .expect("应说明哪些项被忽略了");
+        assert!(note.contains('*'), "应指出被忽略的是 `*`，实际: {note}");
+        assert!(!note.contains('：'), "质检报告的文案用半角冒号，实际: {note}");
+    }
+
+    /// 退化通配项**不许**混进命中的禁用词里。
+    #[test]
+    fn a_degenerate_wildcard_never_lands_in_the_hits() {
+        let mut p = profile();
+        p.banned_words = Some("*\n最好".into());
+        p.banned_whole_word = false;
+        let hits = banned_hits(&p, "这是最好的方案");
+        assert_eq!(hits, vec!["最好".to_string()], "`*` 不该出现在命中列表里");
     }
 
     /// 拦截文案用**半角冒号**，与后端所有错误文案同口径。
