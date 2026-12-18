@@ -1573,9 +1573,11 @@ function aReport(): QualityReport {
 ```
 
 > **为什么 `personaOk: false` 那一条必须有**：
-> 把推定改成「缺省一律当没查过」（`... : false`）或改成 `... : personaOk`，
-> 上面两条测试**照样全绿**——而库里所有旧文章的人设行会从「跑偏」（红）
+> 把推定改成「缺省一律当没查过」（`... : false`），
+> 原来那两条测试**照样全绿**——而库里所有旧文章的人设行会从「跑偏」（红）
 > 悄悄变成「未检查」（灰），正是这次改动要消灭的那种错类。
+> （改成 `... : personaOk` 那一侧不用补：原来那条「旧报告没有 personaChecked 时按未检查处理」
+> 已经守得住它——`personaOk` 为 true 时推出 `true`，那条期望 `false`，会红。）
 
 - [ ] **Step 8：门禁 + 提交**
 
@@ -1587,7 +1589,7 @@ pnpm test
 pnpm exec vue-tsc --noEmit
 ```
 
-**变异验证**（两条都要做）：
+**变异验证**（三条都要做）：
 
 1. Rust 侧：把 `check()` 里的 `persona_checked = has_persona_terms` 改成恒 `true` →
    `no_persona_markers_means_no_persona_check` 与
@@ -1603,7 +1605,7 @@ pnpm exec vue-tsc --noEmit
 ```bash
 git add src-tauri/src/models.rs src-tauri/src/domain/qc.rs src/types/models.ts \
         src/api/article.ts src/pages/Studio.vue src/api/__tests__/article.test.ts \
-        src/stores/__tests__/article.test.ts
+        src/stores/__tests__/article.test.ts src-tauri/tests/generate_pipeline.rs
 git commit -m "feat(qc): 人设一致性区分未检查与一致"
 ```
 
