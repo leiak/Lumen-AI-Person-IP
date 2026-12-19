@@ -30,7 +30,7 @@ const FIELDS = [
   { key: 'catchphrases', label: '口头禅', type: 'input', placeholder: '例：先说结论' },
   { key: 'endingTpl', label: '结尾模板', type: 'input', placeholder: '例：评论区聊聊你踩过的坑' },
   { key: 'bannedTopics', label: '禁用话题', type: 'input', placeholder: '逗号分隔，例：政治, 娱乐八卦' },
-  { key: 'bannedWords', label: '禁用词', type: 'input', placeholder: '逗号分隔，例：最, 第一' },
+  { key: 'bannedWords', label: '禁用词', type: 'input', placeholder: '逗号或空格分隔，例：最, 第一' },
   {
     key: 'endingMarkers',
     label: '结尾标志词',
