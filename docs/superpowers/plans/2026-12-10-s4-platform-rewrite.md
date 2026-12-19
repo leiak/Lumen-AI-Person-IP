@@ -4298,8 +4298,9 @@ async fn run_rewrite_job(
         platform,
         task_id,
     } = input;
-    // 标记开始执行。**写失败不能吞**：吞了这条任务会一直停在「排队中」。
-    // 但它**不致命**——后面的 `write_task_result` 会把终态写进去。
+    // 标记开始执行。**写失败只记日志、不上抛**——
+    // 它**不致命**：后面的 `write_task_result` 用的 `task_run::finish`
+    // 是无守卫的 UPDATE，任务停在「排队中」也会被写成终态。
     if let Err(e) = job::mark_task_running(pool.clone(), task_id).await {
         tracing::error!(error = %e, "标记平台改写任务开始执行失败");
     }
@@ -4958,13 +4959,17 @@ async fn run_rewrite_guarded(
 
 **偏离二：`spawn_blocking` 的 join 失败直接 `?` 早退，不发终态进度**
 
-落库那一步原来是：
+落库那一步**改前**是：
 
 ```rust
-let saved = tokio::task::spawn_blocking({ … })
+let saved = tauri::async_runtime::spawn_blocking({ … })
     .await
     .map_err(|e| crate::error::blocked_task_failed("保存平台版本", &e))?;
 ```
+
+**改后**（Step 4d 那轮返工）是 `tokio::task::spawn_blocking`——
+任务主体刻意只用 `tokio::task::spawn_blocking`，不碰 `tauri::` 符号
+（**改前**那一版可以在 `git show 9e7fadc:src-tauri/src/commands/rewrite.rs` 里查到）。
 
 这个 `?` 让 `run_rewrite_job` **立刻 `return Err(...)`**，
 **绕过**下面那段 `if let Err(e) = saved { finish_task(...) }`。
@@ -5051,17 +5056,19 @@ let saved = match tokio::task::spawn_blocking({ … }).await {
 后面的 `write_task_result` 会把终态写进去。
 **改法**：照 `commands/article.rs` 的同口径补一句
 「但它**不致命**——后面的 `write_task_result` 会把终态写进去。」
+（**这句后来又改了一次**：Step 4e 收口时发现「写失败**不能吞**」本身就是假的
+——代码就是吞。终态落定的措辞见 Step 4e。）
 
 **建议项（都做了）**：
 
 | 项 | 做法 |
 |---|---|
-| 任务体里出现 `tauri::` 符号 | `run_rewrite_job` 里那处落库改用 `tokio::task::spawn_blocking`（任务主体刻意只用 `tokio::task::spawn_blocking`，`tauri::async_runtime` 只留给**命令层**）。**命令层那三处 `tauri::async_runtime::spawn_blocking` 不动** |
+| 任务体里出现 `tauri::` 符号 | `run_rewrite_job` 里那处落库改用 `tokio::task::spawn_blocking`（任务主体刻意只用 `tokio::task::spawn_blocking`，`tauri::async_runtime` 只留给**命令层**）。**命令层**那几处 `tauri::async_runtime::spawn_blocking` 不动——这是 `commands/job.rs:8-15` 定的约定：**命令层用 Tauri 的异步运行时，任务主体才用 `tokio::task::spawn_blocking`**（**以源码现状为准**，不写死处数） |
 | 分片通道整条没有测试 | 新增 `the_model_output_reaches_the_chunk_sink_verbatim`：假生成器吐出的内容必须**原样**到达分片出口（以前三条 job 级测试的 `chunk_sink` 都传空实现，这段一个断言都没有） |
 | 成功路径没断言任务行 | 补断言：任务行 `status == task_run::STATUS_SUCCESS`，且 `message` 含「平台版本已生成」 |
 | 阻塞调用跑在 async worker 上 | `export_article` 的 `std::fs::write` 与 `copy_to_clipboard` 的 `arboard` 各自整体挪进 `spawn_blocking`（**命令层**用 `tauri::async_runtime::spawn_blocking`）。两条剪贴板错误文案**一字未改**，英文原文仍只进 `tracing::debug!` |
 | `arboard` 白拉图像依赖 | 改成 `arboard = { version = "3.7", default-features = false }`（见 Step 1） |
-| 预算 label 的源码扫描护栏没覆盖新调用点 | `src-tauri/tests/generate_pipeline.rs` 的 `assert_all_budget_call_sites_use_the_same_label()` 现在**同时扫** `src/commands/article.rs` 与 `src/commands/rewrite.rs`，并逐文件记点数（确认「要扫的文件真的被扫到了」） |
+| 预算 label 的源码扫描护栏没覆盖新调用点 | `src-tauri/tests/generate_pipeline.rs` 的 `assert_all_budget_call_sites_use_the_same_label()` 现在**扫整个 `src/commands/` 目录**、**只算生产代码**（测试模块整块排除），并逐文件记点数（确认「要扫的文件真的被扫到了」）——**这一条在 Step 4e 又收紧过**，见那一节 |
 | `expect` 不带实际值 | 「应有终态进度」这类 `expect` 全换成带实际值的 `assert!` / `let ... else { panic!(...) }`（`Progress` 与 `TaskRun` 都 derive 了 `Debug`，打得出来） |
 
 **这一轮的变异验证**（三条）：
@@ -5077,6 +5084,46 @@ let saved = match tokio::task::spawn_blocking({ … }).await {
 > **不许把这些推迟项顺手改掉**：S6（改稿保存与在飞改写的竞态）、
 > S8（共享 helper 的归属）已登记进 Task 12 的「新登记一条推迟项」段落；
 > S2 的尾巴（命令层分片闭包里的 id 传递没有护栏）挂在 Task 11。
+
+- [ ] **Step 4e：收口复审的修复（Task 7 收口）**
+
+复审把 Task 7 的收尾又挑出 **1 项必须改 + 5 项建议**。这一小节记下**做了什么**、
+**为什么**——**别让计划变成假话**。
+
+**必须改的那项：注释还在说假话**
+
+`commands/rewrite.rs` 与 `commands/article.rs` 里那句注释仍是
+「**写失败不能吞**：吞了这条任务会一直停在「排队中」」——
+两句话**自相矛盾**，而且**与代码相反**：
+① 代码就是吞（`if let Err(e) = … { tracing::error!(…) }`，不上抛）；
+② 「会一直停在『排队中』」**在本仓库不成立**——
+`task_run::finish` 是**无守卫**的 UPDATE（`WHERE id = ?1`，不带 `status IN (...)`），
+任务停在「排队中」也会被写成终态。
+**改法**（两个文件同一口径）：
+
+```rust
+    // 标记开始执行。**写失败只记日志、不上抛**——
+    // 它**不致命**：后面的 `write_task_result` 用的 `task_run::finish`
+    // 是无守卫的 UPDATE，任务停在「排队中」也会被写成终态。
+```
+
+**建议项**：
+
+| 项 | 做法 |
+|---|---|
+| 计划里那段历史叙述是假的 | 「落库那一步原来是 `tokio::task::spawn_blocking`」**不成立**——Step 4c 修的时候它还是 `tauri::async_runtime::spawn_blocking`（`git show 9e7fadc:src-tauri/src/commands/rewrite.rs` 里查得到）。改回「**改前** = `tauri::async_runtime::spawn_blocking`、**改后** = `tokio::task::spawn_blocking`」 |
+| 计划里数错了一个数 | 「命令层那**三处** `tauri::async_runtime::spawn_blocking`」里的数**是错的**（改写前命令层是 4 处，改写后是 6 处，很快又会漂）→ 改成**不依赖个数**的说法，并引 `commands/job.rs:8-15` 的约定 |
+| 预算 label 的护栏太弱 | ① 它把**测试模块里的 3 处调用点**也算进总数——删掉一个**生产**调用点，护栏**照样绿**；② 文件清单**写死**两个文件名，将来新增的命令文件里的调用点没人看。改法：新增 `strip_test_module`（认「`#[cfg(test)]` + 空白 + 可选 `pub ` + `mod tests`」这一形状后**整块排除测试模块**；**不能**简单地截到第一个 `#[cfg(test)]` 为止——`article.rs` 里还有一个挂在 helper 上的 `#[cfg(test)]`），改成**扫整个 `src/commands/` 目录**（`read_dir` + 过滤 `rs` + 排序），断言带上**逐文件计数**（`article.rs` ≥ 1、`rewrite.rs` ≥ 1、总数 ≥ 3） |
+| 两条 join 失败文案零覆盖 | **本轮不做**：`写入文件的任务失败` / `复制到剪贴板的任务失败` 只能靠 blocking 线程 panic 走到，Task 12 的「如实汇总」表**已经登记**了这两条命令没有端到端测试——**不为了凑覆盖率写假 panic 测试** |
+
+**这一轮的变异验证**（三条，都是「改了生产代码 → 对应护栏红 → `cp` 备份还原 → 绿」）：
+
+1. 把 `article.rs` 里一个**生产**调用点的 `BUDGET_USAGE_LABEL` 换成字面量
+   → 预算 label 护栏**必须红**。
+2. 把 `rewrite.rs` 里那个**生产**调用点的 `BUDGET_USAGE_LABEL` 换成字面量
+   → 预算 label 护栏**必须红**（证明逐文件断言与总数断言**都在起作用**）。
+3. 把 `article.rs` 里一个**生产**调用点**换成别的调用**（不再调 `create_generate_task`）
+   → 总数断言**必须红**（排除测试模块之后，生产调用点只剩 2 处 < 3）。
 
 - [ ] **Step 5：`commands/mod.rs` 加模块**
 
