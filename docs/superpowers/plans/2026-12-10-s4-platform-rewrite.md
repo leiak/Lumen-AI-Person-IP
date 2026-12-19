@@ -36,8 +36,8 @@
 | 禁用词是子串匹配（「第一」命中「第一步」） | 加 `ip_profile.banned_whole_word` 开关与 `*` 通配；整词匹配用 `jieba-rs` 分词 | Task 1 / 2 |
 | 质检报告的 `persona_ok` 只有两档 | 加 `persona_checked` 字段：人设没设固定观点与口头禅时是「**未检查**」而不是「一致」 | Task 4 |
 | 禁用词表切分不按空格（「最好 第一个」当成一个词） | 词表切分新规则：中文按标点与顿号切，英文短语按空格保留 | Task 2 |
-| `src-tauri/tests/**` 里的裸 SQL | **本切片不做**——S4 不加表也不加迁移列，没有「一并搬」的时机。推迟到 **S5**（S5 要加 `publish_record` 的写入路径）。**推迟项登记表里那一行要改**（Task 12） | — |
-| `domain/article.rs` 的 `mod tests` 里有裸 SQL（造「坏 JSON」用） | **本切片不做**——「测试里怎么造坏数据」该有个统一构造方式，与上一行**一起搬到 S5**。**推迟项登记表里要新登记一行**（Task 12） | Task 6 |
+| `src-tauri/tests/**` 里的裸 SQL | **本切片不做**——S4 不加表也不加迁移列，没有「一并搬」的时机。推迟到 **S5**（S5 要加 `publish_record` 的写入路径）。**推迟项登记表里那一行要改**（Task 13） | — |
+| `domain/article.rs` 的 `mod tests` 里有裸 SQL（造「坏 JSON」用） | **本切片不做**——「测试里怎么造坏数据」该有个统一构造方式，与上一行**一起搬到 S5**。**推迟项登记表里要新登记一行**（Task 13） | Task 6 |
 
 ## 三、全局约定（本切片所有任务都遵守）
 
@@ -98,7 +98,8 @@
 | 9 | 前端 API 层 + store（平台版本） | 7 |
 | 10 | 创作台「平台版本」卡片 | 9 |
 | 11 | IPC 参数名契约（mock runtime）+ `Authorization` 头契约 | 7 |
-| 12 | 验收：门禁 + 真机 + 更新总览与推迟项登记 | 1–11 |
+| 12 | 取消保存对话框不算失败（验收前补） | 7, 9 |
+| 13 | 验收：门禁 + 真机 + 更新总览与推迟项登记 | 1–12 |
 
 ---
 
@@ -1185,8 +1186,8 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 人设那一行改成 `info` 之后，标签仍会显示「通过」——
 **与「相似度」那一行的既有处理一致**（它恒为 `info`，也不影响标签）。
 要不要把「没查过」也算成「没通过」，是另一件事（会让没设人设标记的用户永远看不到「通过」），
-**记成推迟项**（本任务已写进 Task 12 的推迟项登记一节；
-**总览计划的「推迟项登记」表要等 Task 12 Step 6 才落地**）。
+**记成推迟项**（本任务已写进 Task 13 的推迟项登记一节；
+**总览计划的「推迟项登记」表要等 Task 13 Step 6 才落地**）。
 
 - [ ] **Step 1：Rust 模型加字段**
 
@@ -1459,7 +1460,7 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 ```
 
 > **`qcTag` 的行为一个字都不许改**——它在人设「未检查」时仍显示「通过」，
-> 是**已登记的推迟项**（见 Task 12 里那条「新登记一条推迟项」）。
+> 是**已登记的推迟项**（见 Task 13 里那条「新登记一条推迟项」）。
 
 - [ ] **Step 7：前端测试**
 
@@ -2259,7 +2260,7 @@ pnpm exec vue-tsc --noEmit
    必须红 → 还原 → 绿。
 8. 把 `REWRITE_TEMPLATE` 的 `[约束]` 段里那句「只是边界标记」删掉 →
    **本批改动没有测试直接覆盖它**（模板文案不受占位符集合那条护栏管）
-   → 记进 Task 12 的「哪些改动没有自动化测试」清单。
+   → 记进 Task 13 的「哪些改动没有自动化测试」清单。
 
 ```bash
 git add src-tauri/src/domain/platform.rs src-tauri/src/domain/mod.rs \
@@ -3610,7 +3611,7 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warni
 6. **把 `build_request` 的系统段改回含人设的 `format!`** →
    `the_system_segment_does_not_repeat_the_persona` 必须红 → 还原 → 绿。
 7. 把 `save_draft` 里新加的 `clear_variants` 去掉 → **本切片没有测试直接覆盖它**，
-   所以**在报告里明确写出来**（见 Task 12 的「哪些改动没有自动化测试」）。
+   所以**在报告里明确写出来**（见 Task 13 的「哪些改动没有自动化测试」）。
 8. **把 `read_variants_for_update` 的「文章不存在 → 空列表」改回直接报错** →
    `saving_a_version_for_a_missing_article_fails` 必须红 → `cp` 还原 → 绿。
 9. **把 `build_request` 的系统段换成 `generate::REWRITE_SYSTEM`**（贴错系统段）→
@@ -3629,7 +3630,7 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warni
 **第三轮新增的端到端测试里有裸 SQL**（把 `variants` 那一列写成坏 JSON 用）——
 它住在 `domain/article.rs` 自己的 `mod tests` 里，**「SQL 只出现在 `domain/<实体>.rs`」这条守得住**；
 但「测试里怎么造坏数据」这条约定**推迟到 S5**，与 `src-tauri/tests/**` 里的裸 SQL **一起搬**
-（登记见 Task 12 的「推迟项登记」一节）。
+（登记见 Task 13 的「推迟项登记」一节）。
 
 ```bash
 git add src-tauri/src/domain/rewrite.rs src-tauri/src/domain/mod.rs \
@@ -5082,7 +5083,7 @@ let saved = match tokio::task::spawn_blocking({ … }).await {
    → 预算 label 护栏**必须红**（证明它真的扫到了第三个调用点）。
 
 > **不许把这些推迟项顺手改掉**：S6（改稿保存与在飞改写的竞态）、
-> S8（共享 helper 的归属）已登记进 Task 12 的「新登记一条推迟项」段落；
+> S8（共享 helper 的归属）已登记进 Task 13 的「新登记一条推迟项」段落；
 > S2 的尾巴（命令层分片闭包里的 id 传递没有护栏）挂在 Task 11。
 
 - [ ] **Step 4e：收口复审的修复（Task 7 收口）**
@@ -5114,7 +5115,7 @@ let saved = match tokio::task::spawn_blocking({ … }).await {
 | 计划里那段历史叙述是假的 | 「落库那一步原来是 `tokio::task::spawn_blocking`」**不成立**——Step 4c 修的时候它还是 `tauri::async_runtime::spawn_blocking`（`git show 9e7fadc:src-tauri/src/commands/rewrite.rs` 里查得到）。改回「**改前** = `tauri::async_runtime::spawn_blocking`、**改后** = `tokio::task::spawn_blocking`」 |
 | 计划里数错了一个数 | 「命令层那**三处** `tauri::async_runtime::spawn_blocking`」里的数**是错的**（改写前命令层是 4 处，改写后是 6 处，很快又会漂）→ 改成**不依赖个数**的说法，并引 `commands/job.rs:8-15` 的约定 |
 | 预算 label 的护栏太弱 | ① 它把**测试模块里的 3 处调用点**也算进总数——删掉一个**生产**调用点，护栏**照样绿**；② 文件清单**写死**两个文件名，将来新增的命令文件里的调用点没人看。改法：新增 `strip_test_module`（认「`#[cfg(test)]` + 空白 + 可选 `pub ` + `mod tests`」这一形状后**整块排除测试模块**；**不能**简单地截到第一个 `#[cfg(test)]` 为止——`article.rs` 里还有一个挂在 helper 上的 `#[cfg(test)]`），改成**扫整个 `src/commands/` 目录**（`read_dir` + 过滤 `rs` + 排序），断言带上**逐文件计数**（`article.rs` ≥ 1、`rewrite.rs` ≥ 1、总数 ≥ 3） |
-| 两条 join 失败文案零覆盖 | **本轮不做**：`写入文件的任务失败` / `复制到剪贴板的任务失败` 只能靠 blocking 线程 panic 走到，Task 12 的「如实汇总」表**已经登记**了这两条命令没有端到端测试——**不为了凑覆盖率写假 panic 测试** |
+| 两条 join 失败文案零覆盖 | **本轮不做**：`写入文件的任务失败` / `复制到剪贴板的任务失败` 只能靠 blocking 线程 panic 走到，Task 13 的「如实汇总」表**已经登记**了这两条命令没有端到端测试——**不为了凑覆盖率写假 panic 测试** |
 
 **这一轮的变异验证**（三条，都是「改了生产代码 → 对应护栏红 → `cp` 备份还原 → 绿」）：
 
@@ -7404,7 +7405,7 @@ git commit -m "feat(rewrite): 前端的平台版本接口与状态"
 
 **不写组件测试**：本仓 vitest 是 `environment: 'node'`（没有 DOM），
 **全局约定第 5 条**明令不许写组件测试。这一任务的验收靠
-`vue-tsc --noEmit`（类型）与 Task 12 的真机验证。
+`vue-tsc --noEmit`（类型）与 Task 13 的真机验证。
 
 - [ ] **Step 1：加 import**
 
@@ -7694,7 +7695,7 @@ pnpm build
 
 1. 把 `onTabChange` 里的 `void openFor(p)` 删掉 →
    切 tab 不再生成——**这一条没有自动化测试**（不许写组件测试），
-   所以**在报告里明确写出来**（见 Task 12 的「哪些改动没有自动化测试」）。
+   所以**在报告里明确写出来**（见 Task 13 的「哪些改动没有自动化测试」）。
 2. 把 `onSave` 里的 `if (ok) varStore.invalidate()` 删掉 →
    同样**没有自动化测试**，在报告里写出来。
 
@@ -8107,12 +8108,292 @@ git commit -m "test(contract): IPC 参数名与 Authorization 头的契约护栏
 
 ---
 
-## Task 12：验收
+## Task 12：取消保存对话框不算失败（验收前补）
+
+**Files:**
+- Modify: `src-tauri/src/commands/rewrite.rs`（`export_article` 的返回类型 + 取消分支；新增纯函数 `picked_path`）
+- Modify: `src/api/article.ts`（`exportArticle` 返回判别联合）
+- Modify: `src/stores/variant.ts`（`exportVariant` 区分取消与失败）
+- Modify: `src/api/__tests__/article.test.ts`
+- Modify: `src/stores/__tests__/variant.test.ts`
+- Test: `src-tauri/src/commands/rewrite.rs`（`mod tests`）、`src/api/__tests__/article.test.ts`、`src/stores/__tests__/variant.test.ts`
+
+**背景**：Task 10 的代码质量复审发现——用户点「导出 MD」后在保存对话框里
+按「取消」，界面弹的是一条**红色**的「导出 Markdown 失败: 没有选择保存位置」。
+
+**取消不是失败**。`src/api/client.ts` 自己的约定就是这么写的：
+「事情**没有出错**，但也不能静默——『已请求取消』这类」用 `toastInfo`（中性），
+不用 `toastError`（红色）。这条命令现在把取消当成了错误，**与全仓约定相反**。
+
+**为什么不能在前端判断**：前端拿到的只是一个错误字符串
+（「没有选择保存位置」），它**分不清**「用户取消了」与「写文件失败了」——
+两者都是 `Err`。要分开，**后端必须自己说清楚**。
+
+**后端的说法**：`export_article` 的返回类型从 `Result<String, String>`
+改成 `Result<Option<String>, String>`——
+`Ok(Some(路径))` 是写成功了，`Ok(None)` 是**用户取消了**，
+`Err(原因)` 才是真出错。
+
+**为什么要抽一个纯函数 `picked_path`**：命令本身要 `AppHandle` 与
+真实的保存对话框，测不到「取消」这一支。把「对话框的结果 → 返回值」
+这一步抽成纯函数，那一支就能被单元测试钉住（Task 8 的「可测缝」思路）。
+
+- [ ] **Step 1：后端把「取消」变成 `Ok(None)`**
+
+`src-tauri/src/commands/rewrite.rs`：
+
+1. 顶部加一条 import：`use std::path::PathBuf;`
+2. 新增纯函数（放在 `export_article` **上面**）：
+
+```rust
+/// 保存对话框的结果 → 要写的路径。
+///
+/// **取消不是错误**：`None` → `Ok(None)`。
+/// 界面据此用一句**中性**提示收场，而不是弹一条红色的「导出失败」。
+fn picked_path(picked: Option<tauri_plugin_dialog::FilePath>) -> Result<Option<PathBuf>, String> {
+    match picked {
+        // **用户取消了保存对话框**：这不是错误。
+        None => Ok(None),
+        Some(p) => p.into_path().map(Some).map_err(|e| {
+            // **英文原文只进日志**：用户看到的是中文，细节留在 `tracing` 里。
+            tracing::debug!(error = %e, "解析保存位置失败");
+            "无法解析保存位置".to_string()
+        }),
+    }
+}
+```
+
+3. `export_article` 的返回类型改成 `Result<Option<String>, String>`，
+   文档注释补上「取消」这一支：
+
+```rust
+/// 导出某个平台的版本为 `.md` 文件。
+///
+/// **弹保存对话框让用户选位置**——不弹框直接往固定目录写，
+/// 用户找不到文件，也不敢让程序替他们决定往哪儿写。
+///
+/// **返回写成功的绝对路径**（界面要回显给用户）。
+///
+/// **`Ok(None)` 是「用户取消了保存对话框」，不是错误**：
+/// 取消是正常操作，弹一条红色的「导出失败」会让用户以为出了故障。
+#[tauri::command]
+pub async fn export_article<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    article_id: i64,
+    platform: Platform,
+) -> Result<Option<String>, String> {
+```
+
+4. 原来那一行取路径的地方：
+
+```rust
+    let picked = rx
+        .await
+        .map_err(|_| "保存对话框没有返回结果".to_string())?;
+```
+
+   改成（**取消与出错在这里就分开了**）：
+
+```rust
+    let picked = rx
+        .await
+        .map_err(|_| "保存对话框没有返回结果".to_string())?;
+    // **取消不是错误**：返回 `None`，界面用中性提示收场。
+    let Some(path) = picked_path(picked)? else {
+        return Ok(None);
+    };
+```
+
+5. 原来解析路径那一段（`.ok_or_else(|| "没有选择保存位置".to_string())?`）
+   **整段删掉**——解析已经挪进 `picked_path` 了。
+6. 函数末尾 `Ok(path.to_string_lossy().to_string())` 改成
+   `Ok(Some(path.to_string_lossy().to_string()))`。
+
+- [ ] **Step 2：给后端补两条单元测试**
+
+`src-tauri/src/commands/rewrite.rs` 的 `mod tests` 里加：
+
+```rust
+    /// **用户取消保存对话框不是错误**：返回 `Ok(None)`。
+    ///
+    /// **为什么这条要钉**：取消被当成错误的话，界面会弹一条红色的
+    /// 「导出失败: 没有选择保存位置」——用户以为出了故障。
+    #[test]
+    fn a_cancelled_save_dialog_is_not_an_error() {
+        let out = picked_path(None);
+        assert!(
+            matches!(out, Ok(None)),
+            "取消应返回 Ok(None)，实际: {out:?}"
+        );
+    }
+
+    /// 选中了路径 → 返回那个路径。
+    #[test]
+    fn a_picked_path_is_returned() {
+        let picked = tauri_plugin_dialog::FilePath::Path(PathBuf::from("D:/导出/公众号版.md"));
+        match picked_path(Some(picked)) {
+            Ok(Some(p)) => assert_eq!(p.to_string_lossy(), "D:/导出/公众号版.md"),
+            other => panic!("应返回选中的那个路径，实际: {other:?}"),
+        }
+    }
+```
+
+- [ ] **Step 3：前端 API 层把「取消」与「失败」分开**
+
+`src/api/article.ts`（把原来的 `exportArticle` 换掉）：
+
+```ts
+/**
+ * 导出的结果：**写成功了**，还是**用户取消了**。
+ *
+ * **取消不是错误**：用户点保存对话框的「取消」是正常操作，
+ * 弹一条红色的「导出失败」会让用户以为出了故障。
+ */
+export type ExportOutcome =
+  | { kind: 'saved'; path: string }
+  | { kind: 'cancelled' }
+
+/**
+ * 导出某个平台的版本为 `.md` 文件。
+ *
+ * **后端在用户取消保存对话框时返回 `null`**——
+ * 那是「取消」，不是失败。这里把它翻译成 `{ kind: 'cancelled' }`，
+ * 与真正的失败（抛错）分开。
+ */
+export const exportArticle = async (
+  articleId: number,
+  platform: Platform,
+): Promise<ExportOutcome> => {
+  const path = await invokeApi<string | null>('export_article', { articleId, platform })
+  return path === null ? { kind: 'cancelled' } : { kind: 'saved', path }
+}
+```
+
+- [ ] **Step 4：store 用中性提示收场**
+
+`src/stores/variant.ts` 的 `exportVariant` 改成：
+
+```ts
+  /**
+   * 导出某个平台的版本为 `.md` 文件。
+   *
+   * **后端会弹保存对话框**让用户选位置。
+   *
+   * **取消不是失败**：用户点「取消」是正常操作——
+   * 用中性提示收场，不弹红色。
+   */
+  async function exportVariant(id: number, platform: Platform): Promise<boolean> {
+    // **`withToast` 把「出错」变成 `null`**；
+    // 「取消」在后端是**成功返回**（`Ok(None)`），
+    // 翻译成 `{ kind: 'cancelled' }` —— 两者**不会撞在一起**。
+    const outcome = await withToast(exportArticle(id, platform), '导出 Markdown')
+    if (!outcome) return false
+    if (outcome.kind === 'cancelled') {
+      toastInfo('已取消导出')
+      return false
+    }
+    // **不回显路径**：Windows 的路径里有盘符冒号（`D:\…`），
+    // 那是路径不是标点，但成功提示的口径是「不用半角冒号」——
+    // 弹一句「已导出 Markdown 文件」就够，位置保存对话框已经说过了。
+    toastSuccess('已导出 Markdown 文件')
+    return true
+  }
+```
+
+- [ ] **Step 5：给前端补测试**
+
+`src/api/__tests__/article.test.ts`（`describe('api/article 平台改写的命令契约')` 那一节里）加两条：
+
+```ts
+  it('导出成功返回 saved', async () => {
+    vi.mocked(invoke).mockResolvedValue('D:/导出/知乎版.md' as never)
+    await expect(exportArticle(7, 'zhihu')).resolves.toEqual({
+      kind: 'saved',
+      path: 'D:/导出/知乎版.md',
+    })
+  })
+
+  it('用户取消保存对话框返回 cancelled（不是失败）', async () => {
+    vi.mocked(invoke).mockResolvedValue(null as never)
+    await expect(exportArticle(7, 'zhihu')).resolves.toEqual({ kind: 'cancelled' })
+  })
+```
+
+`src/stores/__tests__/variant.test.ts` 加三条。
+**注意命名**：该文件的 `vi.hoisted` 里，成功提示的 mock 叫 `ok`，
+而测试里常写 `const ok = await ...` —— **撞名**。
+用 `done` 之类的名字（下面用 `ok` 表示 mock、`saved` 表示返回值）：
+
+```ts
+  it('用户取消保存对话框时用中性提示收场，不弹红色', async () => {
+    api.exportArticle.mockResolvedValue({ kind: 'cancelled' })
+    const done = await store.exportVariant(7, 'wechat')
+    expect(done).toBe(false)
+    expect(info).toHaveBeenCalledWith('已取消导出')
+    expect(toast).not.toHaveBeenCalled()
+    expect(ok).not.toHaveBeenCalled()
+  })
+
+  it('导出成功时弹成功提示', async () => {
+    api.exportArticle.mockResolvedValue({ kind: 'saved', path: 'D:/导出/公众号版.md' })
+    const done = await store.exportVariant(7, 'wechat')
+    expect(done).toBe(true)
+    expect(ok).toHaveBeenCalledWith('已导出 Markdown 文件')
+  })
+
+  it('导出真的失败时弹红色提示', async () => {
+    api.exportArticle.mockRejectedValue(new Error('写入文件失败'))
+    const done = await store.exportVariant(7, 'wechat')
+    expect(done).toBe(false)
+    expect(toast).toHaveBeenCalled()
+  })
+```
+
+（`store` 是该测试文件里取 store 的方式，实现者按文件里**实际的写法**来；
+`api.exportArticle` 已经被 `vi.hoisted` 的 mock 接管，`mockResolvedValue` /
+`mockRejectedValue` 直接用。）
+
+- [ ] **Step 6：门禁 + 提交**
+
+前端：
+
+```bash
+pnpm exec vue-tsc --noEmit
+pnpm test
+pnpm build
+```
+
+Rust（**Git Bash 里先改 PATH**，`-j 1` 写在 `--` 前面，**一次只跑一个 cargo**）：
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cargo test --manifest-path src-tauri/Cargo.toml -j 1
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
+```
+
+**变异验证**（两条都要做，**用 `cp` 备份还原，不许 `git checkout --`**）：
+
+1. 把 `picked_path` 里的 `None => Ok(None)` 改成 `None => Err("没有选择保存位置".to_string())` →
+   `a_cancelled_save_dialog_is_not_an_error` **必须红**。
+2. 把 store 里 `if (outcome.kind === 'cancelled')` 那一支删掉 →
+   store 的「用户取消保存对话框时用中性提示收场」那条**必须红**。
+
+```bash
+git add src-tauri/src/commands/rewrite.rs src/api/article.ts src/stores/variant.ts src/api/__tests__/article.test.ts src/stores/__tests__/variant.test.ts
+git commit -m "fix(rewrite): 取消保存对话框不算失败"
+```
+
+**不许 `git add -A`。**
+
+---
+
+## Task 13：验收
 
 **Files:**
 - Modify: `docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md`（切片表里 S4 那一行）
 - Modify: `docs/superpowers/plans/2026-12-10-s3-generate-qc.md`（推迟项登记：挂在 S4 的 8 条标成「已处置」；裸 SQL 那条改挂 S5）
-- Modify: `docs/superpowers/plans/2026-12-10-s4-platform-rewrite.md`（本文件：把本任务与前 11 个任务的清单勾上）
+- Modify: `docs/superpowers/plans/2026-12-10-s4-platform-rewrite.md`（本文件：把本任务与前 12 个任务的清单勾上）
 
 - [ ] **Step 1：跑全量 Rust 测试**
 
@@ -8189,6 +8470,8 @@ pnpm tauri dev
 8. 点「复制」→ 到记事本里 `Ctrl+V` → **粘出来的就是这一版的正文**；
 9. 点「导出 MD」→ 弹**保存对话框** → 选位置 → 得到一个 `.md` 文件，
    **打开看内容**：正文完整、可以直接发布；
+   **再点一次「导出 MD」→ 在对话框上点「取消」** → 界面弹的是一句**中性**的
+   「已取消导出」，**不是红色的「导出失败」**（Task 12 修的那条）；
 10. 点「重新生成」→ **重新调一次模型**（流式再走一遍），内容会变；
 11. 把正文改一个字 → 点「保存」→ **回到「平台版本」卡片，各 tab 回到「还没有版本」**
     （旧版本作废了——正文变了，旧稿就是过期稿）；
@@ -8393,6 +8676,8 @@ pnpm tauri dev
 | `src/pages/IpProfile.vue` 的两个新设置项的输入 | 同上。字段的往返在 `src/stores/__tests__/ip.test.ts` 里有覆盖 |
 | `commands/rewrite.rs` 的 `export_article`（写文件）与 `copy_to_clipboard`（写剪贴板） | 这两条要**真实的文件系统**与**系统剪贴板**，命令层还隔着 `tauri::AppHandle`（保存对话框）——端到端测试驱动不到。Task 7 这一轮把它们挪进 `spawn_blocking`，**只保证「不占着异步 worker 的线程」**，写文件与复制的逻辑本身逐字未改 |
 | Task 7 这一轮的 `arboard` 关默认 feature | 依赖少掉的是图像那条路（GDI 与 `image`），本项目只用 `set_text`——**没有图像路径可测**。纯文本路径与改动前逐字相同 |
+| Task 10 返工的 5 处（`openFor` 没文章时的提示 / `watch` 里 `varStore.reset()` / `onSave` 的 `savingId` 归属守卫 / 头部「正在生成…」兜底 / 流式分支前移） | 组件测试被全局约定第 5 条禁掉。**变异验证的结果如实记着**：删掉其中 4 处，`pnpm test` **照样全绿**（197 条），只有 `savingId` 那一处因为 `tsconfig` 的 `noUnusedLocals` 才被**编译期**拦下——**那不是行为测试** |
+| Task 12 的「保存对话框真的弹出来 → 用户点取消 → 界面弹中性提示」这条**端到端**链路 | 后端那一支由 `picked_path` 的单元测试钉住（`a_cancelled_save_dialog_is_not_an_error`），界面那句「已取消导出」由 store 层测试钉住；**中间那一段**（真的弹对话框、真的被取消）要**真实的桌面环境**，测不到 |
 | Step 5 的真机点击 | GUI 交互，只能人工做 |
 
 **不许把「没写自动化测试」这件事藏起来。**
