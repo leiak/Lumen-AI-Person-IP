@@ -472,4 +472,30 @@ describe('平台版本 store', () => {
     // **那一版不并进列表**：它属于一篇用户已经不看的东西。
     expect(store.variants).toHaveLength(0)
   })
+
+  it('用户取消保存对话框时用中性提示收场，不弹红色', async () => {
+    const store = useVariantStore()
+    vi.mocked(api.exportArticle).mockResolvedValue({ kind: 'cancelled' })
+    const done = await store.exportVariant(7, 'wechat')
+    expect(done).toBe(false)
+    expect(info).toHaveBeenCalledWith('已取消导出')
+    expect(toast).not.toHaveBeenCalled()
+    expect(ok).not.toHaveBeenCalled()
+  })
+
+  it('导出成功时弹成功提示', async () => {
+    const store = useVariantStore()
+    vi.mocked(api.exportArticle).mockResolvedValue({ kind: 'saved', path: 'D:/导出/公众号版.md' })
+    const done = await store.exportVariant(7, 'wechat')
+    expect(done).toBe(true)
+    expect(ok).toHaveBeenCalledWith('已导出 Markdown 文件')
+  })
+
+  it('导出真的失败时弹红色提示', async () => {
+    const store = useVariantStore()
+    vi.mocked(api.exportArticle).mockRejectedValue(new Error('写入文件失败'))
+    const done = await store.exportVariant(7, 'wechat')
+    expect(done).toBe(false)
+    expect(toast).toHaveBeenCalled()
+  })
 })

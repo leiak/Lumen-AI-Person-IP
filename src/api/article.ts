@@ -137,13 +137,29 @@ export const rewriteArticle = (articleId: number, platform: Platform) =>
   invokeApi<TaskRun>('rewrite_article', { articleId, platform })
 
 /**
- * 导出某个平台的版本为 `.md` 文件。返回写成功的绝对路径。
+ * 导出的结果：**写成功了**，还是**用户取消了**。
  *
- * **后端会弹保存对话框**让用户选位置——不弹框直接往固定目录写，
- * 用户找不到文件，也不敢让程序替他们决定往哪儿写。
+ * **取消不是错误**：用户点保存对话框的「取消」是正常操作，
+ * 弹一条红色的「导出失败」会让用户以为出了故障。
  */
-export const exportArticle = (articleId: number, platform: Platform) =>
-  invokeApi<string>('export_article', { articleId, platform })
+export type ExportOutcome =
+  | { kind: 'saved'; path: string }
+  | { kind: 'cancelled' }
+
+/**
+ * 导出某个平台的版本为 `.md` 文件。
+ *
+ * **后端在用户取消保存对话框时返回 `null`**——
+ * 那是「取消」，不是失败。这里把它翻译成 `{ kind: 'cancelled' }`，
+ * 与真正的失败（抛错）分开。
+ */
+export const exportArticle = async (
+  articleId: number,
+  platform: Platform,
+): Promise<ExportOutcome> => {
+  const path = await invokeApi<string | null>('export_article', { articleId, platform })
+  return path === null ? { kind: 'cancelled' } : { kind: 'saved', path }
+}
 
 /**
  * 把文本复制到系统剪贴板。

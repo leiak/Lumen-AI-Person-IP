@@ -25,6 +25,7 @@ use crate::infra::db::DbPool;
 use crate::infra::llm::{ChunkSink, LlmRequest, OpenAiCompatClient, TextGenerator};
 use crate::models::{Platform, PlatformVariant, Progress, TaskRun, VariantChunk, VariantReady};
 use crate::state::AppState;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
@@ -252,19 +253,38 @@ pub async fn get_variants(
     .map_err(|e| crate::error::blocked_task_failed("读取平台版本", &e))?
 }
 
+/// 保存对话框的结果 → 要写的路径。
+///
+/// **取消不是错误**：`None` → `Ok(None)`。
+/// 界面据此用一句**中性**提示收场，而不是弹一条红色的「导出失败」。
+fn picked_path(picked: Option<tauri_plugin_dialog::FilePath>) -> Result<Option<PathBuf>, String> {
+    match picked {
+        // **用户取消了保存对话框**：这不是错误。
+        None => Ok(None),
+        Some(p) => p.into_path().map(Some).map_err(|e| {
+            // **英文原文只进日志**：用户看到的是中文，细节留在 `tracing` 里。
+            tracing::debug!(error = %e, "解析保存位置失败");
+            "无法解析保存位置".to_string()
+        }),
+    }
+}
+
 /// 导出某个平台的版本为 `.md` 文件。
 ///
 /// **弹保存对话框让用户选位置**——不弹框直接往固定目录写，
 /// 用户找不到文件，也不敢让程序替他们决定往哪儿写。
 ///
 /// **返回写成功的绝对路径**（界面要回显给用户）。
+///
+/// **`Ok(None)` 是「用户取消了保存对话框」，不是错误**：
+/// 取消是正常操作，弹一条红色的「导出失败」会让用户以为出了故障。
 #[tauri::command]
 pub async fn export_article<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
     article_id: i64,
     platform: Platform,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     let pool = state.db().clone();
     let variant = {
         let p = pool.clone();
@@ -296,13 +316,11 @@ pub async fn export_article<R: Runtime>(
         });
     let picked = rx
         .await
-        .map_err(|_| "保存对话框没有返回结果".to_string())?
-        .ok_or_else(|| "没有选择保存位置".to_string())?;
-    let path = picked.into_path().map_err(|e| {
-        // **英文原文只进日志**：用户看到的是中文，细节留在 `tracing` 里。
-        tracing::debug!(error = %e, "解析保存位置失败");
-        "无法解析保存位置".to_string()
-    })?;
+        .map_err(|_| "保存对话框没有返回结果".to_string())?;
+    // **取消不是错误**：返回 `None`，界面用中性提示收场。
+    let Some(path) = picked_path(picked)? else {
+        return Ok(None);
+    };
 
     let md = rewrite::to_markdown(&variant);
     // **用 `io_error` 把系统原因映射成中文**：裸的 `std::io::Error`
@@ -316,7 +334,7 @@ pub async fn export_article<R: Runtime>(
     })
     .await
     .map_err(|e| crate::error::blocked_task_failed("写入文件", &e))??;
-    Ok(path.to_string_lossy().to_string())
+    Ok(Some(path.to_string_lossy().to_string()))
 }
 
 /// 把文本复制到系统剪贴板。
@@ -492,6 +510,7 @@ mod tests {
 
     use crate::models::{Article, IpProfile};
     use std::future::Future;
+    use std::path::PathBuf;
     use std::pin::Pin;
     use std::sync::Mutex;
 
@@ -985,5 +1004,28 @@ mod tests {
             obj.get("variant").unwrap().get("contentMd").unwrap(),
             "正文"
         );
+    }
+
+    /// **用户取消保存对话框不是错误**：返回 `Ok(None)`。
+    ///
+    /// **为什么这条要钉**：取消被当成错误的话，界面会弹一条红色的
+    /// 「导出失败: 没有选择保存位置」——用户以为出了故障。
+    #[test]
+    fn a_cancelled_save_dialog_is_not_an_error() {
+        let out = picked_path(None);
+        assert!(
+            matches!(out, Ok(None)),
+            "取消应返回 Ok(None)，实际: {out:?}"
+        );
+    }
+
+    /// 选中了路径 → 返回那个路径。
+    #[test]
+    fn a_picked_path_is_returned() {
+        let picked = tauri_plugin_dialog::FilePath::Path(PathBuf::from("D:/导出/公众号版.md"));
+        match picked_path(Some(picked)) {
+            Ok(Some(p)) => assert_eq!(p.to_string_lossy(), "D:/导出/公众号版.md"),
+            other => panic!("应返回选中的那个路径，实际: {other:?}"),
+        }
     }
 }

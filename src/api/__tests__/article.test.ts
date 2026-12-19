@@ -489,4 +489,17 @@ describe('api/article 平台改写的命令契约', () => {
     vi.mocked(invoke).mockResolvedValue(null as never)
     await expect(copyToClipboard('正文')).resolves.toBe(true)
   })
+
+  it('导出成功返回 saved', async () => {
+    vi.mocked(invoke).mockResolvedValue('D:/导出/知乎版.md' as never)
+    await expect(exportArticle(7, 'zhihu')).resolves.toEqual({
+      kind: 'saved',
+      path: 'D:/导出/知乎版.md',
+    })
+  })
+
+  it('用户取消保存对话框返回 cancelled（不是失败）', async () => {
+    vi.mocked(invoke).mockResolvedValue(null as never)
+    await expect(exportArticle(7, 'zhihu')).resolves.toEqual({ kind: 'cancelled' })
+  })
 })

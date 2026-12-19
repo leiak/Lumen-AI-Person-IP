@@ -748,10 +748,20 @@ export const useVariantStore = defineStore('variant', () => {
    * 导出某个平台的版本为 `.md` 文件。
    *
    * **后端会弹保存对话框**让用户选位置。
+   *
+   * **取消不是失败**：用户点「取消」是正常操作——
+   * 用中性提示收场，不弹红色。
    */
   async function exportVariant(id: number, platform: Platform): Promise<boolean> {
-    const path = await withToast(exportArticle(id, platform), '导出 Markdown')
-    if (!path) return false
+    // **`withToast` 把「出错」变成 `null`**；
+    // 「取消」在后端是**成功返回**（`Ok(None)`），
+    // 翻译成 `{ kind: 'cancelled' }` —— 两者**不会撞在一起**。
+    const outcome = await withToast(exportArticle(id, platform), '导出 Markdown')
+    if (!outcome) return false
+    if (outcome.kind === 'cancelled') {
+      toastInfo('已取消导出')
+      return false
+    }
     // **不回显路径**：Windows 的路径里有盘符冒号（`D:\…`），
     // 那是路径不是标点，但成功提示的口径是「不用半角冒号」——
     // 弹一句「已导出 Markdown 文件」就够，位置保存对话框已经说过了。
