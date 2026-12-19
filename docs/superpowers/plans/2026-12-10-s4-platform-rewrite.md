@@ -1852,7 +1852,8 @@ pub fn display_name(platform: Platform) -> &'static str {
 /// 链式 `.replace()` 会把**用户内容里**的占位符字面量吃掉——
 /// 例：人设描述里写「{domain}」，链式渲染的结果是「后端架构」，
 /// 用户写的字被静默改掉了。单遍渲染只在**原始模板**上找占位符。
-/// （`domain/prompt.rs` 的 `render` 就是单遍的；Task 6 会复用它。）
+/// （`domain/prompt.rs` 的 `render` 就是单遍的；**本模板由 `domain/rewrite.rs` 的
+/// `build_prompt` 交给它渲染**——不自己拼字符串、不自己替换。）
 ///
 /// **如果**改成链式 `.replace()`，**替换顺序就是契约的一部分**——
 /// 链式替换只会吃掉「先插入、后被替换」的值，换个顺序结论就变了。
@@ -1932,7 +1933,8 @@ mod tests {
 
     /// 模板里的占位符集合**恰好**是这 10 个。
     ///
-    /// **为什么要有这条**：Task 6 要按这些占位符逐个替换。
+    /// **为什么要有这条**：渲染时**按这些占位符逐个替换**
+    /// （`domain/rewrite.rs` 的 `build_prompt` 交给 `prompt::render` 做这件事）。
     /// 模板里多一个 `{tone}` 或少一个 `{ending}`，
     /// 字面量 `{tone}` 会**原样进到发给模型的提示词里**，而现在没有任何测试会红。
     #[test]
@@ -8986,12 +8988,16 @@ git commit -m "docs: S4 切片验收完成"
 //!
 //! **扫的是哪几种写法**（写法不止一种，**漏一种就等于没护栏**）：
 //! - **直接调用**：`tracing::` + `debug!` / `trace!`；
-//! - **成组导入后裸调**：`use tracing::{debug, warn};` 之后正文里裸写
-//!   `debug!(...)`——花括号里的 `debug` **不紧跟** `tracing::`，
-//!   按前缀匹配**抓不到**，整条放行；
-//! - **带别名的导入**：`use tracing::{debug as d};`——被导入的名字仍是低级别的；
 //! - **显式写出级别**：`tracing::event!` 里手工写低级别的 `Level::` 常量
-//!   ——绕开了宏名，扫宏名**扫不到它**，而它在 `Level::INFO` 下同样**一行都出不来**。
+//!   ——绕开了宏名，扫宏名**扫不到它**，而它在 `Level::INFO` 下同样**一行都出不来**；
+//! - **级别过滤器**：低级别的 `LevelFilter::` 常量（放到低级别为止 → 同样出不来）；
+//! - **导入低级别宏**：直接导入、成组导入、带别名导入、glob 导入、跨行导入、
+//!   `pub use` / `pub(crate) use`、前导 `::`。
+//!
+//! **注释与字符串不算违规**：`src/` 里有十来处注释写着
+//! 「低级别的事件一行都出不来」——那是**说明**，不是代码。
+//! 扫之前先把注释与字符串**遮蔽掉**（内容换成**空格**，行数与字节偏移不变），
+//! 否则一条解释性注释就会让护栏报红，维护者只好把规则改松。
 //!
 //! **级别怎么选**（这条护栏只管「出不来」，不管「该不该报」）：
 //! - **错误路径**（数据库失败、写盘失败、请求失败、钥匙串读不到）→ `warn!`：
@@ -9004,13 +9010,10 @@ use std::path::{Path, PathBuf};
 
 /// **要禁掉的字面量**，连同它在报错里用的名字。
 ///
-/// **为什么用拼接构造**：本文件自己也不能出现那个字面量——
-/// 哪天有人把扫描范围扩到 `tests/`，这个文件就会把自己当成违规者。
-/// （本文件在 `tests/` 下，扫的目录是 `src/`，本来扫不到自己；但拼接更稳。）
-///
-/// **为什么把「显式写出级别」也列进来**：它绕开了宏名——
-/// 只扫宏名的写法漏掉它，而它在钉死 `Level::INFO` 的 subscriber 下
-/// 同样**一行都出不来**，于是那句「英文原文只进日志」又成了一句假话。
+/// **为什么用拼接构造**：本文件自己不能出现那些**字面量**——
+/// marker 是拼出来的；后面自测用例里出现的那些**原始写法**是**被测输入**
+/// （不是 marker）。**扫描范围必须停在 `src/`**：这个文件在 `tests/` 下，
+/// 扫到它就会把自测输入当成违规。
 fn forbidden_literals() -> Vec<(String, String)> {
     vec![
         (
@@ -9029,59 +9032,431 @@ fn forbidden_literals() -> Vec<(String, String)> {
             "显式写出更低级别".to_string(),
             format!("Level::{}", "TRACE"),
         ),
+        (
+            "级别过滤器写成低级别".to_string(),
+            format!("{}::{}", "LevelFilter", "DEBUG"),
+        ),
+        (
+            "级别过滤器写成更低级别".to_string(),
+            format!("{}::{}", "LevelFilter", "TRACE"),
+        ),
     ]
 }
 
-/// **低级别的名字**：导入行里出现它们就算违规。
-///
-/// **为什么单列一份**：导入的检查是**逐行扫**的（见 [`scan_low_level_imports`]），
-/// 它按**标识符**切分，不按子串——`use tracing::debugger;` 不是低级别宏。
-fn low_level_names() -> [&'static str; 2] {
-    ["debug", "trace"]
+/// **字节是不是标识符的一部分**（字母、数字、下划线）。
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// **导入前缀**：`use tracing::` 开头的行才归这条管。
+/// **把一段内容换成空格**（**换行字节保留**）。
 ///
-/// **只认 `tracing::`**：`tracing_subscriber::...` 是**另一个 crate**，
-/// 不归这条管（它反而是 `lib.rs` 里装 subscriber 的那条路）。
-fn import_prefix() -> String {
-    format!("use {}::", "tracing")
-}
-
-/// **这段导入文本里有没有这个名字**（按**标识符**切，不按子串）。
-///
-/// `use tracing::{debug as d};` 里 `debug` 是个被导入的名字 → 命中；
-/// `use tracing::info;` 里没有 → 不命中。
-fn imported_contains_name(imported: &str, name: &str) -> bool {
-    imported
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|token| token == name)
-}
-
-/// **逐行扫**：`use tracing::` 开头的行里，导入的名字有没有低级别的。
-///
-/// **为什么不按前缀匹配**：成组导入里，`debug` 前面是 `{` 而不是 `tracing::`——
-/// 按前缀匹配抓不到，于是「导入低级别宏 + 裸写 `debug!(...)`」整条放行。
-/// 而 `debug!` 的事件在 `Level::INFO` 下**一行都出不来**。
-///
-/// **带别名的也算**：`use tracing::{debug as d};`——`debug` 仍是被导入的名字。
-///
-/// **返回的行号是 1 起**（与 [`line_of`] 一个口径）。
-fn scan_low_level_imports(raw: &str) -> Vec<(usize, &'static str)> {
-    let prefix = import_prefix();
-    let mut out = Vec::new();
-    for (idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        let Some(imported) = trimmed.strip_prefix(prefix.as_str()) else {
-            continue;
-        };
-        for name in low_level_names() {
-            if imported_contains_name(imported, name) {
-                out.push((idx + 1, name));
-                break;
-            }
+/// **为什么要保留换行**：行数变了 → 报错指的行号就全错了。
+fn blank_out(slice: &mut [u8]) {
+    for b in slice.iter_mut() {
+        if *b != b'\n' {
+            *b = b' ';
         }
     }
+}
+
+/// **块注释到哪儿结束**（`/* … */`，**支持嵌套**）。
+fn block_comment_end(bytes: &[u8], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut j = start;
+    while j < bytes.len() {
+        if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*') {
+            depth += 1;
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'/') {
+            depth = depth.saturating_sub(1);
+            j += 2;
+            if depth == 0 {
+                return j;
+            }
+            continue;
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
+/// **在 `i` 处是不是原始字符串**（`r"…"` / `r#"…"#`）——返回 `#` 的个数。
+///
+/// **不带「前一个字节不是标识符」的检查**：调用方自己判断
+/// （`br"…"` 的前一个字节是 `b`，那不是词首）。
+fn raw_string_hashes(bytes: &[u8], i: usize) -> Option<usize> {
+    let mut j = i + 1;
+    let mut hashes = 0usize;
+    while bytes.get(j) == Some(&b'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'"') {
+        Some(hashes)
+    } else {
+        None
+    }
+}
+
+/// **原始字符串到哪儿结束**（含结尾的引号与 `#`）。
+fn raw_string_end(bytes: &[u8], start: usize) -> usize {
+    let Some(hashes) = raw_string_hashes(bytes, start) else {
+        return start + 1;
+    };
+    let mut j = start + 1 + hashes + 1; // 跳过 r / # / 开头的引号
+    while j < bytes.len() {
+        if bytes[j] == b'"' {
+            let mut k = j + 1;
+            let mut cnt = 0usize;
+            while cnt < hashes && bytes.get(k) == Some(&b'#') {
+                cnt += 1;
+                k += 1;
+            }
+            if cnt == hashes {
+                return k;
+            }
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
+/// **普通字符串（含字节串）到哪儿结束**——**转义**要跳过去。
+fn normal_string_end(bytes: &[u8], start: usize) -> usize {
+    let mut j = start + 1;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => j += 2,
+            b'"' => return j + 1,
+            _ => j += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// **字符字面量到哪儿结束**；不是字符字面量（**生命周期**、标签）就返回 `None`。
+///
+/// **为什么要分清生命周期与字符字面量**：`<'a>` 里的 `'a` 不是字符字面量。
+/// 认错了会把后面一大段代码当成字符字面量遮蔽掉 → **规则静默失效**。
+fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut j = start + 1;
+    if j >= bytes.len() {
+        return None;
+    }
+    if bytes[j] == b'\\' {
+        // **转义**：`'\n'` / `'\''` / `'\u{1F600}'`
+        j += 1;
+        if bytes.get(j) == Some(&b'u') {
+            // `\u{…}`
+            if bytes.get(j + 1) != Some(&b'{') {
+                return None;
+            }
+            let mut k = j + 2;
+            while k < bytes.len() && bytes[k] != b'}' {
+                k += 1;
+            }
+            if bytes.get(k) == Some(&b'}') && bytes.get(k + 1) == Some(&b'\'') {
+                return Some(k + 2);
+            }
+            return None;
+        }
+        if bytes.get(j + 1) == Some(&b'\'') {
+            return Some(j + 2);
+        }
+        return None;
+    }
+    // **普通字符**：找到下一个引号，内容必须**恰好是一个字符**。
+    let mut k = j;
+    while k < bytes.len() && bytes[k] != b'\'' {
+        k += 1;
+    }
+    if k >= bytes.len() {
+        return None;
+    }
+    let one_char = std::str::from_utf8(&bytes[j..k])
+        .ok()
+        .is_some_and(|s| s.chars().count() == 1);
+    if one_char {
+        Some(k + 1)
+    } else {
+        None
+    }
+}
+
+/// **遮蔽**源码里的注释与字符串字面量：内容换成**空格**，
+/// **行数与字节偏移都不变**。
+///
+/// **为什么必须遮蔽**：`src/` 里有十来处注释解释「低级别的事件一行都出不来」——
+/// 那是**说明性文字**，不是代码。护栏在一条注释上报红，维护者就只剩两条路：
+/// 删掉解释，或把规则改松——而这条护栏存在的目的**正是**保护那些解释。
+///
+/// **为什么要保留行数与字节偏移**：报错要指**行号**。
+/// 只把字节换成空格（换行字节保留）→ 行数不变、偏移不变，
+/// `line_of` 仍然算得出正确的行。
+///
+/// **遮蔽哪些**：行注释、块注释（含嵌套）、普通字符串、字节字符串、
+/// 原始字符串（`r"…"` / `r#"…"#`）、字符字面量。
+/// **代码一个字都不动**——那正是要扫的东西。
+fn mask_comments_and_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            // **行注释**：到行尾为止。
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            blank_out(&mut out[start..i]);
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i = block_comment_end(bytes, i);
+            blank_out(&mut out[start..i]);
+        } else if b == b'r'
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && raw_string_hashes(bytes, i).is_some()
+        {
+            let start = i;
+            i = raw_string_end(bytes, i);
+            blank_out(&mut out[start..i]);
+        } else if b == b'b'
+            && bytes.get(i + 1) == Some(&b'r')
+            && raw_string_hashes(bytes, i + 1).is_some()
+        {
+            let start = i;
+            i = raw_string_end(bytes, i + 1);
+            blank_out(&mut out[start..i]);
+        } else if b == b'b' && bytes.get(i + 1) == Some(&b'"') {
+            let start = i;
+            i = normal_string_end(bytes, i + 1);
+            blank_out(&mut out[start..i]);
+        } else if b == b'"' {
+            let start = i;
+            i = normal_string_end(bytes, i);
+            blank_out(&mut out[start..i]);
+        } else if b == b'\'' {
+            match char_literal_end(bytes, i) {
+                Some(end) => {
+                    blank_out(&mut out[i..end]);
+                    i = end;
+                }
+                // **生命周期 / 标签**：不是字符串，原样留着。
+                None => i += 1,
+            }
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(out).expect("遮蔽只把字节换成空格，UTF-8 结构不变")
+}
+
+/// **一条 `use` 语句到哪儿结束**（返回分号的下标）。
+///
+/// **为什么要按花括号深度找**：use 语句的花括号可能**跨行**、可能**嵌套**
+/// （`use tracing::{a::{b, c}, d};`）。
+///
+/// **为什么在没有花括号时遇换行就放弃**：那多半不是一条 use 语句；
+/// 不放弃就会一路扫到文件末尾，把后面的代码当成这条语句的一部分。
+fn use_statement_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut j = from;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => return Some(j),
+            b'\n' if depth == 0 => return None,
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// **在 `s` 里找第一个**顶层**的 `::`**（花括号里的不算）。
+fn find_top_level_double_colon(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 && bytes.get(i + 1) == Some(&b':') => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// **把一条列表拆成顶层条目**（`{a::{b, c}, d}` → `["a::{b, c}", "d"]`）。
+fn split_top_level_items(s: &str) -> Vec<String> {
+    let s = s.trim();
+    let inner = s
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or(s);
+    let mut items = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for ch in inner.chars() {
+        match ch {
+            '{' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                items.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        items.push(cur.trim().to_string());
+    }
+    items
+}
+
+/// **去掉别名**（`debug as d` → `debug`）。
+fn strip_alias(item: &str) -> &str {
+    let bytes = item.as_bytes();
+    let mut depth = 0i32;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b' ' if depth == 0 && item[i..].starts_with(" as ") => return item[..i].trim(),
+            _ => {}
+        }
+    }
+    item.trim()
+}
+
+/// **一个条目（已去掉别名）判不判违规**。
+fn low_level_item(item: &str) -> Option<String> {
+    let item = strip_alias(item);
+    let item = item.trim();
+    if item.is_empty() {
+        return None;
+    }
+    // **更深的路径**（`tracing::field::debug`）：那是**字段格式化宏**
+    // （`info!(x = debug(&v))` 用的那个），**不是**低级别事件 → 不算违规。
+    // 更深的 glob（`tracing::field::*`）同理：它带进来的是字段助手，不是事件宏。
+    if item.contains("::") {
+        return None;
+    }
+    // **glob**：`use tracing::*;` 把低级别的事件宏也带进来了。
+    if item.contains('*') {
+        return Some("用 glob 导入了低级别宏".to_string());
+    }
+    match item {
+        "debug" => Some("导入了低级别宏 debug".to_string()),
+        "trace" => Some("导入了低级别宏 trace".to_string()),
+        _ => None,
+    }
+}
+
+/// **这条 use 语句有没有把低级别宏引进来了**。
+fn low_level_in_use(stmt: &str) -> Option<String> {
+    let s = stmt.trim();
+    // **前导 `::`**（`use ::tracing::debug;`）
+    let s = s.strip_prefix("::").unwrap_or(s).trim();
+    if s.is_empty() {
+        return None;
+    }
+    // **顶层列表**（`use {tracing::debug, x};`）：逐项再判一次。
+    if s.starts_with('{') {
+        for item in split_top_level_items(s) {
+            if let Some(reason) = low_level_in_use(&item) {
+                return Some(reason);
+            }
+        }
+        return None;
+    }
+    let (base, rest) = match find_top_level_double_colon(s) {
+        Some(i) => (s[..i].trim(), s[i + 2..].trim()),
+        None => (s, ""),
+    };
+    // **只认 `tracing`**：`tracing_subscriber::…` 是**另一个 crate**。
+    if base != "tracing" {
+        return None;
+    }
+    // `use tracing;` 引进的是 crate 本身，不是低级别宏。
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.starts_with('{') {
+        for item in split_top_level_items(rest) {
+            if let Some(reason) = low_level_item(&item) {
+                return Some(reason);
+            }
+        }
+        return None;
+    }
+    low_level_item(rest)
+}
+
+/// **找出所有 `use` 语句**，逐条判断有没有把低级别宏引进来了。
+///
+/// **为什么是语句级而不是行级**：行级匹配漏四种写法——
+/// **跨行**（rustfmt 在列表超长时就会折行）、`pub use`、`pub(crate) use`、
+/// `use ::tracing::…`，以及 **glob**（`use tracing::*;` 之后正文里裸写
+/// `debug!(…)`——那是**唯一一条两条规则同时漏**的写法）。
+///
+/// **可见性前缀**（`pub` / `pub(crate)` / `pub(super)`）在 `use` **之前**，
+/// 所以从 `use` 词开始拼就自动把它们排除了。
+fn scan_use_statements(src: &str) -> Vec<(usize, String)> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let is_use = bytes[i] == b'u'
+            && bytes[i..].starts_with(b"use")
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && !bytes.get(i + 3).is_some_and(|c| is_ident_byte(*c));
+        if !is_use {
+            i += 1;
+            continue;
+        }
+        let stmt_start = i + 3;
+        let Some(end) = use_statement_end(bytes, stmt_start) else {
+            i = stmt_start;
+            continue;
+        };
+        if let Some(reason) = low_level_in_use(&src[stmt_start..end]) {
+            out.push((i, reason));
+        }
+        i = end;
+    }
+    out
+}
+
+/// **在一段源码里找出所有低级别违规**（字节偏移 + 原因）。
+///
+/// **注释与字符串先遮蔽**：说明性文字不算违规。
+fn find_violations(src: &str) -> Vec<(usize, String)> {
+    let masked = mask_comments_and_strings(src);
+    let mut out = Vec::new();
+    for (label, literal) in forbidden_literals() {
+        let mut from = 0usize;
+        while let Some(rel) = masked[from..].find(literal.as_str()) {
+            let at = from + rel;
+            out.push((at, label.clone()));
+            from = at + literal.len();
+        }
+    }
+    for (at, reason) in scan_use_statements(&masked) {
+        out.push((at, reason));
+    }
+    out.sort();
     out
 }
 
@@ -9127,7 +9502,6 @@ fn src_下不许有低级别事件() {
         "src/lib.rs 必须被扫到（subscriber 的级别就钉在它身上），实际扫到的文件: {files:?}"
     );
 
-    let literals = forbidden_literals();
     let mut violations: Vec<String> = Vec::new();
     for path in &files {
         let raw = std::fs::read_to_string(path).expect("读 Rust 源文件");
@@ -9136,26 +9510,11 @@ fn src_下不许有低级别事件() {
             .unwrap_or(path.as_path())
             .to_string_lossy()
             .into_owned();
-
-        // **写法一：直接调用低级别的宏**（`tracing::` + `debug!` / `trace!`），
-        // 以及**写法四：显式写出低级别的级别常量**。
-        for (label, literal) in &literals {
-            let mut from = 0usize;
-            while let Some(rel) = raw[from..].find(literal.as_str()) {
-                let at = from + rel;
-                violations.push(format!(
-                    "{rel_path}:{} ({label})",
-                    line_of(&raw, at)
-                ));
-                from = at + literal.len();
-            }
-        }
-
-        // **写法二与写法三：成组导入 / 带别名导入低级别的宏**。
-        // 按前缀匹配抓不到它们（花括号里的名字不紧跟 `tracing::`），
-        // 所以这一条是**逐行扫**出来的。
-        for (line, name) in scan_low_level_imports(&raw) {
-            violations.push(format!("{rel_path}:{line} (导入了低级别宏 {name})"));
+        for (at, reason) in find_violations(&raw) {
+            violations.push(format!(
+                "{rel_path}:{} ({reason})",
+                line_of(&raw, at)
+            ));
         }
     }
     // **先排序**：扫描顺序不保证稳定 → 报错信息必须可复现。
@@ -9170,6 +9529,84 @@ fn src_下不许有低级别事件() {
          改用 `warn!`（错误路径）或 `info!`（例行事件）。\
          违规位置: {violations:?}"
     );
+}
+
+/// **规则自测：这些写法必须被护栏命中。**
+///
+/// **为什么要有**：哪天有人把 marker 拼错（少个叹号），规则会**静默匹配不到
+/// 任何东西** → 护栏全绿而实际已失效。上面那条自证断言只证明「扫到文件了」，
+/// 证明不了「规则还在工作」。
+///
+/// **这些用例不读仓库文件**：只把**假字符串**喂给检测函数。
+#[test]
+fn 规则自测_这些写法必须命中() {
+    let cases: &[(&str, &str)] = &[
+        ("use tracing::debug;", "直接导入"),
+        ("use tracing::{debug, warn};", "成组导入"),
+        ("use tracing::{debug as d};", "带别名的成组导入"),
+        ("use tracing::*;", "glob 导入"),
+        (
+            "use tracing::{\n    debug,\n    warn,\n};",
+            "跨行导入（rustfmt 折行）",
+        ),
+        ("pub use tracing::debug;", "pub 导入"),
+        ("pub(crate) use tracing::debug;", "pub(crate) 导入"),
+        ("use ::tracing::debug;", "前导 :: 的导入"),
+        ("use tracing::{self, debug};", "带 self 的成组导入"),
+        (
+            "tracing::event!(tracing::Level::DEBUG, \"x\")",
+            "显式写出级别",
+        ),
+        (
+            "tracing::level_filters::LevelFilter::DEBUG",
+            "级别过滤器",
+        ),
+    ];
+    for (src, why) in cases {
+        assert!(
+            !find_violations(src).is_empty(),
+            "这条写法必须被护栏命中：{why} —— 源码：{src}"
+        );
+    }
+}
+
+/// **规则自测：这些写法**不该**被护栏命中。**
+///
+/// **为什么要钉住「不命中」**：护栏一旦开始误伤，维护者的第一反应是
+/// **把规则改松**——那时比没有护栏更糟（它还在，只是已经不拦人了）。
+#[test]
+fn 规则自测_这些写法不该命中() {
+    let cases: &[(&str, &str)] = &[
+        ("use tracing::info;", "info 不是低级别"),
+        ("use tracing::debugger;", "debugger 不是 debug"),
+        ("use tracing_subscriber::fmt;", "另一个 crate"),
+        (
+            "use tracing::field::debug;",
+            "字段格式化宏，不是低级别事件",
+        ),
+        (
+            "// use tracing::debug;\nfn f() {}",
+            "注释里的导入不是导入",
+        ),
+        (
+            "let s = \"tracing::debug!\";",
+            "字符串里的写法不是代码",
+        ),
+        (
+            "// tracing::debug! 的事件一行都出不来\nfn f() {}",
+            "注释里的写法是说明，不是代码",
+        ),
+        (
+            "// 在 Level::DEBUG 下它一行都出不来\nfn f() {}",
+            "注释里的级别常量是说明，不是代码",
+        ),
+    ];
+    for (src, why) in cases {
+        assert!(
+            find_violations(src).is_empty(),
+            "这条写法不该被护栏命中：{why} —— 源码：{src}"
+        );
+    }
 }
 ```
 
@@ -9235,6 +9672,117 @@ placeholder 写的是「逗号分隔」，而它走的是 `domain/banned.rs` 的
 | S3 计划书「补丁包 R」表 P2-17 行 | 假话删干净了，但丢了指向病灶的指针 → 补回「（**作废**分支里那行恒假的守卫）」，与总览同一行口径一致 |
 | S3 计划书「补丁包 R」表 P2-20 行 | 把 S4 才有的第三个文件写成了 S3 当时就有的 → 保留 S3 当时的历史叙述（两个文件），补一句「S4 又新建了 `src/stores/variant.ts`，抄了第三份」 |
 | 总览计划的主人表 | 漏了 P1-7 / P1-9 两条 → 补两行，「挂在」写 S5 |
-| 总览计划的切片表 S4 那一行 | 「已验收」说得太满（真机验证那一步**未执行**）→ 改成「✅ 已验收（573 Rust + 202 前端测试）· 真机：启动与界面已验，**模型链路**待人工」。**不许**把本文件 Step 5 那个勾打上 |
+| 总览计划的切片表 S4 那一行 | 「已验收」说得太满（真机验证那一步**未执行**）→ 改成「✅ 已验收（575 Rust + 202 前端测试）· 真机：启动与界面已验，**模型链路**待人工」。**不许**把本文件 Step 5 那个勾打上 |
 
-> **Rust 测试的条数从 572 变成 573**：多出来的是新加的那条日志级别护栏。
+> **Rust 测试的条数从 572 变成 575**：多出来的是新加的那条日志级别护栏，
+> 以及复审给它加的 2 条规则自测。
+
+### 4. 终审复查（第二轮）：护栏的覆盖面与 doc 措辞
+
+终审复查的结论是「可合并、必须改 = 无」，但对**护栏这一处**又提了 2 条「该改」
++ 3 条建议，外加 1 处 doc 措辞。这一轮把它们逐条修掉。
+
+#### 4.1 字面量扫描**误伤注释与字符串**（该改 1）
+
+`src/` 里有 **9 处**注释解释「低级别的事件一行都出不来」
+（`lib.rs:40-41`、`error.rs:17-18`、`infra/config.rs:230-231`、`infra/db.rs:229-230`、
+`infra/keyring.rs:14-15`、`domain/collector.rs:46-47`、`commands/rewrite.rs:267-268`
+与 `:360-361`）。今天写的是**裸的宏名**（不含 `tracing::` 前缀）所以不触发；
+**一字之差**改成更精确的写法，护栏就会在**一条注释**上报红——
+维护者只剩两条路：删掉解释注释，或把规则改松。而这条护栏存在的目的
+**正是**保护这些解释。
+
+改法：**扫之前先把注释与字符串遮蔽掉**——内容换成**空格**，换行字节保留 →
+**行数与字节偏移都不变** → 报错指的行号仍然对得上。
+遮蔽覆盖：行注释、块注释（含嵌套）、普通字符串、字节字符串、
+原始字符串（`r"…"` / `r#"…"#`）、字符字面量。
+**字符字面量与生命周期要分清**：`<'a>` 里的 `'a` 不是字符字面量，
+认错了会把后面一大段代码遮蔽掉 → 规则**静默失效**。
+**导入扫描也用遮蔽后的文本**——否则注释里写一句 `use tracing::debug;`
+也会被当成真导入。
+
+#### 4.2 导入扫描漏掉 glob / 跨行 / `pub use` / `use ::`（该改 2）
+
+行级匹配漏四种**完整逃逸**：
+
+| 漏掉的写法 | 为什么行级抓不到 |
+|---|---|
+| `use tracing::*;` + 正文裸写低级别宏 | **唯一一条两条规则同时漏的**：导入行按标识符切分只剩 `*`；裸写的宏名不含 `tracing::` 前缀 |
+| 跨行 `use tracing::{` / `debug,` / `};` | 第 1 行去掉前缀只剩 `{`，第 2 行不以 `use tracing::` 开头。**这不是理论形态**：rustfmt 在列表超长时就会折行 |
+| `pub use tracing::debug;` / `pub(crate) use tracing::debug;` | 行首不是 `use tracing::` |
+| `use ::tracing::debug;` | 同上 |
+
+改法：导入扫描改成**语句级**——在遮蔽后的文本里找所有 `use` **词**，
+从那里**按花括号深度一直拼到 `;`**；剥掉前导 `::`；
+再判这条 use 的路径是不是 `tracing::…`：
+路径**正好**是 `tracing::debug` / `tracing::trace` → 违规；
+路径**含 glob `*`** → 违规（glob 把低级别的事件宏也带进来了）；
+路径**更深**的（如 `tracing::field::debug`）→ **不**违规。
+
+#### 4.3 `tracing::field::debug` 是误伤（建议 1，该修）
+
+`tracing::field::debug` 是**字段格式化宏**（`info!(x = debug(&v))` 用的那个），
+**不是**低级别事件。上面「路径更深的不违规」天然解决它，
+并由自测用例「规则自测_这些写法不该命中」钉住。
+
+#### 4.4 `LevelFilter::DEBUG` 漏网（建议 2，该修）
+
+`Level::DEBUG` **不是** `LevelFilter::DEBUG` 的子串（「Level」后面跟的是「Filter」）
+→ 放行；但它同样是低级别（放到 `DEBUG` 为止，比 `Level::INFO` 低 →
+一样一行都出不来）。marker 名单补上这一形式（`TRACE` 一并补，
+同样用 `format!` 拼出来，那个字面量不许出现在护栏文件里）。
+
+#### 4.5 给护栏加**规则自测**（建议 3，该修）
+
+三条规则全靠**手工变异**验证——哪天有人把 marker 拼错（少个叹号），
+规则会**静默匹配不到任何东西** → 护栏全绿而实际已失效。
+自证断言只证明「扫到文件了」，证明不了「规则还在工作」。
+
+在同一个文件里加两条 `#[test]`（**不读仓库文件**，只把**假字符串**喂给检测函数）：
+
+- 「规则自测_这些写法必须命中」（11 条）：直接导入、成组导入、带别名的成组导入、
+  glob 导入、跨行导入、`pub use`、`pub(crate) use`、前导 `::`、
+  带 `self` 的成组导入、显式写出级别、级别过滤器；
+- 「规则自测_这些写法不该命中」（8 条）：`info`、`debugger`、
+  另一个 crate（`tracing_subscriber`）、字段格式化宏（`tracing::field::debug`）、
+  注释里的导入、字符串里的写法、注释里的宏名、注释里的级别常量。
+
+#### 4.6 doc 措辞（终审判定「要改」）
+
+`src-tauri/src/domain/platform.rs:106` 那句「（`domain/prompt.rs` 的 `render`
+就是单遍的；Task 6 会复用它。）」**时态是假的**：Task 6 早已完成、
+而且**确实在复用**。改成：
+
+> （`domain/prompt.rs` 的 `render` 就是单遍的；**本模板由 `domain/rewrite.rs` 的
+> `build_prompt` 交给它渲染**——不自己拼字符串、不自己替换。）
+
+同文件 `:186` 那句「**为什么要有这条**：Task 6 **要**按这些占位符逐个替换。」
+同口径改成「渲染时**按这些占位符逐个替换**（`domain/rewrite.rs` 的 `build_prompt`
+交给 `prompt::render` 做这件事）」。
+
+#### 4.7 变异验证（11 条，逐条来）
+
+全部插在 `src/infra/config.rs` 里（插的都是**能编译**的真代码），
+每次都用 `cp` 备份还原（**不许** `git checkout --`），
+还原后 `diff` 与备份**逐字一致**。
+
+| # | 插进去的东西 | 期望 | 实际 |
+|---|---|---|---|
+| 1 | glob 导入 + 正文裸写低级别宏 | 变红 | 红：`src\infra\config.rs:704 (用 glob 导入了低级别宏)` |
+| 2 | 跨行 `use tracing::{` / `debug,` / `};` | 变红 | 红：`…:704 (导入了低级别宏 debug)` |
+| 3 | `pub use tracing::debug;` | 变红 | 红：`…:702 (导入了低级别宏 debug)` |
+| 4 | `use ::tracing::debug;` | 变红 | 红：`…:704 (导入了低级别宏 debug)` |
+| 5 | `tracing::event!(tracing::Level::DEBUG, "x");` | 变红 | 红：`…:704 (显式写出低级别)` |
+| 6 | `tracing::level_filters::LevelFilter::DEBUG` | 变红 | 红：`…:704 (级别过滤器写成低级别)` |
+| 7 | 注释里写「`tracing::debug!` 的事件一行都出不来」 | **保持绿** | 绿（3 passed） |
+| 8 | 注释里写「在 `Level::DEBUG` 下它一行都出不来」 | **保持绿** | 绿（3 passed） |
+| 9 | 注释里写「`use tracing::debug;`」 | **保持绿** | 绿（3 passed） |
+| 10 | 字符串里含 `tracing::debug!` | **保持绿** | 绿（3 passed） |
+| 11 | `use tracing::field::debug;`（真被用上） | **保持绿** | 绿（3 passed） |
+
+#### 4.8 门禁
+
+`cargo test -j 1` → 退出码 0，**575 passed / 0 failed**（比上一轮的 573 多 2 条：
+护栏自己的两条规则自测）；`cargo clippy --all-targets -j 1 -- -D warnings` → 退出码 0；
+`pnpm exec vue-tsc --noEmit` → 退出码 0；`pnpm exec vitest run` → 退出码 0，202 passed；
+`sync_plan_code.py --check` → 退出码 0。
