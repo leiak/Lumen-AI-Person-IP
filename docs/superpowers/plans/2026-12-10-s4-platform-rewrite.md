@@ -7131,7 +7131,9 @@ async function onSave() {
             `<div key="1">`，所有壳子的 key 都一样；条件渲染的子元素会把它变成
             Comment，打断头尾同步，让剩下的壳子落进重复键检查那条分支 →
             开发期报「Duplicate keys found during update」。
-            本页正文那一栏也是用普通 div 的，理由相同。
+            本页「正文」那张卡片里的标题、正文、提示三块也是用普通 div 的，理由相同。
+            （**这张卡片本身是中间那栏 `n-space` 的直接子元素**——
+            但它是**无条件渲染**的，不会变成 Comment，也就不会打断头尾同步。）
           -->
           <n-tabs
             :value="activePlatform"
