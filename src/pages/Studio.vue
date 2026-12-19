@@ -1,14 +1,19 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { NAlert, NButton, NCard, NEmpty, NInput, NSpace, NTag, NText } from 'naive-ui'
+import { NAlert, NButton, NCard, NEmpty, NInput, NSpace, NTabPane, NTabs, NTag, NText } from 'naive-ui'
 import { useArticleStore } from '../stores/article'
 import { useIpStore } from '../stores/ip'
 import { useMaterialStore } from '../stores/material'
+import { useVariantStore } from '../stores/variant'
+import { PLATFORMS } from '../api/article'
+import { PLATFORM_LABELS } from '../types/models'
+import type { Platform } from '../types/models'
 import { toastError } from '../api/client'
 
 const ip = useIpStore()
 const mat = useMaterialStore()
 const art = useArticleStore()
+const varStore = useVariantStore()
 
 /**
  * 正文编辑框的 DOM 引用。
@@ -134,6 +139,46 @@ const qcTag = computed<{ type: 'error' | 'warning' | 'success'; text: string }>(
   if (qcRows.value.some((r) => r.state === 'warn')) return { type: 'warning', text: '需确认' }
   return { type: 'success', text: '通过' }
 })
+
+/** 当前选中的平台。 */
+const activePlatform = ref<Platform>('wechat')
+
+/**
+ * 正在生成的那个平台的显示名（**没有在生成时是空串**）。
+ *
+ * **为什么在脚本里算**：模板里写
+ * `PLATFORM_LABELS[varStore.streamingPlatform]` 要先判空再取下标，
+ * 而 `varStore.streamingPlatform` 是 `Platform | null`——
+ * 判空与取下标分成两次属性访问，类型收窄不一定认。
+ */
+const streamingLabel = computed(() =>
+  varStore.streamingPlatform ? PLATFORM_LABELS[varStore.streamingPlatform] : '',
+)
+
+/**
+ * 四个平台各自的展示数据。
+ *
+ * **为什么预先拼好**：模板里直接写 `varStore.variantOf(p)!.title` 会带
+ * 非空断言（`!`），而模板表达式里的 `!` 靠的是 TS 的编译期处理，
+ * 不如在脚本里算干净。**模板里只读普通字段。**
+ */
+const platformCards = computed(() =>
+  PLATFORMS.map((p) => {
+    const v = varStore.variantOf(p)
+    return {
+      platform: p,
+      label: PLATFORM_LABELS[p],
+      /** 这一版已经生成好了。 */
+      hasVersion: v !== undefined,
+      title: v?.title ?? '',
+      contentMd: v?.contentMd ?? '',
+      wordCount: v?.wordCount ?? 0,
+      /** 这一版正在流式产出。 */
+      streaming: varStore.streamingPlatform === p,
+      streamingText: varStore.streamingPlatform === p ? varStore.streaming : '',
+    }
+  }),
+)
 
 /**
  * 当前编辑框里的内容与库里那篇**是不是不一样**。
@@ -277,7 +322,12 @@ async function onSave() {
   }
   saving.value = true
   try {
-    await art.save(draftTitle.value, draftBody.value)
+    const ok = await art.save(draftTitle.value, draftBody.value)
+    // **保存成功 → 旧的平台版本作废**：
+    // 后端 `save_draft` 会清掉 `article.variants` 那一列（正文变了，
+    // 旧稿就是过期稿）。前端不清的话，界面显示的还是旧正文改出来的那几版，
+    // 用户一点「复制」复制到的是**已经不对了**的稿子。
+    if (ok) varStore.invalidate()
   } finally {
     saving.value = false
   }
@@ -313,6 +363,74 @@ async function onRewrite() {
   }
   await art.rewriteSection(start, end)
 }
+
+/**
+ * 打开某个平台的版本（**有缓存就不调模型**）。
+ *
+ * **切 tab 就调它**：产品决定是「点哪个平台才调一次模型」——
+ * 用户点开小红书这一版就是要它。**有缓存就直接复用**（不再花钱）。
+ */
+async function openFor(p: Platform): Promise<void> {
+  const id = art.current?.id
+  if (id == null) return
+  await varStore.openPlatform(id, p)
+}
+
+/**
+ * tab 切换。
+ *
+ * **不用 `v-model:value`**：`n-tabs` 的值类型是 `string | number`，
+ * 而平台是四个字面量的联合类型——用 `v-model` 的话，
+ * 更新事件给回来的是 `string`，赋给 `Ref<Platform>` 过不了类型检查。
+ * 这里改成 `:value` + `@update:value`，并且**只认那四个平台**
+ * （别的值直接忽略，不去硬转）。
+ */
+function onTabChange(v: string): void {
+  const p = PLATFORMS.find((x) => x === v)
+  if (!p) return
+  activePlatform.value = p
+  void openFor(p)
+}
+
+/** 重新生成某个平台的版本（**总是调模型**）。 */
+async function onRegenerate(p: Platform): Promise<void> {
+  const id = art.current?.id
+  if (id == null) {
+    toastError('先打开一篇文章')
+    return
+  }
+  await varStore.regenerate(id, p)
+}
+
+/** 复制某个平台的版本。 */
+async function onCopy(p: Platform): Promise<void> {
+  await varStore.copyVariant(p)
+}
+
+/** 导出某个平台的版本为 `.md` 文件。 */
+async function onExport(p: Platform): Promise<void> {
+  const id = art.current?.id
+  if (id == null) {
+    toastError('先打开一篇文章')
+    return
+  }
+  await varStore.exportVariant(id, p)
+}
+
+/**
+ * 打开文章时读它已缓存的平台版本。
+ *
+ * **为什么读缓存**：点某个平台时如果已经有那一版，**直接显示**，
+ * 不重复调模型（用户已经付过一次钱了）。
+ */
+watch(
+  () => art.current?.id,
+  (id) => {
+    if (id == null) return
+    void varStore.loadVariants(id)
+  },
+  { immediate: true },
+)
 </script>
 
 <template>
@@ -519,6 +637,85 @@ async function onRewrite() {
             <n-text depth="3" style="display: block">{{ qcNote }}</n-text>
           </n-space>
           <n-text v-else depth="3">还没有质检报告</n-text>
+        </n-card>
+
+        <n-card title="平台版本" size="small">
+          <template #header-extra>
+            <n-text v-if="varStore.rewriting" depth="3" style="font-size: 12px">
+              正在生成{{ streamingLabel }}版
+            </n-text>
+          </template>
+
+          <!--
+            **这里用普通 div，不用 `n-space`**：`n-space` 给每一个子元素都包一层
+            `<div key="1">`，所有壳子的 key 都一样；条件渲染的子元素会把它变成
+            Comment，打断头尾同步，让剩下的壳子落进重复键检查那条分支 →
+            开发期报「Duplicate keys found during update」。
+            本页「正文」那张卡片里的标题、正文、提示三块也是用普通 div 的，理由相同。
+            （**这张卡片本身是中间那栏 `n-space` 的直接子元素**——
+            但它是**无条件渲染**的，不会变成 Comment，也就不会打断头尾同步。）
+          -->
+          <n-tabs
+            :value="activePlatform"
+            type="line"
+            size="small"
+            @update:value="onTabChange"
+          >
+            <n-tab-pane
+              v-for="c in platformCards"
+              :key="c.platform"
+              :name="c.platform"
+              :tab="c.label"
+            >
+              <div style="display: flex; flex-direction: column; gap: 8px">
+                <!-- **已经有那一版** -->
+                <template v-if="c.hasVersion">
+                  <div style="display: flex; gap: 8px; align-items: center">
+                    <n-text strong>{{ c.title }}</n-text>
+                    <n-tag size="small">{{ c.wordCount }} 字</n-tag>
+                  </div>
+                  <n-text
+                    depth="3"
+                    style="white-space: pre-wrap; max-height: 320px; overflow: auto"
+                  >{{ c.contentMd }}</n-text>
+                  <div style="display: flex; gap: 8px">
+                    <n-button size="small" @click="onCopy(c.platform)">复制</n-button>
+                    <n-button size="small" @click="onExport(c.platform)">导出 MD</n-button>
+                    <n-button
+                      size="small"
+                      :loading="varStore.rewriting && varStore.streamingPlatform === c.platform"
+                      @click="onRegenerate(c.platform)"
+                    >
+                      重新生成
+                    </n-button>
+                  </div>
+                </template>
+
+                <!-- **正在流式产出这一版** -->
+                <template v-else-if="c.streaming">
+                  <n-text depth="3" style="white-space: pre-wrap">{{ c.streamingText }}</n-text>
+                  <n-text depth="3">正在生成…</n-text>
+                </template>
+
+                <!-- **这一版还没有** -->
+                <template v-else>
+                  <n-text depth="3">这个平台还没有版本</n-text>
+                  <n-button
+                    size="small"
+                    type="primary"
+                    :disabled="varStore.rewriting"
+                    @click="openFor(c.platform)"
+                  >
+                    生成{{ c.label }}版
+                  </n-button>
+                </template>
+              </div>
+            </n-tab-pane>
+          </n-tabs>
+
+          <n-alert v-if="varStore.lastError" type="error" :show-icon="false">
+            {{ varStore.lastError }}
+          </n-alert>
         </n-card>
       </n-space>
     </div>
