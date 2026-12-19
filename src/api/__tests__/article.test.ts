@@ -1,5 +1,4 @@
 import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -26,7 +25,13 @@ import {
   VARIANT_EVENT,
   VARIANT_READY_EVENT,
 } from '../article'
-import { PLATFORM_LABELS, type Platform } from '../../types/models'
+import {
+  PLATFORM_LABELS,
+  type Platform,
+  type StreamChunk,
+  type VariantChunk,
+  type VariantReady,
+} from '../../types/models'
 
 /**
  * IPC 契约护栏：命令名与参数键不得漂移。
@@ -299,20 +304,74 @@ describe('api/article 质检报告解析', () => {
  *
  * **这份 fixture 是 Rust 与前端共用的**（`src-tauri/tests/fixtures/stream_contract.json`）：
  * 后端那几个纯函数（`stream_chunk` / `variant_chunk` / `variant_ready`）的输出
- * 逐字等于它，前端这边对着**同一个文件**断言——
- * 改一边，另一边就红。
+ * 逐字等于它，前端这边对着**同一个文件**断言。
+ *
+ * **红的方向**：改 fixture → **两边同时红**；
+ * 改 Rust 实现 → **Rust 侧先红**，改完 fixture 前端侧才跟着红。
  */
-const CONTRACT_PATH = resolve(
-  process.cwd(),
-  'src-tauri/tests/fixtures/stream_contract.json',
+
+/**
+ * **路径不依赖 `process.cwd()`**。
+ *
+ * 用 `process.cwd()` 的话，从别的目录跑测试会**整个文件加载失败**，
+ * 报错只说「fixture 不见了」，不会说「你跑错目录了」。
+ * `import.meta.url` 是**这个测试文件自己的位置**，与 cwd 无关。
+ */
+const CONTRACT_PATH = new URL(
+  '../../../src-tauri/tests/fixtures/stream_contract.json',
+  import.meta.url,
 )
 
 const contract = JSON.parse(readFileSync(CONTRACT_PATH, 'utf-8')) as {
   events: { stream: string; variant: string; variantReady: string; rewriteJob: string }
   platformLabels: Record<Platform, string>
-  streamChunk: Record<string, unknown>
-  variantChunk: Record<string, unknown>
-  variantReady: Record<string, unknown>
+  /**
+   * 平台的**顺序**（界面上的四个 tab）。
+   *
+   * **前端那一半留给 Task 9**——Task 9 才有 `PLATFORMS` 这个常量，
+   * 由它对着这一份数组断言。这里先把形状写出来，不做断言。
+   */
+  platformOrder: Platform[]
+  streamChunk: StreamChunk
+  streamChunkNull: StreamChunk
+  variantChunk: VariantChunk
+  variantReady: VariantReady
+}
+
+/**
+ * **期望值必须标注 TS 接口类型**——这是契约链的一环。
+ *
+ * 标注之后：Rust 改字段名 → fixture 跟着改 → 前端字面量跟着改成新名字 →
+ * **编译不过**（新名字不在 `StreamChunk` 里）→ 逼着人去改 `src/types/models.ts`。
+ * 不标注的话，字面量是裸对象，改起来毫无阻力——
+ * 于是「Rust 改了、前端类型没改」这条断链**没有任何测试是红的**。
+ */
+const EXPECTED_STREAM_CHUNK: StreamChunk = {
+  taskId: 11,
+  articleId: 7,
+  delta: '正文片段',
+  done: false,
+}
+
+const EXPECTED_VARIANT_CHUNK: VariantChunk = {
+  taskId: 12,
+  articleId: 7,
+  platform: 'wechat',
+  delta: '片段',
+  done: false,
+}
+
+const EXPECTED_VARIANT_READY: VariantReady = {
+  taskId: 12,
+  articleId: 7,
+  platform: 'wechat',
+  variant: {
+    platform: 'wechat',
+    title: '标题',
+    contentMd: '正文',
+    wordCount: 2,
+    createdAt: '2026-12-14 10:00:00',
+  },
 }
 
 describe('跨语言流式载荷契约', () => {
@@ -332,37 +391,41 @@ describe('跨语言流式载荷契约', () => {
     }
   })
 
-  it('正文分片的形状与 Rust 侧一致', () => {
-    expect(contract.streamChunk).toEqual({
+  it('正文分片的形状与契约 fixture 一致（Rust 侧对着同一份 fixture 断言）', () => {
+    expect(contract.streamChunk).toEqual(EXPECTED_STREAM_CHUNK)
+  })
+
+  it('平台版本分片的形状与契约 fixture 一致（Rust 侧对着同一份 fixture 断言）', () => {
+    expect(contract.variantChunk).toEqual(EXPECTED_VARIANT_CHUNK)
+  })
+
+  it('平台版本回执的形状与契约 fixture 一致（Rust 侧对着同一份 fixture 断言）', () => {
+    expect(contract.variantReady).toEqual(EXPECTED_VARIANT_READY)
+  })
+
+  /**
+   * **`articleId` 为 `null` 的那条路径也要钉住**。
+   *
+   * 生成过程中正文还没落库，后端发的是 `"articleId": null`
+   * （**键在场，值为 null**）。
+   *
+   * **为什么钉这一档**：将来后端给它加
+   * `#[serde(skip_serializing_if = "Option::is_none")]`，前端收到的就是
+   * **键缺失**（`undefined`）而不是 `null`——
+   * 前端类型写的是 `articleId: number | null`，
+   * 判 `chunk.articleId === null` 会是 `false`，于是**走错分支**，
+   * 而当时**没有任何测试会红**。
+   */
+  it('文章未落库时 articleId 是 null（键在场，不是缺键）', () => {
+    const expected: StreamChunk = {
       taskId: 11,
-      articleId: 7,
+      articleId: null,
       delta: '正文片段',
       done: false,
-    })
-  })
-
-  it('平台版本分片的形状与 Rust 侧一致', () => {
-    expect(contract.variantChunk).toEqual({
-      taskId: 12,
-      articleId: 7,
-      platform: 'wechat',
-      delta: '片段',
-      done: false,
-    })
-  })
-
-  it('平台版本回执的形状与 Rust 侧一致', () => {
-    expect(contract.variantReady).toEqual({
-      taskId: 12,
-      articleId: 7,
-      platform: 'wechat',
-      variant: {
-        platform: 'wechat',
-        title: '标题',
-        contentMd: '正文',
-        wordCount: 2,
-        createdAt: '2026-12-14 10:00:00',
-      },
-    })
+    }
+    expect(contract.streamChunkNull).toEqual(expected)
+    // **键必须在场**：`toEqual` 分得清「值为 null」与「键缺失」，
+    // 但这里再点一次，免得将来有人把断言改成 `toMatchObject` 就丢了这条。
+    expect(Object.keys(contract.streamChunkNull)).toContain('articleId')
   })
 })

@@ -11,9 +11,16 @@
     "zhihu": "知乎",
     "toutiao": "头条"
   },
+  "platformOrder": ["wechat", "xiaohongshu", "zhihu", "toutiao"],
   "streamChunk": {
     "taskId": 11,
     "articleId": 7,
+    "delta": "正文片段",
+    "done": false
+  },
+  "streamChunkNull": {
+    "taskId": 11,
+    "articleId": null,
     "delta": "正文片段",
     "done": false
   },
