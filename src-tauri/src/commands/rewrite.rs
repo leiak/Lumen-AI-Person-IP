@@ -307,7 +307,15 @@ pub async fn export_article<R: Runtime>(
     let md = rewrite::to_markdown(&variant);
     // **用 `io_error` 把系统原因映射成中文**：裸的 `std::io::Error`
     // 打印出来是英文（"Access is denied"），用户看不懂。
-    std::fs::write(&path, md.as_bytes()).map_err(|e| io_error("写入文件失败", &e))?;
+    //
+    // **写文件是阻塞调用**：整体挪进 `spawn_blocking`，
+    // 别让它占着异步 worker 的线程。
+    let write_path = path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::write(&write_path, md.as_bytes()).map_err(|e| io_error("写入文件失败", &e))
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("写入文件", &e))??;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -321,15 +329,21 @@ pub async fn copy_to_clipboard(text: String) -> Result<(), String> {
     }
     // **英文原文只进日志**：`arboard` 的错误是英文，
     // 用户看到的是中文，细节留在 `tracing` 里。
-    let mut clipboard = arboard::Clipboard::new().map_err(|e| {
-        tracing::debug!(error = %e, "打开系统剪贴板失败");
-        "打开系统剪贴板失败".to_string()
-    })?;
-    clipboard.set_text(text).map_err(|e| {
-        tracing::debug!(error = %e, "写入系统剪贴板失败");
-        "写入系统剪贴板失败".to_string()
-    })?;
-    Ok(())
+    //
+    // **开剪贴板与写剪贴板都是阻塞调用**：整体挪进 `spawn_blocking`，
+    // 别让它占着异步 worker 的线程。
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut clipboard = arboard::Clipboard::new().map_err(|e| {
+            tracing::debug!(error = %e, "打开系统剪贴板失败");
+            "打开系统剪贴板失败".to_string()
+        })?;
+        clipboard.set_text(text).map_err(|e| {
+            tracing::debug!(error = %e, "写入系统剪贴板失败");
+            "写入系统剪贴板失败".to_string()
+        })
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("复制到剪贴板", &e))?
 }
 
 /// 一次平台改写要用的东西。
@@ -382,6 +396,9 @@ async fn fail_rewrite(pool: &DbPool, task_id: i64, msg: &str, sink: &ProgressSin
 ///
 /// **失败路径不许有裸 `?`**：裸 `?` 会绕过 `fail_rewrite`，
 /// 于是那条路径**不发终态进度、也不写任务行**——界面永远转圈。
+///
+/// **因此这里不许出现 `tauri::` 符号**：需要挪到别的线程上跑就用
+/// `tokio::task::spawn_blocking`（`commands/job` 里也是这么约定的）。
 async fn run_rewrite_job(
     input: RewriteInput,
     sink: ProgressSink,
@@ -397,6 +414,7 @@ async fn run_rewrite_job(
         task_id,
     } = input;
     // 标记开始执行。**写失败不能吞**：吞了这条任务会一直停在「排队中」。
+    // 但它**不致命**——后面的 `write_task_result` 会把终态写进去。
     if let Err(e) = job::mark_task_running(pool.clone(), task_id).await {
         tracing::error!(error = %e, "标记平台改写任务开始执行失败");
     }
@@ -425,7 +443,11 @@ async fn run_rewrite_job(
     // **join 失败也走 `fail_rewrite`**：原来这里是一个裸 `?`，
     // 它会让整条路径**直接返回**——**绕过**下面那段「标失败 + 发终态进度」。
     // 于是 blocking 线程一崩，任务行就停在 running、界面永远转圈。
-    let saved = match tauri::async_runtime::spawn_blocking({
+    //
+    // **用 `tokio::task::spawn_blocking`，不碰 `tauri::`**：任务体与
+    // `commands/job` 的约定一致——任务主体刻意只用 `tokio::task::spawn_blocking`，
+    // `tauri::async_runtime` 只留给**命令层**（那里才有 Tauri 的运行时）。
+    let saved = match tokio::task::spawn_blocking({
         let p = pool.clone();
         let v = variant.clone();
         move || {
