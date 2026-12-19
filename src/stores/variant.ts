@@ -153,10 +153,14 @@ export const useVariantStore = defineStore('variant', () => {
    */
   const earlyChunks = new Map<number, string>()
   /**
-   * **作废的任务 id**：正文改了之后，在飞的那次改写一律作废。
+   * **作废的任务 id**：在飞的那次改写一律作废。
    *
-   * 那一版是按**保存前**的正文生成的：并进列表的话，
-   * 用户会把它当成「当前正文的那一版」，复制出去就是过期稿。
+   * **两种作废理由**：
+   * - **正文改了**（`invalidate()`）：那一版是按**保存前**的正文生成的，
+   *   并进列表的话，用户会把它当成「当前正文的那一版」，复制出去就是过期稿；
+   * - **文章被关掉了**（`reset()`）：那一版属于一篇用户已经不看的东西。
+   *
+   * 两种情况下它的回执到了都**静默丢弃**（不并进列表）。
    */
   const voidedTasks = new Map<number, boolean>()
   /**
@@ -491,11 +495,18 @@ export const useVariantStore = defineStore('variant', () => {
    * 用户一点「复制」复制到的是**已经不对了**的稿子。
    *
    * **与 `reset()` 的区别**：
-   * - `invalidate()` = 「正文变了，这一篇还在」→ 列表清空，
-   *   但 `articleId` / `loadedArticleId` **保持不变**
-   *   （后端已经清空那一列，本地这份空列表是权威的：
-   *   再去读一次也是空的，不如信本地这份）；
-   * - `reset()` = 「这篇文章没了」→ 连 `articleId` / `loadedArticleId` 一起清。
+   * - `invalidate()` = 「正文变了，这一篇还在」→ 列表作废，
+   *   在途的那一版按的是**旧正文**，**不要了** → **弹一句中性提示**
+   *   （用户刚保存过，得知道那一版没了）；
+   * - `reset()` = 「这篇文章被关掉了」→ 列表清空，
+   *   在途的那一版**照样作废**（它属于一篇用户已经不看的东西）→
+   *   **不弹提示**（正文没保存，只是文章被关掉了，提「那一版作废」是噪音）。
+   *
+   * **两者的 `articleId` 处理也不同**：
+   * `invalidate()` 保持 `articleId` / `loadedArticleId` **不变**
+   * （后端已经清空那一列，本地这份空列表是权威的：
+   * 再去读一次也是空的，不如信本地这份）；
+   * `reset()` 连 `articleId` / `loadedArticleId` 一起清（这篇文章没了）。
    */
   function invalidate(): void {
     variants.value = []
@@ -528,9 +539,17 @@ export const useVariantStore = defineStore('variant', () => {
    * 用户点「复制」复制到的是**另一个人设那篇**的东西，且全程没有报错。
    *
    * **与 `invalidate()` 的区别**：
-   * - `invalidate()` = 「正文变了，这一篇还在」→ 只清列表，
-   *   `articleId` / `loadedArticleId` 保持（后端已清空那一列）；
-   * - `reset()` = 「这篇文章没了」→ 连 `articleId` / `loadedArticleId` 一起清。
+   * - `invalidate()` = 「正文变了，这一篇还在」→ 列表作废 +
+   *   在途的那一版**不要了**（它按的是旧正文）→ **弹一句中性提示**；
+   * - `reset()` = 「这篇文章被关掉了」→ 列表清空 +
+   *   在途的那一版**照样作废**（它属于一篇用户已经不看的东西）→
+   *   **不弹提示**（正文没保存，提「那一版作废」是噪音）。
+   *
+   * **为什么也要作废在途的那一版**：不作废的话 `rewriting` 恒为 true →
+   * 卡片上的按钮永远禁用、头部一直摆「正在生成…版」，
+   * 直到那个任务自己跑完（可能几分钟）。
+   * 回执到了之后走 `voidedTasks` 那条分支，**静默丢弃**；
+   * 用户切回那篇时会从库里读到那一版（它已经落库了）。
    */
   function reset(): void {
     variants.value = []
@@ -540,6 +559,17 @@ export const useVariantStore = defineStore('variant', () => {
     lastError.value = null
     articleId.value = null
     loadedArticleId.value = null
+    // **在途的改写作废**（与 `invalidate()` 同一套处理，只是**不弹提示**）。
+    const running = taskId.value
+    if (running !== null) {
+      // **任务 id 已经回来了**：记下它，回执到了不许并进列表。
+      taskId.value = null
+      remember(voidedTasks, running, true)
+    } else if (pending.value > 0) {
+      // **任务 id 还没回来**：记一个「在途的那次已作废」，
+      // 任务 id 一到就把它记进 `voidedTasks`。
+      voidedPending = true
+    }
   }
 
   /**

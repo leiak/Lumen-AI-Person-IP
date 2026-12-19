@@ -446,4 +446,30 @@ describe('平台版本 store', () => {
 
     expect(store.variants).toHaveLength(0)
   })
+
+  it('关掉文章时在途的那一版作废，转圈停得下来', async () => {
+    // **不作废的话 `rewriting` 恒为 true**：
+    // 卡片上的按钮永远禁用、头部一直摆「正在生成…版」，
+    // 直到那个任务自己跑完（可能几分钟）。
+    const store = useVariantStore()
+    vi.mocked(api.listVariants).mockResolvedValue([])
+    vi.mocked(api.rewriteArticle).mockResolvedValue({ id: 123 } as never)
+    await store.loadVariants(7)
+    await store.openPlatform(7, 'wechat')
+    expect(store.rewriting).toBe(true)
+
+    store.reset()
+
+    expect(store.rewriting).toBe(false)
+    // **不弹提示**：正文没保存，只是文章被关掉了——提「那一版作废」是噪音。
+    expect(info).not.toHaveBeenCalled()
+    emit('task://variant_ready', {
+      taskId: 123,
+      articleId: 7,
+      platform: 'wechat',
+      variant: aVariant(),
+    })
+    // **那一版不并进列表**：它属于一篇用户已经不看的东西。
+    expect(store.variants).toHaveLength(0)
+  })
 })
