@@ -326,56 +326,92 @@ fn the_daily_budget_stops_the_next_generation_with_a_clear_message() {
     );
     assert!(err.contains("1 次"), "错误文案应带上限值，实际: {err}");
 
-    // **生产代码里的两个调用点必须传同一个 label**。
+    // **生产代码里的所有调用点必须传同一个 label**。
     //
     // 整篇生成与局部重写隔着 `tauri::AppHandle`，
     // 端到端测试**驱动不到**那两个命令（`AppHandle<Wry>`
     // 没实现 `CommandArg<'_, MockRuntime>`）——
-    // 唯一能守住「两处传的是同一个 label」的办法就是把源码读出来对一遍。
+    // 唯一能守住「各处传的是同一个 label」的办法就是把源码读出来对一遍。
+    //
+    // **平台改写那处也要扫到**（`src/commands/rewrite.rs`）：
+    // 它也是模型请求，与整篇生成**共用同一个每日计数桶**。
     assert_all_budget_call_sites_use_the_same_label();
 }
 
-/// **两个调用点的 label 必须一致**（扫源码）。
+/// **所有调用点的 label 必须一致**（扫源码）。
 ///
 /// 传字面量「生成」「重写」的话，两条路径的文案就会各说各话，
 /// 而它们**计的是同一个桶**。
+///
+/// **要扫哪些文件**：**每一个**调 `create_generate_task` 的地方都要扫到——
+/// 平台改写（`src/commands/rewrite.rs`）也是模型请求，
+/// 它与整篇生成**共用同一个每日计数桶**（`JOB_GENERATE`）。
+/// 只扫 `article.rs` 的话，第三个调用点就成了**没人看的**调用点。
 fn assert_all_budget_call_sites_use_the_same_label() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/article.rs");
-    let src = std::fs::read_to_string(&path).expect("读 commands/article.rs");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = [
+        "src/commands/article.rs",
+        "src/commands/rewrite.rs",
+    ];
 
     let mut sites = 0usize;
-    let mut rest = src.as_str();
-    while let Some(i) = rest.find("create_generate_task(") {
-        let before = &rest[..i];
-        let after = &rest[i + "create_generate_task(".len()..];
-        // **跳过函数定义本身**（`async fn create_generate_task(`）。
-        if !before.trim_end().ends_with("fn") {
-            let mut depth = 1usize;
-            let mut end = None;
-            for (idx, ch) in after.char_indices() {
-                match ch {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = Some(idx);
-                            break;
+    // **每个文件各自的调用点数**：用来确认「要扫的文件真的被扫到了」
+    // （只扫了一个文件的话，总数照样能过——那就白扫了）。
+    let mut per_file: Vec<(&str, usize)> = Vec::new();
+    for rel in files {
+        let path = root.join(rel);
+        let src = std::fs::read_to_string(&path).expect("读命令层源码");
+
+        let mut file_sites = 0usize;
+        let mut rest = src.as_str();
+        while let Some(i) = rest.find("create_generate_task(") {
+            let before = &rest[..i];
+            let after = &rest[i + "create_generate_task(".len()..];
+            // **跳过函数定义本身**（`async fn create_generate_task(`）。
+            if !before.trim_end().ends_with("fn") {
+                let mut depth = 1usize;
+                let mut end = None;
+                for (idx, ch) in after.char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = Some(idx);
+                                break;
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                let end = end.expect("调用点的参数表应是闭合的");
+                let args = &after[..end];
+                assert!(
+                    args.contains("BUDGET_USAGE_LABEL"),
+                    "{rel} 里的 create_generate_task 调用点必须传 BUDGET_USAGE_LABEL（几条路径共用一个计数桶），实际: {args}"
+                );
+                sites += 1;
+                file_sites += 1;
             }
-            let end = end.expect("调用点的参数表应是闭合的");
-            let args = &after[..end];
-            assert!(
-                args.contains("BUDGET_USAGE_LABEL"),
-                "create_generate_task 的调用点必须传 BUDGET_USAGE_LABEL（两条路径共用一个计数桶），实际: {args}"
-            );
-            sites += 1;
+            rest = after;
         }
-        rest = after;
+        per_file.push((rel, file_sites));
     }
-    assert!(sites >= 2, "应至少有两个调用点，实际: {sites}");
+
+    // **平台改写那个调用点必须被扫到**：它与整篇生成共用计数桶。
+    let rewrite_sites = per_file
+        .iter()
+        .find(|(rel, _)| *rel == "src/commands/rewrite.rs")
+        .map(|(_, n)| *n)
+        .expect("应有 src/commands/rewrite.rs 这一项");
+    assert!(
+        rewrite_sites >= 1,
+        "src/commands/rewrite.rs 里应有 create_generate_task 的调用点（平台改写也要过同一个闸门），实际: {rewrite_sites}"
+    );
+    assert!(
+        sites >= 3,
+        "应至少有三个调用点（整篇生成两处 + 平台改写一处），实际: {sites}，逐文件: {per_file:?}"
+    );
 }
 
 /// 一段**够长且互不相同**的正文。

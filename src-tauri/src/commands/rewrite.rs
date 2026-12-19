@@ -593,6 +593,20 @@ mod tests {
         (seen, sink)
     }
 
+    /// 造一个**记录分片文本**的出口。
+    ///
+    /// **为什么要单独记**：分片通道（`task://variant`）与进度通道
+    /// （`task://progress`）是**两条独立的通道**——
+    /// 记进同一份日志就分不出「这条内容走的是哪条通道」了。
+    fn chunk_recorder() -> (Arc<Mutex<Vec<String>>>, ChunkSink) {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s = seen.clone();
+        let sink: ChunkSink = Arc::new(move |delta: &str| {
+            s.lock().expect("锁分片").push(delta.to_string());
+        });
+        (seen, sink)
+    }
+
     /// 造一个临时库。
     fn temp_pool() -> (tempfile::TempDir, DbPool) {
         let dir = tempfile::tempdir().expect("创建临时目录");
@@ -684,30 +698,89 @@ mod tests {
         assert_eq!(variants[0].content_md, "知乎版正文", "正文要对得上");
         assert!(variants[0].word_count > 0, "字数该算出来");
 
+        // **任务行落成 success**，而且带上说明。
+        //
+        // **为什么这条也要断言**：任务中心读的是任务行，不是版本表——
+        // 任务行停在 running 或 failed，用户看到的是「这次改写没成」，
+        // 而界面上版本其实已经生成好了。
+        let rows = task_run::list(&c, Some(100)).expect("列任务");
+        let Some(row) = rows.iter().find(|t| t.id == task_id) else {
+            panic!("应有任务行，实际: {rows:?}");
+        };
+        assert_eq!(
+            row.status,
+            task_run::STATUS_SUCCESS,
+            "任务行应标成成功，实际: {row:?}"
+        );
+        let task_message = row.message.as_deref().unwrap_or_default();
+        assert!(
+            task_message.contains("平台版本已生成"),
+            "任务行说明应说版本已生成，实际: {task_message}"
+        );
+
         // **回执先于终态进度**。
         let tags = log.tags();
-        let ready_at = tags
-            .iter()
-            .position(|t| t == "ready")
-            .expect("应有回执");
-        let done_at = tags
-            .iter()
-            .position(|t| t.starts_with("progress-done:"))
-            .expect("应有终态进度");
+        let ready_at = tags.iter().position(|t| t == "ready");
+        let done_at = tags.iter().position(|t| t.starts_with("progress-done:"));
         assert!(
-            ready_at < done_at,
+            matches!((ready_at, done_at), (Some(r), Some(d)) if r < d),
             "回执必须先于终态进度（前端靠这个顺序分成功与失败），实际: {tags:?}"
         );
 
         // **终态进度的 job 名必须是改写那个**：前端按 `p.job` 分流，
         // 带错了的话改写界面**收不到**这条终态——永远转圈。
-        let done_tag = tags
-            .iter()
-            .find(|t| t.starts_with("progress-done:"))
-            .expect("应有终态进度");
+        let Some(done_tag) = tags.iter().find(|t| t.starts_with("progress-done:")) else {
+            panic!("应有终态进度，实际: {tags:?}");
+        };
         assert!(
             done_tag.starts_with(&format!("progress-done:{JOB_REWRITE}:")),
             "终态进度的 job 名必须是改写那个，实际: {done_tag}"
+        );
+    }
+
+    /// **分片通道**：模型输出的内容**原样**送到分片出口。
+    ///
+    /// **这条断言守着什么**：平台版本的流式片段走的是**独立通道**
+    /// （`task://variant`），前端拿它把内容一段段显示在「平台版本」那一栏。
+    /// 通道里传错内容（转成空串、截断、拿别的内容顶替）时，
+    /// 界面上的平台版本会**一片空白**或者**串稿**——
+    /// 而那种问题只有真机上看原文才能发现。
+    ///
+    /// **为什么不用 `EventLog` 记**：分片与进度是**两条通道**，
+    /// 记进同一份日志就分不出「这条内容走的是哪条通道」了。
+    #[tokio::test]
+    async fn the_model_output_reaches_the_chunk_sink_verbatim() {
+        let (_dir, pool) = temp_pool();
+        let (article_id, task_id) = seed(&pool);
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        let (chunks, chunk_sink) = chunk_recorder();
+        let generator: Arc<dyn TextGenerator> =
+            Arc::new(FakeGenerator::ok("知乎版标题\n\n知乎版正文"));
+
+        run_rewrite_job(
+            RewriteInput {
+                pool: pool.clone(),
+                generator,
+                req: fake_request(),
+                article_id,
+                platform: Platform::Zhihu,
+                task_id,
+            },
+            sink,
+            chunk_sink,
+            ready_sink,
+        )
+        .await
+        .expect("改写");
+
+        // **分片里就是模型输出的原文**：拼起来与输出一字不差。
+        let chunks = chunks.lock().expect("锁分片").clone();
+        assert!(!chunks.is_empty(), "分片通道不该是空的，实际: {chunks:?}");
+        assert_eq!(
+            chunks.concat(),
+            "知乎版标题\n\n知乎版正文",
+            "分片通道必须收到模型输出的原文（平台版本是**流式**显示的，内容对不上界面就是空的），实际分片: {chunks:?}"
         );
     }
 
@@ -754,10 +827,9 @@ mod tests {
         // 前端按 `p.job` 分流——带成整篇生成的名字的话，
         // 改写界面**收不到**这条终态（永远转圈），
         // 而整篇生成的处理器反而会收到（污染生成流程）。
-        let done_tag = tags
-            .iter()
-            .find(|t| t.starts_with("progress-done:"))
-            .expect("应有终态进度");
+        let Some(done_tag) = tags.iter().find(|t| t.starts_with("progress-done:")) else {
+            panic!("应有终态进度，实际: {tags:?}");
+        };
         assert!(
             done_tag.starts_with(&format!("progress-done:{JOB_REWRITE}:")),
             "终态进度的 job 名必须是改写那个，实际: {done_tag}"
@@ -801,7 +873,9 @@ mod tests {
 
         // **终态进度**：带改写的 job 名、带 done、文案说明是异常中断。
         let seen = seen.lock().expect("锁进度").clone();
-        let terminal = seen.iter().find(|p| p.done).expect("应有终态进度");
+        let Some(terminal) = seen.iter().find(|p| p.done) else {
+            panic!("应有终态进度，实际: {seen:?}");
+        };
         assert_eq!(
             terminal.job, JOB_REWRITE,
             "panic 的终态进度必须带改写的 job 名（带错了改写界面永远转圈）"
@@ -813,7 +887,9 @@ mod tests {
         // 否则任务中心里那条任务永远转圈、也没有报错。
         let c = crate::infra::db::conn(&pool).expect("取连接");
         let rows = task_run::list(&c, Some(100)).expect("列任务");
-        let row = rows.iter().find(|t| t.id == task_id).expect("任务行");
+        let Some(row) = rows.iter().find(|t| t.id == task_id) else {
+            panic!("应有任务行，实际: {rows:?}");
+        };
         assert_eq!(row.status, task_run::STATUS_FAILED, "任务行应标成失败");
     }
 
@@ -836,7 +912,9 @@ mod tests {
 
         // **发了终态进度**，而且带的是**改写那个** job 名。
         let seen = seen.lock().expect("锁进度").clone();
-        let terminal = seen.iter().find(|p| p.done).expect("应有终态进度");
+        let Some(terminal) = seen.iter().find(|p| p.done) else {
+            panic!("应有终态进度，实际: {seen:?}");
+        };
         assert_eq!(terminal.job, JOB_REWRITE, "终态进度的 job 名要是改写那个");
         assert_eq!(
             terminal.msg, "平台改写失败",
@@ -851,9 +929,11 @@ mod tests {
         // **任务行落到 failed**，原因写在任务行里（错误文案，半角口径）。
         let c = crate::infra::db::conn(&pool).expect("取连接");
         let rows = task_run::list(&c, Some(100)).expect("列任务");
-        let row = rows.iter().find(|t| t.id == task_id).expect("任务行");
+        let Some(row) = rows.iter().find(|t| t.id == task_id) else {
+            panic!("应有任务行，实际: {rows:?}");
+        };
         assert_eq!(row.status, task_run::STATUS_FAILED, "任务行应标成失败");
-        let task_message = row.message.as_deref().expect("失败任务应有说明");
+        let task_message = row.message.as_deref().unwrap_or_default();
         assert!(
             task_message.contains("400"),
             "原因要进任务行，实际: {task_message}"
