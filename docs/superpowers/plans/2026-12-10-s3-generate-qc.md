@@ -221,10 +221,10 @@ Task 3 的代码审查提了 10 条。4 条是无歧义的缺陷，已经在补�
 
 | 推迟项 | 为什么本切片不改 | 什么时候处置 |
 |---|---|---|
-| 结尾互动段只认 6 个硬编码标志词，「欢迎」「留言」这类通用词也算命中 | 收紧成「必须是问句或祈使句」会误杀大量正常稿子。**误杀比漏报更伤**：用户改到最后一稿还被判结构不完整，只能干瞪眼 | S4：把标志词做成可配置项，或加一个「必须出现在末尾 N 字内」的严格模式 |
-| 禁用词是**子串匹配**：「第一」会命中「第一步」 | 误杀方向。但中文没有空格，做不了真正的词边界匹配；要修必须先有产品决策：给「整词匹配」开关，还是支持 `*` 通配。眼下的出路是命中词会显示出来，用户自己改词表 | S4：先定策略再改代码 |
-| 质检报告的 `persona_ok` 只有两档，没有「未检查」这一档：人设没设固定观点与口头禅时它是 `true`，但那意思其实是「没检查」 | 加第三档要动质检报告、前端类型、创作台红绿渲染三处。半途加只会让「没检查」显示成「一致」，跟现在一样 | S4：加一个「本项是否检查过」的字段 |
-| 禁用词表切分**不按空格**：「最好 第一个」会被当成一个词 | 按空格切会把英文短语（`New York`）切碎成两个词，**更糟**。得先定「词表该怎么写」的规则 | S4：随禁用词编辑器的规则一起定 |
+| 结尾互动段只认 6 个硬编码标志词，「欢迎」「留言」这类通用词也算命中 | 收紧成「必须是问句或祈使句」会误杀大量正常稿子。**误杀比漏报更伤**：用户改到最后一稿还被判结构不完整，只能干瞪眼 **S4 已处置**：标志词做成了 `ip_profile.ending_markers` 列（迁移 003），可配置、可留空回退默认；人设配置页有输入框 | **S4 已处置** |
+| 禁用词是**子串匹配**：「第一」会命中「第一步」 | 误杀方向。但中文没有空格，做不了真正的词边界匹配；要修必须先有产品决策：给「整词匹配」开关，还是支持 `*` 通配。眼下的出路是命中词会显示出来，用户自己改词表 **S4 已处置**：加了 `ip_profile.banned_whole_word` 开关与 `*` 通配；整词匹配用 `jieba-rs` 分词 | **S4 已处置** |
+| 质检报告的 `persona_ok` 只有两档，没有「未检查」这一档：人设没设固定观点与口头禅时它是 `true`，但那意思其实是「没检查」 | 加第三档要动质检报告、前端类型、创作台红绿渲染三处。半途加只会让「没检查」显示成「一致」，跟现在一样 **S4 已处置**：质检报告加了 `persona_checked` 字段，人设没设固定观点与口头禅时是「未检查」而不是「一致」 | **S4 已处置** |
+| 禁用词表切分**不按空格**：「最好 第一个」会被当成一个词 | 按空格切会把英文短语（`New York`）切碎成两个词，**更糟**。得先定「词表该怎么写」的规则 **S4 已处置**：词表切分新规则（中文按标点与顿号切，英文短语按空格保留） | **S4 已处置** |
 | `IpProfile.banned_topics` 字段建了但**没有任何代码读它** | 它配的是「选题不该碰的领域」，跟「正文里不该出现的词」是两种东西：前者该在**生成之前**拦（选题阶段），后者在正文里查。本切片的生成入口只有「给素材、给题目」，没有独立的选题步骤可拦 | S5：做选题流程时用上；在此之前它只是人设表里的一列空设置 |
 
 **别在本切片里「顺手」修这五条**：每一条都会改变质检的判过与判不过，
@@ -252,28 +252,28 @@ Task 9 的代码审查提了 12 条。8 条是无歧义的缺陷，已经在补�
 
 | 推迟项 | 为什么本切片不改 | 什么时候处置 |
 |---|---|---|
-| 流式的**中继段**没有断言：模型吐的 `delta` → `task://stream` 事件（`ChunkSink` → `StreamChunk { task_id, article_id, delta, done }` → `app.emit`）这一截**全仓库无断言**。`commands/article.rs` 自己的单测里那些 `ChunkSink` 全是空实现；`infra/llm.rs` 的测试守**解析侧**，前端 store 的测试守**接收侧**——**中间那截没人守**。而且 Rust 的 payload 形状与前端期待的形状是**跨语言契约**，前端测试**接不住** Rust 那边改字段名 | 那个闭包在 `generate_article` 里面，而它带 `tauri::AppHandle<Wry>` 参数——`AppHandle<Wry>` **没有**实现 `CommandArg<'_, MockRuntime>`，**mock runtime 里注册不了这个命令**。要把中继段拆出来测，就得把 `AppHandle<Wry>` 改成泛型 `AppHandle<R: Runtime>`，还要验证 mock runtime 的事件系统收不收得到 `emit`——那是**改生产代码的签名**，不是补一条测试 | S4：S4 要做平台改写，改写同样要流式输出——那时把「模型输出 → 事件」这一截抽成一条**跨语言都测得到**的通道（Rust 侧钉 payload 形状，前端侧钉收到的形状），一起做 |
+| 流式的**中继段**没有断言：模型吐的 `delta` → `task://stream` 事件（`ChunkSink` → `StreamChunk { task_id, article_id, delta, done }` → `app.emit`）这一截**全仓库无断言**。`commands/article.rs` 自己的单测里那些 `ChunkSink` 全是空实现；`infra/llm.rs` 的测试守**解析侧**，前端 store 的测试守**接收侧**——**中间那截没人守**。而且 Rust 的 payload 形状与前端期待的形状是**跨语言契约**，前端测试**接不住** Rust 那边改字段名 | 那个闭包在 `generate_article` 里面，而它带 `tauri::AppHandle<Wry>` 参数——`AppHandle<Wry>` **没有**实现 `CommandArg<'_, MockRuntime>`，**mock runtime 里注册不了这个命令**。要把中继段拆出来测，就得把 `AppHandle<Wry>` 改成泛型 `AppHandle<R: Runtime>`，还要验证 mock runtime 的事件系统收不收得到 `emit`——那是**改生产代码的签名**，不是补一条测试 | **S4 已处置**（`tests/stream_contract.rs` + `tests/fixtures/stream_contract.json`，两端对着同一份 fixture 断言） |
 
 ### Task 19 复审里剩下的推迟项（本切片**只登记，不改**）
 
 | 推迟项 | 为什么本切片不改 | 什么时候处置 |
 |---|---|---|
-| `generate_article` 的参数名（`ip_id` / `material_id` → JS 侧必须是 `ipId` / `materialId`）**全仓库没有一条断言**。`tests/article_commands.rs` 里没有它——它带 `tauri::AppHandle<Wry>`，而 `AppHandle<Wry>` **没有**实现 `CommandArg<'_, MockRuntime>`，注册进 mock 的 `generate_handler!` 会**编译报错**；前端 `src/api/__tests__/article.test.ts` 钉的是「前端**发出去**的键名」，不是「Rust **认**的键名」。**两端各钉一半，中间没人钉** | 把 `AppHandle<Wry>` 改成泛型 `AppHandle<R: Runtime>` 才能在 mock runtime 里注册它——那是**改生产代码的签名**，不是补一条测试。而且真正要验的是「Rust 收的键名」与「前端发的键名」**对得上**，那本来就该是**一条跨语言的契约测试**（Rust 侧导出一张键名表，前端测试对着它断言） | S4：S4 要做平台改写，改写也要走同一套 IPC 命名。到那时把「Rust 认的键名」导成一张表，前端测试对着它断言——**一次**把两个命令的契约都钉住 |
+| `generate_article` 的参数名（`ip_id` / `material_id` → JS 侧必须是 `ipId` / `materialId`）**全仓库没有一条断言**。`tests/article_commands.rs` 里没有它——它带 `tauri::AppHandle<Wry>`，而 `AppHandle<Wry>` **没有**实现 `CommandArg<'_, MockRuntime>`，注册进 mock 的 `generate_handler!` 会**编译报错**；前端 `src/api/__tests__/article.test.ts` 钉的是「前端**发出去**的键名」，不是「Rust **认**的键名」。**两端各钉一半，中间没人钉** | 把 `AppHandle<Wry>` 改成泛型 `AppHandle<R: Runtime>` 才能在 mock runtime 里注册它——那是**改生产代码的签名**，不是补一条测试。而且真正要验的是「Rust 收的键名」与「前端发的键名」**对得上**，那本来就该是**一条跨语言的契约测试**（Rust 侧导出一张键名表，前端测试对着它断言） | **S4 已处置**（`tests/ipc_contract.rs`：camelCase 键必须通过、snake_case 键必须被拒） |
 
 ### 补丁包 R 复审里剩下的推迟项（本切片只登记，不改）
 
 | 问题 | 为什么本切片不改 | 留给谁 |
 |---|---|---|
-| `src-tauri/tests/**` 里仍有裸 SQL，跨**三个文件**：`tests/model_defaults.rs` 的其余 4 条用例（`ip_profile` / `article` / `publish_record` / `task_run` / `source_config` / `material` / `comment` 的 INSERT）、`tests/collect_pipeline.rs:288` 与 `tests/material_commands.rs:70` 各一条 `INSERT INTO ip_profile` | 那是 S0/S2 遗留，不是 S3 引入的；搬它们要跨 5 个实体的 domain 层一起动，是一次独立的搬迁 | S4：S4 要加迁移与更多表，那时一并搬 |
+| `src-tauri/tests/**` 里仍有裸 SQL，跨**三个文件**：`tests/model_defaults.rs` 的其余 4 条用例（`ip_profile` / `article` / `publish_record` / `task_run` / `source_config` / `material` / `comment` 的 INSERT）、`tests/collect_pipeline.rs:288` 与 `tests/material_commands.rs:70` 各一条 `INSERT INTO ip_profile` | 那是 S0/S2 遗留，不是 S3 引入的；搬它们要跨 5 个实体的 domain 层一起动，是一次独立的搬迁 | **S5**：S5 要加 `publish_record` 的写入路径（`domain/publish_record.rs` 到那时才存在），那时一并搬 |
 | 终审 P1-7：已受理的取消可能仍保住结果（`commands/article.rs` 的取消只在拿到整篇之后检查一次，落库前的那段时间窗口里取消会被受理但结果照样留下），前端那句「这次的结果不会保留」因此可能是假的 | 修它要改**取消与落库的先后顺序**（后端编排层），属于行为变更，不该混在文案/前端这一轮里 | S5：S5 做发布回填与状态流转，取消语义要跟状态机一起定 |
 | 终审 P1-9：用户主动取消的任务在任务中心显示成红色「失败」（后端把取消写成 `failed` 状态 + 「生成已取消」文案，而 `task_run` 的状态 CHECK 只允许 queued/running/success/failed） | 加一个 `cancelled` 状态要**改表结构**（SQLite 的 CHECK 约束改不了，要重建表 + 加迁移 `003_*.sql`），那是状态机的活 | S5：S5 做 `draft→approved→published` 全链路的状态流转，那时一起加 `cancelled` |
-| 终审 P2-13：全仓没有一条断言守住 `Authorization` 头（`infra/llm.rs` 的 `req.bearer_auth(key)`） | 补这条要改 `tests/llm_client.rs` 的假服务器（让它回显请求头），与本轮三条 P0 无关 | S4 |
-| 终审 P2-15：模型服务报错只给状态码（界面只看到「模型服务返回状态码 401」），用户不知道该查密钥还是模型名 | 要按状态码写一组中文文案，属于错误文案的扩充 | S4 |
-| 终审 P2-16：服务端错误响应体原样进日志（`infra/llm.rs` 的 `tracing::warn!(… body = %detail …)`），部分网关会把整个请求（含系统提示词、人设、素材原文）回显在错误体里 | 要给日志加截断，属于日志卫生 | S4 |
-| 终审 P2-17：`stores/article.ts` 的 `listening === mine` 守卫是死代码（失败分支永远走不到），`stores/__tests__/article.test.ts` 里那条「早先那次订阅失败时…」的用例名不副实 | 这是**前端**的测试口径问题，与本轮 Rust 侧三条无关 | S4 |
-| 终审 P2-20：`hasChinese` 在 `src/api/client.ts` 与 `src/stores/article.ts` 里各抄一份 | 同上，前端 | S4 |
-| 终审 P2-21：任务中心不自动刷新 | 前端 | S4 |
-| 终审 P2-19：人设字段与**素材正文**里的「IP」没人拦（`domain/prompt.rs` 的护栏测试明写「前提是用户自己的字段里没有」） | 人设字段与素材正文都是**用户自己**的（素材是采集来的原文），不在本切片的文件清单内；且仓库自己记录过：`qwen3:14b` 会把「IP」理解成网络协议。**素材正文进提示词是本切片之前就有的**（本切片只是给它加了边界与截断），不是新引入的 | S4 |
+| 终审 P2-13：全仓没有一条断言守住 `Authorization` 头（`infra/llm.rs` 的 `req.bearer_auth(key)`） | 补这条要改 `tests/llm_client.rs` 的假服务器（让它回显请求头），与本轮三条 P0 无关 | **S4 已处置**（`tests/llm_client.rs` 的 `the_api_key_is_sent_as_a_bearer_token`） |
+| 终审 P2-15：模型服务报错只给状态码（界面只看到「模型服务返回状态码 401」），用户不知道该查密钥还是模型名 | 要按状态码写一组中文文案，属于错误文案的扩充 | **S5** |
+| 终审 P2-16：服务端错误响应体原样进日志（`infra/llm.rs` 的 `tracing::warn!(… body = %detail …)`），部分网关会把整个请求（含系统提示词、人设、素材原文）回显在错误体里 | 要给日志加截断，属于日志卫生 | **S5** |
+| 终审 P2-17：`stores/article.ts` 的 `listening === mine` 守卫是死代码，`stores/__tests__/article.test.ts` 里那条「早先那次订阅失败时…」的用例名不副实 | 这是**前端**的测试口径问题，与本轮 Rust 侧三条无关 | **S5** |
+| 终审 P2-20：`hasChinese` 现在在 `src/api/client.ts`、`src/stores/article.ts`、`src/stores/variant.ts` 里**各抄一份** | 同上，前端 | **S5** |
+| 终审 P2-21：任务中心不自动刷新 | 前端 | **S5** |
+| 终审 P2-19：人设字段与**素材正文**里的「IP」没人拦（`domain/prompt.rs` 的护栏测试明写「前提是用户自己的字段里没有」） | 人设字段与素材正文都是**用户自己**的（素材是采集来的原文），不在本切片的文件清单内；且仓库自己记录过：`qwen3:14b` 会把「IP」理解成网络协议。**素材正文进提示词是本切片之前就有的**（本切片只是给它加了边界与截断），不是新引入的 | **规则主人** |
 | 终审 P2-18：「IPC」二字出现在 `src/pages/Studio.vue` 与 `src/api/__tests__/article.test.ts` | 「IPC」是技术术语，按硬约束的例外应当允许；但这条判定归规则主人，本切片只登记 | 规则主人 |
 
 ---

@@ -22,7 +22,7 @@
 | S1 | `2026-12-10-s1-ip-profile.md` | 人设配置 + 提示词实时预览 | 改人设即时看到四段提示词全文变化 | ✅ 已验收（75 Rust + 11 前端测试） |
 | S2 | `2026-12-10-s2-material-collect.md` | 素材录入 + RSS 采集 + 去重 + 打分 | 同一 RSS 重复采集不产生重复行 | ✅ 已验收（337 Rust + 65 前端测试） |
 | S3 | `2026-12-10-s3-generate-qc.md` | 生成 + 流式 + 质检五项 | 产出达标文并保存；禁用词拦截生效 | ✅ 已验收（487 Rust + 163 前端测试） |
-| S4 | `2026-12-10-s4-platform-rewrite.md` | 平台改写 + 导出 MD + 剪贴板 | 一稿四版，导出可直接发布 | 未开始 |
+| S4 | `2026-12-10-s4-platform-rewrite.md` | 平台改写 + 导出 MD + 剪贴板 | 一稿四版，导出可直接发布 | ✅ 已验收（572 Rust + 202 前端测试） |
 | S5 | `2026-12-10-s5-publish-record.md` | 发布回填 + 状态流转 | draft→approved→published 全链路 | 未开始 |
 | S6 | `2026-12-10-s6-comments.md` | 评论导入 + 公开页抓取 + LLM 打标 | 评论带三组标签入库 | 未开始 |
 | S7 | `2026-12-10-s7-digest-prompt.md` | 复盘摘要 + 提示词版本 + 切换 | 反馈指令实际改变下一批文章写法，可回滚 | 未开始 |
@@ -157,6 +157,19 @@ pnpm build                                                 # vue-tsc 无错误
 | 同一条源里「既无标题又无链接」的条目会**塌缩成一行**（静默丢数据） | `domain/collector.rs` 的 `parse_feed` 把这种条目兜底成 `"(无标题)"`；而指纹公式 `sha256(source_id \|\| '\x1f' \|\| (url ?? '') \|\| '\x1f' \|\| title)` 里 title 就成了那个**常量**——同一个源里的 N 条退化条目算出**完全相同**的指纹，于是 `ON CONFLICT` 把它们**静默合并成 1 行**（后写的覆盖先写的），而汇总里的 `inserted=1 / updated=N-1` **看不出来**。**失败是静默的数据丢失**（触发条件苛刻：RSS/Atom 条目通常带 title 或 link） | **S3** | 指纹公式已被 `migrations/001_init.sql` **冻结**（`domain/fingerprint.rs` 的注释明写「算法已由 `001_init.sql` 冻结，要改必须新开迁移」）——改公式会让**所有现存素材**的指纹全部改变，下次采集把每一行都当成新行**重插一遍**（数据重复），所以**本轮不改**。将来在**不动公式**的前提下可选：(1) 让 `parse_feed` 的兜底标题带上**内容相关的区分信息**（例如摘要的哈希），使同源内的退化条目指纹不同；或 (2) 由采集器**显式统计**被折叠的条目数并在汇总里报出来（像 `truncated` 那样），至少**不静默** |
 | 终态进度文案里**保留**了错误详情 | S2 **没有任务中心界面**（任务中心在 S3），终态进度文案是 S2 里用户**唯一**的诊断入口；若按「进度文案不嵌错误文案」的严格口径把原因挪进任务行，用户就**看不到失败原因**了 | **S3** | S2 的实际口径：终态进度里**保留**错误详情，但用 `to_progress_punctuation` 把分句冒号「: 」换成全角「：」——**整条终态进度不出现半角的分句冒号「: 」**（URL 里的 `https:` 等技术记号除外），而错误详情**一个字都不丢**。S3 任务中心落地后回退到严格口径「进度文案不嵌错误文案，原因只进任务行」 |
 | 采集时控制台报 `[Vue warn]: Duplicate keys found during update: 1` | **根因在第三方**：`naive-ui` 的 `n-space` 给**每一个**子元素包装的 `div` 都写死了同一个 `key: 1`（`node_modules/naive-ui/es/space/src/Space.mjs`）。素材库页的进度条与进度文案是 `v-if` 渲染的，采集时子元素列表一变，Vue 的 keyed diff 就发现重复键并告警 | **S3** | **只在开发模式出现**（Vue 的重复键检查是 `__DEV__` 专属），release 版控制台干净；功能不受影响（表格照常渲染，11 行一行不少）。S3 把素材库接进创作台、继续改这个页面时一并处置：把 `n-space` 里条件渲染的子元素改成 `v-show`（子元素数量恒定 → 不触发 diff），或改用普通 `div` 布局 |
+| `src-tauri/tests/**` 里仍有裸 SQL | 跨 `tests/model_defaults.rs`、`tests/collect_pipeline.rs`、`tests/material_commands.rs` 三个文件，造数据时直接写 `INSERT`。那是 S0/S2 遗留，不是 S3 引入的；搬它们要跨 5 个实体的 domain 层一起动，是一次独立的搬迁 | **S5** | S5 要加 `publish_record` 的写入路径（`domain/publish_record.rs` 到那时才存在），那时一并搬——给「造数据」配一个 domain 层的测试构造方式 |
+| `domain/<实体>.rs` 的测试里有裸 SQL（造坏数据用） | `domain/article.rs` 的 `mod tests` 里那条 `saving_a_version_over_a_broken_json_fails_and_keeps_the_column` 要先把 `variants` 那一列写成坏 JSON，才触发得了写路径的严格解码 | **S5**（与 `src-tauri/tests/**` 的裸 SQL 一起搬） | 给「造坏数据」配一个测试专用的构造方式，把裸 SQL 收进 domain 层里 |
+| 终审 P2-15：模型服务报错只给状态码 | `src-tauri/src/infra/llm.rs` 仍是 `format!("模型服务返回状态码 {}", status.as_u16())`——界面分不清「该查密钥」还是「该查模型名」 | **S5** | 按状态码写一组中文文案（401/403 查密钥、404 查模型名与端点、429 讲额度、5xx 讲稍后再试），英文原文仍只进 `tracing` |
+| 终审 P2-16：错误响应体原样进日志 | `src-tauri/src/infra/llm.rs` 仍把整段响应体（可能含系统提示词、人设、素材原文）写进 `tracing::warn!` | **S5** | 给日志加截断（只留前 N 个字符），并且只记状态码与摘要，不记整段响应体 |
+| 终审 P2-17：`listening === mine` 守卫是死代码，用例名也不副实 | `src/stores/article.ts` 的**作废**分支里那行 `listening === mine` 恒为 false（代码自己的注释写着「这行恒为 false，是纵深检查」）；`src/stores/__tests__/article.test.ts` 里那条名叫「早先那次订阅**失败**时…」的用例，实际走的是**作废**分支（`stopListening()` 先跑，失败分支根本没进） | **S5** | 删掉那行恒假的守卫（或改成一条真的会触发的判据），并把用例改成它实际守的那条路径——**失败分支本身是活的**，`article.test.ts` 里另有一条用例正守着它 |
+| 终审 P2-19：人设字段与素材正文里的「IP」没人拦 | `src-tauri/src/domain/prompt.rs` 的护栏仍以「用户自己的字段里没有」为前提——实测 `qwen3:14b` 会把「IP」理解成网络协议 | **规则主人** | 要动的是「模板里禁止出现『IP』」这条**规则本身**的判定口径（连人设字段与素材正文一起算不算），不是某一段代码 |
+| 终审 P2-20：`hasChinese` 抄了多份 | 现在是**三份**：`src/api/client.ts`、`src/stores/article.ts`、`src/stores/variant.ts` | **S5** | 把 `hasChinese` 收进一处（`src/api/client.ts` 是最自然的家），三处都从那里取 |
+| 终审 P2-21：任务中心不自动刷新 | `src/pages/Tasks.vue` 只在 `onMounted` 拉一次 + 一个「刷新」按钮，全前端无轮询 | **S5** | 要先定轮询策略（间隔多少、页面切走时停不停），那是产品决策；S5 做发布回填时一并定 |
+| 质检面板右上角的标签不区分「未检查」 | 人设没设固定观点与口头禅时，质检报告里是「未检查」，但面板右上角的标签仍显示「通过」 | **下一个动质检面板的切片** | 改 `qcTag`：给「未检查」单独一档文案，或把它算成不通过 |
+| 平台改写写回时没有「文章已修改」的守卫（改稿保存与在飞改写的竞态） | 用户在平台改写跑完前保存草稿，改写仍会把**基于旧正文**的版本写回这篇文章（`save_variant` 不检查正文是否变过）→ 留下一版**过期稿** | **S5** | 参照 `rewrite_section` 的选区陈旧比对：重读文章比对正文/`updated_at`，不一致就拒绝写回并提示「文章已修改，请重新发起改写」 |
+| 命令层公共 helper 的归属（`commands/article.rs` 事实上成了公共工具模块） | `commands/rewrite.rs` 从 `commands/article.rs` 导入 5 个 helper（`finish_task` / `write_task_result` / `emit_terminal_progress` / `create_generate_task` / `api_key`） | **S5** | 把 5 个 helper 搬进更合适的模块：前四个进 `commands/job.rs`（它已经是「采集与生成共用的任务状态机」），`api_key` 进 `commands/settings.rs`；`commands/article.rs` 与 `commands/rewrite.rs` 都从那里取 |
+| 命令层分片闭包里的 id 传递没有护栏 | `commands/rewrite.rs` 里那个发分片事件的闭包把 `task_id`/`article_id`/`platform` 传给 `variant_chunk`。载荷**形状**由 `tests/stream_contract.rs` 的 fixture 钉住了，但「命令传对了 id」这件事**没有任何断言** | **S5** | 在 IPC 契约测试里带上：用 mock runtime 跑一次**真能跑起来**的 `rewrite_article`（需要一个假模型服务），断言发出的分片事件里的 `taskId`/`articleId`/`platform` 与命令入参一致 |
+| 任务中心里平台改写与整篇生成的 job 名相同（靠任务行的 message 区分） | 改写的任务行用 `JOB_GENERATE`——这是计划书明确决定的**配额桶共用**（改写与整篇生成都是模型请求，共用同一个每日次数桶）。**规格如此，不是缺陷** | **不改（规格如此）** | 若将来要让任务中心按 job 名分开统计，再把改写的任务行 job 名拆成独立的名字——但那要先决定配额桶怎么分 |
 
 ---
 

@@ -118,7 +118,7 @@
 结尾互动段的标志词要能自己定（默认那 6 个里有「欢迎」「留言」这种通用词，正文里随便出现一次就算「有互动段」）；
 禁用词要能选「整词匹配」（子串匹配会把「第一」匹配到「第一步」）。
 
-- [ ] **Step 1：写迁移文件**
+- [x] **Step 1：写迁移文件**
 
 `src-tauri/migrations/003_qc_options.sql`：
 
@@ -147,7 +147,7 @@ ALTER TABLE ip_profile ADD COLUMN ending_markers TEXT;
 ALTER TABLE ip_profile ADD COLUMN banned_whole_word INTEGER NOT NULL DEFAULT 0;
 ```
 
-- [ ] **Step 2：Rust 模型加两个字段**
+- [x] **Step 2：Rust 模型加两个字段**
 
 `src-tauri/src/models.rs` 的 `IpProfile` 里，在 `banned_words` 之后加：
 
@@ -173,7 +173,7 @@ ALTER TABLE ip_profile ADD COLUMN banned_whole_word INTEGER NOT NULL DEFAULT 0;
 **同步改所有构造 `IpProfile` 的地方**（`models.rs` 里的 `Default` 实现、`domain/ip_profile.rs` 的测试 helper 等），
 否则编译不过。搜 `IpProfile {` 就能找全。
 
-- [ ] **Step 3：domain 层读写这两列**
+- [x] **Step 3：domain 层读写这两列**
 
 `src-tauri/src/domain/ip_profile.rs`：
 
@@ -242,7 +242,7 @@ const COLUMNS: &str = "id, name, domain, persona, tone, audience, fixed_views, \
         banned_whole_word: row.get::<_, i64>("banned_whole_word")? != 0,
 ```
 
-- [ ] **Step 4：补一条 Rust 测试（往返）**
+- [x] **Step 4：补一条 Rust 测试（往返）**
 
 在 `src-tauri/src/domain/ip_profile.rs` 的 `mod tests` 里加：
 
@@ -265,7 +265,7 @@ const COLUMNS: &str = "id, name, domain, persona, tone, audience, fixed_views, \
 
 （`temp_pool` / `profile()` 用该文件里**已有的** helper，名字不一样就照抄那个文件里的。）
 
-- [ ] **Step 5：前端类型与 store**
+- [x] **Step 5：前端类型与 store**
 
 `src/types/models.ts` 的 `IpProfile` 里加：
 
@@ -278,7 +278,7 @@ const COLUMNS: &str = "id, name, domain, persona, tone, audience, fixed_views, \
 - `emptyProfile()` 里加 `endingMarkers: null,` 与 `bannedWholeWord: false,`；
 - `OPTIONAL_FIELDS` 里加 `'endingMarkers'`（**`bannedWholeWord` 不加**：它是布尔值，不是可空串）。
 
-- [ ] **Step 6：人设配置页的两个控件**
+- [x] **Step 6：人设配置页的两个控件**
 
 `src/pages/IpProfile.vue`：那组字段是**数组驱动**的（`{ key, label, type, placeholder }`）。
 在 `bannedWords` 那一项**之后**加一项：
@@ -314,12 +314,12 @@ const COLUMNS: &str = "id, name, domain, persona, tone, audience, fixed_views, \
 （`draft` 在该页面的 script 里已经存在——先读文件确认它叫什么，
 若是 `ip.draft` 就写成 `ip.draft.bannedWholeWord`。）
 
-- [ ] **Step 7：前端测试**
+- [x] **Step 7：前端测试**
 
 `src/stores/__tests__/ip.test.ts`：加一条「保存时两个新字段原样发给后端」——
 断言 `saveIpProfile` 收到的参数里含 `endingMarkers` 与 `bannedWholeWord`。
 
-- [ ] **Step 8：门禁 + 提交**
+- [x] **Step 8：门禁 + 提交**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -386,7 +386,7 @@ git commit -m "feat(qc): 人设加结尾标志词与整词匹配开关"
 （禁用「增长」、正文「增长势头」——jieba 把「增长势头」当成一个词）。
 这是「按分词结果比对」这条规则本身的性质。
 
-- [ ] **Step 1：加依赖**
+- [x] **Step 1：加依赖**
 
 `src-tauri/Cargo.toml` 的 `[dependencies]` 里加：
 
@@ -398,7 +398,7 @@ jieba-rs = "0.12"
 版本 0.12 的 API：`Jieba::new()`、`jieba.cut(text, hmm) -> Vec<Token>`，
 `Token` 里有 `word: &str` 字段。）
 
-- [ ] **Step 2：写 `src-tauri/src/domain/banned.rs`**
+- [x] **Step 2：写 `src-tauri/src/domain/banned.rs`**
 
 创建 `src-tauri/src/domain/banned.rs`：
 
@@ -772,7 +772,7 @@ mod tests {
 }
 ```
 
-- [ ] **Step 3：`src-tauri/src/domain/mod.rs` 加模块**
+- [x] **Step 3：`src-tauri/src/domain/mod.rs` 加模块**
 
 ```rust
 pub mod banned;
@@ -780,7 +780,7 @@ pub mod banned;
 
 （按字母序插在 `pub mod article;` 之后。）
 
-- [ ] **Step 4：`qc.rs` 改用新模块**
+- [x] **Step 4：`qc.rs` 改用新模块**
 
 1. **删掉** `qc.rs` 里原来的 `split_terms`（第 28–34 行那个函数）。
 2. 文件顶部加 import：
@@ -822,7 +822,7 @@ pub fn ignored_wildcards(profile: &IpProfile) -> Vec<String> {
     }
 ```
 
-- [ ] **Step 5：`qc.rs` 里补两条测试**
+- [x] **Step 5：`qc.rs` 里补两条测试**
 
 在 `qc.rs` 的 `mod tests` 里加：
 
@@ -851,7 +851,7 @@ pub fn ignored_wildcards(profile: &IpProfile) -> Vec<String> {
 
 （`profile()` 是该文件里已有的 helper，名字照抄那个文件里的。）
 
-- [ ] **Step 6：门禁 + 提交**
+- [x] **Step 6：门禁 + 提交**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -912,7 +912,7 @@ git commit -m "feat(qc): 禁用词支持整词匹配、通配与新的切分规�
 （`qc.rs` 已经依赖 `prompt.rs` 取默认字数区间）。
 这与 Task 2 建 `domain/banned.rs` 是同一个理由。
 
-- [ ] **Step 1：写 `src-tauri/src/domain/ending.rs`**
+- [x] **Step 1：写 `src-tauri/src/domain/ending.rs`**
 
 创建 `src-tauri/src/domain/ending.rs`：
 
@@ -1058,7 +1058,7 @@ mod tests {
 
 （下面的代码块由 `tools/sync_plan_code.py` 从仓库同步，**以仓库为准**。）
 
-- [ ] **Step 2：`domain/mod.rs` 加模块**
+- [x] **Step 2：`domain/mod.rs` 加模块**
 
 按字母序插在 `pub mod collector;` 之后、`pub mod fingerprint;` 之前：
 
@@ -1066,7 +1066,7 @@ mod tests {
 pub mod ending;
 ```
 
-- [ ] **Step 3：`qc.rs` 改用新模块**
+- [x] **Step 3：`qc.rs` 改用新模块**
 
 - 删掉 `qc.rs` 里的 `pub const ENDING_MARKERS`（**整个常量搬走了**，不要留一份在这儿）。
 - 删掉 `qc.rs` 里的 `ending_markers()` 函数（搬进 `ending.rs` 了）。
@@ -1080,7 +1080,7 @@ pub mod ending;
 
 - `mod tests` 里用了 `ENDING_MARKERS.len()` 的那条改成 `ending::DEFAULT_MARKERS.len()`。
 
-- [ ] **Step 4：`prompt.rs` 把自定义标志词告诉模型**
+- [x] **Step 4：`prompt.rs` 把自定义标志词告诉模型**
 
 `use crate::domain::ending;`（放在 `use crate::models::IpProfile;` 上面——
 仓库里 `crate::domain::*` 一律排在 `crate::models::*` 前面）。
@@ -1110,7 +1110,7 @@ pub mod ending;
 （`constraint` 要改成 `mut`；`full` 的拼接必须在这段**之后**，否则 `full` 里没有这一行。
 提示词里的冒号用**全角**，与 `SYSTEM_TEMPLATE` / `CONSTRAINT_TEMPLATE` 里现成的写法一致。）
 
-- [ ] **Step 5：补测试**
+- [x] **Step 5：补测试**
 
 `ending.rs` 的 `mod tests`（**每条都要能杀掉对应的变异**）：
 
@@ -1131,7 +1131,7 @@ pub mod ending;
 - `a_custom_marker_list_replaces_the_default_one`——默认词「留言」出现但用户定的是「评论区见」→ 不算有互动段；
 - `an_empty_marker_list_falls_back_to_the_defaults`——留空回落默认。
 
-- [ ] **Step 6：门禁 + 提交**
+- [x] **Step 6：门禁 + 提交**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -1189,7 +1189,7 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 **记成推迟项**（本任务已写进 Task 13 的推迟项登记一节；
 **总览计划的「推迟项登记」表要等 Task 13 Step 6 才落地**）。
 
-- [ ] **Step 1：Rust 模型加字段**
+- [x] **Step 1：Rust 模型加字段**
 
 `src-tauri/src/models.rs` 的 `QualityReport` 里，在 `persona_ok` 之后加：
 
@@ -1240,7 +1240,7 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
         assert!(text.contains("\"personaChecked\""), "实际: {text}");
 ```
 
-- [ ] **Step 2：`check()` 里分开记两件事**
+- [x] **Step 2：`check()` 里分开记两件事**
 
 `qc.rs` 的 `check()` 里，把人设那一段改成：
 
@@ -1274,7 +1274,7 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 
 并在 `QualityReport { ... }` 里加 `persona_checked,`（放在 `persona_ok,` 后面）。
 
-- [ ] **Step 3：Rust 测试把三档钉住**
+- [x] **Step 3：Rust 测试把三档钉住**
 
 `qc.rs` 里已经有两条人设相关的测试，**在它们身上补断言**，别新写一套：
 
@@ -1366,7 +1366,7 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
     );
 ```
 
-- [ ] **Step 4：前端类型**
+- [x] **Step 4：前端类型**
 
 `src/types/models.ts` 的 `QualityReport` 里加：
 
@@ -1375,7 +1375,7 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
   personaChecked: boolean
 ```
 
-- [ ] **Step 5：前端解析要容错**
+- [x] **Step 5：前端解析要容错**
 
 `src/api/article.ts` 的 `parseQualityReport()` **收的是一段 JSON 原文**
 （`article.qualityNote` 那一列），不是对象。
@@ -1424,7 +1424,7 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
  * 其中 **`personaChecked` 是唯一可缺省的一个**（见下面那段）。
 ```
 
-- [ ] **Step 6：Studio 页把「未检查」显示出来**
+- [x] **Step 6：Studio 页把「未检查」显示出来**
 
 `src/pages/Studio.vue` 的质检面板是**一个 `qcRows` 计算属性**，
 每一行是 `{ label, state, detail }`，`state` 有三档
@@ -1462,7 +1462,7 @@ git commit -m "feat(qc): 结尾互动段的标志词可配置"
 > **`qcTag` 的行为一个字都不许改**——它在人设「未检查」时仍显示「通过」，
 > 是**已登记的推迟项**（见 Task 13 里那条「新登记一条推迟项」）。
 
-- [ ] **Step 7：前端测试**
+- [x] **Step 7：前端测试**
 
 **先修已有的 fixture**——这一步不做，后面的测试会莫名其妙地红：
 
@@ -1581,7 +1581,7 @@ function aReport(): QualityReport {
 > （改成 `... : personaOk` 那一侧不用补：原来那条「旧报告没有 personaChecked 时按未检查处理」
 > 已经守得住它——`personaOk` 为 true 时推出 `true`，那条期望 `false`，会红。）
 
-- [ ] **Step 8：门禁 + 提交**
+- [x] **Step 8：门禁 + 提交**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -1630,7 +1630,7 @@ git commit -m "feat(qc): 人设一致性区分未检查与一致"
 **分层**：`Platform` 枚举放在 `models.rs`（它是跨层的数据类型；
 `models.rs` 不能反过来依赖 `domain`），四版规格放在 `domain/platform.rs`。
 
-- [ ] **Step 1：`models.rs` 加四个类型**
+- [x] **Step 1：`models.rs` 加四个类型**
 
 在 `src-tauri/src/models.rs` 里加：
 
@@ -1741,7 +1741,7 @@ pub struct VariantReady {
     pub platform: String,
 ```
 
-- [ ] **Step 2：写 `src-tauri/src/domain/platform.rs`**
+- [x] **Step 2：写 `src-tauri/src/domain/platform.rs`**
 
 创建 `src-tauri/src/domain/platform.rs`：
 
@@ -1992,7 +1992,7 @@ mod tests {
 }
 ```
 
-- [ ] **Step 3：`src-tauri/src/domain/mod.rs` 加模块**
+- [x] **Step 3：`src-tauri/src/domain/mod.rs` 加模块**
 
 ```rust
 pub mod platform;
@@ -2000,7 +2000,7 @@ pub mod platform;
 
 （按字母序插在 `pub mod material;` 之后。）
 
-- [ ] **Step 4：前端类型**
+- [x] **Step 4：前端类型**
 
 `src/types/models.ts` 里加：
 
@@ -2066,7 +2066,7 @@ export interface VariantReady {
 }
 ```
 
-- [ ] **Step 5：`models.rs` 补一条序列化测试**
+- [x] **Step 5：`models.rs` 补一条序列化测试**
 
 `src-tauri/src/models.rs` 的 `mod tests` 里加（**按该文件里现成的测试写法改**）：
 
@@ -2110,7 +2110,7 @@ export interface VariantReady {
     }
 ```
 
-- [ ] **Step 6：把 Rust 侧的取值和数据库的 CHECK 连起来**
+- [x] **Step 6：把 Rust 侧的取值和数据库的 CHECK 连起来**
 
 `src-tauri/src/infra/db.rs` 改成：
 
@@ -2231,7 +2231,7 @@ Rust 侧那三个映射（serde derive / `as_str()` / `from_value()`）被测试
     }
 ```
 
-- [ ] **Step 7：门禁 + 提交**
+- [x] **Step 7：门禁 + 提交**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -2300,7 +2300,7 @@ git commit -m "feat(platform): 四个平台的枚举与改写规格"
 **分层的落点**：`domain/rewrite.rs` 只放**纯逻辑**（不碰数据库、不碰网络）；
 SQL 在 `domain/article.rs`（`variants` 是 `article` 表的一列，SQL 只许出现在实体文件里）。
 
-- [ ] **Step 1：写 `src-tauri/src/domain/rewrite.rs`**
+- [x] **Step 1：写 `src-tauri/src/domain/rewrite.rs`**
 
 创建 `src-tauri/src/domain/rewrite.rs`：
 
@@ -3017,13 +3017,13 @@ pub(crate) fn render(tpl: &str, pairs: &[(&str, &str)]) -> String {
 `prompt.rs` 是叶子模块（只依赖 `models`），`rewrite.rs` 依赖它**不构成环**。
 不要把 `render` 复制一份到 `rewrite.rs`——两份实现迟早会漂移。）
 
-- [ ] **Step 2：`domain/mod.rs` 加模块**
+- [x] **Step 2：`domain/mod.rs` 加模块**
 
 ```rust
 pub mod rewrite;
 ```
 
-- [ ] **Step 3：`domain/article.rs` 加三个存取函数**
+- [x] **Step 3：`domain/article.rs` 加三个存取函数**
 
 `src-tauri/src/domain/article.rs` 里加（**SQL 只许出现在这个文件里**）：
 
@@ -3230,7 +3230,7 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
 （`save_draft` 会调 `clear_variants`，重新保存草稿就是把那一列清空。）
 
 
-- [ ] **Step 4：`domain/article.rs` 补测试**
+- [x] **Step 4：`domain/article.rs` 补测试**
 
 **该文件现有的 helper 是这四个**（照抄它们的用法，**不要另造 helper**）：
 
@@ -3535,7 +3535,7 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
     }
 ```
 
-- [ ] **Step 5：`save_draft` 里清掉旧版本**
+- [x] **Step 5：`save_draft` 里清掉旧版本**
 
 `src-tauri/src/commands/article.rs` 的 `save_draft` 命令里，
 **正文保存成功后**加一行：清掉这篇文章的平台版本。
@@ -3588,7 +3588,7 @@ pub fn clear_variants(conn: &DbConn, article_id: i64) -> Result<(), String> {
 （**只有正文真的存成功了才清**：`update_draft` 失败时直接 `?` 返回，
 旧版本保持原样——那是当前这篇的版本，还没过期。）
 
-- [ ] **Step 6：门禁 + 提交**
+- [x] **Step 6：门禁 + 提交**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -3692,7 +3692,7 @@ git commit -m "feat(rewrite): 领域层的改写提示词、解析与版本存�
 > **`emit_terminal_progress` 变成 4 个参数**（多了 `job_name`，在**第二个**位置）。
 > 照抄签名要抄**改后那一份**——照抄表里那个 6 参/3 参的版本会编译不过。
 
-- [ ] **Step 1：加依赖**
+- [x] **Step 1：加依赖**
 
 `src-tauri/Cargo.toml` 的 `[dependencies]` 里加：
 
@@ -3715,7 +3715,7 @@ arboard = { version = "3.7", default-features = false }
 > **改完必须跑一次 `cargo build` + clippy**：万一有问题就**回退这一条**
 > （改回 `arboard = "3.7"`），并把「关默认 feature」登记成推迟项。
 
-- [ ] **Step 2：`commands/article.rs` 把 5 个 helper 改成 `pub(crate)`**
+- [x] **Step 2：`commands/article.rs` 把 5 个 helper 改成 `pub(crate)`**
 
 这几个函数在 `commands/article.rs` 里现在是私有的，平台改写要用。
 **只加 `pub(crate)`，不改实现**：
@@ -3734,7 +3734,7 @@ arboard = { version = "3.7", default-features = false }
 pub(crate) async fn create_generate_task(
 ```
 
-- [ ] **Step 2b：给 `finish_task` 与 `emit_terminal_progress` 加一个 `job_name` 参数**
+- [x] **Step 2b：给 `finish_task` 与 `emit_terminal_progress` 加一个 `job_name` 参数**
 
 **为什么必须加**：这两个函数现在把进度事件的 `job` **写死成 `JOB_GENERATE`**。
 平台改写也要发终态进度（**失败时全靠它收尾**——失败路径不发完成回执），
@@ -3820,7 +3820,7 @@ pub(crate) fn emit_terminal_progress(
 > （如果实现时改了参数顺序导致超了，就把 `job_name` 与 `task_id` 合成一个
 > 小结构体 `TaskScope { job_name, task_id }`——**不要**加 `#[allow]`。）
 
-- [ ] **Step 3：`commands/article.rs` 加一个纯函数（Task 8 的可测缝）**
+- [x] **Step 3：`commands/article.rs` 加一个纯函数（Task 8 的可测缝）**
 
 在 `commands/article.rs` 里加：
 
@@ -3850,7 +3850,7 @@ pub fn stream_chunk(
 （**只有这两处**：`regenerate_section` 不发流式分片，
 它给的是 `Arc::new(|_: &str| {})` 那个空 sink。）
 
-- [ ] **Step 3b：`infra/config.rs` 把 `io_error` 提成 `pub(crate)`**
+- [x] **Step 3b：`infra/config.rs` 把 `io_error` 提成 `pub(crate)`**
 
 `src-tauri/src/infra/config.rs` 里已经有一个把系统原因映射成中文的私有函数：
 
@@ -3879,7 +3879,7 @@ pub(crate) fn io_error(action: &str, e: &std::io::Error) -> String {
 **只改可见性，不改函数体**——函数体是「哪几种原因对应哪句中文」的契约，
 改了它，设置读写那条路径上的文案也跟着变。
 
-- [ ] **Step 4：写 `src-tauri/src/commands/rewrite.rs`**
+- [x] **Step 4：写 `src-tauri/src/commands/rewrite.rs`**
 
 创建 `src-tauri/src/commands/rewrite.rs`：
 
@@ -4944,7 +4944,7 @@ mod tests {
 **注意**：`OpenAiCompatClient::new` 的第二个参数是 `Option<String>`（`api_key` 返回 `Option<String>`）——
 **按该文件里现成的调用写法改**。
 
-- [ ] **Step 4b：给 `run_rewrite_job` 加一条「顺序」测试**
+- [x] **Step 4b：给 `run_rewrite_job` 加一条「顺序」测试**
 
 上面那句注释说「完成回执的出口做成注入的 sink：这样『先落库、再发回执』的顺序能测」——
 **不许只留一句注释**：注释里说能测、实际上没有那条测试，下一个人就会以为
@@ -4979,7 +4979,7 @@ mod tests {
 > 但**不要**去改 `commands/article.rs` 的测试模块的可见性——
 > 那是另一个模块的私有测试工具，动它会让两个模块的测试互相牵扯。
 
-- [ ] **Step 4c：把两条「会丢终态进度」的路径堵上（规格复审补丁）**
+- [x] **Step 4c：把两条「会丢终态进度」的路径堵上（规格复审补丁）**
 
 复审查出 Task 7 的初版有**两处**会让界面**永远转圈**的偏离。
 两条都改在 `commands/rewrite.rs` 里，下面是**为什么这么改**——
@@ -5107,7 +5107,7 @@ let saved = match tokio::task::spawn_blocking({ … }).await {
 2. 让 `fail_rewrite` 不发终态进度（把 `finish_task` 那行去掉）
    → 失败路径那几条测试**必须红**。
 
-- [ ] **Step 4d：代码质量复审的修复（本轮返工）**
+- [x] **Step 4d：代码质量复审的修复（本轮返工）**
 
 复审把 Task 7 的初版挑出 **1 项必须改 + 8 项建议**。这一小节记下**做了什么**、
 **为什么**——**别让计划变成假话**（比如原来写着「`spawn_blocking` 用的是
@@ -5152,7 +5152,7 @@ let saved = match tokio::task::spawn_blocking({ … }).await {
 > S8（共享 helper 的归属）已登记进 Task 13 的「新登记一条推迟项」段落；
 > S2 的尾巴（命令层分片闭包里的 id 传递没有护栏）挂在 Task 11。
 
-- [ ] **Step 4e：收口复审的修复（Task 7 收口）**
+- [x] **Step 4e：收口复审的修复（Task 7 收口）**
 
 复审把 Task 7 的收尾又挑出 **1 项必须改 + 5 项建议**。这一小节记下**做了什么**、
 **为什么**——**别让计划变成假话**。
@@ -5192,13 +5192,13 @@ let saved = match tokio::task::spawn_blocking({ … }).await {
 3. 把 `article.rs` 里一个**生产**调用点**换成别的调用**（不再调 `create_generate_task`）
    → 总数断言**必须红**（排除测试模块之后，生产调用点只剩 2 处 < 3）。
 
-- [ ] **Step 5：`commands/mod.rs` 加模块**
+- [x] **Step 5：`commands/mod.rs` 加模块**
 
 ```rust
 pub mod rewrite;
 ```
 
-- [ ] **Step 6：`lib.rs` 注册 4 个命令**
+- [x] **Step 6：`lib.rs` 注册 4 个命令**
 
 在 `src-tauri/src/lib.rs` 的 `generate_handler!` 里，`commands::article::save_draft,` 之后加：
 
@@ -5209,7 +5209,7 @@ pub mod rewrite;
             commands::rewrite::copy_to_clipboard,
 ```
 
-- [ ] **Step 7：门禁 + 提交**
+- [x] **Step 7：门禁 + 提交**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -5263,7 +5263,7 @@ git commit -m "feat(rewrite): 平台改写的命令层与两条流式事件"
 再落一份**共享 fixture**——**Rust 与前端读同一个文件**。
 改 fixture → **两边同时红**；改 Rust 实现 → **Rust 侧先红**，改完 fixture 前端侧才跟着红。
 
-- [ ] **Step 1：写 fixture**
+- [x] **Step 1：写 fixture**
 
 `src-tauri/tests/fixtures/stream_contract.json`：
 
@@ -5321,7 +5321,7 @@ git commit -m "feat(rewrite): 平台改写的命令层与两条流式事件"
 **注意**：`articleId` 在正文分片里可以是 `null`（生成中还没落库），
 但契约里用 `7` 是为了让**键的形状**固定下来——键名与值类型才是契约。
 
-- [ ] **Step 2：写 Rust 侧的契约测试**
+- [x] **Step 2：写 Rust 侧的契约测试**
 
 `src-tauri/tests/stream_contract.rs`：
 
@@ -5481,7 +5481,7 @@ fn the_platform_order_matches_the_fixture() {
 }
 ```
 
-- [ ] **Step 3：前端侧加常量（`src/api/article.ts`）**
+- [x] **Step 3：前端侧加常量（`src/api/article.ts`）**
 
 **契约的前端那一半需要先有这几个常量**，所以它们在本任务就加
 （Task 9 直接用，不重复定义）：
@@ -5503,7 +5503,7 @@ export const VARIANT_READY_EVENT = 'task://variant_ready'
 export const REWRITE_JOB = 'rewrite_article'
 ```
 
-- [ ] **Step 4：前端侧的契约测试**
+- [x] **Step 4：前端侧的契约测试**
 
 `src/api/__tests__/article.test.ts` 里加两处。
 
@@ -5704,7 +5704,7 @@ describe('跨语言流式载荷契约', () => {
 > 所以本任务顺带 `pnpm add -D @types/node`，
 > 并把 `tsconfig.json` 的 `types` 改成 `["vitest/globals", "node"]`。
 
-- [ ] **Step 5：门禁 + 提交**
+- [x] **Step 5：门禁 + 提交**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -5947,7 +5947,7 @@ JS 侧 `JSON.parse` 是**插入序**——两边根本不一样。
 > 若前端那一步被改漏了，这条会**静默失效**——
 > 界面看着「没重复生成」，配额却已经扣了两次。
 
-- [ ] **Step 1：`src/api/article.ts` 加类型导入**
+- [x] **Step 1：`src/api/article.ts` 加类型导入**
 
 把文件顶部的类型导入改成（**加两个类型，其余照旧**）：
 
@@ -5963,7 +5963,7 @@ import type {
 } from '../types/models'
 ```
 
-- [ ] **Step 2：`src/api/article.ts` 加 `PLATFORMS`**
+- [x] **Step 2：`src/api/article.ts` 加 `PLATFORMS`**
 
 **放 `REWRITE_JOB` 之后**（常量块的末尾）。
 
@@ -5986,7 +5986,7 @@ import type {
 export const PLATFORMS = ['wechat', 'xiaohongshu', 'zhihu', 'toutiao'] as const
 ```
 
-- [ ] **Step 3：`src/api/article.ts` 加 4 个命令封装**
+- [x] **Step 3：`src/api/article.ts` 加 4 个命令封装**
 
 在 `cancelGenerate` 之后加：
 
@@ -6033,7 +6033,7 @@ export const copyToClipboard = async (text: string): Promise<boolean> => {
 }
 ```
 
-- [ ] **Step 4：写 `src/stores/variant.ts`**
+- [x] **Step 4：写 `src/stores/variant.ts`**
 
 创建 `src/stores/variant.ts`：
 
@@ -6835,7 +6835,7 @@ export const useVariantStore = defineStore('variant', () => {
 })
 ```
 
-- [ ] **Step 5：写 `src/stores/__tests__/variant.test.ts`**
+- [x] **Step 5：写 `src/stores/__tests__/variant.test.ts`**
 
 创建 `src/stores/__tests__/variant.test.ts`：
 
@@ -7351,7 +7351,7 @@ describe('平台版本 store', () => {
 })
 ```
 
-- [ ] **Step 6：前端契约测试（`src/api/__tests__/article.test.ts`）**
+- [x] **Step 6：前端契约测试（`src/api/__tests__/article.test.ts`）**
 
 > **Task 8 遗留：平台顺序的前端那一半在本步做**。
 > Task 8 的 fixture 里已经有 `platformOrder`
@@ -7476,7 +7476,7 @@ describe('api/article 平台改写的命令契约', () => {
 })
 ```
 
-- [ ] **Step 7：门禁 + 提交**
+- [x] **Step 7：门禁 + 提交**
 
 ```bash
 pnpm test
@@ -7520,7 +7520,7 @@ git commit -m "feat(rewrite): 前端的平台版本接口与状态"
 **全局约定第 5 条**明令不许写组件测试。这一任务的验收靠
 `vue-tsc --noEmit`（类型）与 Task 13 的真机验证。
 
-- [ ] **Step 1：加 import**
+- [x] **Step 1：加 import**
 
 `src/pages/Studio.vue` 的 `<script setup>` 里加：
 
@@ -7540,7 +7540,7 @@ import { useVariantStore } from '../stores/variant'
 const varStore = useVariantStore()
 ```
 
-- [ ] **Step 2：加状态与计算属性**
+- [x] **Step 2：加状态与计算属性**
 
 在 `<script setup>` 里加（**放在 `qcTag` 之后、`dirty` 之前**那一段即可）：
 
@@ -7586,7 +7586,7 @@ const platformCards = computed(() =>
 )
 ```
 
-- [ ] **Step 3：加动作**
+- [x] **Step 3：加动作**
 
 在 `<script setup>` 里加：
 
@@ -7652,7 +7652,7 @@ async function onExport(p: Platform): Promise<void> {
 }
 ```
 
-- [ ] **Step 4：加 watch**
+- [x] **Step 4：加 watch**
 
 在 `<script setup>` 里加：
 
@@ -7681,7 +7681,7 @@ watch(
 )
 ```
 
-- [ ] **Step 5：保存正文后作废旧版本**
+- [x] **Step 5：保存正文后作废旧版本**
 
 `onSave` 改成：
 
@@ -7710,7 +7710,7 @@ async function onSave() {
 }
 ```
 
-- [ ] **Step 6：加卡片模板**
+- [x] **Step 6：加卡片模板**
 
 在 `<n-card title="质检" size="small">` **之后**（同一栏里）加：
 
@@ -7796,7 +7796,7 @@ async function onSave() {
         </n-card>
 ```
 
-- [ ] **Step 7：门禁 + 提交**
+- [x] **Step 7：门禁 + 提交**
 
 ```bash
 pnpm exec vue-tsc --noEmit
@@ -7841,7 +7841,7 @@ tauri-macros 默认 `argument_case = ArgumentCase::Camel` 把它转过去。
 把 `infra/llm.rs` 里的 `req.bearer_auth(key)` 删掉，**所有测试照样全绿**——
 而真机上就是「401 未授权」，报错还是英文的。
 
-- [ ] **Step 1：写 `src-tauri/tests/ipc_contract.rs`**
+- [x] **Step 1：写 `src-tauri/tests/ipc_contract.rs`**
 
 创建 `src-tauri/tests/ipc_contract.rs`：
 
@@ -8043,7 +8043,7 @@ fn snake_case_keys_are_rejected() {
 }
 ```
 
-- [ ] **Step 2：给假服务器加「记请求头」的能力**
+- [x] **Step 2：给假服务器加「记请求头」的能力**
 
 `src-tauri/tests/llm_client.rs` 的 `FakeServer` 结构体里，**加一个字段**：
 
@@ -8090,7 +8090,7 @@ fn snake_case_keys_are_rejected() {
     }
 ```
 
-- [ ] **Step 3：把 `read_request_body` 改成同时返回请求头**
+- [x] **Step 3：把 `read_request_body` 改成同时返回请求头**
 
 **把现有的 `read_request_body` 整个换成下面这个**（**函数名也改了**，
 因为它现在返回的不只是 body）：
@@ -8154,7 +8154,7 @@ fn header_of(head: &str, name: &str) -> Option<String> {
 }
 ```
 
-- [ ] **Step 4：加 `Authorization` 头的断言**
+- [x] **Step 4：加 `Authorization` 头的断言**
 
 在 `src-tauri/tests/llm_client.rs` 的**末尾**加：
 
@@ -8194,7 +8194,7 @@ async fn the_api_key_is_sent_as_a_bearer_token() {
 }
 ```
 
-- [ ] **Step 5：门禁 + 提交**
+- [x] **Step 5：门禁 + 提交**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -8251,7 +8251,7 @@ git commit -m "test(contract): IPC 参数名与 Authorization 头的契约护栏
 真实的保存对话框，测不到「取消」这一支。把「对话框的结果 → 返回值」
 这一步抽成纯函数，那一支就能被单元测试钉住（Task 8 的「可测缝」思路）。
 
-- [ ] **Step 1：后端把「取消」变成 `Ok(None)`**
+- [x] **Step 1：后端把「取消」变成 `Ok(None)`**
 
 `src-tauri/src/commands/rewrite.rs`：
 
@@ -8332,7 +8332,7 @@ pub async fn export_article<R: Runtime>(
 6. 函数末尾 `Ok(path.to_string_lossy().to_string())` 改成
    `Ok(Some(path.to_string_lossy().to_string()))`。
 
-- [ ] **Step 2：给后端补三条单元测试**（取消 / 正常 / 解析不了）
+- [x] **Step 2：给后端补三条单元测试**（取消 / 正常 / 解析不了）
 
 `src-tauri/src/commands/rewrite.rs` 的 `mod tests` 里加：
 
@@ -8376,7 +8376,7 @@ pub async fn export_article<R: Runtime>(
     }
 ```
 
-- [ ] **Step 3：前端 API 层把「取消」与「失败」分开**
+- [x] **Step 3：前端 API 层把「取消」与「失败」分开**
 
 `src/api/article.ts`（把原来的 `exportArticle` 换掉）：
 
@@ -8411,7 +8411,7 @@ export const exportArticle = async (
 }
 ```
 
-- [ ] **Step 4：store 用中性提示收场**
+- [x] **Step 4：store 用中性提示收场**
 
 `src/stores/variant.ts` 的 `exportVariant` 改成：
 
@@ -8442,7 +8442,7 @@ export const exportArticle = async (
   }
 ```
 
-- [ ] **Step 5：给前端补测试**
+- [x] **Step 5：给前端补测试**
 
 `src/api/__tests__/article.test.ts`（`describe('api/article 平台改写的命令契约')` 那一节里）加两条：
 
@@ -8506,7 +8506,7 @@ export const exportArticle = async (
 `api.exportArticle` 已经被 `vi.hoisted` 的 mock 接管，`mockResolvedValue` /
 `mockRejectedValue` 直接用。）
 
-- [ ] **Step 6：门禁 + 提交**
+- [x] **Step 6：门禁 + 提交**
 
 前端：
 
@@ -8547,7 +8547,7 @@ git commit -m "fix(rewrite): 取消保存对话框不算失败"
 - Modify: `docs/superpowers/plans/2026-12-10-s3-generate-qc.md`（推迟项登记：「补丁包 R」表里挂在 S4 的 8 条**逐条**处置——**P2-13 标成「S4 已处置」**、**裸 SQL 那条改挂 S5**、**另外 6 条重新指派主人**；P2-17 的理由要订正）
 - Modify: `docs/superpowers/plans/2026-12-10-s4-platform-rewrite.md`（本文件：把本任务与前 12 个任务的清单勾上）
 
-- [ ] **Step 1：跑全量 Rust 测试**
+- [x] **Step 1：跑全量 Rust 测试**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -8561,7 +8561,7 @@ Expected: 全绿，退出码 0。
 > `cargo test` 的输出里若有 `ignored`，要确认那不是本切片新增的。
 > 本切片**不允许**有被忽略的测试——每条测试都是护栏，忽略掉等于拆护栏。
 
-- [ ] **Step 2：跑 Rust 门禁**
+- [x] **Step 2：跑 Rust 门禁**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -8570,7 +8570,7 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warni
 
 Expected: 退出码 0（**一条 warning 都不许有**）。
 
-- [ ] **Step 3：跑前端门禁**
+- [x] **Step 3：跑前端门禁**
 
 ```bash
 pnpm test
@@ -8585,7 +8585,7 @@ Expected: 三条命令全部退出码 0。
 
 **记下前端测试的总数**（Step 6 要写进总览计划）。
 
-- [ ] **Step 4：计划与仓库对得上**
+- [x] **Step 4：计划与仓库对得上**
 
 ```bash
 python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s4-platform-rewrite.md --check
@@ -8599,6 +8599,9 @@ Expected: 退出码 0。
 > 把仓库那个文件改成与计划一致（或者反过来把计划改成与仓库一致，但要逐字对）。
 
 - [ ] **Step 5：真机验证（**人工**）**
+
+> **未执行——需人工在真机上确认**。这一条只能由人在真机上点，自动化代理做不了；
+> 其余门禁（Rust 572 条、前端 202 条、clippy 退出码 0、计划与仓库对齐）已全绿。
 
 > **这一步必须由人在真机上做**——它要启 GUI、点按钮、看剪贴板、选保存位置。
 > 自动化代理**做不了**这一步，也不许把它算成「已通过」。
@@ -8668,7 +8671,7 @@ pnpm tauri dev
 | 保存路径把禁用词校验跑了两遍 | `commands/article.rs` 的保存前校验 + `qc::check()` 内部那一次 → 一次保存算两遍 |
 | `split_terms` 把词表里的多空格归一成单空格 | 词表 `New  York`（双空格）→ `New York` → 与正文的双空格写法对不上 |
 
-- [ ] **Step 6：更新总览计划的 S4 行**
+- [x] **Step 6：更新总览计划的 S4 行**
 
 `docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md` 的切片表里，
 把 S4 那一行的状态从「未开始」改成「✅ 已验收（NN Rust + NN 前端测试）」：
@@ -8858,7 +8861,7 @@ pnpm tauri dev
   > **不许在本切片改**：配额桶共用是计划书明确决定的（`JOB_GENERATE`），
   > 改它等于改规格。
 
-- [ ] **Step 7：如实汇总「哪些改动没有自动化测试」**
+- [x] **Step 7：如实汇总「哪些改动没有自动化测试」**
 
 在最终报告里**逐条列出**本切片里**没有自动化测试**的改动，并说明为什么。
 本切片至少有以下几条（Task 10 明确交代过）：
@@ -8877,7 +8880,7 @@ pnpm tauri dev
 
 **不许把「没写自动化测试」这件事藏起来。**
 
-- [ ] **Step 8：提交**
+- [x] **Step 8：提交**
 
 ```bash
 git add docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md \
