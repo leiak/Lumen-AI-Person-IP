@@ -335,6 +335,9 @@ fn the_daily_budget_stops_the_next_generation_with_a_clear_message() {
     //
     // **平台改写那处也要扫到**（`src/commands/rewrite.rs`）：
     // 它也是模型请求，与整篇生成**共用同一个每日计数桶**。
+    //
+    // **扫的是整个 `src/commands/` 目录、且只算生产代码**：
+    // 测试模块里的调用点不算数，写死的文件清单也不算数。
     assert_all_budget_call_sites_use_the_same_label();
 }
 
@@ -343,27 +346,44 @@ fn the_daily_budget_stops_the_next_generation_with_a_clear_message() {
 /// 传字面量「生成」「重写」的话，两条路径的文案就会各说各话，
 /// 而它们**计的是同一个桶**。
 ///
-/// **要扫哪些文件**：**每一个**调 `create_generate_task` 的地方都要扫到——
+/// **要扫哪些文件**：**整个 `src/commands/` 目录**——
 /// 平台改写（`src/commands/rewrite.rs`）也是模型请求，
 /// 它与整篇生成**共用同一个每日计数桶**（`JOB_GENERATE`）。
-/// 只扫 `article.rs` 的话，第三个调用点就成了**没人看的**调用点。
+/// 只扫 `article.rs` 的话，第三个调用点就成了**没人看的**调用点；
+/// **写死文件清单**的话，将来**新增的命令文件**里的调用点同样没人看。
+///
+/// **只扫生产代码**：测试模块里的调用点**不算数**——理由见 [`strip_test_module`]。
 fn assert_all_budget_call_sites_use_the_same_label() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files = [
-        "src/commands/article.rs",
-        "src/commands/rewrite.rs",
-    ];
+    let dir = root.join("src/commands");
+
+    // **扫整个目录，不写死文件名**：新增的命令文件自动被扫到。
+    // 目录遍历顺序**不保证稳定** → 先**排序**，报错信息才可复现。
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .expect("读 src/commands 目录")
+        .map(|entry| entry.expect("读目录项").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .map(|path| {
+            path.file_name()
+                .expect("目录项该有文件名")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
 
     let mut sites = 0usize;
     // **每个文件各自的调用点数**：用来确认「要扫的文件真的被扫到了」
     // （只扫了一个文件的话，总数照样能过——那就白扫了）。
-    let mut per_file: Vec<(&str, usize)> = Vec::new();
-    for rel in files {
-        let path = root.join(rel);
-        let src = std::fs::read_to_string(&path).expect("读命令层源码");
+    let mut per_file: Vec<(String, usize)> = Vec::new();
+    for name in &names {
+        let path = dir.join(name);
+        let raw = std::fs::read_to_string(&path).expect("读命令层源码");
+        // **只扫生产代码**：测试模块里的调用点不算数。
+        let src = strip_test_module(&raw);
 
         let mut file_sites = 0usize;
-        let mut rest = src.as_str();
+        let mut rest = src;
         while let Some(i) = rest.find("create_generate_task(") {
             let before = &rest[..i];
             let after = &rest[i + "create_generate_task(".len()..];
@@ -388,30 +408,114 @@ fn assert_all_budget_call_sites_use_the_same_label() {
                 let args = &after[..end];
                 assert!(
                     args.contains("BUDGET_USAGE_LABEL"),
-                    "{rel} 里的 create_generate_task 调用点必须传 BUDGET_USAGE_LABEL（几条路径共用一个计数桶），实际: {args}"
+                    "src/commands/{name} 里的 create_generate_task 调用点必须传 BUDGET_USAGE_LABEL（几条路径共用一个计数桶），实际: {args}"
                 );
                 sites += 1;
                 file_sites += 1;
             }
             rest = after;
         }
-        per_file.push((rel, file_sites));
+        per_file.push((name.clone(), file_sites));
     }
 
     // **平台改写那个调用点必须被扫到**：它与整篇生成共用计数桶。
     let rewrite_sites = per_file
         .iter()
-        .find(|(rel, _)| *rel == "src/commands/rewrite.rs")
+        .find(|(name, _)| name.as_str() == "rewrite.rs")
         .map(|(_, n)| *n)
-        .expect("应有 src/commands/rewrite.rs 这一项");
+        .expect("应有 rewrite.rs 这一项");
     assert!(
         rewrite_sites >= 1,
-        "src/commands/rewrite.rs 里应有 create_generate_task 的调用点（平台改写也要过同一个闸门），实际: {rewrite_sites}"
+        "src/commands/rewrite.rs 里应有 create_generate_task 的**生产**调用点（平台改写也要过同一个闸门），实际: {rewrite_sites}，逐文件: {per_file:?}"
+    );
+    // **整篇生成那两个调用点必须被扫到**。
+    let article_sites = per_file
+        .iter()
+        .find(|(name, _)| name.as_str() == "article.rs")
+        .map(|(_, n)| *n)
+        .expect("应有 article.rs 这一项");
+    assert!(
+        article_sites >= 1,
+        "src/commands/article.rs 里应有 create_generate_task 的**生产**调用点，实际: {article_sites}，逐文件: {per_file:?}"
     );
     assert!(
         sites >= 3,
-        "应至少有三个调用点（整篇生成两处 + 平台改写一处），实际: {sites}，逐文件: {per_file:?}"
+        "应至少有三个**生产**调用点（整篇生成两处 + 平台改写一处），实际: {sites}，逐文件: {per_file:?}"
     );
+}
+
+/// **去掉测试模块**（`#[cfg(test)] mod tests { … }` 整块），只留生产代码。
+///
+/// **为什么必须排除测试模块**：`src/commands/article.rs` 的 `mod tests` 里
+/// **还有 3 处** `create_generate_task` 的调用点。把它们算进总数的话，
+/// 删掉一个**生产**调用点，总数还是够（6 → 5），护栏**照样绿**——
+/// 那这道护栏就是假的。排除之后，生产调用点是
+/// `article.rs` **2** 处 + `rewrite.rs` **1** 处 = **3**，
+/// 删掉任何一处生产调用点，总数断言都会**变红**。
+///
+/// **怎么认测试模块**：认准「`#[cfg(test)]` 后面（允许空白、也允许 `pub `）
+/// 紧跟 `mod tests`」这种形状。
+/// **不能**简单地「截到第一个 `#[cfg(test)]` 为止」——
+/// `src/commands/article.rs` 里还有一个**不在 `mod tests` 上**的 `#[cfg(test)]`
+/// （只给测试用的那个 helper），截早了会把生产代码一起截掉。
+///
+/// **模块到哪儿为止**：本仓库的测试模块都在**文件末尾**（Rust 惯例），
+/// 所以「测试模块之前的那一段」就是全部生产代码。
+/// 下面会**验一把**「测试模块确实是文件末尾那一块」——
+/// 不是的话宁可**报错**，也不要悄悄少算（少算等于放行它本该拦住的东西）。
+fn strip_test_module(src: &str) -> &str {
+    let Some(at) = find_test_module_start(src) else {
+        // **没有测试模块**（有的命令文件就没有）：整篇都是生产代码。
+        return src;
+    };
+    // 测试模块**必须在文件末尾**：它的顶格行只有
+    // `#[cfg(test)]`、`mod tests {` 与收尾的 `}`。
+    let top_level: Vec<&str> = src[at..]
+        .lines()
+        .filter(|line| !line.chars().next().is_some_and(|c| c.is_whitespace()))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert!(
+        top_level.len() <= 3
+            && top_level.iter().all(|line| {
+                line.contains("#[cfg(test)]") || line.contains("mod tests") || *line == "}"
+            })
+            && top_level.last().is_some_and(|line| *line == "}"),
+        "src/commands 里的测试模块必须在文件末尾（顶格只允许 `#[cfg(test)]`、`mod tests {{` 与收尾的 `}}`），\
+         否则这份扫描会漏掉测试模块之后的生产代码——扫法需要更新。实际顶格行: {top_level:?}"
+    );
+    &src[..at]
+}
+
+/// **找出测试模块的起点**（那个 `#[cfg(test)]` 的 `#[` 所在位置）。
+///
+/// 认的是「`#[cfg(test)]` + 空白 + 可选的 `pub ` + `mod tests`」——
+/// 只认 `#[cfg(test)]` 本身会**误伤**别处的同名属性
+/// （比如只给测试用的 helper 上挂的那个）。
+fn find_test_module_start(src: &str) -> Option<usize> {
+    const MARK: &str = "#[cfg(test)]";
+    let mut from = 0usize;
+    while let Some(rel) = src[from..].find(MARK) {
+        let at = from + rel;
+        let mut rest = src[at + MARK.len()..].trim_start();
+        // `pub mod tests` 也认。
+        if let Some(after_pub) = rest.strip_prefix("pub ") {
+            rest = after_pub.trim_start();
+        }
+        if let Some(after_mod) = rest.strip_prefix("mod tests") {
+            // `mod tests` 后面必须跟空白或 `{`——`mod tests_helper` 不算。
+            let next_is_block = after_mod
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == '{');
+            if next_is_block {
+                return Some(at);
+            }
+        }
+        from = at + 1;
+    }
+    None
 }
 
 /// 一段**够长且互不相同**的正文。

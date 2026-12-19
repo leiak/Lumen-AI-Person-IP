@@ -413,8 +413,9 @@ async fn run_rewrite_job(
         platform,
         task_id,
     } = input;
-    // 标记开始执行。**写失败不能吞**：吞了这条任务会一直停在「排队中」。
-    // 但它**不致命**——后面的 `write_task_result` 会把终态写进去。
+    // 标记开始执行。**写失败只记日志、不上抛**——
+    // 它**不致命**：后面的 `write_task_result` 用的 `task_run::finish`
+    // 是无守卫的 UPDATE，任务停在「排队中」也会被写成终态。
     if let Err(e) = job::mark_task_running(pool.clone(), task_id).await {
         tracing::error!(error = %e, "标记平台改写任务开始执行失败");
     }
