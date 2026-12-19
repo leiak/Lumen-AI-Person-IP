@@ -29,7 +29,7 @@
 
 | 债 | 处置 | 任务 |
 |---|---|---|
-| 「模型输出 → 事件」中继段无断言 | 把载荷构造抽成**纯函数**（`stream_chunk` / `variant_chunk` / `variant_ready`），Rust 侧钉住形状；再落一份**共享 fixture**（`src-tauri/tests/fixtures/stream_contract.json`），前端测试对着它断言——**两侧对同一份文件**，改一边另一边就红 | Task 8 |
+| 「模型输出 → 事件」中继段无断言 | 把载荷构造抽成**纯函数**（`stream_chunk` / `variant_chunk` / `variant_ready`），Rust 侧钉住形状；再落一份**共享 fixture**（`src-tauri/tests/fixtures/stream_contract.json`），前端测试对着它断言——**两侧对同一份文件**，改 fixture **两边同时红**；改 Rust 实现 **Rust 侧先红**，改完 fixture 前端侧才跟着红 | Task 8 |
 | IPC 参数名跨语言无契约 | 用 Tauri **mock runtime** 真调一次命令：camelCase 键**必须通过**，snake_case 键**必须被拒**（"missing required key"）。前端侧另有一条测试断言 `invoke` 发的键名 | Task 11 |
 | 全仓没有一条断言守住 `Authorization` 头 | 把 `infra/llm.rs` 的 `req.bearer_auth(key)` 钉住：假服务器把请求头也记下来，断言发出去的是 `Bearer <key>` | Task 11 |
 | 结尾互动段只认 6 个硬编码标志词 | 标志词做成 `ip_profile.ending_markers` 列（迁移 003），人设配置页可填；留空回退默认 | Task 1 / 3 |
@@ -5194,7 +5194,7 @@ git commit -m "feat(rewrite): 平台改写的命令层与两条流式事件"
 
 **做法**：载荷的形状由**纯函数**产出（Task 7 的 `stream_chunk` / `variant_chunk` / `variant_ready`），
 再落一份**共享 fixture**——**Rust 与前端读同一个文件**。
-改一边，另一边就红。
+改 fixture → **两边同时红**；改 Rust 实现 → **Rust 侧先红**，改完 fixture 前端侧才跟着红。
 
 - [ ] **Step 1：写 fixture**
 
@@ -5216,9 +5216,16 @@ git commit -m "feat(rewrite): 平台改写的命令层与两条流式事件"
     "zhihu": "知乎",
     "toutiao": "头条"
   },
+  "platformOrder": ["wechat", "xiaohongshu", "zhihu", "toutiao"],
   "streamChunk": {
     "taskId": 11,
     "articleId": 7,
+    "delta": "正文片段",
+    "done": false
+  },
+  "streamChunkNull": {
+    "taskId": 11,
+    "articleId": null,
     "delta": "正文片段",
     "done": false
   },
@@ -5260,7 +5267,9 @@ git commit -m "feat(rewrite): 平台改写的命令层与两条流式事件"
 //! 原先散在命令里，**没有任何断言**——键名写错要等真机上前端才发现。
 //! 现在载荷的形状由纯函数产出，这里断言它**逐字**等于 fixture 里的形状；
 //! 前端那边（`src/api/__tests__/article.test.ts`）读**同一个文件**。
-//! 改一边，另一边就红。
+//!
+//! **红的方向**：改 fixture → **两边同时红**；
+//! 改 Rust 实现 → **Rust 侧先红**，改完 fixture 前端侧才跟着红。
 
 use ip_desk_lib::commands::article::stream_chunk;
 use ip_desk_lib::commands::rewrite::{
@@ -5275,12 +5284,54 @@ fn fixture() -> serde_json::Value {
     serde_json::from_str(FIXTURE).expect("fixture 必须是合法 JSON")
 }
 
+/// 取 fixture 里的一个字符串值。**键名写进 panic 消息**。
+///
+/// 只说「应是字符串」的话，红了也不知道是**缺了哪个键**——
+/// 将来加了第五个平台而忘了改 fixture，读者只能自己猜。
+fn fixture_str<'a>(obj: &'a serde_json::Value, key: &str) -> &'a str {
+    obj.get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("fixture 里 {key} 缺失或不是字符串"))
+}
+
 #[test]
 fn the_stream_chunk_matches_the_fixture() {
     let f = fixture();
     let got = serde_json::to_value(stream_chunk(11, Some(7), "正文片段", false))
         .expect("应能序列化");
     assert_eq!(got, f["streamChunk"], "正文流式载荷与契约不一致");
+}
+
+/// **`articleId` 为 `null` 的那条路径也要钉住**。
+///
+/// 生成过程中正文还没落库，`article_id` 就是 `None`——
+/// serde 默认把它序列化成 `"articleId": null`（**键在场，值为 null**）。
+///
+/// **为什么钉这一档**：将来有人给它加
+/// `#[serde(skip_serializing_if = "Option::is_none")]`，前端收到的就是
+/// **键缺失**（`undefined`）而不是 `null`——
+/// 前端类型写的是 `articleId: number | null`，
+/// 判 `chunk.articleId === null` 会是 `false`，于是**走错分支**，
+/// 而当时**没有任何测试会红**。
+#[test]
+fn the_stream_chunk_with_no_article_keeps_the_null_key() {
+    let f = fixture();
+    let got = serde_json::to_value(stream_chunk(11, None, "正文片段", false))
+        .expect("应能序列化");
+    // **键必须在场**：值是 `null` 与「键整个没有」是**两回事**。
+    assert!(
+        got.get("articleId").is_some(),
+        "articleId 键必须在场，值才轮得到是 null"
+    );
+    assert_eq!(
+        got["articleId"],
+        serde_json::Value::Null,
+        "articleId 为 null 时必须序列化成 null 而不是别的值"
+    );
+    assert_eq!(
+        got, f["streamChunkNull"],
+        "正文流式载荷（文章未落库）与契约不一致"
+    );
 }
 
 #[test]
@@ -5309,21 +5360,16 @@ fn the_variant_ready_matches_the_fixture() {
 #[test]
 fn the_event_names_match_the_fixture() {
     let f = fixture();
-    assert_eq!(
-        VARIANT_EVENT,
-        f["events"]["variant"].as_str().expect("应是字符串")
-    );
-    assert_eq!(
-        VARIANT_READY_EVENT,
-        f["events"]["variantReady"].as_str().expect("应是字符串")
-    );
+    let events = &f["events"];
+    assert_eq!(VARIANT_EVENT, fixture_str(events, "variant"));
+    assert_eq!(VARIANT_READY_EVENT, fixture_str(events, "variantReady"));
     assert_eq!(
         ip_desk_lib::commands::article::STREAM_EVENT,
-        f["events"]["stream"].as_str().expect("应是字符串")
+        fixture_str(events, "stream")
     );
     assert_eq!(
         JOB_REWRITE,
-        f["events"]["rewriteJob"].as_str().expect("应是字符串"),
+        fixture_str(events, "rewriteJob"),
         "平台改写的进度 job 名与契约不一致"
     );
 }
@@ -5337,10 +5383,34 @@ fn the_platform_display_names_match_the_fixture() {
         let key = p.as_str();
         assert_eq!(
             display_name(p),
-            f["platformLabels"][key].as_str().expect("应是字符串"),
+            fixture_str(&f["platformLabels"], key),
             "平台 {key} 的显示名与契约不一致"
         );
     }
+}
+
+/// **平台的顺序也是契约**：界面上的四个 tab 就是这个顺序。
+///
+/// **为什么不能靠 `platformLabels` 的键序**：JSON 对象的键序
+/// **两侧不一样**——Rust 侧 `serde_json` 的 `Map` 默认是 `BTreeMap`
+/// （**字母序**），JS 侧 `JSON.parse` 是**插入序**。
+/// 拿对象键序当顺序，两边**根本对不上**，等于没钉。
+///
+/// 所以顺序单独用**数组**这一份数据来钉。
+#[test]
+fn the_platform_order_matches_the_fixture() {
+    let f = fixture();
+    let got: Vec<&str> = Platform::ALL.iter().map(|p| p.as_str()).collect();
+    let want: Vec<&str> = f["platformOrder"]
+        .as_array()
+        .expect("fixture 的 platformOrder 必须是数组")
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .unwrap_or_else(|| panic!("fixture 的 platformOrder 里有一项不是字符串"))
+        })
+        .collect();
+    assert_eq!(got, want, "平台的顺序与契约不一致");
 }
 ```
 
@@ -5370,14 +5440,16 @@ export const REWRITE_JOB = 'rewrite_article'
 
 `src/api/__tests__/article.test.ts` 里加两处。
 
-**第一处：顶部的 import。** `node:fs` / `node:path` 是**新开的两行**
+**第一处：顶部的 import。** `node:fs` 是**新开的一行**
 （放在 `vitest` 那行之前）：
 
 ```ts
 import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 ```
+
+> **不要 import `node:path`**：路径改成 cwd 无关的写法之后
+> `resolve` 就不用了——留着会触发 `noUnusedLocals`（编译不过）。
 
 `../article` 那个 import 块**把三个新名字加进去**
 （`REWRITE_JOB` / `VARIANT_EVENT` / `VARIANT_READY_EVENT`），
@@ -5399,8 +5471,19 @@ import {
   VARIANT_EVENT,
   VARIANT_READY_EVENT,
 } from '../article'
-import { PLATFORM_LABELS, type Platform } from '../../types/models'
+import {
+  PLATFORM_LABELS,
+  type Platform,
+  type StreamChunk,
+  type VariantChunk,
+  type VariantReady,
+} from '../../types/models'
 ```
+
+> **`type StreamChunk` / `type VariantChunk` / `type VariantReady` 是契约链的一环**：
+> 下面三条期望值要用它们标注类型——
+> 不标注的话字面量是**裸对象**，Rust 改了字段名、前端类型没改，
+> **没有任何测试会红**（详见下面「期望值必须标注 TS 接口类型」那段注释）。
 
 **第二处：文件末尾追加契约那一段。**
 
@@ -5410,20 +5493,74 @@ import { PLATFORM_LABELS, type Platform } from '../../types/models'
  *
  * **这份 fixture 是 Rust 与前端共用的**（`src-tauri/tests/fixtures/stream_contract.json`）：
  * 后端那几个纯函数（`stream_chunk` / `variant_chunk` / `variant_ready`）的输出
- * 逐字等于它，前端这边对着**同一个文件**断言——
- * 改一边，另一边就红。
+ * 逐字等于它，前端这边对着**同一个文件**断言。
+ *
+ * **红的方向**：改 fixture → **两边同时红**；
+ * 改 Rust 实现 → **Rust 侧先红**，改完 fixture 前端侧才跟着红。
  */
-const CONTRACT_PATH = resolve(
-  process.cwd(),
-  'src-tauri/tests/fixtures/stream_contract.json',
+
+/**
+ * **路径不依赖 `process.cwd()`**。
+ *
+ * 用 `process.cwd()` 的话，从别的目录跑测试会**整个文件加载失败**，
+ * 报错只说「fixture 不见了」，不会说「你跑错目录了」。
+ * `import.meta.url` 是**这个测试文件自己的位置**，与 cwd 无关。
+ */
+const CONTRACT_PATH = new URL(
+  '../../../src-tauri/tests/fixtures/stream_contract.json',
+  import.meta.url,
 )
 
 const contract = JSON.parse(readFileSync(CONTRACT_PATH, 'utf-8')) as {
   events: { stream: string; variant: string; variantReady: string; rewriteJob: string }
   platformLabels: Record<Platform, string>
-  streamChunk: Record<string, unknown>
-  variantChunk: Record<string, unknown>
-  variantReady: Record<string, unknown>
+  /**
+   * 平台的**顺序**（界面上的四个 tab）。
+   *
+   * **前端那一半留给 Task 9**——Task 9 才有 `PLATFORMS` 这个常量，
+   * 由它对着这一份数组断言。这里先把形状写出来，不做断言。
+   */
+  platformOrder: Platform[]
+  streamChunk: StreamChunk
+  streamChunkNull: StreamChunk
+  variantChunk: VariantChunk
+  variantReady: VariantReady
+}
+
+/**
+ * **期望值必须标注 TS 接口类型**——这是契约链的一环。
+ *
+ * 标注之后：Rust 改字段名 → fixture 跟着改 → 前端字面量跟着改成新名字 →
+ * **编译不过**（新名字不在 `StreamChunk` 里）→ 逼着人去改 `src/types/models.ts`。
+ * 不标注的话，字面量是裸对象，改起来毫无阻力——
+ * 于是「Rust 改了、前端类型没改」这条断链**没有任何测试是红的**。
+ */
+const EXPECTED_STREAM_CHUNK: StreamChunk = {
+  taskId: 11,
+  articleId: 7,
+  delta: '正文片段',
+  done: false,
+}
+
+const EXPECTED_VARIANT_CHUNK: VariantChunk = {
+  taskId: 12,
+  articleId: 7,
+  platform: 'wechat',
+  delta: '片段',
+  done: false,
+}
+
+const EXPECTED_VARIANT_READY: VariantReady = {
+  taskId: 12,
+  articleId: 7,
+  platform: 'wechat',
+  variant: {
+    platform: 'wechat',
+    title: '标题',
+    contentMd: '正文',
+    wordCount: 2,
+    createdAt: '2026-12-14 10:00:00',
+  },
 }
 
 describe('跨语言流式载荷契约', () => {
@@ -5443,38 +5580,42 @@ describe('跨语言流式载荷契约', () => {
     }
   })
 
-  it('正文分片的形状与 Rust 侧一致', () => {
-    expect(contract.streamChunk).toEqual({
+  it('正文分片的形状与契约 fixture 一致（Rust 侧对着同一份 fixture 断言）', () => {
+    expect(contract.streamChunk).toEqual(EXPECTED_STREAM_CHUNK)
+  })
+
+  it('平台版本分片的形状与契约 fixture 一致（Rust 侧对着同一份 fixture 断言）', () => {
+    expect(contract.variantChunk).toEqual(EXPECTED_VARIANT_CHUNK)
+  })
+
+  it('平台版本回执的形状与契约 fixture 一致（Rust 侧对着同一份 fixture 断言）', () => {
+    expect(contract.variantReady).toEqual(EXPECTED_VARIANT_READY)
+  })
+
+  /**
+   * **`articleId` 为 `null` 的那条路径也要钉住**。
+   *
+   * 生成过程中正文还没落库，后端发的是 `"articleId": null`
+   * （**键在场，值为 null**）。
+   *
+   * **为什么钉这一档**：将来后端给它加
+   * `#[serde(skip_serializing_if = "Option::is_none")]`，前端收到的就是
+   * **键缺失**（`undefined`）而不是 `null`——
+   * 前端类型写的是 `articleId: number | null`，
+   * 判 `chunk.articleId === null` 会是 `false`，于是**走错分支**，
+   * 而当时**没有任何测试会红**。
+   */
+  it('文章未落库时 articleId 是 null（键在场，不是缺键）', () => {
+    const expected: StreamChunk = {
       taskId: 11,
-      articleId: 7,
+      articleId: null,
       delta: '正文片段',
       done: false,
-    })
-  })
-
-  it('平台版本分片的形状与 Rust 侧一致', () => {
-    expect(contract.variantChunk).toEqual({
-      taskId: 12,
-      articleId: 7,
-      platform: 'wechat',
-      delta: '片段',
-      done: false,
-    })
-  })
-
-  it('平台版本回执的形状与 Rust 侧一致', () => {
-    expect(contract.variantReady).toEqual({
-      taskId: 12,
-      articleId: 7,
-      platform: 'wechat',
-      variant: {
-        platform: 'wechat',
-        title: '标题',
-        contentMd: '正文',
-        wordCount: 2,
-        createdAt: '2026-12-14 10:00:00',
-      },
-    })
+    }
+    expect(contract.streamChunkNull).toEqual(expected)
+    // **键必须在场**：`toEqual` 分得清「值为 null」与「键缺失」，
+    // 但这里再点一次，免得将来有人把断言改成 `toMatchObject` 就丢了这条。
+    expect(Object.keys(contract.streamChunkNull)).toContain('articleId')
   })
 })
 ```
@@ -5503,7 +5644,12 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cargo test --manifest-path src-tauri/Cargo.toml -j 1
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings
 pnpm test
+pnpm exec vue-tsc --noEmit
 ```
+
+> **`vue-tsc` 也是本任务的门禁**（复审修订之后）：
+> 契约链有一段被挪到了**编译期**（前端期望值标注 TS 接口类型）——
+> 那一段的红**是编译错误**，只有 `vue-tsc` 才看得见。
 
 **变异验证**（三条都要做，每条都是「改了行为 → 对应测试红 → `cp` 备份还原 → 绿」）：
 
@@ -5531,6 +5677,150 @@ git commit -m "test(contract): 流式载荷的跨语言契约 fixture"
 > **`git add` 要带上 `src/api/article.ts`**：Step 3 改了它
 > （加了三个常量），漏了它的话**前端那两个常量就进不了仓库**——
 > Task 9 直接用它们，缺了就编译不过。
+
+### Task 8 复审后的修订（1 必须改 + 6 建议 + 1 追加）
+
+复审挑出 1 项必须改与 6 项建议，全部成立。本节逐条记下**做了什么**与**为什么**。
+
+#### 【必须改】M1：契约链断在 TypeScript 接口那一头
+
+**原来的断链**：三方被钉住的是「Rust 函数输出 ≡ fixture ≡ 前端字面量」，
+但前端真正消费载荷形状的类型（`src/types/models.ts` 的
+`StreamChunk` / `VariantChunk` / `VariantReady`）**在链外**——
+三个期望字面量是**无类型标注的裸对象**，`contract.streamChunk` 又被 cast 成
+`Record<string, unknown>`。
+
+**这条断链能怎么被利用**（复审实测过）：
+
+1. Rust 把 `StreamChunk.delta` 改名成 `text`；
+2. `the_stream_chunk_matches_the_fixture` 红 → 改 fixture → 前端那条红 → 改前端字面量 → **全绿**；
+3. 但 `src/types/models.ts` 的 `delta: string` 没改 →
+   Task 9 里 `chunk.delta` 编译通过、运行时是 `undefined` →
+   前端拼出来的正文是 `undefined`；
+4. **没有任何一条测试是红的**——而这正是 S3 复审登记的原始技术债。
+
+**改法**：把三条期望字面量**提成带 TS 接口类型的常量**
+（`EXPECTED_STREAM_CHUNK` / `EXPECTED_VARIANT_CHUNK` / `EXPECTED_VARIANT_READY`），
+`contract` 的类型也从 `Record<string, unknown>` 换成真正的接口。
+
+**为什么这样就补上了**：标注之后，Rust 改字段名 → fixture 跟着改 →
+前端字面量跟着改成新名字 → **编译不过**（新名字不在接口里）→
+逼着人去改 `src/types/models.ts`。
+链的这一段从**运行期**挪到了**编译期**。
+
+#### 建议 2：fixture 路径不再依赖 `process.cwd()`
+
+复审**实测**过：从别的 cwd 跑 vitest 时，整个测试文件**加载失败**（0 tests），
+报错是 `ENOENT: ... stream_contract.json`——
+读者只看到「fixture 不见了」，想不到「是不是跑错目录了」。
+
+**改法**：`CONTRACT_PATH` 改成
+`new URL('../../../src-tauri/tests/fixtures/stream_contract.json', import.meta.url)`。
+`import.meta.url` 是**这个测试文件自己的位置**，与 cwd 无关。
+`node:path` 的 import 随之删掉（`resolve` 不再用了，留着触发 `noUnusedLocals`）。
+
+**实测**：换掉之后从另一个 cwd 跑，那 23 条全绿。
+
+#### 建议 3：Rust 侧的 panic 消息带上键名
+
+原来那些 `.expect("应是字符串")`：键不存在时是 `Value::Null` → `as_str()` 返回 `None` →
+panic 只有一句「应是字符串」，**没有键名**。
+将来加了第五个平台而忘了改 fixture，测试会红，但红在哪要靠猜。
+
+**改法**：抽一个 `fixture_str(obj, key)` 辅助函数，
+panic 消息里写进键名（`fixture 里 {key} 缺失或不是字符串`）。
+`events` 与 `platformLabels` 两段都改用它。
+
+#### 建议 4：「改一边，另一边就红」这句说得比事实满
+
+**实测的真实行为**：
+
+- **改 fixture** → **两边都红**；
+- **改 Rust 生产代码** → **只有 Rust 侧红**（前端看不见 Rust），
+  要等 fixture 跟着改，前端才红。
+
+所以那句话严格说是**经由 fixture 中转**才成立。
+两个源文件的顶部注释与计划书里的三处叙述都改成一句实话：
+
+> 改 fixture → **两边同时红**；改 Rust 实现 → **Rust 侧先红**，改完 fixture 前端侧才跟着红。
+
+#### 建议 5：三条用例名里的「与 Rust 侧一致」是误导
+
+那三条断言里**没有任何一步跟 Rust 说话**——比的是「fixture == 一段字面量」。
+它们**不是自证**（改 fixture 的一个值，前端这条立刻红），
+作用是「前端这一侧也钉一份期望值」——
+正是这份拷贝让 fixture 的改动在前端可见。**但名字撒谎**。
+
+**改法**：三条用例名改成实话——
+「……的形状与契约 fixture 一致（Rust 侧对着同一份 fixture 断言）」。
+
+#### 建议 6：`@types/node` 的 major 与运行时不匹配
+
+本机 Node 是 **v22.13.1**，上一轮装的是 `@types/node@^26.6.12`。
+@types/node 26 描述的是 Node 26 的 API 面，会让**运行时不存在的 API 也能通过类型检查**。
+
+**改法**：`pnpm add -D @types/node@^22`，与实际运行的 Node major 对齐。
+
+> 复审已确认：加 `"node"` 到 `tsconfig.json` 的 `types` **没法收窄**
+> （`/// <reference types="node" />` 也会把 @types/node 的全局声明铺到整个 program），
+> 当前 `src/` 里除新测试读 fixture 外**没有任何 node 全局用法**，
+> 仓库也**没有 eslint/prettier 配置**，风险为零。
+
+#### 建议 7：`articleId` 的 `null` 分支没有被契约钉住
+
+fixture 用 `7`（为了固定键的形状），于是 `stream_chunk(task_id, None, ...)` 这条**真实路径**
+（生成中还没落库）一条断言都没有。
+
+**风险**：`StreamChunk.article_id` 是 `Option<i64>`，
+serde 默认把 `None` 序列化成 `"articleId": null`——
+但如果将来有人给它加 `#[serde(skip_serializing_if = "Option::is_none")]`，前端收到的就是**键缺失**
+（`undefined`），而 `src/types/models.ts` 的类型写的是 `articleId: number | null`，
+Task 9 里 `chunk.articleId === null` 会是 `false` → 走错分支，**没有任何测试会红**。
+
+**改法**（fixture 与两侧测试都加）：
+
+1. fixture 加一个键 `streamChunkNull`（`"articleId": null`，**键在场**）；
+2. Rust 侧加一条测试 `the_stream_chunk_with_no_article_keeps_the_null_key`：
+   序列化结果必须**逐字**等于 fixture 的 `streamChunkNull`，
+   且 `articleId` **键必须在场**；
+3. 前端侧加一条测试：`contract.streamChunkNull` 等于
+   `{ taskId: 11, articleId: null, delta: '正文片段', done: false }`，
+   **同样标注成 `StreamChunk` 类型**（`articleId: null` 在类型里是合法的）。
+
+#### 追加项：平台的**顺序**也要钉住
+
+Task 9 会加前端第三份平台清单 `PLATFORMS: Platform[]`，
+而它的**顺序就是界面上的顺序**（创作台的四个 tab）。
+
+**为什么不能靠 `platformLabels` 的键序**：fixture 里 `platformLabels` 是 **JSON 对象**——
+**对象键序不能用来钉顺序**：Rust 侧 `serde_json` 的 `Map` 默认是 `BTreeMap`（**字母序**），
+JS 侧 `JSON.parse` 是**插入序**——两边根本不一样。
+
+**改法**：
+
+1. fixture 加一个**数组**键 `platformOrder`：
+   `["wechat", "xiaohongshu", "zhihu", "toutiao"]`；
+2. Rust 侧加一条测试 `the_platform_order_matches_the_fixture`：
+   `Platform::ALL` 逐个 `as_str()` 得到的序列**必须**等于 fixture 的 `platformOrder`
+   （「加第五个平台而忘了改 fixture」会红）；
+3. **前端那一半留给 Task 9**（Task 9 才有 `PLATFORMS` 这个常量）——
+   本轮**不**动 `src/api/article.ts` 加 `PLATFORMS`。
+
+#### 本轮的变异验证
+
+| # | 变异 | 期望红在 |
+|---|---|---|
+| ① | `src/types/models.ts` 里把 `StreamChunk` 的 `delta` 改成 `text` | **`vue-tsc`**（`EXPECTED_STREAM_CHUNK` 缺 `delta`）——**证明 TS 接口入了链** |
+| ② | 前端 `EXPECTED_STREAM_CHUNK` 里的 `delta` 改成 `text` | **`vue-tsc`**（`text` 不在 `StreamChunk` 里）——**证明字面量受接口约束** |
+| ③ | fixture 里 `variantChunk.delta` 的值改成别的 | **Rust 测试** + **前端测试**——跨语言那一半仍然成立 |
+| ④ | fixture 里删掉 `platformOrder` | **Rust 测试**（平台顺序那条） |
+| ⑤ | Rust 里给 `StreamChunk` 加 `#[serde(skip_serializing_if = "Option::is_none")]` | **Rust 测试**（`articleId: null` 那条）——证明 null 分支被钉住了 |
+
+> **①② 的红是**编译期**的红**（`vue-tsc` 退出码非 0）——
+> 这正是 M1 修复的意义（把契约链的一段挪到编译期），**不是**「变异做得不好」。
+> 计划书里那句「不许拿改字段名当变异：那会编译不过」
+> 针对的是**运行时断言型**的护栏；M1 新加的是**类型型**的护栏，
+> 它的红**本来就该是编译错误**。
 
 ---
 
@@ -6467,6 +6757,21 @@ describe('平台版本 store', () => {
 ```
 
 - [ ] **Step 6：前端契约测试（`src/api/__tests__/article.test.ts`）**
+
+> **Task 8 遗留：平台顺序的前端那一半在本步做**。
+> Task 8 的 fixture 里已经有 `platformOrder`
+> （`["wechat", "xiaohongshu", "zhihu", "toutiao"]`），
+> Rust 侧用 `the_platform_order_matches_the_fixture` 钉住了——
+> **前端那一半留给本步**：本步的 Step 2 会加 `PLATFORMS: Platform[]`，
+> 它的**顺序就是界面上的四个 tab 的顺序**。
+>
+> **必须在 Step 6 补一条断言**（`PLATFORMS` 逐个取值 === `contract.platformOrder`），
+> 否则平台的顺序**只有 Rust 侧钉着**——前端那一份清单的顺序漂了没人拦，
+> 界面上的 tab 顺序就与后端对不上。
+>
+> **为什么不能靠 `platformLabels` 的键序**：JSON 对象的键序**两侧不一样**——
+> Rust 侧 `serde_json` 的 `Map` 默认是 `BTreeMap`（**字母序**），
+> JS 侧 `JSON.parse` 是**插入序**。所以顺序单独用**数组**这一份数据来钉。
 
 **新增一个 `describe` 块**，不要动上面那个 `callAll()`（它断言的是
 「全部命令的顺序」，把新命令塞进去会动到那条断言）。
