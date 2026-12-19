@@ -77,6 +77,17 @@ export const useVariantStore = defineStore('variant', () => {
   const variants = ref<PlatformVariant[]>([])
   /** 这些版本属于哪篇文章。`null` = 还没加载过。 */
   const articleId = ref<number | null>(null)
+  /**
+   * **列表读到的是哪篇文章**。`null` = 还没读到（或者读失败了）。
+   *
+   * **为什么不能拿 `articleId` 当「读到了」的凭据**：
+   * `articleId` 是在**请求发出之前**就同步写下的，
+   * 所以「正在读列表」与「列表已经读到了」在它身上分不开。
+   * 分不开的代价是：列表请求还在飞的时候点某个平台，
+   * 前端会拿**空列表**去判缓存 → 判成「没有缓存」→ **调模型**——
+   * 而库里其实有那一版，用户白白多烧一次模型请求、多耗一次每日配额。
+   */
+  const loadedArticleId = ref<number | null>(null)
   /** 正在流式产出的正文。 */
   const streaming = ref('')
   /** 正在流式产出的版本属于哪篇文章。 */
@@ -130,6 +141,38 @@ export const useVariantStore = defineStore('variant', () => {
    * 所以这条进度是失败时**唯一**的状态收敛点——丢掉它就永远转圈。
    */
   const earlyFailed = new Map<number, string>()
+  /**
+   * **早到的流式分片**：invoke 还没回来，分片就到了。
+   *
+   * invoke 返回之前前端**还不知道任务 id**，
+   * 于是 `onChunk` 那三个过滤条件（任务 id / 文章 id / 平台）一个都对不上——
+   * 分片被**整段丢掉**，流式预览缺一截开头。
+   *
+   * 所以在还不知道任务 id 的时候，先按任务 id 把分片存着，
+   * 等任务 id 回来再按任务 id 认领。
+   */
+  const earlyChunks = new Map<number, string>()
+  /**
+   * **作废的任务 id**：正文改了之后，在飞的那次改写一律作废。
+   *
+   * 那一版是按**保存前**的正文生成的：并进列表的话，
+   * 用户会把它当成「当前正文的那一版」，复制出去就是过期稿。
+   */
+  const voidedTasks = new Map<number, boolean>()
+  /**
+   * **在途的那次改写已经作废，但任务 id 还没回来**。
+   *
+   * 任务 id 一到就把它记进 `voidedTasks`。
+   */
+  let voidedPending = false
+  /**
+   * **在途的列表请求**。用来防止并发时重复读列表。
+   *
+   * **只跟一份**：同时只关心当前这一篇的文章。
+   * 同一篇文章的并发调用共用这一份 promise，
+   * 不然两个调用各读一次列表，还可能各调一次模型。
+   */
+  let inflight: { id: number; p: Promise<void> } | null = null
 
   /**
    * 取某个平台已缓存的版本。**没有就是 `undefined`**——
@@ -167,28 +210,39 @@ export const useVariantStore = defineStore('variant', () => {
    * 处理一块流式分片。
    *
    * **只认自己那个任务**：别的事件（别的任务、别的页面）发来的片段不能拼进来。
+   *
+   * **还不知道任务 id 时先存着**：invoke 还没回来的那段窗口里，
+   * 下面那三个过滤条件一个都对不上——直接丢会缺开头一截。
    */
   function onChunk(c: VariantChunk): void {
-    if (c.taskId !== taskId.value) return
-    if (c.articleId !== streamingArticleId.value) return
-    if (c.platform !== streamingPlatform.value) return
     // **终态分片不带正文**（`delta` 是空的、`done` 是 true）：
     // 它只说「流结束了」，真正的那一版由 `task://variant_ready` 送来。
     if (c.done) return
+    // **还不知道任务 id**（invoke 还没回来）：先按任务 id 存着。
+    // 这时候下面那三个过滤条件一个都对不上（任务 id、文章 id、平台都还没设好），
+    // 分片会被**整段丢掉**——流式预览就缺了开头那一截。
+    if (taskId.value === null) {
+      remember(earlyChunks, c.taskId, (earlyChunks.get(c.taskId) ?? '') + c.delta)
+      return
+    }
+    if (c.taskId !== taskId.value) return
+    if (c.articleId !== streamingArticleId.value) return
+    if (c.platform !== streamingPlatform.value) return
     streaming.value += c.delta
   }
 
   /**
    * 应用一份完成回执：那一版落进列表，流式正文清掉。
    *
-   * **回执属于别的文章时不许落进当前列表**：改写期间用户可能切到另一篇。
+   * **回执属于别的文章时不许落进当前列表**：改写期间用户可能切到另一篇，
+   * 或者那一篇已经被关掉了。
    * 这时把版本摆到界面上，用户点「复制」复制到的是**另一篇**的稿子。
    *
    * 那份稿子**已经落库了**（后端写的），切回原文章就能看到。
    */
   function applyReady(ready: VariantReady): void {
-    if (articleId.value !== null && ready.articleId !== articleId.value) {
-      // **这不是错误**：版本已经生成成功了，只是它属于另一篇文章。
+    if (articleId.value === null || ready.articleId !== articleId.value) {
+      // **这不是错误**：版本已经生成成功了，只是它属于另一篇文章（或那篇已被关掉）。
       // 所以用**中性**提示（不是红色错误条），也不用半角冒号。
       toastInfo('平台版本已在原文章下生成完成，切回原文章就能看到')
       return
@@ -202,11 +256,25 @@ export const useVariantStore = defineStore('variant', () => {
 
   /** 处理「平台版本已生成」回执。 */
   function onReady(ready: VariantReady): void {
+    // **作废的那一版不并进列表**：正文已经改了，
+    // 它按的是**旧正文**，并进来用户会当成「当前正文的那一版」。
+    if (voidedTasks.has(ready.taskId)) {
+      voidedTasks.delete(ready.taskId)
+      return
+    }
     if (ready.taskId !== taskId.value) {
       // **早到**：invoke 还没回来，回执就到了。
       // 只在「正在等任务 id」时才存着——不在等的时候收到的是别的任务的历史回执。
       if (pending.value > 0) {
         remember(earlyReady, ready.taskId, ready)
+        return
+      }
+      // **迟到的回执**（那个任务早就收尾了）：它不会再被任何任务 id 认领。
+      // 属于**别的文章**时给一句中性提示——版本确实生成好了，
+      // 只是它落在另一篇下面，用户切回去就能看到。
+      // **不许静默扔**：用户什么都不知道，只以为「点了没反应」。
+      if (articleId.value !== null && ready.articleId !== articleId.value) {
+        toastInfo('平台版本已在原文章下生成完成，切回原文章就能看到')
       }
       return
     }
@@ -269,6 +337,9 @@ export const useVariantStore = defineStore('variant', () => {
     // **缓冲里的回执也作废**：退订之后不会再有新的事件来认领它们。
     earlyReady.clear()
     earlyFailed.clear()
+    earlyChunks.clear()
+    voidedTasks.clear()
+    voidedPending = false
     if (unlistenVariant) {
       unlistenVariant()
       unlistenVariant = null
@@ -350,25 +421,66 @@ export const useVariantStore = defineStore('variant', () => {
    * **在途请求守卫**：快速切文章时，甲的请求比乙慢、甲的响应后到 →
    * 列表里是**甲**的版本，而界面在看**乙**。不看文章 id 的话，
    * 这个错位**没有任何报错**。
+   *
+   * **只有「真的读到了」才算缓存已知**：`loadedArticleId` 在读成功之后才置上。
+   * 读失败时它保持 `null`——此时**不知道**库里有没有那一版，
+   * `openPlatform` 就宁可不去调模型（见那里的守卫）。
    */
   async function loadVariants(id: number): Promise<void> {
     if (articleId.value !== id) {
       articleId.value = id
+      // **这一篇的缓存状态是未知的**：还没读到列表。
+      // 不置 `null` 的话，`openPlatform` 会拿**空列表**当「没有缓存」→ 白烧一次模型。
+      loadedArticleId.value = null
       variants.value = []
       streaming.value = ''
       streamingArticleId.value = null
       streamingPlatform.value = null
       // **这次改写的归属作废**：它属于上一篇，继续转圈只会让用户
-      // 以为当前这篇还在生成。迟到的分片也拼不进来了
-      // （`onChunk` 要 `articleId` 与 `streamingArticleId` 都对上）。
+      // 以为当前这篇还在生成。迟到的分片也**拼不进**当前的正文
+      // （`taskId` 已清空，分片只会进「早到分片」缓冲等着认领）。
       taskId.value = null
       lastError.value = null
     }
-    const list = await withToast(listVariants(id), '读取平台版本')
-    if (!list) return
-    // **在途请求守卫**：晚到的旧响应会发现自己过期。
-    if (articleId.value !== id) return
-    variants.value = list
+    const p = (async () => {
+      const list = await withToast(listVariants(id), '平台版本列表')
+      if (!list) return
+      // **在途请求守卫**：晚到的旧响应会发现自己过期。
+      if (articleId.value !== id) return
+      // **逐个并进去，不整列覆盖**：请求发出之后才生成好的那一版
+      // （从完成回执那条通道落进来的）不能被这一列**旧数据**抹掉。
+      mergeVariants(list)
+      // **读到了才算数**：从这一刻起，「有没有缓存」才有答案。
+      loadedArticleId.value = id
+    })()
+    // **登记在途请求**：同一篇文章的并发调用共用这一份 promise，
+    // 不然它们各读一次列表，还可能各调一次模型。
+    inflight = { id, p }
+    try {
+      await p
+    } finally {
+      // **只注销自己那一条**：后来的请求不能被前一次误删。
+      if (inflight && inflight.p === p) inflight = null
+    }
+  }
+
+  /**
+   * 把读回来的列表**并进**当前列表（**逐个并，不整列覆盖**）。
+   *
+   * **为什么不能整列覆盖**：列表请求发出之后，另一条通道（完成回执）
+   * 可能又生成好了一版。整列覆盖会把那一版**抹掉**——
+   * 用户看到的是「这一版没了」，而它明明已经落库了。
+   *
+   * **本地更新时不让旧数据盖回来**：两边的 `createdAt` 都是后端给的
+   * （`%Y-%m-%d %H:%M:%S`，字典序即时间序），
+   * 本地那份更新就不该被盖回旧的。
+   */
+  function mergeVariants(list: PlatformVariant[]): void {
+    for (const v of list) {
+      const local = variantOf(v.platform)
+      if (local && local.createdAt > v.createdAt) continue
+      upsert(v)
+    }
   }
 
   /**
@@ -377,6 +489,13 @@ export const useVariantStore = defineStore('variant', () => {
    * **什么时候调**：保存草稿成功后（后端 `save_draft` 也会清库里的那一列）。
    * 不清的话，界面显示的还是旧正文改出来的那几版，
    * 用户一点「复制」复制到的是**已经不对了**的稿子。
+   *
+   * **与 `reset()` 的区别**：
+   * - `invalidate()` = 「正文变了，这一篇还在」→ 列表清空，
+   *   但 `articleId` / `loadedArticleId` **保持不变**
+   *   （后端已经清空那一列，本地这份空列表是权威的：
+   *   再去读一次也是空的，不如信本地这份）；
+   * - `reset()` = 「这篇文章没了」→ 连 `articleId` / `loadedArticleId` 一起清。
    */
   function invalidate(): void {
     variants.value = []
@@ -384,6 +503,43 @@ export const useVariantStore = defineStore('variant', () => {
     streamingArticleId.value = null
     streamingPlatform.value = null
     lastError.value = null
+    // **在途的改写也作废**：它按的是**保存前**的正文，
+    // 生成出来也是过期稿——并进列表的话，用户会把它
+    // 当成「当前正文的那一版」。
+    const running = taskId.value
+    if (running !== null) {
+      // **任务 id 已经回来了**：记下它，回执到了不许并进列表。
+      taskId.value = null
+      remember(voidedTasks, running, true)
+      toastInfo('正文已保存，那一版已作废')
+    } else if (pending.value > 0) {
+      // **任务 id 还没回来**：记一个「在途的那次已作废」，
+      // 任务 id 一到就把它记进 `voidedTasks`。
+      voidedPending = true
+      toastInfo('正文已保存，那一版已作废')
+    }
+  }
+
+  /**
+   * **文章被关掉时**清空整张卡片。
+   *
+   * **什么时候调**：换人设、关掉文章——`art.current` 变成 `null` 的时候。
+   * 不清的话，卡片继续显示上一篇（另一个人设）的稿子，
+   * 用户点「复制」复制到的是**另一个人设那篇**的东西，且全程没有报错。
+   *
+   * **与 `invalidate()` 的区别**：
+   * - `invalidate()` = 「正文变了，这一篇还在」→ 只清列表，
+   *   `articleId` / `loadedArticleId` 保持（后端已清空那一列）；
+   * - `reset()` = 「这篇文章没了」→ 连 `articleId` / `loadedArticleId` 一起清。
+   */
+  function reset(): void {
+    variants.value = []
+    streaming.value = ''
+    streamingArticleId.value = null
+    streamingPlatform.value = null
+    lastError.value = null
+    articleId.value = null
+    loadedArticleId.value = null
   }
 
   /**
@@ -400,6 +556,8 @@ export const useVariantStore = defineStore('variant', () => {
       earlyReady.delete(id)
       // 成功回执到了 → 同任务 id 的失败记录作废。
       earlyFailed.delete(id)
+      // **这一版已经完整了**：早到的分片用不上（正文由回执带来）。
+      earlyChunks.delete(id)
       applyReady(ready)
       return true
     }
@@ -422,31 +580,52 @@ export const useVariantStore = defineStore('variant', () => {
     // 记下发起时的订阅代：退订发生在下面 await 的期间时，
     // 终态事件永远收不到，那时不能再把它算成「正在改写」。
     const gen = listenGeneration
-    const subscribed = await withToast(ensureListening(), '订阅平台版本事件')
-    if (!subscribed) {
-      // **订阅作废 ≠ 订阅失败**：
-      // - 订阅失败是真正的故障（`ensureListening()` 把失败**抛出去**，
-      //   `withToast` 已经弹过一句中文）；
-      // - 订阅作废是「页面在订阅 resolve 之前就离开了」，那**不是错误**。
-      //
-      // **这是中性提示，不是错误**：页面走了，这次改写本来就没跑起来，
-      // 没有谁做错了什么。所以用 `toastInfo`，也不用半角冒号。
-      if (gen !== listenGeneration) toastInfo('本次平台改写已取消，页面已离开')
-      return
-    }
-    // **入口守卫在订阅之后**：理由与 `stores/article.ts` 的 `generate()` 一样。
-    if (rewriting.value) {
-      toastError('已有平台版本在生成中，请等它结束')
-      return
-    }
-    // **错误文案在守卫之后才清**：被拒绝的那次不该把上次的错误文案清掉。
-    lastError.value = null
-    // **`pending` 的语义是「已发起但还没拿到任务记录」**：
-    // 它同时也是早到事件缓冲的判据（`pending > 0` = 正在等任务 id）。
+    // **进来之前就有人在改写**（另一个平台还在跑）。
+    // 自己刚占的那一份不算——所以这里先记下来，订阅之后再判。
+    const busyBefore = taskId.value !== null || pending.value > 0
+    // **占用标记要同步置位**：`pending += 1` 必须在第一个 await **之前**。
+    // 否则「点第二个平台」时 `rewriting` 还是 false →
+    // 它会走进下面那个守卫 → 弹**红色**错误「已有平台版本在生成中」，
+    // 而用户只是切了个 tab（切 tab 是浏览动作，弹错误会让人以为出错了）。
+    //
+    // **提前置位的副作用是好的**：`pending > 0` 同时是
+    // 「正在等任务 id」的判据（早到事件缓冲靠它），
+    // 窗口变大 → 早到的事件本来就不该丢。
     pending.value += 1
     try {
+      const subscribed = await withToast(ensureListening(), '订阅平台版本事件')
+      if (!subscribed) {
+        // **订阅作废 ≠ 订阅失败**：
+        // - 订阅失败是真正的故障（`ensureListening()` 把失败**抛出去**，
+        //   `withToast` 已经弹过一句中文）；
+        // - 订阅作废是「页面在订阅 resolve 之前就离开了」，那**不是错误**。
+        //
+        // **这是中性提示，不是错误**：页面走了，这次改写本来就没跑起来，
+        // 没有谁做错了什么。所以用 `toastInfo`，也不用半角冒号。
+        if (gen !== listenGeneration) toastInfo('本次平台改写已取消，页面已离开')
+        return
+      }
+      // **入口守卫在订阅之后**：理由与 `stores/article.ts` 的 `generate()` 一样。
+      // 判的是「除了自己之外还有没有别的改写在飞」——
+      // 自己占的那一份已经在 `pending` 里，不算。
+      if (busyBefore || taskId.value !== null) {
+        toastError('已有平台版本在生成中，请等它结束')
+        return
+      }
+      // **错误文案在守卫之后才清**：被拒绝的那次不该把上次的错误文案清掉。
+      lastError.value = null
       const task = await withToast(rewriteArticle(id, platform), '发起平台改写')
-      if (!task) return
+      if (!task) {
+        // **这次没起来**：没什么可作废的，清掉标记（别殃及下一次）。
+        voidedPending = false
+        return
+      }
+      // **正文在这期间被改了**：这一版作废（它按的是旧正文）。
+      if (voidedPending) {
+        voidedPending = false
+        remember(voidedTasks, task.id, true)
+        return
+      }
       // **终态可能比 invoke 返回先到**（后端先起后台任务、再返回任务记录）。
       if (consumeEarly(task.id)) return
       if (gen !== listenGeneration) return
@@ -454,7 +633,17 @@ export const useVariantStore = defineStore('variant', () => {
       streamingArticleId.value = id
       streamingPlatform.value = platform
       streaming.value = ''
+      // **早到的分片**：invoke 还没回来时就到的那几块。
+      // 必须在 `streaming.value = ''` **之后**再拼——顺序反了就成了「先清后补」，
+      // 开头那一截还是会被清掉。
+      const buffered = earlyChunks.get(task.id)
+      if (buffered !== undefined) {
+        earlyChunks.delete(task.id)
+        streaming.value = buffered
+      }
     } finally {
+      // **所有提前 return 的路径都要把占用标记还回去**：
+      // 不还的话 `rewriting` 会永远为 true（转圈永远不消失，且没有报错）。
       pending.value -= 1
     }
   }
@@ -467,11 +656,20 @@ export const useVariantStore = defineStore('variant', () => {
    *
    * **已经在生成时静默跳过**：切 tab 是一个**浏览动作**，不是「发起请求」。
    * 弹一句「已有平台版本在生成中」会让用户以为出错了。
+   * （`startRewrite` 一进来就把占用标记同步置上了，
+   * 所以这里判 `rewriting` 时，那次改写**已经**算「在生成」——
+   * 第二个平台会在这里被静默挡掉，不会走到 `startRewrite` 的守卫去弹红色错误。）
    */
   async function openPlatform(id: number, platform: Platform): Promise<void> {
-    if (articleId.value !== id) {
-      await loadVariants(id)
-      if (articleId.value !== id) return
+    if (loadedArticleId.value !== id) {
+      // **列表还没读到**：先等在途的那一次（同一个 tick 里点两个 tab
+      // 也只读一次列表），没有在途的就自己读一次。
+      if (inflight && inflight.id === id) await inflight.p
+      else await loadVariants(id)
+      // **列表没读到 → 不调模型**：这时候**不知道**库里有没有那一版，
+      // 宁可让用户再点一次（列表读到了就会复用），
+      // 也不要白烧一次模型请求、再耗一次每日配额。
+      if (loadedArticleId.value !== id) return
     }
     // **有缓存 → 直接复用，不调模型**。
     if (variantOf(platform)) return
@@ -544,6 +742,7 @@ export const useVariantStore = defineStore('variant', () => {
     variantOf,
     loadVariants,
     invalidate,
+    reset,
     openPlatform,
     regenerate,
     copyVariant,

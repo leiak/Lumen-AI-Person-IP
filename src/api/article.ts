@@ -47,8 +47,11 @@ export const REWRITE_JOB = 'rewrite_article'
  *
  * **顺序即界面上的顺序**：创作台的「平台版本」卡片按这个顺序排四个 tab。
  * 后端的 `Platform::ALL` 是同一个顺序（`src-tauri/src/models.rs`）。
+ *
+ * **`as const`**：导出的是**只读**的元组，导出后谁也改不了它。
+ * 之前写成 `Platform[]` 的话，拿到这个数组的人 `push` 一下就改了全局状态。
  */
-export const PLATFORMS: Platform[] = ['wechat', 'xiaohongshu', 'zhihu', 'toutiao']
+export const PLATFORMS = ['wechat', 'xiaohongshu', 'zhihu', 'toutiao'] as const
 
 /**
  * 列出文章。
