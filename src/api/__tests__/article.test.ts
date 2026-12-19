@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -18,9 +20,13 @@ import {
   parseQualityReport,
   READY_EVENT,
   regenerateSection,
+  REWRITE_JOB,
   saveDraft,
   STREAM_EVENT,
+  VARIANT_EVENT,
+  VARIANT_READY_EVENT,
 } from '../article'
+import { PLATFORM_LABELS, type Platform } from '../../types/models'
 
 /**
  * IPC 契约护栏：命令名与参数键不得漂移。
@@ -285,5 +291,78 @@ describe('api/article 质检报告解析', () => {
     const r = parseQualityReport(JSON.stringify(raw))
     expect(r).not.toBeNull()
     expect(r!.personaChecked).toBe(true)
+  })
+})
+
+/**
+ * 跨语言流式载荷契约。
+ *
+ * **这份 fixture 是 Rust 与前端共用的**（`src-tauri/tests/fixtures/stream_contract.json`）：
+ * 后端那几个纯函数（`stream_chunk` / `variant_chunk` / `variant_ready`）的输出
+ * 逐字等于它，前端这边对着**同一个文件**断言——
+ * 改一边，另一边就红。
+ */
+const CONTRACT_PATH = resolve(
+  process.cwd(),
+  'src-tauri/tests/fixtures/stream_contract.json',
+)
+
+const contract = JSON.parse(readFileSync(CONTRACT_PATH, 'utf-8')) as {
+  events: { stream: string; variant: string; variantReady: string; rewriteJob: string }
+  platformLabels: Record<Platform, string>
+  streamChunk: Record<string, unknown>
+  variantChunk: Record<string, unknown>
+  variantReady: Record<string, unknown>
+}
+
+describe('跨语言流式载荷契约', () => {
+  it('前端的事件名与 Rust 侧一致', () => {
+    expect(STREAM_EVENT).toBe(contract.events.stream)
+    expect(VARIANT_EVENT).toBe(contract.events.variant)
+    expect(VARIANT_READY_EVENT).toBe(contract.events.variantReady)
+    expect(REWRITE_JOB).toBe(contract.events.rewriteJob)
+  })
+
+  it('平台的中文显示名与 Rust 侧一致', () => {
+    // 平台显示名**两端各写了一份**（这里的 `PLATFORM_LABELS` 与后端的
+    // `domain::platform::display_name`），各改一处不会互相报错——
+    // 这里对着同一份 fixture 钉住。
+    for (const p of Object.keys(contract.platformLabels) as Platform[]) {
+      expect(PLATFORM_LABELS[p]).toBe(contract.platformLabels[p])
+    }
+  })
+
+  it('正文分片的形状与 Rust 侧一致', () => {
+    expect(contract.streamChunk).toEqual({
+      taskId: 11,
+      articleId: 7,
+      delta: '正文片段',
+      done: false,
+    })
+  })
+
+  it('平台版本分片的形状与 Rust 侧一致', () => {
+    expect(contract.variantChunk).toEqual({
+      taskId: 12,
+      articleId: 7,
+      platform: 'wechat',
+      delta: '片段',
+      done: false,
+    })
+  })
+
+  it('平台版本回执的形状与 Rust 侧一致', () => {
+    expect(contract.variantReady).toEqual({
+      taskId: 12,
+      articleId: 7,
+      platform: 'wechat',
+      variant: {
+        platform: 'wechat',
+        title: '标题',
+        contentMd: '正文',
+        wordCount: 2,
+        createdAt: '2026-12-14 10:00:00',
+      },
+    })
   })
 })

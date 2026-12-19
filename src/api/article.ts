@@ -25,6 +25,21 @@ export const READY_EVENT = 'task://ready'
  */
 export const GENERATE_JOB = 'generate_article'
 
+/** 平台版本的流式分片事件名。与后端 `commands::rewrite::VARIANT_EVENT` 一致。 */
+export const VARIANT_EVENT = 'task://variant'
+
+/** 平台版本完成的回执事件名。与后端 `commands::rewrite::VARIANT_READY_EVENT` 一致。 */
+export const VARIANT_READY_EVENT = 'task://variant_ready'
+
+/**
+ * 平台改写的进度事件 job 名。与后端 `commands::rewrite::JOB_REWRITE` 一致。
+ *
+ * **与 `GENERATE_JOB` 分开**：两条流程**可以同时在跑**
+ * （平台改写写的是 `article.variants` 那一列，不碰正文），
+ * 前端要靠 job 名把两条流程的进度分开。
+ */
+export const REWRITE_JOB = 'rewrite_article'
+
 /**
  * 列出文章。
  *

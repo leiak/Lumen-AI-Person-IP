@@ -1,0 +1,39 @@
+{
+  "events": {
+    "stream": "task://stream",
+    "variant": "task://variant",
+    "variantReady": "task://variant_ready",
+    "rewriteJob": "rewrite_article"
+  },
+  "platformLabels": {
+    "wechat": "公众号",
+    "xiaohongshu": "小红书",
+    "zhihu": "知乎",
+    "toutiao": "头条"
+  },
+  "streamChunk": {
+    "taskId": 11,
+    "articleId": 7,
+    "delta": "正文片段",
+    "done": false
+  },
+  "variantChunk": {
+    "taskId": 12,
+    "articleId": 7,
+    "platform": "wechat",
+    "delta": "片段",
+    "done": false
+  },
+  "variantReady": {
+    "taskId": 12,
+    "articleId": 7,
+    "platform": "wechat",
+    "variant": {
+      "platform": "wechat",
+      "title": "标题",
+      "contentMd": "正文",
+      "wordCount": 2,
+      "createdAt": "2026-12-14 10:00:00"
+    }
+  }
+}

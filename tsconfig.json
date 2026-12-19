@@ -21,7 +21,7 @@
     "noFallthroughCasesInSwitch": true,
 
     /* Test globals (describe/it/expect) */
-    "types": ["vitest/globals"]
+    "types": ["vitest/globals", "node"]
   },
   "include": ["src/**/*.ts", "src/**/*.d.ts", "src/**/*.tsx", "src/**/*.vue"],
   "references": [{ "path": "./tsconfig.node.json" }]
