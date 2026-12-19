@@ -270,8 +270,8 @@ Task 9 的代码审查提了 12 条。8 条是无歧义的缺陷，已经在补�
 | 终审 P2-13：全仓没有一条断言守住 `Authorization` 头（`infra/llm.rs` 的 `req.bearer_auth(key)`） | 补这条要改 `tests/llm_client.rs` 的假服务器（让它回显请求头），与本轮三条 P0 无关 | **S4 已处置**（`tests/llm_client.rs` 的 `the_api_key_is_sent_as_a_bearer_token`） |
 | 终审 P2-15：模型服务报错只给状态码（界面只看到「模型服务返回状态码 401」），用户不知道该查密钥还是模型名 | 要按状态码写一组中文文案，属于错误文案的扩充 | **S5** |
 | 终审 P2-16：服务端错误响应体原样进日志（`infra/llm.rs` 的 `tracing::warn!(… body = %detail …)`），部分网关会把整个请求（含系统提示词、人设、素材原文）回显在错误体里 | 要给日志加截断，属于日志卫生 | **S5** |
-| 终审 P2-17：`stores/article.ts` 的 `listening === mine` 守卫是死代码，`stores/__tests__/article.test.ts` 里那条「早先那次订阅失败时…」的用例名不副实 | 这是**前端**的测试口径问题，与本轮 Rust 侧三条无关 | **S5** |
-| 终审 P2-20：`hasChinese` 现在在 `src/api/client.ts`、`src/stores/article.ts`、`src/stores/variant.ts` 里**各抄一份** | 同上，前端 | **S5** |
+| 终审 P2-17：`stores/article.ts` 的 `listening === mine` 守卫是死代码（**作废**分支里那行恒假的守卫），`stores/__tests__/article.test.ts` 里那条「早先那次订阅失败时…」的用例名不副实 | 这是**前端**的测试口径问题，与本轮 Rust 侧三条无关 | **S5** |
+| 终审 P2-20：`hasChinese` 在 `src/api/client.ts` 与 `src/stores/article.ts` 里各抄一份（**S4 又新建了 `src/stores/variant.ts`，抄了第三份**） | 同上，前端 | **S5** |
 | 终审 P2-21：任务中心不自动刷新 | 前端 | **S5** |
 | 终审 P2-19：人设字段与**素材正文**里的「IP」没人拦（`domain/prompt.rs` 的护栏测试明写「前提是用户自己的字段里没有」） | 人设字段与素材正文都是**用户自己**的（素材是采集来的原文），不在本切片的文件清单内；且仓库自己记录过：`qwen3:14b` 会把「IP」理解成网络协议。**素材正文进提示词是本切片之前就有的**（本切片只是给它加了边界与截断），不是新引入的 | **规则主人** |
 | 终审 P2-18：「IPC」二字出现在 `src/pages/Studio.vue` 与 `src/api/__tests__/article.test.ts` | 「IPC」是技术术语，按硬约束的例外应当允许；但这条判定归规则主人，本切片只登记 | 规则主人 |

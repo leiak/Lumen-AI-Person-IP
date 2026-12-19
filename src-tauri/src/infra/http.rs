@@ -83,7 +83,7 @@ impl HttpResponse {
 pub fn split_url(url: &str) -> Result<(String, String, String), String> {
     let u = reqwest::Url::parse(url).map_err(|e| {
         // 英文原文只进日志，不进用户可见文案。
-        tracing::debug!(error = %e, "解析地址失败");
+        tracing::warn!(error = %e, "解析地址失败");
         format!("地址格式不正确: {url}")
     })?;
     let scheme = u.scheme().to_string();
@@ -209,7 +209,7 @@ pub(in crate::infra) fn client() -> Result<&'static Client, String> {
                 .connect_timeout(CONNECT_TIMEOUT)
                 .build()
                 .map_err(|e| {
-                    tracing::debug!(error = %e, "创建 HTTP 客户端失败");
+                    tracing::warn!(error = %e, "创建 HTTP 客户端失败");
                     "创建 HTTP 客户端失败: 无法初始化网络组件".to_string()
                 })
         })
@@ -226,7 +226,7 @@ pub async fn get(url: &str) -> Result<HttpResponse, String> {
     let _permit = limiter().acquire(&host).await;
     let c = client()?;
     let mut resp = c.get(url).send().await.map_err(|e| {
-        tracing::debug!(error = %e, url = url, "请求失败");
+        tracing::warn!(error = %e, url = url, "请求失败");
         format!("请求 {url} 失败: {}", brief_http_error(&e))
     })?;
     let status = resp.status().as_u16();
@@ -246,7 +246,7 @@ pub async fn get(url: &str) -> Result<HttpResponse, String> {
             .chunk()
             .await
             .map_err(|e| {
-                tracing::debug!(error = %e, url = url, "读取响应体失败");
+                tracing::warn!(error = %e, url = url, "读取响应体失败");
                 format!("读取响应体失败: {}", brief_http_error(&e))
             })?;
         let Some(chunk) = chunk else { break };

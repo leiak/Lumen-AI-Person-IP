@@ -42,7 +42,11 @@ pub fn parse_feed(bytes: &[u8]) -> Result<Vec<FeedEntry>, String> {
     let feed = parser::parse(bytes).map_err(|e| {
         // 英文原文只进日志，不进用户可见文案——
         // `CollectReport.errors` 会原样推给前端。
-        tracing::debug!(error = %e, "解析订阅源失败");
+        //
+        // **级别是 `warn!` 不是 `debug!`**：`lib.rs` 的 subscriber 钉在
+        // `Level::INFO`，`debug!` 的事件**一行都出不来**——
+        // 那句「只进日志」就成了一句假话。
+        tracing::warn!(error = %e, "解析订阅源失败");
         "订阅源返回的内容不是合法的 RSS/Atom".to_string()
     })?;
     let mut out = Vec::new();

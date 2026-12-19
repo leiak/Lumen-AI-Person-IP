@@ -9,9 +9,13 @@ use keyring::Entry;
 /// **按变体分档**：不同变体对应完全不同的用户动作
 /// （没这条记录 vs 系统钥匙串打不开 vs 内容坏了），
 /// 混成一句话用户没法处理。
-/// 原始错误只进 `tracing::debug!`。
+/// 原始错误只进 `tracing::warn!`。
+///
+/// **级别是 `warn!` 不是 `debug!`**：`lib.rs` 的 subscriber 钉在
+/// `Level::INFO`，`debug!` 的事件**一行都出不来**——
+/// 那句「只进日志」就成了一句假话。
 fn keyring_error(action: &str, e: &keyring::Error) -> String {
-    tracing::debug!(error = %e, "{}", action);
+    tracing::warn!(error = %e, "{}", action);
     match e {
         keyring::Error::NoEntry => format!("{action}: 钥匙串里没有这条记录"),
         keyring::Error::NoStorageAccess(_) => format!("{action}: 系统钥匙串不可访问（可能已锁定）"),
@@ -26,7 +30,7 @@ fn keyring_error(action: &str, e: &keyring::Error) -> String {
         keyring::Error::NotSupportedByStore(_) => format!("{action}: 系统钥匙串不支持这个操作"),
         // `keyring::Error` 是 `#[non_exhaustive]`——将来加新变体时这一臂
         // 保证编译不炸。落到这里说明是个没预料到的错误，给出动作本身即可
-        // （原始信息在 debug 日志里）。
+        // （原始信息在 warn 日志里）。
         _ => action.to_string(),
     }
 }

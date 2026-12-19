@@ -116,7 +116,7 @@ pub fn api_key_present(settings: &Settings) -> bool {
     match keyring::get_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user) {
         Ok(k) => !k.trim().is_empty(),
         Err(e) => {
-            tracing::debug!(error = %e, "读取模型密钥失败，按「没配」处理");
+            tracing::warn!(error = %e, "读取模型密钥失败，按「没配」处理");
             false
         }
     }

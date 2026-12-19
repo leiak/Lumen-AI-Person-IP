@@ -12,13 +12,17 @@
 ///
 /// 两者原文都是 `"task 3 panicked with message \"...\""` / `"task join failed"`，
 /// 直接插进用户可见文案就是把英文糊到用户脸上。
-/// 原始信息只进日志（`tracing::debug!`），用户看到的是「{ctx}的任务失败」。
+/// 原始信息只进日志（`tracing::warn!`），用户看到的是「{ctx}的任务失败」。
+///
+/// **级别是 `warn!` 不是 `debug!`**：`lib.rs` 的 subscriber 钉在
+/// `Level::INFO`，`debug!` 的事件**一行都出不来**——
+/// 那句「只进日志」就成了一句假话。
 ///
 /// `ctx` 写**动作**（「读取素材列表」），不写主语——
 /// 主语由调用方那层补（「读取素材列表的任务失败」）。
 ///
 /// 泛型参数只要求 `Display`——两种错误类型都能传进来。
 pub fn blocked_task_failed<E: std::fmt::Display>(ctx: &str, e: &E) -> String {
-    tracing::debug!(error = %e, "{}", ctx);
+    tracing::warn!(error = %e, "{}", ctx);
     format!("{ctx}的任务失败")
 }

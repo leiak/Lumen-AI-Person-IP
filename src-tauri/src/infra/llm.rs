@@ -79,7 +79,7 @@ impl OpenAiCompatClient {
             .build()
             .map_err(|e| {
                 // 英文原文只进日志，不进用户可见文案。
-                tracing::debug!(error = %e, "创建模型客户端失败");
+                tracing::warn!(error = %e, "创建模型客户端失败");
                 "创建模型客户端失败: 无法初始化网络组件".to_string()
             })?;
         Ok(Self {
@@ -221,7 +221,9 @@ pub fn handle_sse_line(line: &str, text: &mut String, on_chunk: &ChunkSink) -> b
         return true;
     }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
-        tracing::debug!(payload, "跳过无法解析的 SSE 分片");
+        // **不是失败**：SSE 流里混着事件名、注释等非 `data:` 行，
+        // 解析不了就跳过——这是**例行事件**，用 `info!` 不用 `warn!`。
+        tracing::info!(payload, "跳过无法解析的 SSE 分片");
         return false;
     };
     let Some(choices) = value.get("choices").and_then(|c| c.as_array()) else {

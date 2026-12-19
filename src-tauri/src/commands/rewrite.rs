@@ -357,15 +357,20 @@ pub async fn copy_to_clipboard(text: String) -> Result<(), String> {
     // **英文原文只进日志**：`arboard` 的错误是英文，
     // 用户看到的是中文，细节留在 `tracing` 里。
     //
+    // **级别是 `warn!` 不是 `debug!`**：`lib.rs` 的 subscriber 钉在
+    // `Level::INFO`，`debug!` 的事件**一行都出不来**——
+    // 那句「细节留在日志里」就成了一句假话。
+    // 这条路径是真正的异常（系统剪贴板打不开、写不进去），值得 `warn`。
+    //
     // **开剪贴板与写剪贴板都是阻塞调用**：整体挪进 `spawn_blocking`，
     // 别让它占着异步 worker 的线程。
     tauri::async_runtime::spawn_blocking(move || {
         let mut clipboard = arboard::Clipboard::new().map_err(|e| {
-            tracing::debug!(error = %e, "打开系统剪贴板失败");
+            tracing::warn!(error = %e, "打开系统剪贴板失败");
             "打开系统剪贴板失败".to_string()
         })?;
         clipboard.set_text(text).map_err(|e| {
-            tracing::debug!(error = %e, "写入系统剪贴板失败");
+            tracing::warn!(error = %e, "写入系统剪贴板失败");
             "写入系统剪贴板失败".to_string()
         })
     })

@@ -214,7 +214,7 @@ pub(crate) fn api_key(settings: &Settings) -> Option<String> {
         Ok(k) if !k.trim().is_empty() => Some(k),
         Ok(_) => None,
         Err(e) => {
-            tracing::debug!(error = %e, "读取模型密钥失败，按「没有密钥」处理");
+            tracing::warn!(error = %e, "读取模型密钥失败，按「没有密钥」处理");
             None
         }
     }

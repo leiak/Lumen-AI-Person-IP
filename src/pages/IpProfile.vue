@@ -140,7 +140,7 @@ onUnmounted(() => store.cancelPreview())
           <n-form-item label="禁用词按整词匹配">
             <n-switch v-model:value="store.draft.bannedWholeWord" />
             <n-text depth="3" style="margin-left: 8px">
-              开启后按词匹配，「第一」不会命中「第一步」；词表里可以写 第一* 这样的通配（单独的 * 不生效）。多个禁用词之间用逗号隔开。
+              开启后按词匹配，「第一」不会命中「第一步」；词表里可以写 第一* 这样的通配（单独的 * 不生效）。多个禁用词之间用逗号隔开，空格也会分隔——「AI 时代」会被切成「AI」和「时代」两个词。
             </n-text>
           </n-form-item>
         </div>

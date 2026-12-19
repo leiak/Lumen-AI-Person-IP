@@ -382,7 +382,8 @@ pub async fn check(url: &str) -> Result<bool, String> {
             let status = resp.status;
             let body = resp.text();
             if (300..400).contains(&status) {
-                tracing::debug!("robots.txt 返回重定向状态码 {status}，按允许处理: {robots_url}");
+                // **不是失败**：重定向按允许处理，这是**例行事件**，用 `info!` 不用 `warn!`。
+                tracing::info!("robots.txt 返回重定向状态码 {status}，按允许处理: {robots_url}");
             }
             // 只缓存「确定的答案」：`2xx`（拿到规则）与 `404` / `410`（确定没有）。
             // `401` / `403` / `429` / `5xx` **不缓存**——

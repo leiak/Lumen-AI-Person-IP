@@ -37,11 +37,13 @@ pub fn run() {
             // 日志只在 dev 模式可见；落盘日志由 S9 的 infra/log 负责。
             // try_init 而非 init：init 在已有全局 subscriber 时会 panic。
             // 这里失败说明已经初始化过了，记一行即可。
+            // **级别是 `warn!` 不是 `debug!`**：subscriber 钉在 `Level::INFO`，
+            // `debug!` 的事件**一行都出不来**——「记一行即可」就成了空话。
             if let Err(e) = tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::INFO)
                 .try_init()
             {
-                tracing::debug!("日志 subscriber 已初始化过: {e}");
+                tracing::warn!("日志 subscriber 已初始化过: {e}");
             }
 
             let data_dir: PathBuf = app.path().app_data_dir()?;

@@ -224,7 +224,11 @@ pub fn brief_error(e: &rusqlite::Error) -> String {
 ///
 /// **为什么不能把英文原文抛给用户**：`CollectReport.errors` 会原样推给前端，
 /// 用户会看到 "FOREIGN KEY constraint failed"、"database is locked" 这类
-/// 只对开发者有意义的原文。真实原因进 `tracing::debug!`，用户只看到人话。
+/// 只对开发者有意义的原文。真实原因进 `tracing::warn!`，用户只看到人话。
+///
+/// **级别是 `warn!` 不是 `debug!`**：`lib.rs` 的 subscriber 钉在
+/// `Level::INFO`，`debug!` 的事件**一行都出不来**——
+/// 那句「真实原因进日志」就成了一句假话。
 ///
 /// **迁移失败（`migrate()`）不走这里**——那是应用启动期的开发者错误，
 /// 保留英文原文（`brief_error`）才有排查价值。
@@ -240,7 +244,7 @@ pub fn brief_error(e: &rusqlite::Error) -> String {
 ///   直接冒泡成 Tauri 启动错误，用户一定看得见，必须单独一档。
 pub fn brief_db_error(e: &rusqlite::Error) -> String {
     // 英文原文只进日志，不进用户可见文案。
-    tracing::debug!(error = %e, "数据库操作失败");
+    tracing::warn!(error = %e, "数据库操作失败");
     if let rusqlite::Error::SqliteFailure(err, _) = e {
         match err.code {
             // 数据库忙 / 被锁：主错误码判断（扩展码对不上主码）。
@@ -287,7 +291,7 @@ pub fn brief_db_error(e: &rusqlite::Error) -> String {
 /// r2d2 的 `Error` **只在等连接超时**时产生，`Display` 恒以
 /// `"timed out waiting for connection"` 开头（后面可能接 `": {底层错误}"`）。
 pub fn brief_pool_error(e: &r2d2::Error) -> String {
-    tracing::debug!(error = %e, "取数据库连接失败");
+    tracing::warn!(error = %e, "取数据库连接失败");
     let text = e.to_string();
     if text.starts_with("timed out waiting for connection") {
         "数据库连接忙，请稍后重试".to_string()

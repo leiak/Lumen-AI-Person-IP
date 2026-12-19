@@ -225,14 +225,23 @@ pub struct SettingsStore {
 ///
 /// **按 `ErrorKind` 分档**给中文：光说「保存失败」用户没法处理，
 /// 得让他知道是权限问题还是磁盘满了。
-/// 原始错误（含路径、错误码）只进 `tracing::debug!`。
+/// 原始错误（含路径、错误码）只进 `tracing::warn!`。
+///
+/// **级别是 `warn!` 不是 `debug!`**：`lib.rs` 的 subscriber 钉在
+/// `Level::INFO`，`debug!` 的事件**一行都出不来**——
+/// 那句「只进日志」就成了一句假话：写盘失败的英文原因在 release 版里
+/// **无处可查**（`lib.rs` 那条注释还写着「日志只在 dev 模式可见」，
+/// 落盘日志要等 S9）。
 ///
 /// **`pub(crate)`**：导出 `.md` 文件那条路径（`commands/rewrite.rs`）也要用
 /// 同一套「哪几种原因对应哪句中文」的映射——裸的 `std::io::Error`
 /// 打印出来是英文，用户看不懂。**函数体是契约，不许改**：
 /// 改了它，设置读写那条路径上的文案也跟着变。
+/// **这里的「不许改」指的是那句 `ErrorKind` → 中文的映射**，
+/// 返回给用户的中文字符串必须**逐字不变**；
+/// **改日志级别不改映射**——两者是分开的。
 pub(crate) fn io_error(action: &str, e: &std::io::Error) -> String {
-    tracing::debug!(error = %e, "{}", action);
+    tracing::warn!(error = %e, "{}", action);
     let reason = match e.kind() {
         std::io::ErrorKind::PermissionDenied => "没有权限",
         std::io::ErrorKind::NotFound => "路径不存在",
@@ -290,7 +299,7 @@ impl SettingsStore {
         let mut normalized = settings.clone();
         normalized.normalize();
         let text = serde_json::to_string_pretty(&normalized).map_err(|e| {
-            tracing::debug!(error = %e, "序列化设置失败");
+            tracing::warn!(error = %e, "序列化设置失败");
             "序列化设置失败: 设置内容格式不对".to_string()
         })?;
         cleanup_stale_tmp_files(&self.path, STALE_TMP_MAX_AGE);

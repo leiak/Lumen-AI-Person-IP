@@ -17,7 +17,7 @@
 | 决策 | 结论 |
 |---|---|
 | 四版怎么产出 | **按需生成 + 缓存复用**：用户点哪个平台才调一次模型；生成结果存进 `article.variants`，再点同一平台直接复用，不重复调模型 |
-| 版本存哪 | 复用 `article.variants` 这一列（`TEXT`，存 JSON），**不新增表、不新增迁移列**（`variants` 列在 `001_init.sql` 里已有） |
+| 版本存哪 | 复用 `article.variants` 这一列（`TEXT`，存 JSON），**版本这一列不新增**（`variants` 列在 `001_init.sql` 里已有；S4 的迁移 003 是给 `ip_profile` 加的两列，与版本存储无关） |
 | 改写依据 | 用**库里那篇的正文**（`article.content_md`），不是编辑框里未保存的草稿。改稿保存后旧版本作废（`save_draft` 清掉 `variants`） |
 | 「导出 MD」 | 弹**保存对话框**（已装的 `tauri-plugin-dialog`）选位置，Rust 侧用 `std::fs` 写 `.md` 文件 |
 | 「复制到剪贴板」 | Rust 命令 `copy_to_clipboard`，用 `arboard` |
@@ -36,14 +36,14 @@
 | 禁用词是子串匹配（「第一」命中「第一步」） | 加 `ip_profile.banned_whole_word` 开关与 `*` 通配；整词匹配用 `jieba-rs` 分词 | Task 1 / 2 |
 | 质检报告的 `persona_ok` 只有两档 | 加 `persona_checked` 字段：人设没设固定观点与口头禅时是「**未检查**」而不是「一致」 | Task 4 |
 | 禁用词表切分不按空格（「最好 第一个」当成一个词） | 词表切分新规则：中文按标点与顿号切，英文短语按空格保留 | Task 2 |
-| `src-tauri/tests/**` 里的裸 SQL | **本切片不做**——S4 不加表也不加迁移列，没有「一并搬」的时机。推迟到 **S5**（S5 要加 `publish_record` 的写入路径）。**推迟项登记表里那一行要改**（Task 13） | — |
+| `src-tauri/tests/**` 里的裸 SQL | **本切片不做**——S4 只给 `ip_profile` 加了两列（迁移 003），**不动 `publish_record` 那一族实体的写入路径**，仍没有「一并搬」的时机。推迟到 **S5**（S5 要加 `publish_record` 的写入路径）。**推迟项登记表里那一行要改**（Task 13） | — |
 | `domain/article.rs` 的 `mod tests` 里有裸 SQL（造「坏 JSON」用） | **本切片不做**——「测试里怎么造坏数据」该有个统一构造方式，与上一行**一起搬到 S5**。**推迟项登记表里要新登记一行**（Task 13） | Task 6 |
 
 ## 三、全局约定（本切片所有任务都遵守）
 
 1. **注释与文案里不许出现「IP」二字**（例外：`ip_id` / `ipId` / `ip_profile` / `IPC` 等标识符与技术术语，以及产品名「个人IP内容闭环系统」）。
 2. **错误文案用半角冒号「: 」，进度文案用全角「：」**；一条消息里不许两种冒号并存；**中性/成功提示不用半角冒号**（用全角逗号或不用冒号）。
-3. **SQL 只出现在 `domain/<实体>.rs`**（测试里也不许直接写 SQL）；`domain/**` **不许** `use tauri::`。
+3. **SQL 只出现在 `domain/<实体>.rs`**（测试里也不许直接写 SQL）；`domain/**` **不许** `use tauri::`。**例外**：`infra/db.rs` 是数据库基建层，它**自己**的测试里用 SQL 是本分（Task 5 Step 6 就要在那一层插一条真数据）——这条约定守的是「**业务 SQL 归 domain**」，不是「全仓库不许出现 SQL」。
 4. **插 SQL 不写 `created_at` / `updated_at`**（UPDATE 必须显式写 `updated_at`）。
 5. **只用 pnpm**；`vue-tsc` 用 `pnpm exec vue-tsc --noEmit`；vitest 是 `environment: 'node'` → **不许写组件测试**。
 6. **`cargo fmt` 不是门禁**；`cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings` 退出码必须 0。
@@ -71,6 +71,7 @@
 | `src-tauri/tests/fixtures/stream_contract.json` | Create | 跨语言流式载荷契约（Rust 与前端共读） |
 | `src-tauri/tests/stream_contract.rs` | Create | Rust 侧对着那份 fixture 断言载荷形状 |
 | `src-tauri/tests/ipc_contract.rs` | Create | mock runtime 侧钉 camelCase 参数名 |
+| `src-tauri/tests/logging_levels.rs` | Create | 日志级别护栏：`src/` 下不许再出现低级别（debug / trace）事件——`Level::INFO` 下它们一行都出不来 |
 | `src/types/models.ts` | Modify | `Platform` / `PlatformVariant` / `VariantChunk` / `VariantReady` / `QualityReport.personaChecked` / `IpProfile` 两字段 |
 | `src/api/article.ts` | Modify | 4 个新 invoke 封装 + 2 个事件名 + `PLATFORMS` |
 | `src/api/client.ts` | Modify | 不改（复用 `toastInfo` / `toastSuccess` / `withToast`） |
@@ -2295,7 +2296,8 @@ git commit -m "feat(platform): 四个平台的枚举与改写规格"
 - **提示词组装**：四段（系统 / 约束 / 原文 / 输出），按平台规格填空。
 - **输出解析**：模型回的是「标题 + 空行 + 正文」，要拆成 `PlatformVariant`。
 - **版本存取**：版本存在 `article.variants` 这一列（`TEXT`，存 JSON）。
-  **不新增表、不新增迁移列**——`001_init.sql` 里已经有这一列了。
+  **版本这一列不新增**——`001_init.sql` 里已经有这一列了。
+  （S4 的迁移 003 是给 `ip_profile` 加的两列，与版本存储无关。）
 
 **分层的落点**：`domain/rewrite.rs` 只放**纯逻辑**（不碰数据库、不碰网络）；
 SQL 在 `domain/article.rs`（`variants` 是 `article` 表的一列，SQL 只许出现在实体文件里）。
@@ -4243,15 +4245,20 @@ pub async fn copy_to_clipboard(text: String) -> Result<(), String> {
     // **英文原文只进日志**：`arboard` 的错误是英文，
     // 用户看到的是中文，细节留在 `tracing` 里。
     //
+    // **级别是 `warn!` 不是 `debug!`**：`lib.rs` 的 subscriber 钉在
+    // `Level::INFO`，`debug!` 的事件**一行都出不来**——
+    // 那句「细节留在日志里」就成了一句假话。
+    // 这条路径是真正的异常（系统剪贴板打不开、写不进去），值得 `warn`。
+    //
     // **开剪贴板与写剪贴板都是阻塞调用**：整体挪进 `spawn_blocking`，
     // 别让它占着异步 worker 的线程。
     tauri::async_runtime::spawn_blocking(move || {
         let mut clipboard = arboard::Clipboard::new().map_err(|e| {
-            tracing::debug!(error = %e, "打开系统剪贴板失败");
+            tracing::warn!(error = %e, "打开系统剪贴板失败");
             "打开系统剪贴板失败".to_string()
         })?;
         clipboard.set_text(text).map_err(|e| {
-            tracing::debug!(error = %e, "写入系统剪贴板失败");
+            tracing::warn!(error = %e, "写入系统剪贴板失败");
             "写入系统剪贴板失败".to_string()
         })
     })
@@ -5148,9 +5155,14 @@ let saved = match tokio::task::spawn_blocking({ … }).await {
 3. 把 `rewrite.rs` 里 `create_generate_task` 的 `BUDGET_USAGE_LABEL` 换成字面量
    → 预算 label 护栏**必须红**（证明它真的扫到了第三个调用点）。
 
-> **不许把这些推迟项顺手改掉**：S6（改稿保存与在飞改写的竞态）、
-> S8（共享 helper 的归属）已登记进 Task 13 的「新登记一条推迟项」段落；
+> **不许把这些推迟项顺手改掉**：改稿保存与在飞改写的竞态、
+> 共享 helper 的归属已登记进 Task 13 的「新登记一条推迟项」段落；
 > S2 的尾巴（命令层分片闭包里的 id 传递没有护栏）挂在 Task 11。
+>
+> **这三条最终一律挂在 S5**（推迟项登记表的「留给谁」列写的是 S5，
+> 总览计划的登记表也是 S5）。这里不再逐条标「S6」「S8」——
+> 那是当初的**议题**归属，不是**主人**；主人只有一个（S5），
+> 免得登记表、这里与总览三处读到三种说法。
 
 - [x] **Step 4e：收口复审的修复（Task 7 收口）**
 
@@ -6012,13 +6024,33 @@ export const rewriteArticle = (articleId: number, platform: Platform) =>
   invokeApi<TaskRun>('rewrite_article', { articleId, platform })
 
 /**
- * 导出某个平台的版本为 `.md` 文件。返回写成功的绝对路径。
+ * 导出的结果：**写成功了**，还是**用户取消了**。
  *
- * **后端会弹保存对话框**让用户选位置——不弹框直接往固定目录写，
- * 用户找不到文件，也不敢让程序替他们决定往哪儿写。
+ * **取消不是错误**：用户点保存对话框的「取消」是正常操作，
+ * 弹一条红色的「导出失败」会让用户以为出了故障。
  */
-export const exportArticle = (articleId: number, platform: Platform) =>
-  invokeApi<string>('export_article', { articleId, platform })
+export type ExportOutcome =
+  | { kind: 'saved'; path: string }
+  | { kind: 'cancelled' }
+
+/**
+ * 导出某个平台的版本为 `.md` 文件。
+ *
+ * **后端在用户取消保存对话框时返回 `null`**——
+ * 那是「取消」，不是失败。这里把它翻译成 `{ kind: 'cancelled' }`，
+ * 与真正的失败（抛错）分开。
+ */
+export const exportArticle = async (
+  articleId: number,
+  platform: Platform,
+): Promise<ExportOutcome> => {
+  const path = await invokeApi<string | null>('export_article', { articleId, platform })
+  // **宽松等号**：后端回 `null`（取消）——但万一 IPC 那层哪天回 `undefined`，
+  // 严格等号会**静默**走进 `saved` 分支，界面弹一句「已导出 Markdown 文件」
+  // 而文件根本没写出去——那是**撒谎的成功提示**，最坏的失败形态。
+  // `== null` 一次兜住 `null` 与 `undefined`，代价为零。
+  return path == null ? { kind: 'cancelled' } : { kind: 'saved', path }
+}
 
 /**
  * 把文本复制到系统剪贴板。
@@ -8601,7 +8633,7 @@ Expected: 退出码 0。
 - [ ] **Step 5：真机验证（**人工**）**
 
 > **未执行——需人工在真机上确认**。这一条只能由人在真机上点，自动化代理做不了；
-> 其余门禁（Rust 572 条、前端 202 条、clippy 退出码 0、计划与仓库对齐）已全绿。
+> 其余门禁（Rust 573 条、前端 202 条、clippy 退出码 0、计划与仓库对齐）已全绿。
 
 > **这一步必须由人在真机上做**——它要启 GUI、点按钮、看剪贴板、选保存位置。
 > 自动化代理**做不了**这一步，也不许把它算成「已通过」。
@@ -8691,7 +8723,7 @@ pnpm tauri dev
 
 - 「`src-tauri/tests/**` 里仍有裸 SQL」那一行（同样在 S3 计划的「补丁包 R」表里）：
   它的「留给谁」原本写的是「S4：S4 要加迁移与更多表，那时一并搬」。
-  **本切片不做**——S4 **不加表也不加迁移列**，没有「一并搬」的时机。
+  **本切片不做**——S4 只给 `ip_profile` 加了两列（迁移 003），**不动 `publish_record` 那一族实体的写入路径**，仍没有「一并搬」的时机。
   把那一行改成：
 
 ```
@@ -8890,3 +8922,67 @@ git commit -m "docs: S4 切片验收完成"
 ```
 
 ---
+
+## Task 14：终审规格符合性修复
+
+**Files:**
+- Modify: `src-tauri/src/commands/rewrite.rs`、`src-tauri/src/infra/config.rs`、`src-tauri/src/lib.rs`（日志级别 + 注释）
+- Modify: 其余 10 个含低级别日志的源文件（`commands/article.rs` / `commands/settings.rs` / `domain/collector.rs` / `error.rs` / `infra/config.rs` / `infra/db.rs` / `infra/http.rs` / `infra/keyring.rs` / `infra/llm.rs` / `infra/robots.rs`）
+- Create: `src-tauri/tests/logging_levels.rs`（日志级别护栏）
+- Modify: `src/pages/IpProfile.vue`（禁用词说明文案）
+- Modify: 本文件、`2026-12-10-person-ip-content-closed-loop.md`、`2026-12-10-s3-generate-qc.md`
+
+**这一轮修的是什么**：规格符合性终审提了 **6 条「该改」+ 5 条「建议」**，
+**全部是注释与文档层面的表述问题**（只有一处是代码里的日志级别）——
+**没有功能缺陷**。这一轮**不加功能、不改行为、不重构**。
+
+### 1. 日志级别：低级别事件在 `Level::INFO` 下是**死代码**
+
+`lib.rs` 的 subscriber 钉在 `.with_max_level(tracing::Level::INFO)`——
+`debug!` 的事件**一行都出不来**。于是注释里那句
+「英文原文只进日志」「细节留在 `tracing` 里」**全是假话**：
+那些英文错误原文在 release 版里**无处可查**
+（`lib.rs` 那条注释还写着「日志只在 dev 模式可见」，落盘日志要等 S9）。
+
+**改法**（两个口径，一处一档）：
+
+| 场景 | 级别 |
+|---|---|
+| 错误路径（剪贴板、写盘、钥匙串、数据库、HTTP、模型客户端、订阅源解析、序列化设置） | `warn!`——值得报警 |
+| 例行事件（跳过一个解析不了的 SSE 分片、robots.txt 重定向按允许处理） | `info!`——记事实，不报警 |
+| 低级别（`debug!` / `trace!`） | **不许用**——在 `Level::INFO` 下是死代码 |
+
+> **为什么是 `warn!` 不是 `debug!`**：`lib.rs` 的 subscriber 钉在 `Level::INFO`，
+> `debug!` 的事件**一行都出不来**——那句「细节留在日志里」就成了一句假话。
+> （`picked_path` 早就因为同样的理由选了 `warn!`，这一轮把口径统一了。）
+
+**新增护栏**：`src-tauri/tests/logging_levels.rs`——递归扫 `src/` 下所有 `.rs`
+（**不写死文件名**，新增文件自动被扫到；**先排序**，报错信息才可复现），
+断言源码里不出现低级别事件。它**自己也在扫描范围外**（在 `tests/` 下），
+且断言用的字面量是**拼接**出来的。
+
+**变异验证**：在 `src/infra/keyring.rs` 里插一行低级别事件 →
+护栏**必须红**（报错指着文件与行号）→ **`cp` 备份还原**（**不许 `git checkout --`**）→ 绿。
+
+### 2. 界面说明文案
+
+`src/pages/IpProfile.vue` 的禁用词说明写着「多个禁用词之间用逗号隔开」，
+而 S4 的新切分规则**空白也算分隔符**——老用户词表里的「AI 时代」会被切成两个词
+（S4 计划书已把它登记成待人工确认项）。补一句「空格也会分隔」，界面不说谎。
+
+### 3. 文档口径
+
+| 项 | 改了什么 |
+|---|---|
+| 本文件 §一「版本存哪」与 Task 6 的「版本存取」 | 「不新增表、不新增迁移列」**与仓库事实相反**（S4 有迁移 003，给 `ip_profile` 加了两列）→ 改成「**版本这一列不新增**（`001_init.sql` 里已有）；S4 的迁移 003 与版本存储无关」 |
+| 本文件 §二「`src-tauri/tests/**` 里的裸 SQL」 | 同上 → 改成「S4 只给 `ip_profile` 加了两列（迁移 003），**不动 `publish_record` 那一族实体的写入路径**」 |
+| 本文件 Task 13 Step 3 的话术 | 同上——那段是**要抄进 S3 计划书登记表**的，抄过去的话也得跟着改对 |
+| 本文件 §三第 3 条 | 「SQL 只出现在 `domain/<实体>.rs`」与 Task 5 Step 6 打架（那条测试就在 `infra/db.rs` 里插真数据）→ 加**例外**：`infra/db.rs` 是数据库基建层，它**自己**的测试里用 SQL 是本分。**那条测试不许动，也不许挪进 `domain/`** |
+| 本文件 Task 9 的 `exportArticle` 代码块 | 那是 Task 12 之前的旧版（`invokeApi<string>`）→ 改成仓库 `src/api/article.ts` 的现状（`Promise<ExportOutcome>` 判别联合 + 宽松等号），**逐字**抄（`Modify:` 的代码块同步工具不管，得手工维护） |
+| 本文件 Task 7 Step 4e 的推迟项归属 | 「S6 / S8 / S2 的尾巴挂在 Task 11」与最终登记不一致 → 改成**一律挂在 S5** |
+| S3 计划书「补丁包 R」表 P2-17 行 | 假话删干净了，但丢了指向病灶的指针 → 补回「（**作废**分支里那行恒假的守卫）」，与总览同一行口径一致 |
+| S3 计划书「补丁包 R」表 P2-20 行 | 把 S4 才有的第三个文件写成了 S3 当时就有的 → 保留 S3 当时的历史叙述（两个文件），补一句「S4 又新建了 `src/stores/variant.ts`，抄了第三份」 |
+| 总览计划的主人表 | 漏了 P1-7 / P1-9 两条 → 补两行，「挂在」写 S5 |
+| 总览计划的切片表 S4 那一行 | 「已验收」说得太满（真机验证那一步**未执行**）→ 改成「✅ 已验收（573 Rust + 202 前端测试）· 真机验证待人工」。**不许**把本文件 Step 5 那个勾打上 |
+
+> **Rust 测试的条数从 572 变成 573**：多出来的是新加的那条日志级别护栏。
