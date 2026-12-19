@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 
@@ -12,14 +12,19 @@ vi.mock('naive-ui', () => ({
 import { invoke } from '@tauri-apps/api/core'
 import {
   cancelGenerate,
+  copyToClipboard,
+  exportArticle,
   generateArticle,
   GENERATE_JOB,
   getArticle,
   listArticles,
+  listVariants,
   parseQualityReport,
+  PLATFORMS,
   READY_EVENT,
   regenerateSection,
   REWRITE_JOB,
+  rewriteArticle,
   saveDraft,
   STREAM_EVENT,
   VARIANT_EVENT,
@@ -391,6 +396,12 @@ describe('跨语言流式载荷契约', () => {
     }
   })
 
+  it('前端平台清单的顺序与契约 fixture 一致', () => {
+    // **顺序就是界面上的顺序**（创作台四个 tab）——
+    // 顺序漂了没人拦，所以对着 Rust 侧钉住的那一份数组断言。
+    expect(PLATFORMS).toEqual(contract.platformOrder)
+  })
+
   it('正文分片的形状与契约 fixture 一致（Rust 侧对着同一份 fixture 断言）', () => {
     expect(contract.streamChunk).toEqual(EXPECTED_STREAM_CHUNK)
   })
@@ -427,5 +438,55 @@ describe('跨语言流式载荷契约', () => {
     // **键必须在场**：`toEqual` 分得清「值为 null」与「键缺失」，
     // 但这里再点一次，免得将来有人把断言改成 `toMatchObject` 就丢了这条。
     expect(Object.keys(contract.streamChunkNull)).toContain('articleId')
+  })
+})
+
+/**
+ * 平台改写的 IPC 契约：命令名与参数键不得漂移。
+ *
+ * **与上面那个契约测试分开**，是因为上面的 `callAll()` 断言的是
+ * 「全部命令的顺序」——把新命令塞进去会动到那条断言。
+ *
+ * **参数键必须是 camelCase**：Rust 侧写的是 `article_id`，
+ * tauri-macros 默认 `argument_case = ArgumentCase::Camel`——
+ * 前端必须发 `articleId`。传 snake_case 会得到 "missing required key"，
+ * 而那是**运行期**才炸，编译期看不出来。
+ */
+describe('api/article 平台改写的命令契约', () => {
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue([] as never)
+  })
+
+  it('命令名不得漂移', async () => {
+    await listVariants(7)
+    await rewriteArticle(7, 'wechat')
+    await exportArticle(7, 'zhihu')
+    await copyToClipboard('正文')
+
+    expect(vi.mocked(invoke).mock.calls.map((c) => c[0])).toEqual([
+      'get_variants',
+      'rewrite_article',
+      'export_article',
+      'copy_to_clipboard',
+    ])
+  })
+
+  it('参数键必须是 camelCase', async () => {
+    await listVariants(7)
+    await rewriteArticle(7, 'wechat')
+    await exportArticle(7, 'zhihu')
+    await copyToClipboard('正文')
+
+    const calls = vi.mocked(invoke).mock.calls
+    expect(calls[0][1]).toEqual({ articleId: 7 })
+    expect(calls[1][1]).toEqual({ articleId: 7, platform: 'wechat' })
+    expect(calls[2][1]).toEqual({ articleId: 7, platform: 'zhihu' })
+    expect(calls[3][1]).toEqual({ text: '正文' })
+  })
+
+  it('复制成功返回 true', async () => {
+    vi.mocked(invoke).mockResolvedValue(null as never)
+    await expect(copyToClipboard('正文')).resolves.toBe(true)
   })
 })

@@ -2,6 +2,8 @@ import { invokeApi } from './client'
 import type {
   Article,
   ArticleReady,
+  Platform,
+  PlatformVariant,
   QualityReport,
   StreamChunk,
   TaskRun,
@@ -39,6 +41,14 @@ export const VARIANT_READY_EVENT = 'task://variant_ready'
  * 前端要靠 job 名把两条流程的进度分开。
  */
 export const REWRITE_JOB = 'rewrite_article'
+
+/**
+ * 四个发布平台。
+ *
+ * **顺序即界面上的顺序**：创作台的「平台版本」卡片按这个顺序排四个 tab。
+ * 后端的 `Platform::ALL` 是同一个顺序（`src-tauri/src/models.rs`）。
+ */
+export const PLATFORMS: Platform[] = ['wechat', 'xiaohongshu', 'zhihu', 'toutiao']
 
 /**
  * 列出文章。
@@ -100,6 +110,47 @@ export const regenerateSection = (id: number, start: number, end: number) =>
  */
 export const cancelGenerate = async (taskId: number): Promise<boolean> => {
   await invokeApi<null>('cancel_generate', { taskId })
+  return true
+}
+
+/**
+ * 读某篇文章已缓存的平台版本。
+ *
+ * **参数名是 camelCase**：Rust 侧形参是 `article_id`，
+ * tauri-macros 默认 `argument_case = ArgumentCase::Camel`，
+ * 所以这里必须传 `articleId`——传 `article_id` 会得到
+ * "missing required key"（运行期才炸，编译期看不出来）。
+ */
+export const listVariants = (articleId: number) =>
+  invokeApi<PlatformVariant[]>('get_variants', { articleId })
+
+/**
+ * 发起平台改写。**立刻返回**任务记录，改写在后台流式产出。
+ *
+ * **改写依据是库里那篇的正文**，不是编辑框里未保存的草稿——
+ * 未保存的草稿随时可能被丢掉，拿它去调模型等于白花钱。
+ */
+export const rewriteArticle = (articleId: number, platform: Platform) =>
+  invokeApi<TaskRun>('rewrite_article', { articleId, platform })
+
+/**
+ * 导出某个平台的版本为 `.md` 文件。返回写成功的绝对路径。
+ *
+ * **后端会弹保存对话框**让用户选位置——不弹框直接往固定目录写，
+ * 用户找不到文件，也不敢让程序替他们决定往哪儿写。
+ */
+export const exportArticle = (articleId: number, platform: Platform) =>
+  invokeApi<string>('export_article', { articleId, platform })
+
+/**
+ * 把文本复制到系统剪贴板。
+ *
+ * **Rust 侧返回 `()`，序列化成 JSON 就是 `null`**——直接透传的话，
+ * 调用方拿到的是 `null`，与「调用失败」撞在一起，分不清
+ * 「复制成功了」和「复制失败了」。这里包一层：成功返回 `true`。
+ */
+export const copyToClipboard = async (text: string): Promise<boolean> => {
+  await invokeApi<null>('copy_to_clipboard', { text })
   return true
 }
 
