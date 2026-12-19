@@ -489,6 +489,10 @@ describe('平台版本 store', () => {
     const done = await store.exportVariant(7, 'wechat')
     expect(done).toBe(true)
     expect(ok).toHaveBeenCalledWith('已导出 Markdown 文件')
+    // **反向断言**：成功路径上**只**该有那一句成功提示。
+    // 多弹一句中性或红色提示，界面就会同时说「好了」和「出问题了」。
+    expect(info).not.toHaveBeenCalled()
+    expect(toast).not.toHaveBeenCalled()
   })
 
   it('导出真的失败时弹红色提示', async () => {
@@ -496,6 +500,10 @@ describe('平台版本 store', () => {
     vi.mocked(api.exportArticle).mockRejectedValue(new Error('写入文件失败'))
     const done = await store.exportVariant(7, 'wechat')
     expect(done).toBe(false)
-    expect(toast).toHaveBeenCalled()
+    // **带文案**：光断言「弹了」分不清是**经 `withToast`** 弹的
+    // （带 label 前缀）还是代码绕开 `withToast` 直接调了 `toastError`。
+    // （文案是 `${label}失败: ${原因}`——label 是「导出 Markdown」，
+    // **中间没有空格**。）
+    expect(toast).toHaveBeenCalledWith('导出 Markdown失败: 写入文件失败')
   })
 })

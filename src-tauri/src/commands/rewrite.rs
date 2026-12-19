@@ -262,8 +262,13 @@ fn picked_path(picked: Option<tauri_plugin_dialog::FilePath>) -> Result<Option<P
         // **用户取消了保存对话框**：这不是错误。
         None => Ok(None),
         Some(p) => p.into_path().map(Some).map_err(|e| {
-            // **英文原文只进日志**：用户看到的是中文，细节留在 `tracing` 里。
-            tracing::debug!(error = %e, "解析保存位置失败");
+            // **英文原文只进日志**：用户看到的是中文，细节留给 `tracing`。
+            //
+            // **级别是 `warn!` 不是 `debug!`**：`lib.rs` 的 subscriber 钉在
+            // `Level::INFO`，`debug!` 的事件**一行都出不来**——
+            // 那句「细节留在日志里」就成了一句假话。
+            // 这条路径是真正的异常（保存位置解析不了），值得 `warn`。
+            tracing::warn!(error = %e, "解析保存位置失败");
             "无法解析保存位置".to_string()
         }),
     }
@@ -1030,6 +1035,21 @@ mod tests {
         match picked_path(Some(picked)) {
             Ok(Some(p)) => assert_eq!(p.to_string_lossy(), "D:/导出/公众号版.md"),
             other => panic!("应返回选中的那个路径，实际: {other:?}"),
+        }
+    }
+
+    /// 位置解析不了 → 一句**中文**错误，不许把英文原文透给用户。
+    ///
+    /// **这一支是可达的**：`FilePath::Url` 的 scheme 不是 `file` 时
+    /// （Android 的 `content://` 就是这种），`into_path()` 返回 `Err`。
+    #[test]
+    fn an_unparsable_picked_path_is_a_chinese_error() {
+        // `FilePath` 实现了 `FromStr`：`content://x/y` 的 scheme 长度不为 1
+        // → 落到 `Url` 变体 → `into_path()` 解不出来。
+        let picked: tauri_plugin_dialog::FilePath = "content://x/y".parse().expect("应能解析成 FilePath");
+        match picked_path(Some(picked)) {
+            Err(msg) => assert_eq!(msg, "无法解析保存位置"),
+            other => panic!("应返回一句中文错误，实际: {other:?}"),
         }
     }
 }

@@ -4148,8 +4148,13 @@ fn picked_path(picked: Option<tauri_plugin_dialog::FilePath>) -> Result<Option<P
         // **用户取消了保存对话框**：这不是错误。
         None => Ok(None),
         Some(p) => p.into_path().map(Some).map_err(|e| {
-            // **英文原文只进日志**：用户看到的是中文，细节留在 `tracing` 里。
-            tracing::debug!(error = %e, "解析保存位置失败");
+            // **英文原文只进日志**：用户看到的是中文，细节留给 `tracing`。
+            //
+            // **级别是 `warn!` 不是 `debug!`**：`lib.rs` 的 subscriber 钉在
+            // `Level::INFO`，`debug!` 的事件**一行都出不来**——
+            // 那句「细节留在日志里」就成了一句假话。
+            // 这条路径是真正的异常（保存位置解析不了），值得 `warn`。
+            tracing::warn!(error = %e, "解析保存位置失败");
             "无法解析保存位置".to_string()
         }),
     }
@@ -4916,6 +4921,21 @@ mod tests {
         match picked_path(Some(picked)) {
             Ok(Some(p)) => assert_eq!(p.to_string_lossy(), "D:/导出/公众号版.md"),
             other => panic!("应返回选中的那个路径，实际: {other:?}"),
+        }
+    }
+
+    /// 位置解析不了 → 一句**中文**错误，不许把英文原文透给用户。
+    ///
+    /// **这一支是可达的**：`FilePath::Url` 的 scheme 不是 `file` 时
+    /// （Android 的 `content://` 就是这种），`into_path()` 返回 `Err`。
+    #[test]
+    fn an_unparsable_picked_path_is_a_chinese_error() {
+        // `FilePath` 实现了 `FromStr`：`content://x/y` 的 scheme 长度不为 1
+        // → 落到 `Url` 变体 → `into_path()` 解不出来。
+        let picked: tauri_plugin_dialog::FilePath = "content://x/y".parse().expect("应能解析成 FilePath");
+        match picked_path(Some(picked)) {
+            Err(msg) => assert_eq!(msg, "无法解析保存位置"),
+            other => panic!("应返回一句中文错误，实际: {other:?}"),
         }
     }
 }
@@ -7311,6 +7331,10 @@ describe('平台版本 store', () => {
     const done = await store.exportVariant(7, 'wechat')
     expect(done).toBe(true)
     expect(ok).toHaveBeenCalledWith('已导出 Markdown 文件')
+    // **反向断言**：成功路径上**只**该有那一句成功提示。
+    // 多弹一句中性或红色提示，界面就会同时说「好了」和「出问题了」。
+    expect(info).not.toHaveBeenCalled()
+    expect(toast).not.toHaveBeenCalled()
   })
 
   it('导出真的失败时弹红色提示', async () => {
@@ -7318,7 +7342,11 @@ describe('平台版本 store', () => {
     vi.mocked(api.exportArticle).mockRejectedValue(new Error('写入文件失败'))
     const done = await store.exportVariant(7, 'wechat')
     expect(done).toBe(false)
-    expect(toast).toHaveBeenCalled()
+    // **带文案**：光断言「弹了」分不清是**经 `withToast`** 弹的
+    // （带 label 前缀）还是代码绕开 `withToast` 直接调了 `toastError`。
+    // （文案是 `${label}失败: ${原因}`——label 是「导出 Markdown」，
+    // **中间没有空格**。）
+    expect(toast).toHaveBeenCalledWith('导出 Markdown失败: 写入文件失败')
   })
 })
 ```
@@ -8240,8 +8268,13 @@ fn picked_path(picked: Option<tauri_plugin_dialog::FilePath>) -> Result<Option<P
         // **用户取消了保存对话框**：这不是错误。
         None => Ok(None),
         Some(p) => p.into_path().map(Some).map_err(|e| {
-            // **英文原文只进日志**：用户看到的是中文，细节留在 `tracing` 里。
-            tracing::debug!(error = %e, "解析保存位置失败");
+            // **英文原文只进日志**：用户看到的是中文，细节留给 `tracing`。
+            //
+            // **级别是 `warn!` 不是 `debug!`**：`lib.rs` 的 subscriber 钉在
+            // `Level::INFO`，`debug!` 的事件**一行都出不来**——
+            // 那句「细节留在日志里」就成了一句假话。
+            // 这条路径是真正的异常（保存位置解析不了），值得 `warn`。
+            tracing::warn!(error = %e, "解析保存位置失败");
             "无法解析保存位置".to_string()
         }),
     }
@@ -8257,7 +8290,11 @@ fn picked_path(picked: Option<tauri_plugin_dialog::FilePath>) -> Result<Option<P
 /// **弹保存对话框让用户选位置**——不弹框直接往固定目录写，
 /// 用户找不到文件，也不敢让程序替他们决定往哪儿写。
 ///
-/// **返回写成功的绝对路径**（界面要回显给用户）。
+/// **返回写成功的绝对路径**。
+///
+/// **界面不回显它**：Windows 的路径里有盘符冒号（`D:\…`），
+/// 那是路径不是标点，但成功提示的口径是「不用半角冒号」——
+/// 弹一句「已导出 Markdown 文件」就够，位置保存对话框已经说过了。
 ///
 /// **`Ok(None)` 是「用户取消了保存对话框」，不是错误**：
 /// 取消是正常操作，弹一条红色的「导出失败」会让用户以为出了故障。
@@ -8295,7 +8332,7 @@ pub async fn export_article<R: Runtime>(
 6. 函数末尾 `Ok(path.to_string_lossy().to_string())` 改成
    `Ok(Some(path.to_string_lossy().to_string()))`。
 
-- [ ] **Step 2：给后端补两条单元测试**
+- [ ] **Step 2：给后端补三条单元测试**（取消 / 正常 / 解析不了）
 
 `src-tauri/src/commands/rewrite.rs` 的 `mod tests` 里加：
 
@@ -8320,6 +8357,21 @@ pub async fn export_article<R: Runtime>(
         match picked_path(Some(picked)) {
             Ok(Some(p)) => assert_eq!(p.to_string_lossy(), "D:/导出/公众号版.md"),
             other => panic!("应返回选中的那个路径，实际: {other:?}"),
+        }
+    }
+
+    /// 位置解析不了 → 一句**中文**错误，不许把英文原文透给用户。
+    ///
+    /// **这一支是可达的**：`FilePath::Url` 的 scheme 不是 `file` 时
+    /// （Android 的 `content://` 就是这种），`into_path()` 返回 `Err`。
+    #[test]
+    fn an_unparsable_picked_path_is_a_chinese_error() {
+        // `FilePath` 实现了 `FromStr`：`content://x/y` 的 scheme 长度不为 1
+        // → 落到 `Url` 变体 → `into_path()` 解不出来。
+        let picked: tauri_plugin_dialog::FilePath = "content://x/y".parse().expect("应能解析成 FilePath");
+        match picked_path(Some(picked)) {
+            Err(msg) => assert_eq!(msg, "无法解析保存位置"),
+            other => panic!("应返回一句中文错误，实际: {other:?}"),
         }
     }
 ```
@@ -8351,7 +8403,11 @@ export const exportArticle = async (
   platform: Platform,
 ): Promise<ExportOutcome> => {
   const path = await invokeApi<string | null>('export_article', { articleId, platform })
-  return path === null ? { kind: 'cancelled' } : { kind: 'saved', path }
+  // **宽松等号**：后端回 `null`（取消）——但万一 IPC 那层哪天回 `undefined`，
+  // 严格等号会**静默**走进 `saved` 分支，界面弹一句「已导出 Markdown 文件」
+  // 而文件根本没写出去——那是**撒谎的成功提示**，最坏的失败形态。
+  // `== null` 一次兜住 `null` 与 `undefined`，代价为零。
+  return path == null ? { kind: 'cancelled' } : { kind: 'saved', path }
 }
 ```
 
@@ -8427,6 +8483,10 @@ export const exportArticle = async (
     const done = await store.exportVariant(7, 'wechat')
     expect(done).toBe(true)
     expect(ok).toHaveBeenCalledWith('已导出 Markdown 文件')
+    // **反向断言**：成功路径上**只**该有那一句成功提示。
+    // 多弹一句中性或红色提示，界面就会同时说「好了」和「出问题了」。
+    expect(info).not.toHaveBeenCalled()
+    expect(toast).not.toHaveBeenCalled()
   })
 
   it('导出真的失败时弹红色提示', async () => {
@@ -8434,7 +8494,11 @@ export const exportArticle = async (
     vi.mocked(api.exportArticle).mockRejectedValue(new Error('写入文件失败'))
     const done = await store.exportVariant(7, 'wechat')
     expect(done).toBe(false)
-    expect(toast).toHaveBeenCalled()
+    // **带文案**：光断言「弹了」分不清是**经 `withToast`** 弹的
+    // （带 label 前缀）还是代码绕开 `withToast` 直接调了 `toastError`。
+    // （文案是 `${label}失败: ${原因}`——label 是「导出 Markdown」，
+    // **中间没有空格**。）
+    expect(toast).toHaveBeenCalledWith('导出 Markdown失败: 写入文件失败')
   })
 ```
 
@@ -8480,7 +8544,7 @@ git commit -m "fix(rewrite): 取消保存对话框不算失败"
 
 **Files:**
 - Modify: `docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md`（切片表里 S4 那一行）
-- Modify: `docs/superpowers/plans/2026-12-10-s3-generate-qc.md`（推迟项登记：挂在 S4 的 8 条标成「已处置」；裸 SQL 那条改挂 S5）
+- Modify: `docs/superpowers/plans/2026-12-10-s3-generate-qc.md`（推迟项登记：「补丁包 R」表里挂在 S4 的 8 条**逐条**处置——**P2-13 标成「S4 已处置」**、**裸 SQL 那条改挂 S5**、**另外 6 条重新指派主人**；P2-17 的理由要订正）
 - Modify: `docs/superpowers/plans/2026-12-10-s4-platform-rewrite.md`（本文件：把本任务与前 12 个任务的清单勾上）
 
 - [ ] **Step 1：跑全量 Rust 测试**
@@ -8619,11 +8683,11 @@ pnpm tauri dev
 
 - 有一条是「终审 P2-13：全仓没有一条断言守住 `Authorization` 头」——
   它原先挂在 S3 的补充登记里（`2026-12-10-s3-generate-qc.md` 的「补丁包 R 复审里剩下的推迟项」表），
-  **本切片做掉了**（Task 11）。在 S3 计划那张表里把它那行的「什么时候处置」从
+  **本切片做掉了**（Task 11）。在 S3 计划那张表里把它那行的「留给谁」从
   「S4」改成「**S4 已处置**（`tests/llm_client.rs` 的 `the_api_key_is_sent_as_a_bearer_token`）」。
 
 - 「`src-tauri/tests/**` 里仍有裸 SQL」那一行（同样在 S3 计划的「补丁包 R」表里）：
-  它的「什么时候处置」原本写的是「S4：S4 要加迁移与更多表，那时一并搬」。
+  它的「留给谁」原本写的是「S4：S4 要加迁移与更多表，那时一并搬」。
   **本切片不做**——S4 **不加表也不加迁移列**，没有「一并搬」的时机。
   把那一行改成：
 
@@ -8633,6 +8697,41 @@ pnpm tauri dev
 
   > **不许在本切片顺手搬**。搬它要动 5 个实体的 domain 层，
   > 而 S4 验收标准里没有这一条——中途加进来会让本切片的验收失去意义。
+
+- 「补丁包 R 复审里剩下的推迟项」表里挂在 S4 的**另外 6 条**——
+  **本切片一件都没做**（S4 的计划书从头到尾没有这 6 项）。
+  **照原样挂在 S4 上，S4 一关它们就没有主人了**：
+  逐条核对过当前仓库，**症状一条都没消失**。
+  处理办法：**把主人改掉**，不许标「已处置」。
+
+  | 推迟项 | 现在的样子（已逐条核对） | 改挂到 |
+  |---|---|---|
+  | 终审 P2-15：模型服务报错只给状态码 | `src-tauri/src/infra/llm.rs:156` 仍是 `format!("模型服务返回状态码 {}", status.as_u16())`——界面分不清「该查密钥」还是「该查模型名」 | **S5** |
+  | 终审 P2-16：错误响应体原样进日志 | `src-tauri/src/infra/llm.rs:155` 仍把整段响应体（可能含系统提示词、人设、素材原文）写进 `tracing::warn!` | **S5** |
+  | 终审 P2-17：`listening === mine` 守卫是死代码 + 用例名不副实 | `src/stores/article.ts:518` 的那行**恒为 false**（代码自己的注释就写着「这行恒为 false，是纵深检查」）；`src/stores/__tests__/article.test.ts:1074` 那条用例名叫「早先那次订阅**失败**时…」，实际走的是**作废**分支（`stopListening()` 先跑，失败分支根本没进） | **S5** |
+  | 终审 P2-19：人设字段与素材正文里的「IP」没人拦 | `src-tauri/src/domain/prompt.rs` 的护栏仍以「用户自己的字段里没有」为前提 | **规则主人** |
+  | 终审 P2-20：`hasChinese` 抄多份 | 现在是**三份**：`src/api/client.ts:31`、`src/stores/article.ts:86`、`src/stores/variant.ts:53`（S4 新建的 store 又抄了一份） | **S5** |
+  | 终审 P2-21：任务中心不自动刷新 | `src/pages/Tasks.vue` 只在 `onMounted` 拉一次 + 一个「刷新」按钮，全前端无轮询 | **S5** |
+
+  - 在 **S3 计划**那张「补丁包 R」表里，把这 6 行的「留给谁」列**逐条**改掉：
+    P2-15 / P2-16 / P2-17 / P2-20 / P2-21 改成 **S5**，P2-19 改成 **规则主人**。
+  - **P2-17 那行的理由要订正**：原文写「（失败分支永远走不到）」是**错的**——
+    失败分支**走得到**，而且 `src/stores/__tests__/article.test.ts:837` 那条
+    （「三个事件里有一个订阅失败时，已经装上的那两个要退掉」）正在守它。
+    真正的问题是**作废**分支里那行恒假的守卫（`:518`），
+    以及 `:1074` 那条用例**名字说的是「失败」、跑的却是「作废」**。
+    把括号里那句改成「（**作废**分支里那行恒假的守卫）」。
+
+  - 把这 6 条**逐条**写进总览计划的「推迟项登记」表——
+    原来它们**只在 S3 计划那张表里**，总览的登记表里没有，
+    而**总览才是主人表**（总览那一节写着「开工对应切片时先看这一节」）。
+    「项」「问题」「挂在」「处置要点」四列按上表填；
+    「处置要点」写清楚要做什么，例如 P2-20 写
+    「把 `hasChinese` 收进一处（`src/api/client.ts` 是最自然的家），三处都从那里取」。
+
+  > **不许在本切片顺手修这 6 条**：P2-19 要动「IP」这个词的判定口径（那是规则主人的事），
+  > P2-21 要定轮询策略（产品决策），P2-15/16/17/20 是错误文案、日志卫生与前端测试口径——
+  > **都不在本切片的验收范围里**，中途改会让本切片的验收失去意义。
 
 - **新登记一条推迟项**（Task 6 第三轮返工留下的）：
   「**`domain/article.rs` 的 `mod tests` 里有裸 SQL**——
@@ -8723,17 +8822,25 @@ pnpm tauri dev
   「**命令层分片闭包里的 id 传递没有护栏**——`commands/rewrite.rs` 里那个发分片事件的
   闭包把 `task_id`/`article_id`/`platform` 传给 `variant_chunk`。
   载荷**形状**由 Task 8 的 fixture 钉住了，但「命令传对了 id」这件事**没有任何断言**——
-  传错了要等真机上前端才发现」→ **挂在 S4 的 Task 11**（本切片的后续任务）。
+  传错了要等真机上前端才发现」→ **挂在 S5**。
+  **注意**：这一条原先写的是「挂在 S4 的 Task 11」，但 **Task 11 实际没做它**——
+  Task 11 建的 `src-tauri/tests/ipc_contract.rs` 只钉了**参数名**
+  （camelCase 键必须通过、snake_case 键必须被拒），
+  `rewrite_article` 那次调用用的是**不存在的文章 id**，
+  在读文章那一步就被拒了，**根本没起任务、没发过任何分片事件**。
+  「命令传对了 id」这件事**至今没有任何断言**。**别按原文标「S4 已处置」。**
   把这一条登记进总览计划的「推迟项登记」表：
   「项」写「命令层分片闭包里的 id 传递没有护栏」，
   「问题」写上面那一整段，
-  「挂在」写 **S4 的 Task 11**，
-  「处置要点」写「在 IPC 契约测试（Task 11）里带上：用 mock runtime 跑一次
-  `rewrite_article`，断言发出的分片事件里的 `taskId`/`articleId`/`platform`
-  与命令入参一致」。
+  「挂在」写 **S5**，
+  「处置要点」写「在 IPC 契约测试里带上：用 mock runtime 跑一次**真能跑起来**的
+  `rewrite_article`（需要一个假模型服务），断言发出的分片事件里的
+  `taskId`/`articleId`/`platform` 与命令入参一致」。
 
-  > **为什么不在本切片做**：那一层要 `AppHandle`，
-  > 本切片的命令层测试**碰不到**（Task 11 才有 mock runtime 的 IPC 契约测试）。
+  > **为什么不在本切片做**：那一层要 `AppHandle` 与一个**能回话的假模型服务**，
+  > 本切片没有为它备好这两样；硬塞进来会让 Task 11 的 IPC 契约测试
+  > 从「钉参数名」膨胀成「钉整条改写链路」。
+
 
 - **登记一条说明**（**Task 7 代码质量复审发现的，不是缺陷，别当 bug 修**）：
   「**任务中心里平台改写与整篇生成的 job 名相同**」——

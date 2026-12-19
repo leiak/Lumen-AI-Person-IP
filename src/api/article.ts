@@ -158,7 +158,11 @@ export const exportArticle = async (
   platform: Platform,
 ): Promise<ExportOutcome> => {
   const path = await invokeApi<string | null>('export_article', { articleId, platform })
-  return path === null ? { kind: 'cancelled' } : { kind: 'saved', path }
+  // **宽松等号**：后端回 `null`（取消）——但万一 IPC 那层哪天回 `undefined`，
+  // 严格等号会**静默**走进 `saved` 分支，界面弹一句「已导出 Markdown 文件」
+  // 而文件根本没写出去——那是**撒谎的成功提示**，最坏的失败形态。
+  // `== null` 一次兜住 `null` 与 `undefined`，代价为零。
+  return path == null ? { kind: 'cancelled' } : { kind: 'saved', path }
 }
 
 /**
