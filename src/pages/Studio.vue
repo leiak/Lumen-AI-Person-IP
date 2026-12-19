@@ -665,11 +665,6 @@ watch(
             </n-text>
           </template>
 
-          <!--
-            **这里用普通 div，不用 `n-space`**：与本页「正文」卡片里的三块同一个理由——
-            自己控制间距（`gap: 8px`）。
-            （`n-space` 的重复 key 警告是全仓既有的开发期噪音，与这里无关。）
-          -->
           <n-tabs
             :value="activePlatform"
             type="line"
@@ -682,12 +677,17 @@ watch(
               :name="c.platform"
               :tab="c.label"
             >
+              <!--
+                **这里用普通 div，不用 `n-space`**：与本页「正文」卡片里的三块同一个理由——
+                自己控制间距（`gap: 8px`）。
+                （`n-space` 的重复 key 警告是全仓既有的开发期噪音，与这里无关。）
+              -->
               <div style="display: flex; flex-direction: column; gap: 8px">
                 <!--
                   **正在流式产出这一版**（**放在「已经有那一版」前面**）：
                   重新生成时旧稿还在列表里（回执到了才替换），
-                  旧稿分支会把流式分支挡住 —— 用户只看到按钮转圈，
-                  看不到新稿在写。
+                  旧稿分支会把流式分支挡住 —— 用户只看到旧稿和卡片头部的
+                  「正在生成…」，看不到新稿在写。
                 -->
                 <template v-if="c.streaming">
                   <n-text depth="3" style="white-space: pre-wrap">{{ c.streamingText }}</n-text>
