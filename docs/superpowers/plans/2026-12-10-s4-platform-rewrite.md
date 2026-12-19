@@ -6564,7 +6564,10 @@ export const useVariantStore = defineStore('variant', () => {
    * **为什么也要作废在途的那一版**：不作废的话 `rewriting` 恒为 true →
    * 卡片上的按钮永远禁用、头部一直摆「正在生成…版」，
    * 直到那个任务自己跑完（可能几分钟）。
-   * 回执到了之后走 `voidedTasks` 那条分支，**静默丢弃**；
+   * 回执到了之后**静默丢弃**（不并进列表）：
+   * invoke 先回来的话走 `voidedTasks` 那条分支被丢掉；
+   * invoke 还没回来就到的那份回执停在 `earlyReady` 缓冲里，
+   * 等任务 id 一到就被 `voidedPending` 那一支截住，同样不并进去。
    * 用户切回那篇时会从库里读到那一版（它已经落库了）。
    */
   function reset(): void {
@@ -8399,13 +8402,14 @@ export const exportArticle = async (
 ```
 
 `src/stores/__tests__/variant.test.ts` 加三条。
-**注意命名**：该文件的 `vi.hoisted` 里，成功提示的 mock 叫 `ok`，
-而测试里常写 `const ok = await ...` —— **撞名**。
-用 `done` 之类的名字（下面用 `ok` 表示 mock、`saved` 表示返回值）：
+**注意两点**：该文件的 `vi.hoisted` 里，成功提示的 mock 叫 `ok`，
+而测试里常写 `const ok = await ...` —— **撞名**，所以返回值用 `done`；
+另外 `api` 是 `vi.hoisted` 里的对象，**要带 `vi.mocked(...)`** 才能设返回值：
 
 ```ts
   it('用户取消保存对话框时用中性提示收场，不弹红色', async () => {
-    api.exportArticle.mockResolvedValue({ kind: 'cancelled' })
+    const store = useVariantStore()
+    vi.mocked(api.exportArticle).mockResolvedValue({ kind: 'cancelled' })
     const done = await store.exportVariant(7, 'wechat')
     expect(done).toBe(false)
     expect(info).toHaveBeenCalledWith('已取消导出')
@@ -8414,14 +8418,16 @@ export const exportArticle = async (
   })
 
   it('导出成功时弹成功提示', async () => {
-    api.exportArticle.mockResolvedValue({ kind: 'saved', path: 'D:/导出/公众号版.md' })
+    const store = useVariantStore()
+    vi.mocked(api.exportArticle).mockResolvedValue({ kind: 'saved', path: 'D:/导出/公众号版.md' })
     const done = await store.exportVariant(7, 'wechat')
     expect(done).toBe(true)
     expect(ok).toHaveBeenCalledWith('已导出 Markdown 文件')
   })
 
   it('导出真的失败时弹红色提示', async () => {
-    api.exportArticle.mockRejectedValue(new Error('写入文件失败'))
+    const store = useVariantStore()
+    vi.mocked(api.exportArticle).mockRejectedValue(new Error('写入文件失败'))
     const done = await store.exportVariant(7, 'wechat')
     expect(done).toBe(false)
     expect(toast).toHaveBeenCalled()
