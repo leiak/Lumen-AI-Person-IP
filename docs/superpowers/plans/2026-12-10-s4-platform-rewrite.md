@@ -5184,6 +5184,8 @@ git commit -m "feat(rewrite): 平台改写的命令层与两条流式事件"
 - Create: `src-tauri/tests/stream_contract.rs`
 - Modify: `src/api/article.ts`（加 3 个常量：两个事件名 + 改写的 job 名）
 - Modify: `src/api/__tests__/article.test.ts`
+- Modify: `tsconfig.json`（`types` 加上 `"node"`——前端契约测试要读磁盘上的 fixture）
+- Modify: `package.json`（加 devDependency `@types/node`——仓库原先没装）
 - Test: `src-tauri/tests/stream_contract.rs`、`src/api/__tests__/article.test.ts`
 
 **背景**：S3 复审登记的技术债之一——
@@ -5366,14 +5368,51 @@ export const REWRITE_JOB = 'rewrite_article'
 
 - [ ] **Step 4：前端侧的契约测试**
 
-`src/api/__tests__/article.test.ts` 里加：
+`src/api/__tests__/article.test.ts` 里加两处。
+
+**第一处：顶部的 import。** `node:fs` / `node:path` 是**新开的两行**
+（放在 `vitest` 那行之前）：
 
 ```ts
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { REWRITE_JOB, VARIANT_EVENT, VARIANT_READY_EVENT } from '../article'
-import { PLATFORM_LABELS, type Platform } from '../../types/models'
+import { describe, expect, it, vi } from 'vitest'
+```
 
+`../article` 那个 import 块**把三个新名字加进去**
+（`REWRITE_JOB` / `VARIANT_EVENT` / `VARIANT_READY_EVENT`），
+`../../types/models` 那一行是**新开的**：
+
+```ts
+import {
+  cancelGenerate,
+  generateArticle,
+  GENERATE_JOB,
+  getArticle,
+  listArticles,
+  parseQualityReport,
+  READY_EVENT,
+  regenerateSection,
+  REWRITE_JOB,
+  saveDraft,
+  STREAM_EVENT,
+  VARIANT_EVENT,
+  VARIANT_READY_EVENT,
+} from '../article'
+import { PLATFORM_LABELS, type Platform } from '../../types/models'
+```
+
+**第二处：文件末尾追加契约那一段。**
+
+```ts
+/**
+ * 跨语言流式载荷契约。
+ *
+ * **这份 fixture 是 Rust 与前端共用的**（`src-tauri/tests/fixtures/stream_contract.json`）：
+ * 后端那几个纯函数（`stream_chunk` / `variant_chunk` / `variant_ready`）的输出
+ * 逐字等于它，前端这边对着**同一个文件**断言——
+ * 改一边，另一边就红。
+ */
 const CONTRACT_PATH = resolve(
   process.cwd(),
   'src-tauri/tests/fixtures/stream_contract.json',
@@ -5451,6 +5490,12 @@ describe('跨语言流式载荷契约', () => {
 > `PLATFORM_LABELS` 与 `type Platform` 从 `../../types/models` 导入——
 > 那个文件是**新开的一行**（该测试文件目前还没 import 过它）。
 
+> **`node:fs` 需要 `@types/node`**：仓库原先**没装**它，
+> `pnpm exec vue-tsc --noEmit` 会报
+> `TS2591: Cannot find name 'node:fs'`。
+> 所以本任务顺带 `pnpm add -D @types/node`，
+> 并把 `tsconfig.json` 的 `types` 改成 `["vitest/globals", "node"]`。
+
 - [ ] **Step 5：门禁 + 提交**
 
 ```bash
@@ -5478,9 +5523,14 @@ pnpm test
 
 ```bash
 git add src-tauri/tests/fixtures/stream_contract.json src-tauri/tests/stream_contract.rs \
-        src/api/__tests__/article.test.ts
+        src/api/article.ts src/api/__tests__/article.test.ts \
+        package.json pnpm-lock.yaml tsconfig.json
 git commit -m "test(contract): 流式载荷的跨语言契约 fixture"
 ```
+
+> **`git add` 要带上 `src/api/article.ts`**：Step 3 改了它
+> （加了三个常量），漏了它的话**前端那两个常量就进不了仓库**——
+> Task 9 直接用它们，缺了就编译不过。
 
 ---
 
