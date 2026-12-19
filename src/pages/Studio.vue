@@ -320,6 +320,10 @@ async function onSave() {
     toastError('还没有可保存的文章')
     return
   }
+  // **记下正在保存的是哪一篇**：保存是异步的，期间用户可能换文章。
+  // 保存成功后只有**仍是同一篇**才作废版本 —— 否则会把**另一篇**的版本
+  // 从界面上抹掉（库里还在，界面忘了 → 之后会白调一次模型）。
+  const savingId = art.current.id
   saving.value = true
   try {
     const ok = await art.save(draftTitle.value, draftBody.value)
@@ -327,7 +331,7 @@ async function onSave() {
     // 后端 `save_draft` 会清掉 `article.variants` 那一列（正文变了，
     // 旧稿就是过期稿）。前端不清的话，界面显示的还是旧正文改出来的那几版，
     // 用户一点「复制」复制到的是**已经不对了**的稿子。
-    if (ok) varStore.invalidate()
+    if (ok && art.current?.id === savingId) varStore.invalidate()
   } finally {
     saving.value = false
   }
@@ -369,10 +373,17 @@ async function onRewrite() {
  *
  * **切 tab 就调它**：产品决定是「点哪个平台才调一次模型」——
  * 用户点开小红书这一版就是要它。**有缓存就直接复用**（不再花钱）。
+ *
+ * **没打开文章就说一句**：这个按钮在没选文章时也摆着，
+ * 点了不吭声的话，用户只会当按钮坏了。
+ * （与 `onRegenerate` / `onExport` 同一口径。）
  */
 async function openFor(p: Platform): Promise<void> {
   const id = art.current?.id
-  if (id == null) return
+  if (id == null) {
+    toastError('先打开一篇文章')
+    return
+  }
   await varStore.openPlatform(id, p)
 }
 
@@ -418,15 +429,23 @@ async function onExport(p: Platform): Promise<void> {
 }
 
 /**
- * 打开文章时读它已缓存的平台版本。
+ * 打开文章时读它已缓存的平台版本；**文章被关掉时清空整张卡片**。
  *
  * **为什么读缓存**：点某个平台时如果已经有那一版，**直接显示**，
  * 不重复调模型（用户已经付过一次钱了）。
+ *
+ * **为什么 `id == null` 要清空**：换人设时 `art.current` 会被清成 `null`
+ * （`stores/article.ts` 的 `loadArticles`）。不清的话，卡片继续显示
+ * 上一篇（**另一个人设**）的稿子，用户点「复制」复制到的是那篇的东西，
+ * 且全程没有任何报错。
  */
 watch(
   () => art.current?.id,
   (id) => {
-    if (id == null) return
+    if (id == null) {
+      varStore.reset()
+      return
+    }
     void varStore.loadVariants(id)
   },
   { immediate: true },
@@ -642,18 +661,14 @@ watch(
         <n-card title="平台版本" size="small">
           <template #header-extra>
             <n-text v-if="varStore.rewriting" depth="3" style="font-size: 12px">
-              正在生成{{ streamingLabel }}版
+              {{ streamingLabel ? `正在生成${streamingLabel}版` : '正在生成…' }}
             </n-text>
           </template>
 
           <!--
-            **这里用普通 div，不用 `n-space`**：`n-space` 给每一个子元素都包一层
-            `<div key="1">`，所有壳子的 key 都一样；条件渲染的子元素会把它变成
-            Comment，打断头尾同步，让剩下的壳子落进重复键检查那条分支 →
-            开发期报「Duplicate keys found during update」。
-            本页「正文」那张卡片里的标题、正文、提示三块也是用普通 div 的，理由相同。
-            （**这张卡片本身是中间那栏 `n-space` 的直接子元素**——
-            但它是**无条件渲染**的，不会变成 Comment，也就不会打断头尾同步。）
+            **这里用普通 div，不用 `n-space`**：与本页「正文」卡片里的三块同一个理由——
+            自己控制间距（`gap: 8px`）。
+            （`n-space` 的重复 key 警告是全仓既有的开发期噪音，与这里无关。）
           -->
           <n-tabs
             :value="activePlatform"
@@ -668,8 +683,19 @@ watch(
               :tab="c.label"
             >
               <div style="display: flex; flex-direction: column; gap: 8px">
+                <!--
+                  **正在流式产出这一版**（**放在「已经有那一版」前面**）：
+                  重新生成时旧稿还在列表里（回执到了才替换），
+                  旧稿分支会把流式分支挡住 —— 用户只看到按钮转圈，
+                  看不到新稿在写。
+                -->
+                <template v-if="c.streaming">
+                  <n-text depth="3" style="white-space: pre-wrap">{{ c.streamingText }}</n-text>
+                  <n-text depth="3">正在生成…</n-text>
+                </template>
+
                 <!-- **已经有那一版** -->
-                <template v-if="c.hasVersion">
+                <template v-else-if="c.hasVersion">
                   <div style="display: flex; gap: 8px; align-items: center">
                     <n-text strong>{{ c.title }}</n-text>
                     <n-tag size="small">{{ c.wordCount }} 字</n-tag>
@@ -689,12 +715,6 @@ watch(
                       重新生成
                     </n-button>
                   </div>
-                </template>
-
-                <!-- **正在流式产出这一版** -->
-                <template v-else-if="c.streaming">
-                  <n-text depth="3" style="white-space: pre-wrap">{{ c.streamingText }}</n-text>
-                  <n-text depth="3">正在生成…</n-text>
                 </template>
 
                 <!-- **这一版还没有** -->
