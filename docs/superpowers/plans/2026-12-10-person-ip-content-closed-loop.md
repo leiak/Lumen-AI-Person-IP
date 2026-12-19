@@ -22,7 +22,7 @@
 | S1 | `2026-12-10-s1-ip-profile.md` | 人设配置 + 提示词实时预览 | 改人设即时看到四段提示词全文变化 | ✅ 已验收（75 Rust + 11 前端测试） |
 | S2 | `2026-12-10-s2-material-collect.md` | 素材录入 + RSS 采集 + 去重 + 打分 | 同一 RSS 重复采集不产生重复行 | ✅ 已验收（337 Rust + 65 前端测试） |
 | S3 | `2026-12-10-s3-generate-qc.md` | 生成 + 流式 + 质检五项 | 产出达标文并保存；禁用词拦截生效 | ✅ 已验收（487 Rust + 163 前端测试） |
-| S4 | `2026-12-10-s4-platform-rewrite.md` | 平台改写 + 导出 MD + 剪贴板 | 一稿四版，导出可直接发布 | ✅ 已验收（575 Rust + 202 前端测试）· 真机：启动与界面已验，**模型链路**待人工 |
+| S4 | `2026-12-10-s4-platform-rewrite.md` | 平台改写 + 导出 MD + 剪贴板 | 一稿四版，导出可直接发布 | ✅ 已验收（576 Rust + 202 前端测试）· 真机：启动与界面已验，**模型链路**待人工 |
 | S5 | `2026-12-10-s5-publish-record.md` | 发布回填 + 状态流转 | draft→approved→published 全链路 | 未开始 |
 | S6 | `2026-12-10-s6-comments.md` | 评论导入 + 公开页抓取 + LLM 打标 | 评论带三组标签入库 | 未开始 |
 | S7 | `2026-12-10-s7-digest-prompt.md` | 复盘摘要 + 提示词版本 + 切换 | 反馈指令实际改变下一批文章写法，可回滚 | 未开始 |
@@ -169,6 +169,7 @@ pnpm build                                                 # vue-tsc 无错误
 | 终审 P2-21：任务中心不自动刷新 | `src/pages/Tasks.vue` 只在 `onMounted` 拉一次 + 一个「刷新」按钮，全前端无轮询 | **S5** | 要先定轮询策略（间隔多少、页面切走时停不停），那是产品决策；S5 做发布回填时一并定 |
 | 终审 P2-22：`Platform` 反序列化没有未知值兜底 | `src-tauri/src/models.rs` 的 `Platform` 枚举**解不开未知值**：将来加了第 5 个平台（比如抖音）并写进 `article.variants` 后，**回退到旧二进制**时旧代码解不开那一列 → `decode_variants` 把整列当「没有版本」，用户看到四个平台的版本**集体消失**；再改写任一平台时 `decode_variants_strict` 直接报「已有的平台版本数据损坏」，**保存草稿清列**才能解开——**一次降级把该文章的所有版本清掉** | **S5** | **今天不可达**：现在只写四个平台，列里不会出现旧二进制解不开的值，所以本切片不改。S5 若要扩平台，**那时**给 `Platform` 加未知值兜底（或把 `platform` 存成字符串 + 单独校验） |
 | 终审 P2-23：正文末尾的 Markdown 硬换行会被 trim 掉 | `domain/rewrite.rs` 解析模型输出时对 `content` 的一次 trim，加上 `to_markdown` 里又一次 trim——正文最后一行若以**两个空格**结尾（Markdown 的硬换行），导出文件里那处硬换行**消失**。导出与复制**彼此一致**（两边拿到的都是已 trim 的存量值），但发布平台上最后一段的换行会丢 | **S5** | 修它要动「入库前的 trim」，属于**存储契约变更**，本切片不改。S5 修的方向是「trim 改成只去首尾换行、保留行尾空格」 |
+| 终审 P2-24：日志护栏把 crate 名硬编码成 `tracing` | `src-tauri/tests/logging_levels.rs` 只认 `tracing` 这一个 crate 名（导入规则只认 `tracing`、字面量规则只认 `tracing::` 前缀）。若 Cargo.toml 里把依赖改名（`tracing2 = { package = "tracing", … }`），`use tracing2::debug;` 再配上正文里裸写的低级别宏会**同时绕过两条规则** → **护栏静默失明**：门禁全绿，而实际上已经拦不住人了 | **S5** | **改依赖名的时候必须同时改这条护栏**（两条规则里认 crate 的地方都要改），不能只改 Cargo.toml。这条边界已经写进护栏文件头 doc 的「已知边界」一节 |
 | 质检面板右上角的标签不区分「未检查」 | 人设没设固定观点与口头禅时，质检报告里是「未检查」，但面板右上角的标签仍显示「通过」 | **下一个动质检面板的切片** | 改 `qcTag`：给「未检查」单独一档文案，或把它算成不通过 |
 | 平台改写写回时没有「文章已修改」的守卫（改稿保存与在飞改写的竞态） | 用户在平台改写跑完前保存草稿，改写仍会把**基于旧正文**的版本写回这篇文章（`save_variant` 不检查正文是否变过）→ 留下一版**过期稿** | **S5** | 参照 `rewrite_section` 的选区陈旧比对：重读文章比对正文/`updated_at`，不一致就拒绝写回并提示「文章已修改，请重新发起改写」 |
 | 命令层公共 helper 的归属（`commands/article.rs` 事实上成了公共工具模块） | `commands/rewrite.rs` 从 `commands/article.rs` 导入 5 个 helper（`finish_task` / `write_task_result` / `emit_terminal_progress` / `create_generate_task` / `api_key`） | **S5** | 把 5 个 helper 搬进更合适的模块：前四个进 `commands/job.rs`（它已经是「采集与生成共用的任务状态机」），`api_key` 进 `commands/settings.rs`；`commands/article.rs` 与 `commands/rewrite.rs` 都从那里取 |
