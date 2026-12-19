@@ -57,6 +57,8 @@ type Responder = Arc<dyn Fn(usize) -> Response + Send + Sync>;
 struct FakeServer {
     /// 本地地址。
     addr: SocketAddr,
+    /// 收到的请求头（按到达顺序）。
+    heads: Arc<Mutex<Vec<String>>>,
     /// 收到的请求体（按到达顺序）。
     bodies: Arc<Mutex<Vec<String>>>,
     /// 后台线程句柄。
@@ -67,6 +69,11 @@ impl FakeServer {
     /// 客户端的基地址。
     fn base_url(&self) -> String {
         format!("http://{}/v1", self.addr)
+    }
+
+    /// 收到的全部请求头。
+    fn heads(&self) -> Vec<String> {
+        self.heads.lock().expect("锁请求头").clone()
     }
 
     /// 收到的全部请求体。
@@ -90,7 +97,9 @@ fn start_server(responder: Responder, requests: usize) -> FakeServer {
     listener.set_nonblocking(true).expect("设为非阻塞");
     let addr = listener.local_addr().expect("读本地地址");
     let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let heads = Arc::new(Mutex::new(Vec::<String>::new()));
     let recorded = bodies.clone();
+    let recorded_heads = heads.clone();
     let counter = Arc::new(AtomicUsize::new(0));
 
     let handle = thread::spawn(move || {
@@ -104,12 +113,14 @@ fn start_server(responder: Responder, requests: usize) -> FakeServer {
                     let index = counter.fetch_add(1, Ordering::SeqCst);
                     let responder = responder.clone();
                     let recorded = recorded.clone();
+                    let recorded_heads = recorded_heads.clone();
                     workers.push(thread::spawn(move || {
                         let mut stream = stream;
                         let _ = stream.set_read_timeout(Some(SERVER_WAIT));
                         let _ = stream.set_write_timeout(Some(SERVER_WAIT));
                         // **先读完请求（含 body），再写响应**。
-                        let body = read_request_body(&mut stream);
+                        let (head, body) = read_request(&mut stream);
+                        recorded_heads.lock().expect("锁请求头").push(head);
                         recorded.lock().expect("锁请求体").push(body);
                         for (bytes, gap) in responder(index) {
                             if !gap.is_zero() {
@@ -133,29 +144,33 @@ fn start_server(responder: Responder, requests: usize) -> FakeServer {
 
     FakeServer {
         addr,
+        heads,
         bodies,
         handle,
     }
 }
 
-/// 读完一次请求，返回它的 body。
+/// 读完一次请求，返回它的**请求头**与 **body**。
 ///
-/// 先读请求头（到 `\r\n\r\n` 为止），从里面取 `Content-Length`，
-/// 再按长度把 body 读出来——**读不满就返回读到的部分**，
-/// 让断言自己去发现「body 残了」。
-fn read_request_body(stream: &mut TcpStream) -> String {
+/// **为什么连请求头一起返回**：模型服务的 API Key 走
+/// `Authorization: Bearer <key>` 头（`infra/llm.rs` 的 `req.bearer_auth(key)`），
+/// 而这条头**只在请求头里**——不把头读出来，就没有任何办法断言它。
+///
+/// **早先这条护栏整个仓库都缺**：把 `bearer_auth` 那行删掉，
+/// 所有测试照样全绿，而真机上就是「401 未授权」。
+fn read_request(stream: &mut TcpStream) -> (String, String) {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end = loop {
         match stream.read(&mut chunk) {
-            Ok(0) => return String::new(),
+            Ok(0) => return (String::new(), String::new()),
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                     break i + 4;
                 }
             }
-            Err(_) => return String::new(),
+            Err(_) => return (String::new(), String::new()),
         }
     };
     let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
@@ -169,7 +184,10 @@ fn read_request_body(stream: &mut TcpStream) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&body).into_owned()
+    (
+        head,
+        String::from_utf8_lossy(&body).into_owned(),
+    )
 }
 
 /// 从请求头里取 `Content-Length`。
@@ -179,6 +197,19 @@ fn content_length_of(head: &str) -> Option<usize> {
         let (name, value) = line.split_once(':')?;
         if name.trim().eq_ignore_ascii_case("content-length") {
             value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    })
+}
+
+/// 从请求头里取某个头的值（**大小写不敏感**）。
+fn header_of(head: &str, name: &str) -> Option<String> {
+    // 跳过请求行（它里面也可能带冒号）。
+    head.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case(name) {
+            Some(v.trim().to_string())
         } else {
             None
         }
@@ -518,5 +549,39 @@ async fn a_character_split_across_two_chunks_is_not_corrupted() {
     assert!(
         !text.contains('\u{FFFD}'),
         "正文里不许出现替换字符，实际: {text}"
+    );
+}
+
+/// **API Key 必须走 `Authorization: Bearer <key>` 头**。
+///
+/// 这条护栏全仓都缺过：把 `infra/llm.rs` 里的 `req.bearer_auth(key)` 删掉，
+/// **所有测试照样全绿**——而真机上就是「401 未授权」，
+/// 而且报错是英文的「Incorrect API key」，用户完全看不懂。
+///
+/// **键用 ASCII**：请求头的值必须是可见 ASCII，
+/// 拿中文当 key 会在 reqwest 那边直接构造不出头值。
+#[tokio::test]
+async fn the_api_key_is_sent_as_a_bearer_token() {
+    let server = start_server(
+        Arc::new(|_| sse_response(&[(&content_line("正文"), Duration::ZERO)])),
+        1,
+    );
+    let client = OpenAiCompatClient::new(
+        server.base_url(),
+        Some("sk-test-123456".to_string()),
+        TIMEOUT_SECS,
+    )
+    .expect("建客户端");
+
+    let (_seen, cb) = sink();
+    let _text = client.stream(&request(), cb).await.expect("流式生成应成功");
+    let heads = server.heads();
+    server.join();
+
+    assert_eq!(heads.len(), 1, "服务端应收到一次请求，实际: {heads:?}");
+    let auth = header_of(&heads[0], "authorization").expect("请求里应带 Authorization 头");
+    assert_eq!(
+        auth, "Bearer sk-test-123456",
+        "API Key 必须以 Bearer 形式发出去"
     );
 }
