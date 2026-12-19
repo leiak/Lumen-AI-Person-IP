@@ -5832,6 +5832,18 @@ JS 侧 `JSON.parse` 是**插入序**——两边根本不一样。
 - Create: `src/stores/__tests__/variant.test.ts`
 - Test: `src/api/__tests__/article.test.ts`
 
+**本任务对计划的三处偏离**（都与仓库现状对齐，不改产品决定）：
+
+1. **`PLATFORMS` 放在 `REWRITE_JOB` 之后**（不是 `GENERATE_JOB` 下面）——
+   Task 8 已把三个事件名常量插在 `GENERATE_JOB` 下面，
+   插进去会把它们拆开。详见 Step 2。
+2. **`src/api/__tests__/article.test.ts` 的 import 合并进已有的块**——
+   该文件本来就有**一个** `from '../article'` 的 import 块，
+   另起一行 import 同一个模块不符合仓库写法。详见 Step 6。
+3. **平台顺序的前端那一半（Task 8 遗留）在本任务 Step 6 做**——
+   加一条 `expect(PLATFORMS).toEqual(contract.platformOrder)`。
+   详见 Step 6。
+
 **背景**：Task 7 把后端的 4 个命令与 2 条事件做出来了，Task 8 钉住了载荷的形状。
 这一任务把**前端那一半**接上：api 封装 + 状态管理。
 
@@ -5881,7 +5893,13 @@ import type {
 
 - [ ] **Step 2：`src/api/article.ts` 加 `PLATFORMS`**
 
-在 `GENERATE_JOB` 常量**下面**加：
+**放 `REWRITE_JOB` 之后**（常量块的末尾）。
+
+> **⚠ 偏离原计划**：原计划写的是「在 `GENERATE_JOB` 常量下面加」。
+> 但 Task 8 已经在 `GENERATE_JOB` 下面加了
+> `VARIANT_EVENT` / `VARIANT_READY_EVENT` / `REWRITE_JOB` 三个**事件名**常量——
+> 插到 `GENERATE_JOB` 与 `VARIANT_EVENT` 之间会把那三个事件名常量**拆开**。
+> 所以放在 `REWRITE_JOB` 之后（常量块末尾）。
 
 ```ts
 /**
@@ -6776,19 +6794,56 @@ describe('平台版本 store', () => {
 **新增一个 `describe` 块**，不要动上面那个 `callAll()`（它断言的是
 「全部命令的顺序」，把新命令塞进去会动到那条断言）。
 
-在 `src/api/__tests__/article.test.ts` 里加：
+**import 要合并进已有的块**。
+
+> **⚠ 偏离原计划**：原计划写的是新起一行
+> `import { copyToClipboard, … } from '../article'`。
+> 但该文件**已经**有一个 `from '../article'` 的 import 块
+> （第 12–28 行，第 1 行是 `import { invoke } from '@tauri-apps/api/core'`，
+> 紧接着那个块）。**把那 4 个名字加进那个已有块**（保持字母序），
+> 不要另起一行 import 同一个模块——这与 Task 8 的做法一致，
+> 也与仓库的写法一致。
+>
+> 顺带把 `PLATFORMS` 也加进那个块（Step 6 的平台顺序断言要用它）。
+
+合并后那个块长这样：
 
 ```ts
 import {
+  cancelGenerate,
   copyToClipboard,
   exportArticle,
+  generateArticle,
+  GENERATE_JOB,
+  getArticle,
+  listArticles,
   listVariants,
+  parseQualityReport,
+  PLATFORMS,
+  READY_EVENT,
+  regenerateSection,
+  REWRITE_JOB,
   rewriteArticle,
+  saveDraft,
+  STREAM_EVENT,
+  VARIANT_EVENT,
+  VARIANT_READY_EVENT,
 } from '../article'
 ```
 
 （并把该文件顶部的 `import { describe, expect, it, vi } from 'vitest'`
 改成 `import { beforeEach, describe, expect, it, vi } from 'vitest'`。）
+
+**Task 8 遗留的平台顺序断言也放在这一步**——加在「跨语言流式载荷契约」
+那个 `describe` 块里（`contract` 的类型里**已经有** `platformOrder` 这个键）：
+
+```ts
+  it('前端平台清单的顺序与契约 fixture 一致', () => {
+    // **顺序就是界面上的顺序**（创作台四个 tab）——
+    // 顺序漂了没人拦，所以对着 Rust 侧钉住的那一份数组断言。
+    expect(PLATFORMS).toEqual(contract.platformOrder)
+  })
+```
 
 然后在文件末尾加：
 
@@ -6851,7 +6906,7 @@ pnpm test
 pnpm exec vue-tsc --noEmit
 ```
 
-**变异验证**（三条都要做）：
+**变异验证**（四条都要做）：
 
 1. 把 `openPlatform` 里的 `if (variantOf(platform)) return` 删掉 →
    `有缓存时打开平台不调模型` 必须红 → `cp` 备份还原 → 绿。
@@ -6859,6 +6914,9 @@ pnpm exec vue-tsc --noEmit
    `别的 job 的进度一律忽略` 必须红 → 还原 → 绿。
 3. 把 `applyReady` 里的 `upsert(ready.variant)` 删掉 →
    `完成回执把版本并进列表并清掉 streaming` 必须红 → 还原 → 绿。
+4. **平台顺序那条（Task 8 遗留）**：把 `PLATFORMS` 的顺序改成
+   `['wechat', 'xiaohongshu', 'toutiao', 'zhihu']` →
+   `前端平台清单的顺序与契约 fixture 一致` 必须红 → 还原 → 绿。
 
 ```bash
 git add src/api/article.ts src/stores/variant.ts src/stores/__tests__/variant.test.ts \
