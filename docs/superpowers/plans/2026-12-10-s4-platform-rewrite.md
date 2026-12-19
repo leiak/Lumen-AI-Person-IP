@@ -3646,8 +3646,10 @@ git commit -m "feat(rewrite): 领域层的改写提示词、解析与版本存�
 - Modify: `src-tauri/src/commands/mod.rs`（加 `pub mod rewrite;`）
 - Modify: `src-tauri/src/commands/article.rs`（把 5 个 helper 改成 `pub(crate)`；加 `stream_chunk` 纯函数）
 - Modify: `src-tauri/src/lib.rs`（注册 4 个新命令）
-- Modify: `src-tauri/Cargo.toml`（加 `arboard`）
+- Modify: `src-tauri/Cargo.toml`（加 `arboard`，**关掉默认 feature**——本项目只用纯文本剪贴板）
+- Modify: `src-tauri/Cargo.lock`（关掉 `arboard` 默认 feature 后，`image` 那一串依赖被移除）
 - Modify: `src-tauri/src/infra/config.rs`（把 `io_error` 提成 `pub(crate)`，导出文件失败时用它把系统原因映射成中文）
+- Modify: `src-tauri/tests/generate_pipeline.rs`（预算 label 的源码扫描护栏扩到 `src/commands/rewrite.rs`）
 - Test: `src-tauri/src/commands/rewrite.rs`（`mod tests`）
 
 **四个命令**：
@@ -3694,8 +3696,23 @@ git commit -m "feat(rewrite): 领域层的改写提示词、解析与版本存�
 `src-tauri/Cargo.toml` 的 `[dependencies]` 里加：
 
 ```toml
-arboard = "3.7"
+# 本项目只用**纯文本**剪贴板（`set_text`），
+# `image-data` 会白拉 `image` 及其传递依赖——不要把它加回来。
+arboard = { version = "3.7", default-features = false }
 ```
+
+> **为什么关掉默认 feature**：`arboard` 的默认 feature 是 `image-data`，
+> 它会拉 `image` 0.25 及其一串传递依赖——**本项目一个字节都用不上**
+> （剪贴板只走 `set_text`，纯文本）。
+>
+> **纯文本路径不受影响**（已核过 `arboard-3.7.0` 的源码）：
+> `set_text` 不在任何 `cfg` 里；Windows 上 `windows-sys` 是**非可选依赖**，
+> 且已带 `Win32_System_DataExchange`（`set_text` 用的就是它）；
+> 关掉的只是图像那条路（GDI 与 `image`）。
+> Linux/macOS 上只掉图像能力。
+>
+> **改完必须跑一次 `cargo build` + clippy**：万一有问题就**回退这一条**
+> （改回 `arboard = "3.7"`），并把「关默认 feature」登记成推迟项。
 
 - [ ] **Step 2：`commands/article.rs` 把 5 个 helper 改成 `pub(crate)`**
 
@@ -4175,7 +4192,15 @@ pub async fn export_article<R: Runtime>(
     let md = rewrite::to_markdown(&variant);
     // **用 `io_error` 把系统原因映射成中文**：裸的 `std::io::Error`
     // 打印出来是英文（"Access is denied"），用户看不懂。
-    std::fs::write(&path, md.as_bytes()).map_err(|e| io_error("写入文件失败", &e))?;
+    //
+    // **写文件是阻塞调用**：整体挪进 `spawn_blocking`，
+    // 别让它占着异步 worker 的线程。
+    let write_path = path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::write(&write_path, md.as_bytes()).map_err(|e| io_error("写入文件失败", &e))
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("写入文件", &e))??;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -4189,15 +4214,21 @@ pub async fn copy_to_clipboard(text: String) -> Result<(), String> {
     }
     // **英文原文只进日志**：`arboard` 的错误是英文，
     // 用户看到的是中文，细节留在 `tracing` 里。
-    let mut clipboard = arboard::Clipboard::new().map_err(|e| {
-        tracing::debug!(error = %e, "打开系统剪贴板失败");
-        "打开系统剪贴板失败".to_string()
-    })?;
-    clipboard.set_text(text).map_err(|e| {
-        tracing::debug!(error = %e, "写入系统剪贴板失败");
-        "写入系统剪贴板失败".to_string()
-    })?;
-    Ok(())
+    //
+    // **开剪贴板与写剪贴板都是阻塞调用**：整体挪进 `spawn_blocking`，
+    // 别让它占着异步 worker 的线程。
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut clipboard = arboard::Clipboard::new().map_err(|e| {
+            tracing::debug!(error = %e, "打开系统剪贴板失败");
+            "打开系统剪贴板失败".to_string()
+        })?;
+        clipboard.set_text(text).map_err(|e| {
+            tracing::debug!(error = %e, "写入系统剪贴板失败");
+            "写入系统剪贴板失败".to_string()
+        })
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("复制到剪贴板", &e))?
 }
 
 /// 一次平台改写要用的东西。
@@ -4250,6 +4281,9 @@ async fn fail_rewrite(pool: &DbPool, task_id: i64, msg: &str, sink: &ProgressSin
 ///
 /// **失败路径不许有裸 `?`**：裸 `?` 会绕过 `fail_rewrite`，
 /// 于是那条路径**不发终态进度、也不写任务行**——界面永远转圈。
+///
+/// **因此这里不许出现 `tauri::` 符号**：需要挪到别的线程上跑就用
+/// `tokio::task::spawn_blocking`（`commands/job` 里也是这么约定的）。
 async fn run_rewrite_job(
     input: RewriteInput,
     sink: ProgressSink,
@@ -4265,6 +4299,7 @@ async fn run_rewrite_job(
         task_id,
     } = input;
     // 标记开始执行。**写失败不能吞**：吞了这条任务会一直停在「排队中」。
+    // 但它**不致命**——后面的 `write_task_result` 会把终态写进去。
     if let Err(e) = job::mark_task_running(pool.clone(), task_id).await {
         tracing::error!(error = %e, "标记平台改写任务开始执行失败");
     }
@@ -4293,7 +4328,11 @@ async fn run_rewrite_job(
     // **join 失败也走 `fail_rewrite`**：原来这里是一个裸 `?`，
     // 它会让整条路径**直接返回**——**绕过**下面那段「标失败 + 发终态进度」。
     // 于是 blocking 线程一崩，任务行就停在 running、界面永远转圈。
-    let saved = match tauri::async_runtime::spawn_blocking({
+    //
+    // **用 `tokio::task::spawn_blocking`，不碰 `tauri::`**：任务体与
+    // `commands/job` 的约定一致——任务主体刻意只用 `tokio::task::spawn_blocking`，
+    // `tauri::async_runtime` 只留给**命令层**（那里才有 Tauri 的运行时）。
+    let saved = match tokio::task::spawn_blocking({
         let p = pool.clone();
         let v = variant.clone();
         move || {
@@ -4439,6 +4478,20 @@ mod tests {
         (seen, sink)
     }
 
+    /// 造一个**记录分片文本**的出口。
+    ///
+    /// **为什么要单独记**：分片通道（`task://variant`）与进度通道
+    /// （`task://progress`）是**两条独立的通道**——
+    /// 记进同一份日志就分不出「这条内容走的是哪条通道」了。
+    fn chunk_recorder() -> (Arc<Mutex<Vec<String>>>, ChunkSink) {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s = seen.clone();
+        let sink: ChunkSink = Arc::new(move |delta: &str| {
+            s.lock().expect("锁分片").push(delta.to_string());
+        });
+        (seen, sink)
+    }
+
     /// 造一个临时库。
     fn temp_pool() -> (tempfile::TempDir, DbPool) {
         let dir = tempfile::tempdir().expect("创建临时目录");
@@ -4530,30 +4583,89 @@ mod tests {
         assert_eq!(variants[0].content_md, "知乎版正文", "正文要对得上");
         assert!(variants[0].word_count > 0, "字数该算出来");
 
+        // **任务行落成 success**，而且带上说明。
+        //
+        // **为什么这条也要断言**：任务中心读的是任务行，不是版本表——
+        // 任务行停在 running 或 failed，用户看到的是「这次改写没成」，
+        // 而界面上版本其实已经生成好了。
+        let rows = task_run::list(&c, Some(100)).expect("列任务");
+        let Some(row) = rows.iter().find(|t| t.id == task_id) else {
+            panic!("应有任务行，实际: {rows:?}");
+        };
+        assert_eq!(
+            row.status,
+            task_run::STATUS_SUCCESS,
+            "任务行应标成成功，实际: {row:?}"
+        );
+        let task_message = row.message.as_deref().unwrap_or_default();
+        assert!(
+            task_message.contains("平台版本已生成"),
+            "任务行说明应说版本已生成，实际: {task_message}"
+        );
+
         // **回执先于终态进度**。
         let tags = log.tags();
-        let ready_at = tags
-            .iter()
-            .position(|t| t == "ready")
-            .expect("应有回执");
-        let done_at = tags
-            .iter()
-            .position(|t| t.starts_with("progress-done:"))
-            .expect("应有终态进度");
+        let ready_at = tags.iter().position(|t| t == "ready");
+        let done_at = tags.iter().position(|t| t.starts_with("progress-done:"));
         assert!(
-            ready_at < done_at,
+            matches!((ready_at, done_at), (Some(r), Some(d)) if r < d),
             "回执必须先于终态进度（前端靠这个顺序分成功与失败），实际: {tags:?}"
         );
 
         // **终态进度的 job 名必须是改写那个**：前端按 `p.job` 分流，
         // 带错了的话改写界面**收不到**这条终态——永远转圈。
-        let done_tag = tags
-            .iter()
-            .find(|t| t.starts_with("progress-done:"))
-            .expect("应有终态进度");
+        let Some(done_tag) = tags.iter().find(|t| t.starts_with("progress-done:")) else {
+            panic!("应有终态进度，实际: {tags:?}");
+        };
         assert!(
             done_tag.starts_with(&format!("progress-done:{JOB_REWRITE}:")),
             "终态进度的 job 名必须是改写那个，实际: {done_tag}"
+        );
+    }
+
+    /// **分片通道**：模型输出的内容**原样**送到分片出口。
+    ///
+    /// **这条断言守着什么**：平台版本的流式片段走的是**独立通道**
+    /// （`task://variant`），前端拿它把内容一段段显示在「平台版本」那一栏。
+    /// 通道里传错内容（转成空串、截断、拿别的内容顶替）时，
+    /// 界面上的平台版本会**一片空白**或者**串稿**——
+    /// 而那种问题只有真机上看原文才能发现。
+    ///
+    /// **为什么不用 `EventLog` 记**：分片与进度是**两条通道**，
+    /// 记进同一份日志就分不出「这条内容走的是哪条通道」了。
+    #[tokio::test]
+    async fn the_model_output_reaches_the_chunk_sink_verbatim() {
+        let (_dir, pool) = temp_pool();
+        let (article_id, task_id) = seed(&pool);
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        let (chunks, chunk_sink) = chunk_recorder();
+        let generator: Arc<dyn TextGenerator> =
+            Arc::new(FakeGenerator::ok("知乎版标题\n\n知乎版正文"));
+
+        run_rewrite_job(
+            RewriteInput {
+                pool: pool.clone(),
+                generator,
+                req: fake_request(),
+                article_id,
+                platform: Platform::Zhihu,
+                task_id,
+            },
+            sink,
+            chunk_sink,
+            ready_sink,
+        )
+        .await
+        .expect("改写");
+
+        // **分片里就是模型输出的原文**：拼起来与输出一字不差。
+        let chunks = chunks.lock().expect("锁分片").clone();
+        assert!(!chunks.is_empty(), "分片通道不该是空的，实际: {chunks:?}");
+        assert_eq!(
+            chunks.concat(),
+            "知乎版标题\n\n知乎版正文",
+            "分片通道必须收到模型输出的原文（平台版本是**流式**显示的，内容对不上界面就是空的），实际分片: {chunks:?}"
         );
     }
 
@@ -4600,10 +4712,9 @@ mod tests {
         // 前端按 `p.job` 分流——带成整篇生成的名字的话，
         // 改写界面**收不到**这条终态（永远转圈），
         // 而整篇生成的处理器反而会收到（污染生成流程）。
-        let done_tag = tags
-            .iter()
-            .find(|t| t.starts_with("progress-done:"))
-            .expect("应有终态进度");
+        let Some(done_tag) = tags.iter().find(|t| t.starts_with("progress-done:")) else {
+            panic!("应有终态进度，实际: {tags:?}");
+        };
         assert!(
             done_tag.starts_with(&format!("progress-done:{JOB_REWRITE}:")),
             "终态进度的 job 名必须是改写那个，实际: {done_tag}"
@@ -4647,7 +4758,9 @@ mod tests {
 
         // **终态进度**：带改写的 job 名、带 done、文案说明是异常中断。
         let seen = seen.lock().expect("锁进度").clone();
-        let terminal = seen.iter().find(|p| p.done).expect("应有终态进度");
+        let Some(terminal) = seen.iter().find(|p| p.done) else {
+            panic!("应有终态进度，实际: {seen:?}");
+        };
         assert_eq!(
             terminal.job, JOB_REWRITE,
             "panic 的终态进度必须带改写的 job 名（带错了改写界面永远转圈）"
@@ -4659,7 +4772,9 @@ mod tests {
         // 否则任务中心里那条任务永远转圈、也没有报错。
         let c = crate::infra::db::conn(&pool).expect("取连接");
         let rows = task_run::list(&c, Some(100)).expect("列任务");
-        let row = rows.iter().find(|t| t.id == task_id).expect("任务行");
+        let Some(row) = rows.iter().find(|t| t.id == task_id) else {
+            panic!("应有任务行，实际: {rows:?}");
+        };
         assert_eq!(row.status, task_run::STATUS_FAILED, "任务行应标成失败");
     }
 
@@ -4682,7 +4797,9 @@ mod tests {
 
         // **发了终态进度**，而且带的是**改写那个** job 名。
         let seen = seen.lock().expect("锁进度").clone();
-        let terminal = seen.iter().find(|p| p.done).expect("应有终态进度");
+        let Some(terminal) = seen.iter().find(|p| p.done) else {
+            panic!("应有终态进度，实际: {seen:?}");
+        };
         assert_eq!(terminal.job, JOB_REWRITE, "终态进度的 job 名要是改写那个");
         assert_eq!(
             terminal.msg, "平台改写失败",
@@ -4697,9 +4814,11 @@ mod tests {
         // **任务行落到 failed**，原因写在任务行里（错误文案，半角口径）。
         let c = crate::infra::db::conn(&pool).expect("取连接");
         let rows = task_run::list(&c, Some(100)).expect("列任务");
-        let row = rows.iter().find(|t| t.id == task_id).expect("任务行");
+        let Some(row) = rows.iter().find(|t| t.id == task_id) else {
+            panic!("应有任务行，实际: {rows:?}");
+        };
         assert_eq!(row.status, task_run::STATUS_FAILED, "任务行应标成失败");
-        let task_message = row.message.as_deref().expect("失败任务应有说明");
+        let task_message = row.message.as_deref().unwrap_or_default();
         assert!(
             task_message.contains("400"),
             "原因要进任务行，实际: {task_message}"
@@ -4802,8 +4921,8 @@ mod tests {
 
 `rewrite_article` 原来直接调 `job::run_guarded(work_pool, JOB_GENERATE, …)`。
 守卫用它接的那一个参数拼终态进度（`Progress { job: job_name, …, done: true }`），
-而前端 `src/stores/article.ts` **按 `p.job` 分流**
-（整篇生成收 `GENERATE_JOB`，改写收 `rewrite_article`）。
+而前端**按 `p.job` 分流**：整篇生成那边（`src/stores/article.ts`）收 `GENERATE_JOB`，
+平台改写那边（**新 store `src/stores/variant.ts`**）收 `REWRITE_JOB`。
 
 **后果**：平台改写那条 job 一旦 panic，终态进度带着
 `job = "generate_article"` 发出去 →
@@ -4842,7 +4961,7 @@ async fn run_rewrite_guarded(
 落库那一步原来是：
 
 ```rust
-let saved = tauri::async_runtime::spawn_blocking({ … })
+let saved = tokio::task::spawn_blocking({ … })
     .await
     .map_err(|e| crate::error::blocked_task_failed("保存平台版本", &e))?;
 ```
@@ -4885,7 +5004,7 @@ async fn fail_rewrite(pool: &DbPool, task_id: i64, msg: &str, sink: &ProgressSin
 join 失败那条写成：
 
 ```rust
-let saved = match tauri::async_runtime::spawn_blocking({ … }).await {
+let saved = match tokio::task::spawn_blocking({ … }).await {
     Ok(r) => r,
     Err(e) => {
         let msg = crate::error::blocked_task_failed("保存平台版本", &e);
@@ -4915,6 +5034,49 @@ let saved = match tauri::async_runtime::spawn_blocking({ … }).await {
    → panic 那条测试**必须红**。
 2. 让 `fail_rewrite` 不发终态进度（把 `finish_task` 那行去掉）
    → 失败路径那几条测试**必须红**。
+
+- [ ] **Step 4d：代码质量复审的修复（本轮返工）**
+
+复审把 Task 7 的初版挑出 **1 项必须改 + 8 项建议**。这一小节记下**做了什么**、
+**为什么**——**别让计划变成假话**（比如原来写着「`spawn_blocking` 用的是
+`tauri::async_runtime`」，改完之后那句话就不成立了）。
+
+**必须改的那项：注释与代码不一致**
+
+`run_rewrite_job` 里那句「**写失败不能吞**：吞了这条任务会一直停在「排队中」」
+与代码矛盾：
+① 代码就是吞（只记 `tracing::error!`，不上抛）；
+② 「会一直停在『排队中』」**在本仓库不成立**——
+`task_run::finish` 是无守卫的 UPDATE（`WHERE id = ?1`，不带 `status IN (...)`），
+后面的 `write_task_result` 会把终态写进去。
+**改法**：照 `commands/article.rs` 的同口径补一句
+「但它**不致命**——后面的 `write_task_result` 会把终态写进去。」
+
+**建议项（都做了）**：
+
+| 项 | 做法 |
+|---|---|
+| 任务体里出现 `tauri::` 符号 | `run_rewrite_job` 里那处落库改用 `tokio::task::spawn_blocking`（任务主体刻意只用 `tokio::task::spawn_blocking`，`tauri::async_runtime` 只留给**命令层**）。**命令层那三处 `tauri::async_runtime::spawn_blocking` 不动** |
+| 分片通道整条没有测试 | 新增 `the_model_output_reaches_the_chunk_sink_verbatim`：假生成器吐出的内容必须**原样**到达分片出口（以前三条 job 级测试的 `chunk_sink` 都传空实现，这段一个断言都没有） |
+| 成功路径没断言任务行 | 补断言：任务行 `status == task_run::STATUS_SUCCESS`，且 `message` 含「平台版本已生成」 |
+| 阻塞调用跑在 async worker 上 | `export_article` 的 `std::fs::write` 与 `copy_to_clipboard` 的 `arboard` 各自整体挪进 `spawn_blocking`（**命令层**用 `tauri::async_runtime::spawn_blocking`）。两条剪贴板错误文案**一字未改**，英文原文仍只进 `tracing::debug!` |
+| `arboard` 白拉图像依赖 | 改成 `arboard = { version = "3.7", default-features = false }`（见 Step 1） |
+| 预算 label 的源码扫描护栏没覆盖新调用点 | `src-tauri/tests/generate_pipeline.rs` 的 `assert_all_budget_call_sites_use_the_same_label()` 现在**同时扫** `src/commands/article.rs` 与 `src/commands/rewrite.rs`，并逐文件记点数（确认「要扫的文件真的被扫到了」） |
+| `expect` 不带实际值 | 「应有终态进度」这类 `expect` 全换成带实际值的 `assert!` / `let ... else { panic!(...) }`（`Progress` 与 `TaskRun` 都 derive 了 `Debug`，打得出来） |
+
+**这一轮的变异验证**（三条）：
+
+1. 把 `run_rewrite_job` 里传给 `chunk_sink` 的内容改成空串
+   → `the_model_output_reaches_the_chunk_sink_verbatim` **必须红**。
+2. 把成功路径的 `write_task_result` 的 `status` 改成 `STATUS_FAILED`
+   → `a_successful_rewrite_stores_the_variant_and_receipt_precedes_progress`
+   **必须红**。
+3. 把 `rewrite.rs` 里 `create_generate_task` 的 `BUDGET_USAGE_LABEL` 换成字面量
+   → 预算 label 护栏**必须红**（证明它真的扫到了第三个调用点）。
+
+> **不许把这些推迟项顺手改掉**：S6（改稿保存与在飞改写的竞态）、
+> S8（共享 helper 的归属）已登记进 Task 12 的「新登记一条推迟项」段落；
+> S2 的尾巴（命令层分片闭包里的 id 传递没有护栏）挂在 Task 11。
 
 - [ ] **Step 5：`commands/mod.rs` 加模块**
 
@@ -4955,10 +5117,13 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warni
 > **不许拿「改字段名」当变异**：改字段名会**编译不过**，
 > 那是构建失败，不是「测试变红」——门禁要的是后者。
 
+> **另外还要做 Step 4d 那三条**（分片通道 / 任务行 / 预算 label 护栏）——
+> 那三条守的是复审补上的断言。
+
 ```bash
 git add src-tauri/src/commands/rewrite.rs src-tauri/src/commands/mod.rs \
         src-tauri/src/commands/article.rs src-tauri/src/lib.rs \
-        src-tauri/src/infra/config.rs \
+        src-tauri/src/infra/config.rs src-tauri/tests/generate_pipeline.rs \
         src-tauri/Cargo.toml src-tauri/Cargo.lock
 git commit -m "feat(rewrite): 平台改写的命令层与两条流式事件"
 ```
@@ -7203,6 +7368,73 @@ pnpm tauri dev
   **本切片做掉了**（Task 11）。把它的「什么时候处置」列改成
   「**S4 已处置**（`tests/ipc_contract.rs`：camelCase 键必须通过、snake_case 键必须被拒）」。
 
+- **新登记一条推迟项**（**Task 7 代码质量复审留下的，本切片不改**）：
+  「**改稿保存与在飞改写的竞态**——用户在平台改写跑完前保存草稿，
+  改写仍会把**基于旧正文**的版本写回这篇文章（`save_variant` 不检查正文是否变过）
+  → 留下一版**过期稿**」→ **推迟到 S5**。
+  仓库对同类问题已有现成范式：`rewrite_section` 的「选区陈旧比对」
+  （重读文章比对文本、不一致就拒绝）；平台改写这条路没有等价守卫。
+  把这一条登记进总览计划的「推迟项登记」表：
+  「项」写「平台改写写回时没有「文章已修改」的守卫（改稿保存与在飞改写的竞态）」，
+  「问题」写上面那一整段（用户保存草稿后，在飞的改写仍会把基于旧正文的版本写回来），
+  「挂在」写 **S5**，
+  「处置要点」写「参照 `rewrite_section` 的选区陈旧比对：重读文章比对正文/`updated_at`，
+  不一致就拒绝写回并提示「文章已修改，请重新发起改写」」。
+
+  > **为什么挂在 S5**：S5 是下一个动「文章落库 + 状态流转」的切片
+  > （它要加 `publish_record` 的写入路径，也正要把 `src-tauri/tests/**` 里的裸 SQL
+  > 搬进 domain 层）——那一次必然要把「写文章」这条路径的并发语义重新过一遍。
+  > 在 S4 里顺手加这个守卫，等于在**还没有**「文章版本/并发编辑」设计的现状下
+  > 先发明一套语义，那套语义多半要返工。
+
+- **新登记一条推迟项**（**Task 7 代码质量复审留下的，本切片不改**）：
+  「**命令层的公共 helper 住错了模块**——`commands/rewrite.rs` 从
+  `commands/article.rs` 导入 5 个 helper（`finish_task` / `write_task_result` /
+  `emit_terminal_progress` / `create_generate_task` / `api_key`），
+  使 `article.rs` 事实上成了「命令层公共工具模块」」→ **推迟到 S5**。
+  把这一条登记进总览计划的「推迟项登记」表：
+  「项」写「命令层公共 helper 的归属（`commands/article.rs` 事实上成了公共工具模块）」，
+  「问题」写上面那一整段，
+  「挂在」写 **S5**，
+  「处置要点」写「把 5 个 helper 搬进更合适的模块：前四个进 `commands/job.rs`
+  （它已经是「采集与生成共用的任务状态机」），`api_key` 进 `commands/settings.rs`；
+  `commands/article.rs` 与 `commands/rewrite.rs` 都从那里取」。
+
+  > **不许在本切片顺手搬**：搬它要动 `article.rs` 的可见性与全部调用点，
+  > 而 S4 的验收范围里没有「模块归属」这一项。
+
+- **新登记一条推迟项**（**Task 7 代码质量复审留下的，本切片不改**）：
+  「**命令层分片闭包里的 id 传递没有护栏**——`commands/rewrite.rs` 里那个发分片事件的
+  闭包把 `task_id`/`article_id`/`platform` 传给 `variant_chunk`。
+  载荷**形状**由 Task 8 的 fixture 钉住了，但「命令传对了 id」这件事**没有任何断言**——
+  传错了要等真机上前端才发现」→ **挂在 S4 的 Task 11**（本切片的后续任务）。
+  把这一条登记进总览计划的「推迟项登记」表：
+  「项」写「命令层分片闭包里的 id 传递没有护栏」，
+  「问题」写上面那一整段，
+  「挂在」写 **S4 的 Task 11**，
+  「处置要点」写「在 IPC 契约测试（Task 11）里带上：用 mock runtime 跑一次
+  `rewrite_article`，断言发出的分片事件里的 `taskId`/`articleId`/`platform`
+  与命令入参一致」。
+
+  > **为什么不在本切片做**：那一层要 `AppHandle`，
+  > 本切片的命令层测试**碰不到**（Task 11 才有 mock runtime 的 IPC 契约测试）。
+
+- **登记一条说明**（**Task 7 代码质量复审发现的，不是缺陷，别当 bug 修**）：
+  「**任务中心里平台改写与整篇生成的 job 名相同**」——
+  改写的任务行用 `JOB_GENERATE`，这是**计划书明确决定的配额桶共用**
+  （改写与整篇生成都是模型请求，共用同一个每日次数桶）。
+  **规格如此，不改代码**；只是**在任务中心里两者靠任务行的 message 区分**
+  （改写那条写的是「平台版本已生成，… 版共 N 字」）。
+  把这一条登记进总览计划的「推迟项登记」表：
+  「项」写「任务中心里平台改写与整篇生成的 job 名相同（靠任务行的 message 区分）」，
+  「问题」写上面那一整段，
+  「挂在」写 **不改（规格如此）**，
+  「处置要点」写「若将来要让任务中心按 job 名分开统计，再把改写的任务行 job 名
+  拆成独立的名字——但那要先决定配额桶怎么分」。
+
+  > **不许在本切片改**：配额桶共用是计划书明确决定的（`JOB_GENERATE`），
+  > 改它等于改规格。
+
 - [ ] **Step 7：如实汇总「哪些改动没有自动化测试」**
 
 在最终报告里**逐条列出**本切片里**没有自动化测试**的改动，并说明为什么。
@@ -7214,6 +7446,8 @@ pnpm tauri dev
 | `src/pages/Studio.vue` 的保存后作废旧版本（`onSave` → `varStore.invalidate()`） | 同上。**它的语义在 `stores/__tests__/variant.test.ts` 的「保存正文后旧版本要作废」那条里有覆盖**，但那测的是 store 层，不是页面层 |
 | `src/pages/Studio.vue` 的「复制」「导出 MD」按钮的点击绑定 | 同上。命令本身在 `tests/ipc_contract.rs` 里有契约护栏 |
 | `src/pages/IpProfile.vue` 的两个新设置项的输入 | 同上。字段的往返在 `src/stores/__tests__/ip.test.ts` 里有覆盖 |
+| `commands/rewrite.rs` 的 `export_article`（写文件）与 `copy_to_clipboard`（写剪贴板） | 这两条要**真实的文件系统**与**系统剪贴板**，命令层还隔着 `tauri::AppHandle`（保存对话框）——端到端测试驱动不到。Task 7 这一轮把它们挪进 `spawn_blocking`，**只保证「不占着异步 worker 的线程」**，写文件与复制的逻辑本身逐字未改 |
+| Task 7 这一轮的 `arboard` 关默认 feature | 依赖少掉的是图像那条路（GDI 与 `image`），本项目只用 `set_text`——**没有图像路径可测**。纯文本路径与改动前逐字相同 |
 | Step 5 的真机点击 | GUI 交互，只能人工做 |
 
 **不许把「没写自动化测试」这件事藏起来。**
