@@ -76,17 +76,17 @@ pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("回填发布数据失败: {}", brief_db_error(&e)))?;
 
-    // **文章必须在，而且必须已经批准**。
+    // **文章必须在，而且必须已经批准或已发布**。
+    //
+    // **两个都放行**：回填是**更新**——第一次回填之后文章就变成
+    // 「已发布」了，用户要改一个填错的数字时**必须还能再回填一次**。
+    // 只认「已批准」的话，回填一辈子只能用一次。
     //
     // **状态从 `article::read_status` 读**：article 表的 SQL 只留在
     // `domain/article.rs` 一处——这里自己再写一遍，
     // 迟早会把「查无此行」与「真出错」混成一句。
     let status = article::read_status(&tx, input.article_id)?
         .ok_or_else(|| "文章不存在，可能已被删除".to_string())?;
-    //
-    // **「已发布」也放行**：回填是更新——第一次回填之后文章就变成
-    // 「已发布」了，用户要改一个填错的数字时**必须还能再回填一次**。
-    // 只认「已批准」的话，回填一辈子只能用一次。
     if status != article::STATUS_APPROVED && status != article::STATUS_PUBLISHED {
         return Err(format!(
             "回填发布数据失败: 文章当前是「{}」，只有「已批准」或「已发布」的文章才能回填",
@@ -291,6 +291,10 @@ mod tests {
     /// 但如果实现写成 `INSERT OR REPLACE`，第二次回填会把 `id` 换掉——
     /// 而 `comment` 表有外键指向 `publish_record(id)`，
     /// 换 id 等于**把已有的评论变成孤儿**。
+    ///
+    /// **断言里查了 `id`**：不查的话，「实现写成 `INSERT OR REPLACE`」
+    /// 这一种回归**照样会绿**（还是一行、数值还是后者）——
+    /// 只有把 id 也钉住，才真的抓得住它。
     #[test]
     fn the_second_backfill_updates_instead_of_inserting() {
         let (_dir, pool) = temp_pool();
@@ -307,17 +311,23 @@ mod tests {
         .expect("插一篇已批准的");
 
         let first = input(article_id, "wechat", 10);
-        upsert(&pool, &first).expect("第一次回填");
+        let first_rec = upsert(&pool, &first).expect("第一次回填");
         let second = input(article_id, "wechat", 35);
         let rec = upsert(&pool, &second).expect("第二次回填");
 
         assert_eq!(rec.views, 35, "数值要是后者，不是 10 + 35");
+        // **id 不许换**：换了等于把已有的评论变成孤儿。
+        assert_eq!(
+            rec.id, first_rec.id,
+            "回填不许换 id（换了等于把评论变成孤儿）"
+        );
         let rows = list(&c, ip_id, None).expect("列发布记录");
         assert_eq!(rows.len(), 1, "同一篇文章在同一平台只能有一条记录: {rows:?}");
+        assert_eq!(rows[0].id, rec.id, "列表里那一条就是刚回填的那一条: {rows:?}");
         assert_eq!(rows[0].views, 35, "数值要被覆盖: {rows:?}");
     }
 
-    /// **只有「已批准」的文章能回填**。
+    /// **草稿不许回填**。
     ///
     /// **为什么要这条**：状态机是 `draft → approved → published`，
     /// 「已发布」由**回填**触发——而它前面的「已批准」是用户说「可以发」的那一步。
