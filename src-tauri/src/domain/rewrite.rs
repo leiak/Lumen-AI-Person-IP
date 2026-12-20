@@ -169,7 +169,9 @@ pub fn parse_variant(
 ) -> Result<PlatformVariant, String> {
     let (raw_title, raw_content) = split_title_content(raw);
     let title = strip_label(&raw_title, "标题").trim().to_string();
-    let content = strip_label(&raw_content, "正文").trim().to_string();
+    // **正文只去首尾的换行**：行尾的两个空格是 Markdown 的硬换行，
+    // `trim()` 会把它去掉（终审 P2-23）。
+    let content = trim_blank_edges(&strip_label(&raw_content, "正文"));
     if title.is_empty() {
         return Err("平台改写没有产出标题".to_string());
     }
@@ -301,11 +303,39 @@ pub fn upsert(variants: &mut Vec<PlatformVariant>, variant: PlatformVariant) {
     variants.push(variant);
 }
 
+/// **只去首尾的换行**，不去行尾的空格。
+///
+/// **为什么不能直接用 `trim()`**：`trim()` 会把**行尾的空格**也去掉——
+/// 而 Markdown 的**硬换行**就是「行尾两个空格」：
+/// ```text
+/// 第一行␠␠
+/// 第二行
+/// ```
+/// `trim()` 之后那两处空格没了，贴到平台上就变成两段而不是一段。
+///
+/// **也不能用 `trim_end()`**：它同样去行尾空格。
+///
+/// **只去换行**：首尾的空行是「模型多写的」，要去；
+/// 行尾的空格是**内容**，要留。
+///
+/// **首部连行首空白一起去**：模型有时会给正文加缩进，
+/// 那不是内容。**尾部只去换行**——那正是硬换行要活下来的地方。
+fn trim_blank_edges(s: &str) -> String {
+    s.trim_start().trim_end_matches(['\r', '\n']).to_string()
+}
+
 /// 导出的 Markdown 正文。
 ///
 /// **带标题**：导出物要能直接发布，发布平台上都得先有标题再贴正文。
+///
+/// **正文只去首尾的换行**：行尾的两个空格是 Markdown 的硬换行，
+/// `trim()` 会把它去掉（终审 P2-23）。
 pub fn to_markdown(variant: &PlatformVariant) -> String {
-    format!("{}\n\n{}", variant.title.trim(), variant.content_md.trim())
+    format!(
+        "{}\n\n{}",
+        variant.title.trim(),
+        trim_blank_edges(&variant.content_md)
+    )
 }
 
 #[cfg(test)]
@@ -680,5 +710,36 @@ mod tests {
     fn the_markdown_starts_with_the_title() {
         let md = to_markdown(&variant(Platform::Wechat, "标题"));
         assert!(md.starts_with("标题\n\n"), "导出的文件要先有标题: {md}");
+    }
+
+    /// **正文末尾的 Markdown 硬换行不许被 trim 掉**。
+    ///
+    /// **为什么**：Markdown 的硬换行是「行尾两个空格」。
+    /// `trim()` 会把行尾空格也去掉——那两处硬换行就没了，
+    /// 贴到平台上变成两段而不是一段。
+    ///
+    /// **这条护栏钉的是「导出的那一份」**：
+    /// `to_markdown` 是导出与复制都走的那条路。
+    #[test]
+    fn the_hard_line_break_at_the_end_survives_the_trim() {
+        let variant = PlatformVariant {
+            platform: Platform::Wechat,
+            title: "标题".into(),
+            // **最后一行以两个空格结尾**——那是 Markdown 的硬换行。
+            content_md: "第一行\n第二行  \n".to_string(),
+            word_count: 2,
+            created_at: "2026-12-20 10:00:00".into(),
+        };
+        let md = to_markdown(&variant);
+        assert!(
+            md.contains("第二行  "),
+            "行尾的两个空格不许被 trim 掉: {md:?}"
+        );
+    }
+
+    /// **首尾的空行要去掉**（模型多写的那些）。
+    #[test]
+    fn the_blank_lines_at_both_ends_are_trimmed() {
+        assert_eq!(trim_blank_edges("\n\n正文\n\n"), "正文");
     }
 }

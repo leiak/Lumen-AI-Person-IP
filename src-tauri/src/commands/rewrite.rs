@@ -136,6 +136,13 @@ pub async fn rewrite_article<R: Runtime>(
         .map_err(|e| crate::error::blocked_task_failed("读取文章", &e))??
     };
 
+    // **快照**：写回前要拿它比——这十几秒里用户若又保存了草稿，
+    // 写回去的版本就是**旧正文改出来的**。
+    let snapshot = article::ArticleSnapshot {
+        title: article.title.clone(),
+        content_md: article.content_md.clone(),
+    };
+
     let profile = {
         let p = pool.clone();
         let ip_id = article.ip_id;
@@ -217,6 +224,7 @@ pub async fn rewrite_article<R: Runtime>(
                         article_id,
                         platform,
                         task_id,
+                        snapshot,
                     },
                     body_sink,
                     chunk_sink,
@@ -397,6 +405,8 @@ struct RewriteInput {
     platform: Platform,
     /// 任务记录 id。
     task_id: i64,
+    /// **改写发起时那篇文章的快照**（写回前拿它比）。
+    snapshot: article::ArticleSnapshot,
 }
 
 /// 平台改写失败的统一出口：标任务失败 + 发终态进度。
@@ -444,6 +454,7 @@ async fn run_rewrite_job(
         article_id,
         platform,
         task_id,
+        snapshot,
     } = input;
     // 标记开始执行。**写失败只记日志、不上抛**——
     // 它**不致命**：后面的 `write_task_result` 用的 `task_run::finish`
@@ -483,10 +494,12 @@ async fn run_rewrite_job(
     let saved = match tokio::task::spawn_blocking({
         let p = pool.clone();
         let v = variant.clone();
+        // **快照也要 clone 一份进闭包**：闭包是 `move` 的。
+        let s = snapshot.clone();
         move || {
             // **`save_variant` 收的是连接池**（它自己开事务：
-            // 读-改-写必须放进同一条 IMMEDIATE 事务，否则并发改写会丢版本）。
-            article::save_variant(&p, article_id, &v)
+            // 「比对」与「写入」要在同一把锁下）。
+            article::save_variant(&p, article_id, &v, Some(&s))
         }
     })
     .await
@@ -648,12 +661,16 @@ mod tests {
         (dir, pool)
     }
 
-    /// 造人设、文章与任务行，返回 `(文章 id, 任务 id)`。
+    /// 造一篇文章与一条任务，**连同那篇文章的快照**一起返回。
+    ///
+    /// **为什么把快照一起给**：快照**必须与库里那篇一致**——
+    /// 手写一份会与 `seed` 里的标题/正文对不上，
+    /// 而对不上就等于**每次改写都被守卫挡掉**（守卫会报「文章已修改」）。
     ///
     /// **`run_rewrite_job` 不会自己建任务行**：没有它的话
     /// `write_task_result` 写不进去，进度文案会变成
     /// 「（任务结果未能写入数据库）」。
-    fn seed(pool: &DbPool) -> (i64, i64) {
+    fn seed(pool: &DbPool) -> (i64, i64, article::ArticleSnapshot) {
         let c = crate::infra::db::conn(pool).expect("取连接");
         let profile = ip_profile::save(
             pool,
@@ -680,7 +697,9 @@ mod tests {
         let task_id = task_run::start_with_id(&c, 19101, JOB_GENERATE)
             .expect("建任务")
             .id;
-        (article.id, task_id)
+        // **快照从库里取**，不手写：手写的会与上面那篇对不上。
+        let snapshot = crate::domain::article::snapshot_of(&c, article.id).expect("取快照");
+        (article.id, task_id, snapshot)
     }
 
     /// 造一条提示词请求。**内容无所谓**：这条路径不真调模型。
@@ -703,7 +722,7 @@ mod tests {
     #[tokio::test]
     async fn a_successful_rewrite_stores_the_variant_and_receipt_precedes_progress() {
         let (_dir, pool) = temp_pool();
-        let (article_id, task_id) = seed(&pool);
+        let (article_id, task_id, snapshot) = seed(&pool);
         let log = EventLog::new();
         let (ready_sink, sink) = sinks(&log);
         let generator: Arc<dyn TextGenerator> =
@@ -717,6 +736,7 @@ mod tests {
                 article_id,
                 platform: Platform::Zhihu,
                 task_id,
+                snapshot,
             },
             sink,
             Arc::new(|_: &str| {}),
@@ -787,7 +807,7 @@ mod tests {
     #[tokio::test]
     async fn the_model_output_reaches_the_chunk_sink_verbatim() {
         let (_dir, pool) = temp_pool();
-        let (article_id, task_id) = seed(&pool);
+        let (article_id, task_id, snapshot) = seed(&pool);
         let log = EventLog::new();
         let (ready_sink, sink) = sinks(&log);
         let (chunks, chunk_sink) = chunk_recorder();
@@ -802,6 +822,7 @@ mod tests {
                 article_id,
                 platform: Platform::Zhihu,
                 task_id,
+                snapshot,
             },
             sink,
             chunk_sink,
@@ -827,7 +848,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_rewrite_emits_no_receipt_but_still_a_terminal_progress() {
         let (_dir, pool) = temp_pool();
-        let (article_id, task_id) = seed(&pool);
+        let (article_id, task_id, snapshot) = seed(&pool);
         let log = EventLog::new();
         let (ready_sink, sink) = sinks(&log);
         let generator: Arc<dyn TextGenerator> =
@@ -841,6 +862,7 @@ mod tests {
                 article_id,
                 platform: Platform::Zhihu,
                 task_id,
+                snapshot,
             },
             sink,
             Arc::new(|_: &str| {}),
@@ -894,7 +916,7 @@ mod tests {
     #[tokio::test]
     async fn a_panicking_rewrite_emits_a_terminal_progress_with_the_rewrite_job_name() {
         let (_dir, pool) = temp_pool();
-        let (_article_id, task_id) = seed(&pool);
+        let (_article_id, task_id, _snapshot) = seed(&pool);
         let (seen, sink) = progress_recorder();
 
         run_rewrite_guarded(
@@ -940,7 +962,7 @@ mod tests {
     #[tokio::test]
     async fn fail_rewrite_marks_the_task_failed_and_emits_a_terminal_progress() {
         let (_dir, pool) = temp_pool();
-        let (_article_id, task_id) = seed(&pool);
+        let (_article_id, task_id, _snapshot) = seed(&pool);
         let (seen, sink) = progress_recorder();
 
         let msg = fail_rewrite(&pool, task_id, "模型服务返回状态码 400", &sink).await;

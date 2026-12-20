@@ -345,7 +345,48 @@ pub fn get_variants(conn: &DbConn, article_id: i64) -> Result<Vec<PlatformVarian
     read_variants(conn, article_id)
 }
 
-/// 把一个平台版本写进某篇文章的 `variants` 列（同平台覆盖旧版）。
+/// **改写发起时那篇文章的快照**（用于写回前的陈旧比对）。
+///
+/// **为什么比 `updated_at` 靠得住**：那一列的精度是**秒**
+/// （`datetime('now','localtime')`）——用户在**同一秒**里连按两次保存，
+/// 两次的 `updated_at` **一模一样**，拿它比对等于没比。
+/// 正文是**逐字**比对的，没有这个洞。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArticleSnapshot {
+    /// 标题。**也要比**：平台稿的标题是从文章标题改出来的。
+    pub title: String,
+    /// 正文。
+    pub content_md: String,
+}
+
+/// 取一篇文章的**快照**（改写发起时调它）。
+pub fn snapshot_of(
+    conn: &rusqlite::Connection,
+    article_id: i64,
+) -> Result<ArticleSnapshot, String> {
+    conn.query_row(
+        "SELECT title, content_md FROM article WHERE id = ?1",
+        params![article_id],
+        |r| {
+            Ok(ArticleSnapshot {
+                title: r.get("title")?,
+                content_md: r.get("content_md")?,
+            })
+        },
+    )
+    .map_err(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => "文章不存在，可能已被删除".to_string(),
+        other => format!("读取文章快照失败: {}", brief_db_error(&other)),
+    })
+}
+
+/// **存一版平台稿**。
+///
+/// **`expected` 是「改写发起时那篇文章的快照」**：
+/// 不一致就拒绝写回——见 [`ArticleSnapshot`] 的说明。
+/// 传 `None` 表示**不做陈旧比对**（直接调用的老路径）。
+///
+/// **把一个平台版本写进某篇文章的 `variants` 列（同平台覆盖旧版）**。
 ///
 /// **读-改-写必须放进同一条 IMMEDIATE 事务**：
 /// 这一列是「整列覆盖」——先读出旧列表、往里加一版、再整列写回去。
@@ -373,6 +414,7 @@ pub fn save_variant(
     pool: &DbPool,
     article_id: i64,
     variant: &PlatformVariant,
+    expected: Option<&ArticleSnapshot>,
 ) -> Result<(), String> {
     // **全路径调用**：本文件里很多函数的形参就叫 `conn`，
     // 直接 `use crate::infra::db::conn` 会被形参遮蔽。
@@ -385,6 +427,22 @@ pub fn save_variant(
     let tx = c
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("保存平台版本失败: {}", brief_db_error(&e)))?;
+
+    // **陈旧比对**：改写依据的是**发起时**那篇的正文，
+    // 这十几秒里用户若又保存了草稿，写回去的版本就是**旧正文改出来的**——
+    // 用户看到的是「卡片上有一版」，内容却不是他刚改的那篇。
+    // 参照 `commands/article.rs` 的 `rewrite_section`（选区陈旧比对）。
+    //
+    // **比对在事务里做**：读文章与写版本要在同一把锁下，
+    // 否则比对完到写入之间又有一个窗口。
+    if let Some(expected) = expected {
+        let current = snapshot_of(&tx, article_id)
+            .map_err(|msg| format!("保存平台版本失败: {msg}"))?;
+        if current != *expected {
+            return Err("文章已修改，请重新发起改写".to_string());
+        }
+    }
+
     // **文章不存在时按「旧列表为空」处理**（见 `read_variants_for_update`）：
     // 这一步若直接报错，UPDATE 根本走不到，
     // 「文章不存在，可能已被删除」那句话永远说不出口。
@@ -755,7 +813,7 @@ mod tests {
             word_count: 6,
             created_at: "2026-12-14 10:00:00".into(),
         };
-        save_variant(&pool, article.id, &v).expect("应存得住");
+        save_variant(&pool, article.id, &v, None).expect("应存得住");
         let back = get_variants(&c, article.id).expect("应读得出");
         assert_eq!(back, vec![v]);
     }
@@ -782,6 +840,7 @@ mod tests {
                     word_count: 2,
                     created_at: "2026-12-14 10:00:00".into(),
                 },
+                None,
             )
             .expect("应存得住");
         }
@@ -811,6 +870,7 @@ mod tests {
                 word_count: 2,
                 created_at: "2026-12-14 10:00:00".into(),
             },
+            None,
         )
         .expect("应存得住");
         clear_variants(&c, article.id).expect("应清得掉");
@@ -840,6 +900,7 @@ mod tests {
                 word_count: 2,
                 created_at: "2026-12-14 10:00:00".into(),
             },
+            None,
         )
         .expect_err("不存在的文章应报错");
         assert!(
@@ -907,6 +968,7 @@ mod tests {
                 word_count: 2,
                 created_at: "2026-12-14 10:00:00".into(),
             },
+            None,
         )
         .expect_err("坏 JSON 必须报错，不许当成「没有版本」");
         // **前缀统一**：同一个函数里两套前缀，用户看不出是哪一步挂了。
@@ -929,6 +991,78 @@ mod tests {
             Some("{这不是 json"),
             "坏数据不许被整列覆盖（那会抹掉别的平台的版本）: {raw:?}"
         );
+    }
+
+    /// **文章被改过之后，那一版平台稿不许写回去**。
+    ///
+    /// **为什么要这条**：平台改写依据的是**发起时**那篇的正文，
+    /// 改写要跑几十秒。这十几秒里用户若又保存了草稿，
+    /// 写回去的版本就是**旧正文改出来的**——界面上看着「有一版」，
+    /// 内容却不是用户刚改的那篇。用户会照着**旧稿**发出去。
+    #[test]
+    fn saving_a_variant_over_a_changed_article_is_refused() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
+
+        // **改写发起时的快照**。
+        let snapshot = snapshot_of(&c, article.id).expect("取快照");
+
+        // **用户在这十几秒里改了正文**。
+        update_draft(&c, article.id, "新标题", "新的正文", 4, None, None)
+            .expect("改稿");
+
+        let err = save_variant(
+            &pool,
+            article.id,
+            &PlatformVariant {
+                platform: Platform::Wechat,
+                title: "标题".into(),
+                content_md: "正文".into(),
+                word_count: 2,
+                created_at: "2026-12-20 10:00:00".into(),
+            },
+            Some(&snapshot),
+        )
+        .expect_err("文章改过了，不许写回");
+        assert!(
+            err.contains("文章已修改"),
+            "错误文案要告诉用户发生了什么: {err}"
+        );
+        // **那一列不许被写进去**。
+        let raw = test_support::article_variants_raw(&c, article.id).expect("读回");
+        assert_eq!(raw, None, "不许写回: {raw:?}");
+    }
+
+    /// **文章没被改过时，写回照常成功**。
+    ///
+    /// **为什么要这条**：上面那条守卫很容易写成「永远拒绝」——
+    /// 那它就挡住了正常流程，却让上面那条测试照样绿。
+    #[test]
+    fn saving_a_variant_over_an_unchanged_article_still_works() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
+        let snapshot = snapshot_of(&c, article.id).expect("取快照");
+
+        save_variant(
+            &pool,
+            article.id,
+            &PlatformVariant {
+                platform: Platform::Wechat,
+                title: "标题".into(),
+                content_md: "正文".into(),
+                word_count: 2,
+                created_at: "2026-12-20 10:00:00".into(),
+            },
+            Some(&snapshot),
+        )
+        .expect("没改过就该写得进去");
+
+        let back = get_variants(&c, article.id).expect("读回");
+        assert_eq!(back.len(), 1, "应该有一版: {back:?}");
     }
 
     /// **并发改写不许丢版本。**
@@ -978,7 +1112,7 @@ mod tests {
                         word_count: 2,
                         created_at: "2026-12-14 10:00:00".into(),
                     };
-                    save_variant(&pool, article_id, &v)
+                    save_variant(&pool, article_id, &v, None)
                 })
             })
             .collect();

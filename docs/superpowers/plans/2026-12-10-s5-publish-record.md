@@ -4368,7 +4368,10 @@ pub struct ArticleSnapshot {
 }
 
 /// 取一篇文章的**快照**（改写发起时调它）。
-pub fn snapshot_of(conn: &rusqlite::Connection, article_id: i64) -> Result<ArticleSnapshot, String> {
+pub fn snapshot_of(
+    conn: &rusqlite::Connection,
+    article_id: i64,
+) -> Result<ArticleSnapshot, String> {
     conn.query_row(
         "SELECT title, content_md FROM article WHERE id = ?1",
         params![article_id],
@@ -4394,6 +4397,31 @@ pub fn snapshot_of(conn: &rusqlite::Connection, article_id: i64) -> Result<Artic
 /// **`expected` 是「改写发起时那篇文章的快照」**：
 /// 不一致就拒绝写回——见 [`ArticleSnapshot`] 的说明。
 /// 传 `None` 表示**不做陈旧比对**（直接调用的老路径）。
+///
+/// **把一个平台版本写进某篇文章的 `variants` 列（同平台覆盖旧版）**。
+///
+/// **读-改-写必须放进同一条 IMMEDIATE 事务**：
+/// 这一列是「整列覆盖」——先读出旧列表、往里加一版、再整列写回去。
+/// 读与写分成两条连接时，中间有一个窗口：
+/// 同一篇文章的两个平台同时改写，两次都读到同一份旧列表，
+/// 后写的那次把先写的那一版**整列覆盖掉**——**丢版本，且没有任何报错**。
+///
+/// **这不是理论上的**：平台改写是**后台任务**（一次模型调用几十秒），
+/// 用户点公众号、再点知乎，两次改写并发跑，
+/// 界面上有一张平台卡片永远是空的，库里也确实只剩一版。
+///
+/// **用 IMMEDIATE**：一上来就拿写锁，避免「先读快照、后升级写锁」
+/// 撞上别的写者时冒出 `SQLITE_BUSY_SNAPSHOT`（那种错误 `busy_timeout` 等不来）。
+///
+/// **为什么收连接池而不是连接**：`transaction_with_behavior` 要 `&mut Connection`，
+/// 而 `DbConn`（`PooledConnection`）只能 deref 到 `&Connection`、拿不到 `&mut`。
+///
+/// **`updated_at` 必须显式写**：版本变了，文章也就变了，
+/// 省掉它的话界面上看不出这篇被改过。
+///
+/// **文章不存在时报「文章不存在，可能已被删除」**：与 `update_draft` 同一口径。
+/// 读旧列表那一步把「文章不存在」按空列表处理，
+/// 真正的结论由 UPDATE 的影响行数给出（见下面 `n == 0` 那段）。
 pub fn save_variant(
     pool: &DbPool,
     article_id: i64,
@@ -4432,7 +4460,6 @@ pub fn save_variant(
     // 「文章不存在，可能已被删除」那句话永远说不出口。
     let mut variants = read_variants_for_update(&tx, article_id)?;
     crate::domain::rewrite::upsert(&mut variants, variant.clone());
-    // …（下面不变）
 ```
 
 **`save_variant` 的其余部分一字不动**（序列化、UPDATE、影响 0 行的处理、commit）。
@@ -4457,13 +4484,25 @@ grep -rn "save_variant(" src-tauri/src src-tauri/tests
 **(a) `RewriteInput` 加一个字段**（在它自己的定义处）：
 
 ```rust
-/// 改写任务的输入。
+
+/// 一次平台改写要用的东西。
+///
+/// **打包成结构体**：参数一多，函数签名就变成一长串位置参数——
+/// 仓库里已有同样的做法（`commands/article.rs` 的 `GenerateInput`）。
+/// 这里不打散成位置参数，是为了让**参数个数守在 clippy 的上限之内**
+/// （`too_many_arguments` 的阈值是 7）。
 struct RewriteInput {
+    /// 连接池。
     pool: DbPool,
+    /// 文本生成器（生产是模型客户端，单测是假生成器）。
     generator: Arc<dyn TextGenerator>,
+    /// 提示词请求（**人设已经在外面组装进提示词了**，这里不再带人设）。
     req: LlmRequest,
+    /// 被改写的文章 id。
     article_id: i64,
+    /// 改写成哪个平台。
     platform: Platform,
+    /// 任务记录 id。
     task_id: i64,
     /// **改写发起时那篇文章的快照**（写回前拿它比）。
     snapshot: article::ArticleSnapshot,
@@ -4526,6 +4565,10 @@ Rust 的解构模式必须把字段写全）：
     /// **为什么把快照一起给**：快照**必须与库里那篇一致**——
     /// 手写一份会与 `seed` 里的标题/正文对不上，
     /// 而对不上就等于**每次改写都被守卫挡掉**（守卫会报「文章已修改」）。
+    ///
+    /// **`run_rewrite_job` 不会自己建任务行**：没有它的话
+    /// `write_task_result` 写不进去，进度文案会变成
+    /// 「（任务结果未能写入数据库）」。
     fn seed(pool: &DbPool) -> (i64, i64, article::ArticleSnapshot) {
         let c = crate::infra::db::conn(pool).expect("取连接");
         let profile = ip_profile::save(
@@ -4548,13 +4591,11 @@ Rust 的解构模式必须把字段写全）：
             },
         )
         .expect("建文章");
-        let task_id = task_run::start_with_id(&c, 9101, JOB_GENERATE)
+        // **这个 id 不能与 `commands/article.rs` 的 `NEXT_TEST_TASK_ID` 撞号**
+        // ——取消标记是进程级全局集合，撞号会让两个用例互相串味。
+        let task_id = task_run::start_with_id(&c, 19101, JOB_GENERATE)
             .expect("建任务")
             .id;
-        // **快照从库里取**，不手写：手写的会与上面那篇对不上。
-        let snapshot = crate::domain::article::snapshot_of(&c, article.id).expect("取快照");
-        (article.id, task_id, snapshot)
-    }
 ```
 
 `mod tests` 里三处调用点改成：
@@ -4564,6 +4605,9 @@ Rust 的解构模式必须把字段写全）：
 ```
 
 并把 `snapshot,` 加进那一处的 `RewriteInput { … }`。
+
+**另外两处调用点也要改成三个值**（写成 `let (_article_id, task_id, _snapshot) = seed(&pool);`），
+否则编译不过——`seed` 的返回值个数变了，每一个解构点都得跟上。
 
 - [ ] **Step 4：先写失败测试（trim）**
 
@@ -4671,20 +4715,24 @@ cd src-tauri && cargo test -j 1
 cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 ```
 
-**变异验证**（五条）：
+**变异验证**（五条，**实测已跑**）：
 
-1. 把 `save_variant` 里的陈旧比对那一段删掉 → `saving_a_variant_over_a_changed_article_is_refused` 必须**红**。
-2. 把 `save_variant` 的比对**改成永远通过**（`if false`）→ 同样是 `saving_a_variant_over_a_changed_article_is_refused` 必须**红**（它该拒绝时没拒绝）。
-3. 把 `save_variant` 的比对**改成永远拒绝**（`if true { return Err(...) }`）→ `saving_a_variant_over_an_unchanged_article_still_works` 必须**红**（它该放行时挡掉了）。
-4. 把 `trim_blank_edges` 改成 `s.trim().to_string()` → `the_hard_line_break_at_the_end_survives_the_trim` 必须**红**。
-5. 把 `to_markdown` 里的 `trim_blank_edges(&variant.content_md)` 改回 `variant.content_md.trim()` → 同一条必须**红**。
+1. 把 `save_variant` 里的陈旧比对那一段删掉 → `saving_a_variant_over_a_changed_article_is_refused` **红**（实测：那条 FAILED，另一条仍 ok）。
+2. 把 `save_variant` 的比对**改成永远通过**（`if false && current != *expected`）→ 同样是 `saving_a_variant_over_a_changed_article_is_refused` **红**（它该拒绝时没拒绝）。
+3. 把 `save_variant` 的比对**改成永远拒绝**（`if true { return Err(...) }`）→ `saving_a_variant_over_an_unchanged_article_still_works` **红**（它该放行时挡掉了；实测报「文章已修改，请重新发起改写」）。
+4. 把 `trim_blank_edges` 改成 `s.trim().to_string()` → `the_hard_line_break_at_the_end_survives_the_trim` **红**（实测导出变成「标题\n\n第一行\n第二行」，行尾两个空格没了）。
+5. 把 `to_markdown` 里的 `trim_blank_edges(&variant.content_md)` 改回 `variant.content_md.trim()` → 同一条**红**（导出同上，硬换行消失）。
 
 **用 `cp` 备份还原，`diff` 逐字一致，不许 `git checkout --`，不许删断言。**
+
+**门禁实测**：`cargo test -j 1` 全绿（`--lib` **552 passed** = 基线 548 + 新增 4）；
+`cargo clippy --all-targets -j 1 -- -D warnings` 退出码 **0**；
+`python tools/sync_plan_code.py <plan> --check` 退出码 **0**。
 
 - [ ] **Step 7：提交**
 
 ```bash
-git add src-tauri/src/domain/article.rs src-tauri/src/domain/rewrite.rs src-tauri/src/commands/rewrite.rs
+git add src-tauri/src/domain/article.rs src-tauri/src/domain/rewrite.rs src-tauri/src/commands/rewrite.rs docs/superpowers/plans/2026-12-10-s5-publish-record.md
 git commit -m "feat(rewrite): 写回前比快照防「文章已修改」；trim 只去首尾换行保住硬换行"
 ```
 
