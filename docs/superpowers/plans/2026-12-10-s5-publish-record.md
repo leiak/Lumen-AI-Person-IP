@@ -5038,7 +5038,7 @@ git commit -m "docs(rewrite): 订正 snapshot_of 的调用点说法；登记两�
 ## Task 8：命令层公共 helper 搬家 + 分片闭包的 id 传递护栏
 
 **Files:**
-- Modify: `src-tauri/src/commands/job.rs`（接收 4 个 helper）
+- Modify: `src-tauri/src/commands/job.rs`（接收 5 个 helper + 3 条测试）
 - Modify: `src-tauri/src/commands/settings.rs`（接收 `api_key`）
 - Modify: `src-tauri/src/commands/article.rs`（helper 搬走；改 import）
 - Modify: `src-tauri/src/commands/rewrite.rs`（改 import）
@@ -5066,7 +5066,7 @@ git commit -m "docs(rewrite): 订正 snapshot_of 的调用点说法；登记两�
 - Modify: `src-tauri/src/commands/settings.rs`
 
 `src-tauri/src/commands/settings.rs`：从 `commands/article.rs` 剪切 `api_key`
-（连它的文档注释一起），改成：
+（连它的文档注释一起），放在 `clear_api_key` 之后：
 
 ```rust
 /// 取模型密钥。**取不到不算错**——本地模型往往不需要密钥。
@@ -5096,14 +5096,23 @@ use crate::commands::settings::api_key;
 ```
 
 **`settings.rs` 需要的 import**（`Settings` / `keyring` / `DEFAULT_KEYRING_SERVICE`）
-**先看一眼它已经有什么**——`settings.rs` 里本来就有 `keyring` 与 `DEFAULT_KEYRING_SERVICE`
-（它自己调 `keyring::get_secret`），缺的才补。
+**它本来就有**——三样都在文件顶部那行 `use` 里，搬过去**不用改 import**。
+
+**搬过去之后 `commands/article.rs` 少了两个 import**：`DEFAULT_KEYRING_SERVICE`
+与 `crate::infra::keyring`（**只有 `api_key` 用它们**）——留着会被 clippy 报 unused。
+`Settings` 还要留（`generate_article` 等处仍在用）。
+
+**`api_key` 的 doc 里那句「取密钥的方式必须只有这一处」搬完之后依然成立**
+（`commands/rewrite.rs` 现在从 `commands::settings` import 它）。
+
+**API Key 只进系统钥匙串**这条硬约定不动：服务名仍是 Rust 侧常量
+`DEFAULT_KEYRING_SERVICE`，明文永不回前端。
 
 - [ ] **Step 2：搬 5 个任务 helper**
 
 - Modify: `src-tauri/src/commands/job.rs`
 
-`src-tauri/src/commands/job.rs`：从 `commands/article.rs` 剪切这四个
+`src-tauri/src/commands/job.rs`：从 `commands/article.rs` 剪切这五个
 （**连文档注释一起**）：
 
 - `create_generate_task`
@@ -5112,61 +5121,321 @@ use crate::commands::settings::api_key;
 - `write_task_result_with`
 - `emit_terminal_progress`
 
+**可见性**：`create_generate_task` / `finish_task` / `write_task_result` /
+`emit_terminal_progress` 保持 `pub(crate)`；`write_task_result_with` 保持
+**私有**（`async fn`，不加 `pub`）。
+
 **搬过去之后要改的地方**：
 
 1. `create_generate_task` 里那行 `job::start_task(pool, job_name, ctx).await`
-   ——`job.rs` **自己**就是 `job`，改成 `start_task(pool, job_name, ctx).await`。
+   ——`job.rs` **自己**就是 `job`，改成 `start_task(pool, job_name, ctx).await`。**（已改）**
 2. `write_task_result_with` 里那两处 `job::write_with_retry(...)`
-   ——同样改成 `write_with_retry(...)`。
+   ——同样改成 `write_with_retry(...)`。**（已改）**
 3. `write_task_result` 里那行 `job::real_task_result_writer()`
-   ——改成 `real_task_result_writer()`。
+   ——改成 `real_task_result_writer()`。**（已改）**
 4. `finish_task` 里那行 `emit_terminal_progress(sink, ...)` ——**不用改**
-   （同一个模块）。
+   （搬完是同一个模块）。**（未改）**
 5. `write_task_result_with` 用的 `task_run::STATUS_FAILED` ——`job.rs` 已经
-   `use crate::domain::task_run;`，**不用改**。
-6. `create_generate_task` 用到的 `crate::error::blocked_task_failed` ——**全路径，不用改**。
+   `use crate::domain::task_run;`，**不用改**。**（未改）**
+6. `create_generate_task` 用到的 `crate::error::blocked_task_failed` ——**全路径，不用改**。**（未改）**
 
-**`write_task_result_with` 是私有的**（`async fn`），它的两条测试现在在
-`commands/article.rs` 的 `mod tests` 里——**那两条测试一起搬到 `job.rs`**。
-`job.rs` 现在**没有** `mod tests`，要新建一个：
+**搬过去之后的代码**（`src-tauri/src/commands/job.rs`）：
 
 ```rust
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// 问单日闸门 + 落一条 queued 任务记录。
+///
+/// **顺序是这条函数存在的全部理由**：闸门在**创建任务记录之前**——
+/// 超限时连一条任务记录都不留，界面上的任务列表不会多出一条「没跑成」，
+/// 用户也不会以为模型被叫过了。
+///
+/// **为什么不分开放回两个命令里**：分开放的话，下次改代码就可能把顺序颠倒，
+/// 而那样的 bug 只有真超了配额才看得见。
+///
+/// **`label` 是给人看的用途名**（`BUDGET_USAGE_LABEL`），拼进错误文案里；
+/// `job_name` 是**计数的口径**（两种都是 `generate_article`——成本闸门数的是
+/// 「今天发出去几次模型请求」，整篇生成与局部重写都得算）。
+///
+/// **文案里的用途名必须与计数口径一致**：两条路径共用一个计数桶，
+/// 文案却说「重写」的话，用户会以为重写另有额度。
+///
+/// **抽成独立函数是为了能单测**：命令要 `AppHandle`，单测驱动不了；
+/// 而「超限时不留任务记录」这条**零覆盖**的话，把闸门挪到建任务之后
+/// 不会有任何测试变红。
+///
+/// **平台改写也走这个闸门**（`commands/rewrite.rs`）——闸门数的是
+/// 「今天发出去几次模型请求」，改写也是模型请求。
+pub(crate) async fn create_generate_task(
+    pool: &DbPool,
+    job_name: &'static str,
+    ctx: &'static str,
+    max_per_day: i64,
+    label: &str,
+) -> Result<TaskRun, String> {
+    // **闸门先问**：超限直接拒绝，**一个模型请求都不发**。
+    //
+    // 计数用的是 `started_at`——排队中的任务不计入（它还没消耗调用）。
+    let p = pool.clone();
+    let job_owned = job_name.to_string();
+    let label_owned = label.to_string();
+    tokio::task::spawn_blocking(move || {
+        let c = conn(&p)?;
+        task_run::ensure_daily_budget(&c, &job_owned, max_per_day, &label_owned)
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("统计今日生成次数", &e))??;
 
-    /// 搬过来的那两条测试，原文照搬，只把 `use` 调整成新位置。
+    // **闸门放行之后**才建任务记录——前端马上就能看到「任务已创建」。
+    start_task(pool, job_name, ctx).await
 }
 ```
 
-**搬完之后 `commands/article.rs` 里那两条测试的 `use`（比如 `use crate::commands::job::...`）
-要跟着调整**——编译器会指出缺什么，**照它说的改**。
+```rust
+/// 给任务收尾：**失败路径**专用——写任务行 + 发终态进度。
+///
+/// **任务行**是错误文案（半角「: 」）；**进度文案不嵌错误详情**
+/// （原因去任务中心看），所以两句话是分开的两个参数。
+///
+/// **成功路径不走这里**：成功要先发完成回执再发终态进度，
+/// 顺序由生成任务体自己排（见那里的说明）。
+///
+/// **`job_name` 是进度事件的 job 名**：整篇生成传 `JOB_GENERATE`，
+/// 平台改写传 `JOB_REWRITE`（见 `commands/rewrite.rs`）。
+/// **前端靠它把两条流程的终态分开**——共用一个名字的话，
+/// 平台改写的失败进度会被整篇生成的处理器当成「不是自己的」丢掉，
+/// 界面就永远转圈。
+pub(crate) async fn finish_task(
+    pool: &DbPool,
+    job_name: &str,
+    task_id: i64,
+    status: &str,
+    task_message: &str,
+    progress_message: &str,
+    sink: &ProgressSink,
+) {
+    let written = write_task_result(pool, task_id, status, task_message).await;
+    // **写库失败时要在进度文案里说清楚「结果没记上」**——
+    // 不能还报喜（用户会以为一切正常，而任务行其实停在 failed）。
+    // **不把原因拼进来**：原因是**错误文案**（半角冒号），
+    // 拼进**进度文案**（全角冒号）会让同一条消息里两种冒号并存。
+    let final_message = if written {
+        progress_message.to_string()
+    } else {
+        format!("{progress_message}（任务结果未能写入数据库）")
+    };
+    emit_terminal_progress(sink, job_name, task_id, &final_message);
+}
+```
 
-**`commands/article.rs` 里剩下的调用点**改成从 `commands::job` import：
+```rust
+/// 只写任务行（**不发终态进度**）。
+///
+/// 返回 `true` = 写进去了；`false` = 写失败了（已尽力把任务标成失败）。
+///
+/// **`pub(crate)`**：平台改写（`commands/rewrite.rs`）也要写任务行，
+/// 成功路径的「先写任务行、再发回执」这个顺序由**同一个函数**保证。
+pub(crate) async fn write_task_result(
+    pool: &DbPool,
+    task_id: i64,
+    status: &str,
+    task_message: &str,
+) -> bool {
+    let writer = real_task_result_writer();
+    write_task_result_with(pool, task_id, status, task_message, &writer).await
+}
+```
+
+```rust
+/// 只写任务行，**「写任务结果」这一步的写入口可注入**。
+///
+/// **为什么要能注入**：「写任务结果失败 → 再尽力标一次 failed」这条恢复路径
+/// 用**同一个连接池造不出来**：
+/// - `task_run::finish` 只在**行不存在**（或 SQL 报错）时失败；
+/// - `task_run::finish_if_not_finished` 在行不存在时返回 `Ok(false)`——**不报错**。
+///
+/// 于是「第一次写报 `Err`、第二次写真的改到了行」在同一张库上**自然不可能发生**。
+/// 把这一步做成**可替换的写入口**（生产传真实实现，测试传一个会失败的实现），
+/// 这条路径才**测得到**。**生产行为不变**：生产传的就是原来那个实现。
+///
+/// **写失败时怎么办**：写不进去 → 那条任务会**永远停在 `running`**，
+/// 而前端这边已经收到了「生成完成 / 生成失败」的回执——
+/// 任务中心里那条任务会**一直转圈**，而且它还继续占着当天的调用计数。
+/// 所以这里**再尽力**把它标成失败（用带守卫的 `finish_if_not_finished`，
+/// 不会把已经成功的行改回失败）。
+///
+/// **口径**：原因写进**任务行**（错误文案，半角「: 」）；
+/// **进度文案不嵌原因**（进度文案该用全角「：」，混用会一条消息里两种冒号）。
+async fn write_task_result_with(
+    pool: &DbPool,
+    task_id: i64,
+    status: &str,
+    task_message: &str,
+    writer: &TaskResultWriter,
+) -> bool {
+    let st = status.to_string();
+    let msg = task_message.to_string();
+    // `Arc::clone` 而不是 `writer.clone()`：后者的接收者是 `&Arc<..>`，
+    // 克隆出来的是**引用**而不是那个 `Arc`（`Clone` 对 `&T` 也实现了）。
+    let writer = Arc::clone(writer);
+    let outcome = write_with_retry(
+        pool.clone(),
+        "写入任务结果",
+        Arc::new(move |c: &DbConn| writer(c, task_id, &st, &msg)),
+    )
+    .await;
+    match outcome {
+        Ok(()) => true,
+        Err(msg) => {
+            tracing::error!(error = %msg, "写入生成任务结果失败");
+            // **原因写进任务行**：任务行是**错误文案**（半角冒号），
+            // 原因本身也是错误文案（半角冒号）——同一条里口径一致。
+            let failure = format!("任务结果未能写入数据库: {msg}");
+            // 状态写不进去 → 这条任务会永远停在 running。
+            // **再尽力把它标成失败**：这一次写**也可能**失败（库真的坏了）——
+            // 库彻底坏掉时，那条行**就是**会停在 running，所以这里只能说「尽力」。
+            let _ = write_with_retry(
+                pool.clone(),
+                "标记任务失败",
+                Arc::new(move |c: &DbConn| {
+                    task_run::finish_if_not_finished(
+                        c,
+                        task_id,
+                        task_run::STATUS_FAILED,
+                        Some(&failure),
+                    )
+                    .map(|_| ())
+                }),
+            )
+            .await;
+            false
+        }
+    }
+}
+```
+
+```rust
+/// 发终态进度。
+///
+/// **`job_name` 是进度事件的 job 名**：整篇生成传 `JOB_GENERATE`，
+/// 平台改写传 `JOB_REWRITE`（见 `commands/rewrite.rs`）。
+/// 前端靠它把「平台改写」的终态与「整篇生成」的终态分开。
+pub(crate) fn emit_terminal_progress(
+    sink: &ProgressSink,
+    job_name: &str,
+    task_id: i64,
+    progress_message: &str,
+) {
+    sink(Progress {
+        job: job_name.to_string(),
+        task_id,
+        pct: 100,
+        msg: progress_message.to_string(),
+        done: true,
+    });
+}
+```
+
+**`write_task_result_with` 是私有的**，它的测试必须跟着搬到 `job.rs`。
+
+**要搬的是三条**（不是两条）——**`job.rs` 本来就有 `mod tests`**
+（里面已有 `temp_pool()` / `progress_sink()` / `conn`），
+把测试搬进**已有的那个模块**，不要新建：
+
+| 用例 | 用到哪些 helper |
+|---|---|
+| `a_failed_task_result_write_still_marks_the_task_failed` | `write_task_result_with` |
+| `a_successful_task_result_write_keeps_the_status` | `write_task_result_with` |
+| `the_task_row_keeps_half_width_colons_and_the_progress_text_does_not` | `write_task_result_with` + `finish_task` |
+
+**第三条的麻烦**：它用了 `article.rs` 测试模块里的 `EventLog` / `sinks(&log)`
+（那两个是 **article.rs 的私有测试 helper**），搬不到 `job.rs` 里用。
+
+**怎么办**：`job.rs` 的 `mod tests` 里**已经有 `progress_sink()`**——它收集
+`Vec<Progress>`。把那条测试里取进度的那一段改成：
+
+```rust
+        // **进度行**：这里整条里一个分句冒号都没有（不嵌错误详情）。
+        let (seen, sink) = progress_sink();
+        finish_task(
+            &pool,
+            JOB_GENERATE,
+            task.id,
+            task_run::STATUS_FAILED,
+            "模型服务返回状态码 400",
+            "生成失败",
+            &sink,
+        )
+        .await;
+        // **取最后一条**：终态进度是最后发出的那一条。
+        let all = seen.lock().expect("锁").clone();
+        let progress_text = &all.last().expect("应该发过一条终态进度").msg;
+        assert!(
+            !progress_text.contains(": "),
+            "这条进度文案里不该有半角分句冒号（没有要分句的内容），实际: {progress_text}"
+        );
+        assert!(
+            !progress_text.contains('：'),
+            "这条进度文案里不该有全角分句冒号（没有要分句的内容），实际: {progress_text}"
+        );
+```
+
+> `progress_sink()` 收的是**全部**进度事件（`finish_task` 在这个用例里只发一条终态进度），所以 `last()` 就是它。
+> **断言原文照搬**，只把「怎么拿到那条文案」换掉。
+
+**`JOB_GENERATE` 的来路**：`JOB_GENERATE` 定义在 `commands/article.rs`。
+搬到 `job.rs` 的测试里，在 `job.rs` 的 `mod tests` **顶部**加：
+
+```rust
+    // **只为了测试**：任务行上记的 job 名。
+    // **`commands::job` 不依赖 `commands::article`**——这是本任务要立的依赖方向；
+    // 这里反向 import 只发生在 `#[cfg(test)]` 里，不进生产依赖图。
+    use crate::commands::article::JOB_GENERATE;
+```
+
+> Rust 允许模块之间互相引用，**不会有循环依赖编译错误**。生产依赖图仍然是
+> 「article → job」单向。
+
+**`the_terminal_progress_suffix_does_not_embed_the_error_details`**（原来在 article.rs）
+**只用到 `finish_task`**（`pub(crate)`，搬到 job.rs 之后仍然公开）→
+**它留在 `article.rs` 不动**，只把 `finish_task` 的 import 换成从 `commands::job` 来。
+
+**`commands/article.rs` 的 import 改成**：
 
 ```rust
 use crate::commands::job::{
-    create_generate_task, emit_terminal_progress, finish_task, write_task_result,
+    self, create_generate_task, emit_terminal_progress, finish_task, write_task_result,
+    ProgressSink,
 };
 ```
 
-**`commands/rewrite.rs` 的 import**改成：
+> **`self` 还要留着**：`job::PROGRESS_EVENT` / `job::run_guarded` /
+> `job::mark_task_running` 都还在 article.rs 里用。
+> **`TaskResultWriter` 从这里删掉**——它只出现在搬走的那几个函数与搬走的测试里，
+> 留着会被 clippy 报 unused。
+
+**`commands/rewrite.rs` 的 import 拆成三段**：
 
 ```rust
+use crate::commands::article::{BUDGET_USAGE_LABEL, JOB_GENERATE};
 use crate::commands::job::{
-    create_generate_task, emit_terminal_progress, finish_task, write_task_result,
+    self, create_generate_task, emit_terminal_progress, finish_task, write_task_result,
+    ProgressSink,
 };
 use crate::commands::settings::api_key;
 ```
 
-（原来那行 `use crate::commands::article::{api_key, create_generate_task, emit_terminal_progress, finish_task, write_task_result, BUDGET_USAGE_LABEL, JOB_GENERATE};`
-**拆成三行**：`BUDGET_USAGE_LABEL` 与 `JOB_GENERATE` 仍从 `commands::article` 来。）
+> `commands/rewrite.rs` 原来那行 `use crate::commands::job::{self, ProgressSink};`
+> **别把它删了**（`job::run_guarded` 之类还在用），但**不要**出现两个
+> `use crate::commands::job::...`——**合并成一行**最省事。
+
+**自己 grep 一遍**确认没有漏掉的调用点：
+
+```bash
+grep -rn "create_generate_task\|finish_task\|write_task_result\|emit_terminal_progress\|api_key" src-tauri/src src-tauri/tests
+```
 
 - [ ] **Step 3：抽成分片出口（可单测）**
 
 - Modify: `src-tauri/src/commands/rewrite.rs`
-
-`src-tauri/src/commands/rewrite.rs`：
 
 **(a) 抽函数**（放在 `variant_chunk` 旁边）：
 
@@ -5194,15 +5463,23 @@ pub fn variant_chunk_sink(
 **(b) 命令里改用它**（原来那段闭包）：
 
 ```rust
+        // **分片出口抽成了函数**：闭包捕获的三个 id 写错了编译器不管，
+        // 抽出来才能单测（见 `variant_chunk_sink` 的注释）。
         let chunk_sink: ChunkSink = variant_chunk_sink(task_id, article_id, platform, {
-            let emit_app = app.clone();
+            let emit_app2 = app.clone();
             move |chunk: VariantChunk| {
-                let _ = emit_app.emit(VARIANT_EVENT, chunk);
+                let _ = emit_app2.emit(VARIANT_EVENT, chunk);
             }
         });
 ```
 
-**(c) 加测试**：
+> **注意**：`emit_app` **已经被上面那个 `sink` 闭包 move 进去了**——
+> 再 move 一次是编译错误。这里用**现成的 `emit_app2`**（`app.clone()` 克隆的是
+> `AppHandle`，便宜）。
+> **`ready_sink` 那个闭包（发终态分片 `done: true` 与回执）是另一条出口**——
+> **别把它一起搬了**：本次只抽**中间分片**那条出口。**行为不许变**。
+
+**(c) 加测试**（放在 `commands/rewrite.rs` 已有的 `mod tests` 里）：
 
 ```rust
     /// **分片事件里的 id 必须就是命令入参那三个**。
@@ -5230,6 +5507,9 @@ pub fn variant_chunk_sink(
     }
 ```
 
+> `VariantChunk` 整体**不需要** `PartialEq`——上面只逐字段断言，
+> `Platform` 有 `PartialEq`（`models.rs` 里的派生）。
+
 - [ ] **Step 4：跑门禁 + 变异验证**
 
 ```bash
@@ -5238,20 +5518,29 @@ cd src-tauri && cargo test -j 1
 cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 ```
 
-**这一步是纯搬家 + 加护栏，行为不许变**——搬之前先记下
-`cargo test -j 1` 的通过条数，搬之后必须一样。
+**这一步是纯搬家 + 加护栏，行为不许变**——基线 `cargo test --lib` 是 **556** 条，
+搬之后应当是 **557** 条（只多新加的那条分片护栏测试；**搬测试不改变条数**）。
+若对不上，说明搬的时候**漏搬或多搬了测试**——回去数。
 
-**变异验证**（两条）：
+**变异验证**（三条，每条都要**红**，每条都用 `cp` 备份还原，
+**不许 `git checkout --`**，**不许删断言**）：
 
-1. 把 `variant_chunk_sink` 里的 `article_id` 换成 `task_id` → `the_chunk_sink_carries_the_command_arguments` 必须**红**。
-2. 把 `variant_chunk_sink` 里的 `platform` 换成 `Platform::Wechat` → 同一条必须**红**。
-
-**用 `cp` 备份还原，`diff` 逐字一致，不许 `git checkout --`，不许删断言。**
+1. 把 `variant_chunk_sink` 里的 `article_id` 换成 `task_id`
+   → `the_chunk_sink_carries_the_command_arguments` 必须**红**。
+   （**实测**：红——断言「文章 id 必须是命令入参那个」，left `11` / right `7`。）
+2. 把 `variant_chunk_sink` 里的 `platform` 换成 `Platform::Wechat`
+   → 同一条必须**红**。
+   （**实测**：红——断言「平台必须是命令入参那个」，left `Wechat` / right `Zhihu`。）
+3. **「搬家没搬错」**：把 `commands/article.rs` 失败路径那个调用点
+   （`finish_task(...)`）换成**用错的 helper**（`write_task_result(...)`，
+   于是终态进度不再发出）→ 必须有测试红。
+   （**实测**：红——`commands::article::tests::a_failed_generation_keeps_the_reason_in_the_task_row_only`。
+   说明搬完之后这处接线**仍有覆盖**，没有洞。）
 
 - [ ] **Step 5：提交**
 
 ```bash
-git add src-tauri/src/commands/job.rs src-tauri/src/commands/settings.rs src-tauri/src/commands/article.rs src-tauri/src/commands/rewrite.rs
+git add src-tauri/src/commands/job.rs src-tauri/src/commands/settings.rs src-tauri/src/commands/article.rs src-tauri/src/commands/rewrite.rs docs/superpowers/plans/2026-12-10-s5-publish-record.md
 git commit -m "refactor(commands): 任务与密钥的公共 helper 归位；分片闭包加 id 传递护栏"
 ```
 

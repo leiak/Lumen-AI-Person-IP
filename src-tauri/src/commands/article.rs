@@ -3,14 +3,17 @@ use tauri::Emitter;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::commands::job::{self, ProgressSink, TaskResultWriter};
+use crate::commands::job::{
+    self, create_generate_task, emit_terminal_progress, finish_task, write_task_result,
+    ProgressSink,
+};
+use crate::commands::settings::api_key;
 use crate::domain::{
     article as article_store, generate, ip_profile, material as material_store, prompt, qc,
     task_run,
 };
-use crate::infra::config::{Settings, DEFAULT_KEYRING_SERVICE};
+use crate::infra::config::Settings;
 use crate::infra::db::{conn, DbConn, DbPool};
-use crate::infra::keyring;
 use crate::infra::llm::{ChunkSink, LlmRequest, OpenAiCompatClient, TextGenerator};
 use crate::models::{
     Article, ArticleReady, IpProfile, Material, Progress, StreamChunk, TaskRun,
@@ -210,71 +213,6 @@ struct GenerateInput {
     target: Target,
     /// 任务记录 id。
     task_id: i64,
-}
-
-/// 取模型密钥。**取不到不算错**——本地模型往往不需要密钥。
-///
-/// **服务名用 Rust 侧的常量**，不用 `settings.llm.keyring_service`：
-/// 那个字段前端可写，照它取就等于允许 webview 把密钥写进任意凭据条目。
-/// 前端只能配**条目名**（`keyring_user`）。
-///
-/// **`pub(crate)`**：平台改写（`commands/rewrite.rs`）也要调模型，
-/// 取密钥的方式必须**只有这一处**——两处各写一遍，早晚会分叉。
-pub(crate) fn api_key(settings: &Settings) -> Option<String> {
-    match keyring::get_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user) {
-        Ok(k) if !k.trim().is_empty() => Some(k),
-        Ok(_) => None,
-        Err(e) => {
-            tracing::warn!(error = %e, "读取模型密钥失败，按「没有密钥」处理");
-            None
-        }
-    }
-}
-
-/// 问单日闸门 + 落一条 queued 任务记录。
-///
-/// **顺序是这条函数存在的全部理由**：闸门在**创建任务记录之前**——
-/// 超限时连一条任务记录都不留，界面上的任务列表不会多出一条「没跑成」，
-/// 用户也不会以为模型被叫过了。
-///
-/// **为什么不分开放回两个命令里**：分开放的话，下次改代码就可能把顺序颠倒，
-/// 而那样的 bug 只有真超了配额才看得见。
-///
-/// **`label` 是给人看的用途名**（`BUDGET_USAGE_LABEL`），拼进错误文案里；
-/// `job_name` 是**计数的口径**（两种都是 `generate_article`——成本闸门数的是
-/// 「今天发出去几次模型请求」，整篇生成与局部重写都得算）。
-///
-/// **文案里的用途名必须与计数口径一致**：两条路径共用一个计数桶，
-/// 文案却说「重写」的话，用户会以为重写另有额度。
-///
-/// **抽成独立函数是为了能单测**：命令要 `AppHandle`，单测驱动不了；
-/// 而「超限时不留任务记录」这条**零覆盖**的话，把闸门挪到建任务之后
-/// 不会有任何测试变红。
-///
-/// **平台改写也走这个闸门**（`commands/rewrite.rs`）——闸门数的是
-/// 「今天发出去几次模型请求」，改写也是模型请求。
-pub(crate) async fn create_generate_task(
-    pool: &DbPool,
-    job_name: &'static str,
-    ctx: &'static str,
-    max_per_day: i64,
-    label: &str,
-) -> Result<TaskRun, String> {
-    // **闸门先问**：超限直接拒绝，**一个模型请求都不发**。
-    //
-    // 计数用的是 `started_at`——排队中的任务不计入（它还没消耗调用）。
-    let p = pool.clone();
-    let job_owned = job_name.to_string();
-    let label_owned = label.to_string();
-    tokio::task::spawn_blocking(move || {
-        let c = conn(&p)?;
-        task_run::ensure_daily_budget(&c, &job_owned, max_per_day, &label_owned)
-    })
-    .await
-    .map_err(|e| crate::error::blocked_task_failed("统计今日生成次数", &e))??;
-
-    // **闸门放行之后**才建任务记录——前端马上就能看到「任务已创建」。
-    job::start_task(pool, job_name, ctx).await
 }
 
 /// 读素材（可选）并**校验归属**。
@@ -1163,143 +1101,6 @@ async fn rewrite_section(
     })
 }
 
-/// 给任务收尾：**失败路径**专用——写任务行 + 发终态进度。
-///
-/// **任务行**是错误文案（半角「: 」）；**进度文案不嵌错误详情**
-/// （原因去任务中心看），所以两句话是分开的两个参数。
-///
-/// **成功路径不走这里**：成功要先发完成回执再发终态进度，
-/// 顺序由 `run_generate_job` 自己排（见那里的说明）。
-///
-/// **`job_name` 是进度事件的 job 名**：整篇生成传 `JOB_GENERATE`，
-/// 平台改写传 `JOB_REWRITE`（见 `commands/rewrite.rs`）。
-/// **前端靠它把两条流程的终态分开**——共用一个名字的话，
-/// 平台改写的失败进度会被整篇生成的处理器当成「不是自己的」丢掉，
-/// 界面就永远转圈。
-pub(crate) async fn finish_task(
-    pool: &DbPool,
-    job_name: &str,
-    task_id: i64,
-    status: &str,
-    task_message: &str,
-    progress_message: &str,
-    sink: &ProgressSink,
-) {
-    let written = write_task_result(pool, task_id, status, task_message).await;
-    // **写库失败时要在进度文案里说清楚「结果没记上」**——
-    // 不能还报喜（用户会以为一切正常，而任务行其实停在 failed）。
-    // **不把原因拼进来**：原因是**错误文案**（半角冒号），
-    // 拼进**进度文案**（全角冒号）会让同一条消息里两种冒号并存。
-    let final_message = if written {
-        progress_message.to_string()
-    } else {
-        format!("{progress_message}（任务结果未能写入数据库）")
-    };
-    emit_terminal_progress(sink, job_name, task_id, &final_message);
-}
-
-/// 只写任务行（**不发终态进度**）。
-///
-/// 返回 `true` = 写进去了；`false` = 写失败了（已尽力把任务标成失败）。
-///
-/// **`pub(crate)`**：平台改写（`commands/rewrite.rs`）也要写任务行，
-/// 成功路径的「先写任务行、再发回执」这个顺序由**同一个函数**保证。
-pub(crate) async fn write_task_result(
-    pool: &DbPool,
-    task_id: i64,
-    status: &str,
-    task_message: &str,
-) -> bool {
-    let writer = job::real_task_result_writer();
-    write_task_result_with(pool, task_id, status, task_message, &writer).await
-}
-
-/// 只写任务行，**「写任务结果」这一步的写入口可注入**。
-///
-/// **为什么要能注入**：「写任务结果失败 → 再尽力标一次 failed」这条恢复路径
-/// 用**同一个连接池造不出来**：
-/// - `task_run::finish` 只在**行不存在**（或 SQL 报错）时失败；
-/// - `task_run::finish_if_not_finished` 在行不存在时返回 `Ok(false)`——**不报错**。
-///
-/// 于是「第一次写报 `Err`、第二次写真的改到了行」在同一张库上**自然不可能发生**。
-/// 把这一步做成**可替换的写入口**（生产传真实实现，测试传一个会失败的实现），
-/// 这条路径才**测得到**。**生产行为不变**：生产传的就是原来那个实现。
-///
-/// **写失败时怎么办**：写不进去 → 那条任务会**永远停在 `running`**，
-/// 而前端这边已经收到了「生成完成 / 生成失败」的回执——
-/// 任务中心里那条任务会**一直转圈**，而且它还继续占着当天的调用计数。
-/// 所以这里**再尽力**把它标成失败（用带守卫的 `finish_if_not_finished`，
-/// 不会把已经成功的行改回失败）。
-///
-/// **口径**：原因写进**任务行**（错误文案，半角「: 」）；
-/// **进度文案不嵌原因**（进度文案该用全角「：」，混用会一条消息里两种冒号）。
-async fn write_task_result_with(
-    pool: &DbPool,
-    task_id: i64,
-    status: &str,
-    task_message: &str,
-    writer: &TaskResultWriter,
-) -> bool {
-    let st = status.to_string();
-    let msg = task_message.to_string();
-    // `Arc::clone` 而不是 `writer.clone()`：后者的接收者是 `&Arc<..>`，
-    // 克隆出来的是**引用**而不是那个 `Arc`（`Clone` 对 `&T` 也实现了）。
-    let writer = Arc::clone(writer);
-    let outcome = job::write_with_retry(
-        pool.clone(),
-        "写入任务结果",
-        Arc::new(move |c: &DbConn| writer(c, task_id, &st, &msg)),
-    )
-    .await;
-    match outcome {
-        Ok(()) => true,
-        Err(msg) => {
-            tracing::error!(error = %msg, "写入生成任务结果失败");
-            // **原因写进任务行**：任务行是**错误文案**（半角冒号），
-            // 原因本身也是错误文案（半角冒号）——同一条里口径一致。
-            let failure = format!("任务结果未能写入数据库: {msg}");
-            // 状态写不进去 → 这条任务会永远停在 running。
-            // **再尽力把它标成失败**：这一次写**也可能**失败（库真的坏了）——
-            // 库彻底坏掉时，那条行**就是**会停在 running，所以这里只能说「尽力」。
-            let _ = job::write_with_retry(
-                pool.clone(),
-                "标记任务失败",
-                Arc::new(move |c: &DbConn| {
-                    task_run::finish_if_not_finished(
-                        c,
-                        task_id,
-                        task_run::STATUS_FAILED,
-                        Some(&failure),
-                    )
-                    .map(|_| ())
-                }),
-            )
-            .await;
-            false
-        }
-    }
-}
-
-/// 发终态进度。
-///
-/// **`job_name` 是进度事件的 job 名**：整篇生成传 `JOB_GENERATE`，
-/// 平台改写传 `JOB_REWRITE`（见 `commands/rewrite.rs`）。
-/// 前端靠它把「平台改写」的终态与「整篇生成」的终态分开。
-pub(crate) fn emit_terminal_progress(
-    sink: &ProgressSink,
-    job_name: &str,
-    task_id: i64,
-    progress_message: &str,
-) {
-    sink(Progress {
-        job: job_name.to_string(),
-        task_id,
-        pct: 100,
-        msg: progress_message.to_string(),
-        done: true,
-    });
-}
-
 /// 构造正文流式分片。**纯函数**：载荷的形状在这里定死。
 ///
 /// **为什么要抽成纯函数**：这个中继段（模型输出 → 事件载荷）原先散在命令里，
@@ -1758,91 +1559,6 @@ mod tests {
         );
         let after = task_run::list(&c, Some(100)).expect("列任务").len();
         assert_eq!(after, before, "重写被拦住时也不该留下任务记录");
-    }
-
-    /// **写任务结果失败 → 任务行必须落到 `failed`**。
-    ///
-    /// 以前 `write_task_result` 用 `let _ = ...` 把错误**整个吞掉**：
-    /// 两次重试都失败时，任务行停在 `running`，而前端已经收到了完成回执——
-    /// 任务中心里那条任务会**一直转圈**，而且它还继续占着当天的调用计数。
-    ///
-    /// **怎么造出「写不进去」**：注入一个**必定失败**的写入口，
-    /// 而随后的「标 failed」走**真实**的库（同池造不出这个差别，
-    /// 理由见 `job::TaskResultWriter` 的注释）。
-    #[tokio::test]
-    async fn a_failed_task_result_write_still_marks_the_task_failed() {
-        let (_dir, pool) = temp_pool();
-        let c = conn(&pool).expect("取连接");
-        let task = task_run::start(&c, JOB_GENERATE).expect("创建任务");
-
-        let failing: TaskResultWriter = Arc::new(
-            |_c: &DbConn, _task_id: i64, _status: &str, _message: &str| {
-                Err("注入的失败: 模拟写任务结果失败".to_string())
-            },
-        );
-
-        let written = write_task_result_with(
-            &pool,
-            task.id,
-            task_run::STATUS_SUCCESS,
-            "生成完成，共 12 字",
-            &failing,
-        )
-        .await;
-        assert!(!written, "写失败时该返回 false（调用方据此改进度文案）");
-
-        let rows = task_run::list(&c, Some(100)).expect("列任务");
-        let row = rows.iter().find(|t| t.id == task.id).expect("任务行");
-        assert_eq!(
-            row.status,
-            task_run::STATUS_FAILED,
-            "写任务结果失败后，应尽力把任务标成失败（而不是永远停在 running）"
-        );
-        let msg = row.message.as_deref().expect("失败任务应有说明");
-        assert!(
-            msg.starts_with("任务结果未能写入数据库: "),
-            "任务行应写明结果没记上（错误文案用半角冒号），实际: {msg}"
-        );
-        // **不许出现全角冒号**：任务行是**错误文案**，分句冒号一律半角。
-        //
-        // 这条**不是**「含半角冒号」——那一条已被上面那句
-        // `starts_with("任务结果未能写入数据库: ")` **完全蕴含**，恒真、测不出任何东西。
-        // 有区分度的是**反向**断言：任务行里不该混进全角「：」。
-        assert!(
-            !msg.contains('：'),
-            "任务行是错误文案，分句冒号应是半角，不该出现全角，实际: {msg}"
-        );
-    }
-
-    /// **写任务结果成功时，任务行按写入的内容落终态**（对照上一条）。
-    ///
-    /// 只钉「失败」那一侧的话，把整段兜底逻辑删掉也能过——
-    /// 那会让**每一次**成功的生成都变成失败。
-    #[tokio::test]
-    async fn a_successful_task_result_write_keeps_the_status() {
-        let (_dir, pool) = temp_pool();
-        let c = conn(&pool).expect("取连接");
-        let task = task_run::start(&c, JOB_GENERATE).expect("创建任务");
-
-        let writer = job::real_task_result_writer();
-        let written = write_task_result_with(
-            &pool,
-            task.id,
-            task_run::STATUS_SUCCESS,
-            "生成完成，共 12 字",
-            &writer,
-        )
-        .await;
-        assert!(written, "写成功时该返回 true");
-
-        let rows = task_run::list(&c, Some(100)).expect("列任务");
-        let row = rows.iter().find(|t| t.id == task.id).expect("任务行");
-        assert_eq!(row.status, task_run::STATUS_SUCCESS, "任务应成功");
-        assert_eq!(
-            row.message.as_deref(),
-            Some("生成完成，共 12 字"),
-            "任务行文案应如实写进去"
-        );
     }
 
     /// **取消标记在任务体结束后必须被清掉**。
@@ -2374,77 +2090,6 @@ mod tests {
         assert!(
             !is_cancelled(task_id),
             "作业结束后取消标记必须被清掉（守卫挂在生产路径上，集合不能只进不出）"
-        );
-    }
-
-    /// **任务行是错误文案、进度行不带错误详情**——两种口径**各自钉住**。
-    ///
-    /// **为什么要两种都钉**：它们是**故意**不同的（职责不同）：
-    /// - **任务行**是**错误文案**（「哪里失败了、为什么」）→ 分句冒号**半角**；
-    /// - **进度行**只回答「这一轮干完了没有」，**不嵌错误详情**——
-    ///   所以它整条里**一个分句冒号都没有**（半角全角都没有）。
-    ///
-    /// 只钉一种的话，把另一种改掉没有测试会红。
-    ///
-    /// **抄自 `commands/material.rs` 的同类护栏**（采集侧），
-    /// 文案按**生成侧的实际措辞**改。
-    #[tokio::test]
-    async fn the_task_row_keeps_half_width_colons_and_the_progress_text_does_not() {
-        let (_dir, pool) = temp_pool();
-        let c = conn(&pool).expect("取连接");
-        let task = task_run::start(&c, JOB_GENERATE).expect("创建任务");
-
-        // **注入一个必定失败的写入口**：写失败时任务行才会拿到那句
-        // 「任务结果未能写入数据库: …」（错误文案口径，半角冒号）。
-        let failing: TaskResultWriter = Arc::new(
-            |_c: &DbConn, _task_id: i64, _status: &str, _message: &str| {
-                Err("注入的失败: 模拟写任务结果失败".to_string())
-            },
-        );
-        let written = write_task_result_with(
-            &pool,
-            task.id,
-            task_run::STATUS_SUCCESS,
-            "生成完成，共 12 字",
-            &failing,
-        )
-        .await;
-        assert!(!written, "写失败时该返回 false");
-
-        // **任务行**：半角。
-        let rows = task_run::list(&c, Some(100)).expect("列任务");
-        let row = rows.iter().find(|t| t.id == task.id).expect("任务行");
-        let task_text = row.message.as_deref().expect("失败任务应有说明");
-        assert!(
-            task_text.contains(": "),
-            "任务行是错误文案，分句冒号应是半角，实际: {task_text}"
-        );
-        assert!(
-            !task_text.contains('：'),
-            "任务行是错误文案，不该混进全角冒号，实际: {task_text}"
-        );
-
-        // **进度行**：这里整条里一个分句冒号都没有（不嵌错误详情）。
-        let log = EventLog::new();
-        let (_ready_sink, sink) = sinks(&log);
-        finish_task(
-            &pool,
-            JOB_GENERATE,
-            task.id,
-            task_run::STATUS_FAILED,
-            "模型服务返回状态码 400",
-            "生成失败",
-            &sink,
-        )
-        .await;
-        let progress_text = log.last_terminal_progress();
-        assert!(
-            !progress_text.contains(": "),
-            "这条进度文案里不该有半角分句冒号（没有要分句的内容），实际: {progress_text}"
-        );
-        assert!(
-            !progress_text.contains('：'),
-            "这条进度文案里不该有全角分句冒号（没有要分句的内容），实际: {progress_text}"
         );
     }
 

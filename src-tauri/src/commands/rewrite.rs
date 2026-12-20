@@ -10,11 +10,12 @@
 //! 正文通道的分片是往编辑框里追加的，平台版本的片段往那儿一跑，
 //! 用户正在编辑的正文就被平台的稿子冲掉了。
 
-use crate::commands::article::{
-    api_key, create_generate_task, emit_terminal_progress, finish_task, write_task_result,
-    BUDGET_USAGE_LABEL, JOB_GENERATE,
+use crate::commands::article::{BUDGET_USAGE_LABEL, JOB_GENERATE};
+use crate::commands::job::{
+    self, create_generate_task, emit_terminal_progress, finish_task, write_task_result,
+    ProgressSink,
 };
-use crate::commands::job::{self, ProgressSink};
+use crate::commands::settings::api_key;
 use crate::domain::article;
 use crate::domain::ip_profile;
 use crate::domain::platform;
@@ -73,6 +74,25 @@ pub fn variant_chunk(
         delta: delta.to_string(),
         done,
     }
+}
+
+/// 构造平台改写的**分片出口**。
+///
+/// **抽成函数是为了能单测**：闭包捕获的 `task_id` / `article_id` / `platform`
+/// **写错了编译器不管**——它们只是被 move 进去的三个数。
+/// 而写错了的后果是「分片事件带着别的文章的 id」——
+/// 前端会把这一版拼到**别的文章**的卡片上（那一版看起来还挺正常）。
+///
+/// **没有护栏的时候，这个 bug 只在真机上前端才看得出来。**
+pub fn variant_chunk_sink(
+    task_id: i64,
+    article_id: i64,
+    platform: Platform,
+    emit: impl Fn(VariantChunk) + Send + Sync + 'static,
+) -> ChunkSink {
+    Arc::new(move |delta: &str| {
+        emit(variant_chunk(task_id, article_id, platform, delta, false));
+    })
 }
 
 /// 构造平台版本的完成回执。**纯函数**。
@@ -193,12 +213,13 @@ pub async fn rewrite_article<R: Runtime>(
         let sink: ProgressSink = Arc::new(move |p: Progress| {
             let _ = emit_app.emit(job::PROGRESS_EVENT, p);
         });
-        let emit_app2 = app.clone();
-        let chunk_sink: ChunkSink = Arc::new(move |delta: &str| {
-            let _ = emit_app2.emit(
-                VARIANT_EVENT,
-                variant_chunk(task_id, article_id, platform, delta, false),
-            );
+        // **分片出口抽成了函数**：闭包捕获的三个 id 写错了编译器不管，
+        // 抽出来才能单测（见 `variant_chunk_sink` 的注释）。
+        let chunk_sink: ChunkSink = variant_chunk_sink(task_id, article_id, platform, {
+            let emit_app2 = app.clone();
+            move |chunk: VariantChunk| {
+                let _ = emit_app2.emit(VARIANT_EVENT, chunk);
+            }
         });
         let emit_app3 = app.clone();
         let ready_sink: VariantReadySink = Arc::new(move |ready: &VariantReady| {
@@ -998,6 +1019,30 @@ mod tests {
             task_message.contains("400"),
             "原因要进任务行，实际: {task_message}"
         );
+    }
+
+    /// **分片事件里的 id 必须就是命令入参那三个**。
+    ///
+    /// **为什么要这条**：闭包捕获的三个数写错了编译器不管，
+    /// 而前端**靠 id 分流**——id 错了，那一版会被拼到**别的文章**的卡片上，
+    /// 看起来还挺正常，界面不会报任何错。
+    #[test]
+    fn the_chunk_sink_carries_the_command_arguments() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<VariantChunk>::new()));
+        let sink = variant_chunk_sink(11, 7, Platform::Zhihu, {
+            let seen = seen.clone();
+            move |c: VariantChunk| seen.lock().expect("锁").push(c)
+        });
+
+        sink("片段");
+
+        let chunks = seen.lock().expect("锁").clone();
+        assert_eq!(chunks.len(), 1, "应该只有一片: {chunks:?}");
+        assert_eq!(chunks[0].task_id, 11, "task id 必须是命令入参那个");
+        assert_eq!(chunks[0].article_id, 7, "文章 id 必须是命令入参那个");
+        assert_eq!(chunks[0].platform, Platform::Zhihu, "平台必须是命令入参那个");
+        assert_eq!(chunks[0].delta, "片段");
+        assert!(!chunks[0].done, "中间的分片不是最后一片");
     }
 
     #[test]

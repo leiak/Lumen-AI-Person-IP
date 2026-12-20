@@ -127,6 +127,25 @@ pub fn clear_api_key(settings: &Settings) -> Result<(), String> {
     keyring::delete_secret_if_exists(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user)
 }
 
+/// 取模型密钥。**取不到不算错**——本地模型往往不需要密钥。
+///
+/// **服务名用 Rust 侧的常量**，不用 `settings.llm.keyring_service`：
+/// 那个字段前端可写，照它取就等于允许 webview 把密钥写进任意凭据条目。
+/// 前端只能配**条目名**（`keyring_user`）。
+///
+/// **`pub(crate)`**：平台改写（`commands/rewrite.rs`）也要调模型，
+/// 取密钥的方式必须**只有这一处**——两处各写一遍，早晚会分叉。
+pub(crate) fn api_key(settings: &Settings) -> Option<String> {
+    match keyring::get_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user) {
+        Ok(k) if !k.trim().is_empty() => Some(k),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(error = %e, "读取模型密钥失败，按「没有密钥」处理");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
