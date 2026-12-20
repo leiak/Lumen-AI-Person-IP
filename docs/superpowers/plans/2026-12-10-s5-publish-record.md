@@ -151,6 +151,9 @@
 
 ## Task 1：迁移 004 + `task_run` 的 `cancelled` 状态
 
+> **本任务已完成**（commit `3ebac93`，复审修复 `7a0ddae`）。
+> 下面的代码块是**最终形态**——照着抄不会抄回旧写法。
+
 **Files:**
 - Create: `src-tauri/migrations/004_task_cancelled.sql`
 - Modify: `src-tauri/src/infra/db.rs`（`MIGRATIONS` 加第 4 条；`mod tests` 加一条测试）
@@ -181,13 +184,24 @@
     fn the_cancelled_status_is_accepted_after_the_migration() {
         let (_dir, pool) = temp_db();
         let conn = conn(&pool).expect("取连接");
-        conn.execute(
-            "INSERT INTO task_run (job, status) VALUES ('generate_article', 'cancelled')",
-            [],
-        )
-        .expect("cancelled 必须被 CHECK 接受");
+        let inserted = conn
+            .execute(
+                "INSERT INTO task_run (job, status) VALUES ('generate_article', 'cancelled')",
+                [],
+            )
+            .expect("cancelled 必须被 CHECK 接受");
+        // **断插入的行数**：若 INSERT 将来被改成 0 行的形式，
+        // 下面那句 `query_row` 会因「查无此行」而 panic——
+        // 失败信息是「读回状态」，而不是「插入没成功」，可读性差。
+        assert_eq!(inserted, 1, "插入必须真的写进去一行，实际: {inserted}");
+        // **不用硬编码 id = 1**：那依赖「空库首个自增 id 恰是 1」这个隐含前提。
+        let id = conn.last_insert_rowid();
         let status: String = conn
-            .query_row("SELECT status FROM task_run WHERE id = 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT status FROM task_run WHERE id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
             .expect("读回状态");
         assert_eq!(status, "cancelled", "状态必须原样存着");
     }
@@ -311,41 +325,181 @@ const ALL_STATUSES: [&str; 5] = [
     STATUS_CANCELLED,
 ];
 
-const TERMINAL_STATUSES: [&str; 3] = [STATUS_SUCCESS, STATUS_FAILED, STATUS_CANCELLED];
+/// 任务的**终态**（跑完了）。
+///
+/// **这是 `finish_if_not_finished` 允许的终态入参白名单**——
+/// 它管的是「**允许把任务写成哪些终态**」，不是「哪些行算已结束」。
+/// 后者由那条 UPDATE 自带的 `AND status IN ('queued','running')` 守卫管：
+/// 已结束的行**不再被改**。
+///
+/// **`cancelled` 在这里意味着**：取消是一个终态——
+/// `finish_if_not_finished` **接受**它（不会报「未知的任务终态」），
+/// 且**已经结束的行不再被改成别的终态**。
+///
+/// **为什么是 `pub`**：命令层要靠它判断「这个任务还能不能取消」
+/// （`commands/article.rs` 的 `is_terminal_status`）。
+/// **命令层自己再抄一份的话，domain 那边一加状态，命令层就会漏**——
+/// 漏掉的后果是「已取消的任务再点取消时不报『任务已经结束』」，
+/// 取消标记插进去后没人清，进程全局集合里的标记**永久泄漏**。
+pub const TERMINAL_STATUSES: [&str; 3] = [STATUS_SUCCESS, STATUS_FAILED, STATUS_CANCELLED];
 ```
 
-**注意**：`TERMINAL_STATUSES` 加了 `cancelled`——取消过的任务**不该**再被取消一次。
+**注意**：`TERMINAL_STATUSES` 加了 `cancelled`——**取消是一个终态**，
+`finish_if_not_finished` 接受它，且**已经结束的行不再被改成别的终态**
+（后者由那条 UPDATE 自带的 `AND status IN ('queued','running')` 守卫管）。
+**它管的是「允许把任务写成哪些终态」，不是「哪些行算已结束」**——
+这两件事是两份判据，别混成一句。
 
 3. `mod tests` 里加一条：
 
 ```rust
     /// **取消是一个独立状态，且是终态**。
     ///
-    /// **为什么要这条**：终审 P1-9——用户主动取消的任务原来写的是 failed，
-    /// 任务中心显示成红色「失败」。而 `TERMINAL_STATUSES` 漏了它的话，
-    /// 取消过的任务还能被取消一次（第二次取消会说「任务已经结束」吗？说不准）。
+    /// **对着后果断言，不对着实现细节断言**：
+    /// `TERMINAL_STATUSES` 是 `finish_if_not_finished` **允许的终态入参白名单**，
+    /// 所以「`cancelled` 是不是终态」这件事的**可测形态**是它的**后果**：
+    /// 1. `finish_if_not_finished(..., STATUS_CANCELLED, ...)` **被接受**（返回 `true`），
+    ///    且行上的 `status` 与 `message` 原样存着；
+    /// 2. 之后**再也不能**把这条任务改成别的终态（返回 `false`，行没被改）。
+    ///
+    /// **为什么第 1 条是「真实效果」**：白名单里没有 `cancelled` 时，
+    /// `finish_if_not_finished` 会**直接报错**（「未知的任务终态」）——
+    /// 不是「静默不生效」。断言「白名单里含某个值」只能证明
+    /// 「有人把那个值写进了那个数组」；断言「调用返回 `Ok(true)` 且行真的变了」
+    /// 才证明了**系统行为**。
+    ///
+    /// **为什么第 2 条也要断**：取消过的任务不该再被改成别的终态
+    /// （比如 panic 处理器把它改回 failed）。
+    /// 这一条守的是那条 UPDATE 自带的 `AND status IN ('queued','running')` 守卫。
     #[test]
-    fn the_cancelled_status_is_a_terminal_state() {
+    fn finish_if_not_finished_accepts_cancelled_and_then_keeps_it_terminal() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
         let t = start(&conn, "generate_article").expect("建任务");
-        finish(&conn, t.id, STATUS_CANCELLED, Some("生成已取消")).expect("标成已取消");
+
+        // 第一次：取消**必须被接受**。
+        let changed =
+            finish_if_not_finished(&conn, t.id, STATUS_CANCELLED, Some("生成已取消"))
+                .expect("取消是终态，不该报「未知的任务终态」");
+        assert!(changed, "取消必须被接受并真的改写了这行");
         let after = get(&conn, t.id).expect("读回任务");
         assert_eq!(after.status, STATUS_CANCELLED, "状态必须原样存着");
-        assert!(
-            TERMINAL_STATUSES.contains(&after.status.as_str()),
-            "cancelled 必须是终态: {TERMINAL_STATUSES:?}"
+        assert_eq!(
+            after.message.as_deref(),
+            Some("生成已取消"),
+            "文案必须原样存着"
+        );
+
+        // 第二次：**已取消的任务不该再被改成别的终态**。
+        let changed_again = finish_if_not_finished(&conn, t.id, STATUS_FAILED, Some("生成失败"))
+            .expect("改写不该报错");
+        assert!(!changed_again, "已取消的任务不该被改成别的终态");
+        let after_again = get(&conn, t.id).expect("读回任务");
+        assert_eq!(after_again.status, STATUS_CANCELLED, "状态不该被改");
+        assert_eq!(
+            after_again.message.as_deref(),
+            Some("生成已取消"),
+            "文案不该被改"
         );
     }
 ```
+
+4. `mod tests` 里**再**加一条**对称守卫**（DB 侧的 CHECK 清单 ↔ Rust 侧的 `ALL_STATUSES`）：
+
+```rust
+    /// 从 `task_run` 的建表 SQL 里解析出 `status` 的 CHECK 允许值。
+    ///
+    /// **只认 `status IN ('a','b',...)` 这一种形状**：SQL 的 CHECK 表达式
+    /// 有无数种写法，这里只处理迁移里实际用的那一种。
+    /// 形状变了就**解析不出值**（下面直接 `expect` 炸掉），
+    /// 而不是解析出一个空列表、把断言悄悄放过。
+    fn status_check_values(ddl: &str) -> Vec<&str> {
+        const MARKER: &str = "status IN (";
+        let start = ddl
+            .find(MARKER)
+            .expect("task_run 的建表 SQL 里应有 status IN (...)")
+            + MARKER.len();
+        let rest = &ddl[start..];
+        let end = rest.find(')').expect("status IN (...) 没有闭合的右括号");
+        rest[..end]
+            .split(',')
+            .map(|s| s.trim().trim_matches('\''))
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    /// **`task_run` 的 CHECK 允许值与 Rust 侧的 `ALL_STATUSES` 必须逐项相等**。
+    ///
+    /// **为什么要这条**：DB 侧的 `CHECK (status IN (...))` 与 Rust 侧的
+    /// `ALL_STATUSES` 是**两份各自写下的清单**，中间**没有任何连接**——
+    /// 往 CHECK 里多加一个值而忘了改 Rust（或反过来），
+    /// **没有任何测试会红**，问题要等到运行时才炸：
+    /// 往 CHECK 里加了值而 Rust 没加 → 那个值在 Rust 侧写不进去；
+    /// Rust 加了值而 CHECK 没加 → 插库时被 SQLite 拒绝，
+    /// 用户看到的是一段英文的约束报错。
+    ///
+    /// **两个方向都要断**：DB 里有而 Rust 里没有的（有人多写了 CHECK 值），
+    /// 以及 Rust 里有而 DB 里没有的（有人忘了改迁移），**都要红**。
+    ///
+    /// **为什么这条测试放在 domain 层**：依赖方向是 **domain → infra**，
+    /// `infra/db.rs` 引用不了 domain 的常量；反过来 domain 可以读 infra 的库。
+    /// （`infra/db.rs` 里已有同型的 `the_platform_check_values_match_the_rust_side`，
+    /// 那里读的是 `models::Platform`，不涉及 domain。）
+    ///
+    /// **迁移文件不许改**：这里只读现状。
+    #[test]
+    fn the_task_run_status_check_matches_the_rust_side() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let ddl: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='task_run'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("读 task_run 的建表 SQL");
+        let db_values = status_check_values(&ddl);
+        let rust_values = super::ALL_STATUSES.to_vec();
+
+        // **两个方向都要断**：DB 多出来的、Rust 多出来的。
+        let db_only: Vec<&&str> = db_values
+            .iter()
+            .filter(|v| !rust_values.contains(*v))
+            .collect();
+        let rust_only: Vec<&&str> = rust_values
+            .iter()
+            .filter(|v| !db_values.contains(*v))
+            .collect();
+        assert!(
+            db_only.is_empty() && rust_only.is_empty(),
+            "task_run 的 CHECK 允许值与 Rust 侧的 ALL_STATUSES 不一致：\
+             两份清单要同时改（改迁移 + 改 ALL_STATUSES + 改这条断言）。\
+             DB 多出来: {db_only:?}；Rust 多出来: {rust_only:?}"
+        );
+    }
+```
+
+**为什么它放在 domain 层**：依赖方向是 **domain → infra**，
+`infra/db.rs` 引用不了 domain 的常量（仓库的分层约定；实际上 infra 对 domain 的引用数是 0）。
+反过来 domain 可以读 infra 的库。
+（`infra/db.rs` 里已有同型的 `the_platform_check_values_match_the_rust_side`，
+那里读的是 `models::Platform`，不涉及 domain。）
+
+**它按「集合」比，不按顺序比**：两张清单都是**无序白名单**，顺序无语义。
 
 **`temp_pool()` 这个 helper 在 `domain/task_run.rs` 里可能不叫这个名字**——先读一眼该文件的 `mod tests` 开头，用**它已有的** helper 名（别新造一个同义 helper）。
 
 - [ ] **Step 5：变异验证（硬门禁）**
 
 1. 把 `004_task_cancelled.sql` 里的 `'cancelled'` 从 CHECK 里删掉 → Step 1 那条测试必须**红**；
-2. 把 `ALL_STATUSES` 里的 `STATUS_CANCELLED` 删掉 → Step 4 那条测试必须**红**；
-3. 把 `TERMINAL_STATUSES` 里的 `STATUS_CANCELLED` 删掉 → Step 4 那条测试必须**红**。
+2. 把 `ALL_STATUSES` 里的 `STATUS_CANCELLED` 删掉 → 对称守卫那条测试必须**红**；
+3. 把 `TERMINAL_STATUSES` 里的 `STATUS_CANCELLED` 删掉 → Step 4 那条测试必须**红**；
+4. 把 004 的搬运语句漏掉一列（比如 `message`）→ v1 升级那条测试必须**红**；
+5. 把 004 的 `CREATE INDEX idx_taskrun_started` 改名 → 索引那条测试必须**红**。
+
+**（本任务实际做完的是第 1–5 条；第 4、5 条要配下面这两条测试：
+一条在 `infra/db.rs` 的 v1 fixture 里加一行 `task_run`（`attempt` / `started_at` 显式写 NULL）
+并在升级后逐列断言原样；一条断言迁移后 `idx_taskrun_started` 确实存在且列是 `started_at`。）**
 
 每条都用 **`cp` 备份 → 改 → 跑 → `cp` 还原 → `diff` 逐字一致**。**不许 `git checkout --`，不许删断言。**
 
