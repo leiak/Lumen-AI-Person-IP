@@ -590,7 +590,8 @@ impl WriteLock<'_> {
     /// 排查方向会被带偏。（`Drop` 里吞掉是必须的：析构里 panic 会炸进程。）
     ///
     /// **`released` 只在放锁成功后才置位**：失败时事务可能还开着，
-    /// 让 `Drop` 再试一次回滚。
+    /// 让 `Drop` 再试一次回滚——`Drop` 那次也失败的话，
+    /// 事务就留到**连接关闭**时才回滚。
     pub fn release(&mut self) -> Result<(), String> {
         self.conn
             .execute_batch("ROLLBACK;")

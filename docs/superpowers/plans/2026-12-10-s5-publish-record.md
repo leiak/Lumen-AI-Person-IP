@@ -1163,7 +1163,8 @@ impl WriteLock<'_> {
     /// 排查方向会被带偏。（`Drop` 里吞掉是必须的：析构里 panic 会炸进程。）
     ///
     /// **`released` 只在放锁成功后才置位**：失败时事务可能还开着，
-    /// 让 `Drop` 再试一次回滚。
+    /// 让 `Drop` 再试一次回滚——`Drop` 那次也失败的话，
+    /// 事务就留到**连接关闭**时才回滚。
     pub fn release(&mut self) -> Result<(), String> {
         self.conn
             .execute_batch("ROLLBACK;")
@@ -1240,7 +1241,7 @@ pub mod test_support;
 | `collector.rs` | `COMMIT;`（**在另一个线程里提交**——所以用不了 `hold_write_lock` 那种带析构的守卫：守卫借着连接，借用搬不进线程） | `test_support::commit(&blocker)` |
 | `collector.rs` | `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`（`tiny_pool` 的 `with_init` 闭包里） | **整个闭包换成 `test_support::init_connection`**（`.with_init(test_support::init_connection)`）——那个闭包的类型是 `Fn(&mut Connection) -> Result<(), rusqlite::Error>`，所以这个后门的错误类型也必须是 `rusqlite::Error` |
 | `source_config.rs` | `INSERT INTO ip_profile ...` | `test_support::insert_ip_profile(conn)` |
-| `source_config.rs` | `INSERT INTO material (ip_id, source, source_id, title, fingerprint)` | `test_support::insert_material_with(conn, 1, "rss", Some(saved.id), "标题", Some("fp1"))` |
+| `source_config.rs` | `INSERT INTO material (ip_id, source, source_id, title, fingerprint)` | `test_support::insert_material_with(conn, ip_id, "rss", Some(saved.id), "标题", Some("fp1"))`（`ip_id` 取 `insert_ip_profile` 的返回值，**不硬写 1**） |
 | `source_config.rs` | `UPDATE source_config SET weight = NULL WHERE id = ?1` | `test_support::set_source_config_weight_null(conn, id)` |
 | `ip_profile.rs` | `UPDATE ip_profile SET updated_at = '2000-01-01 00:00:00'` | `test_support::set_ip_updated_at(conn, id, "2000-01-01 00:00:00")` |
 | `ip_profile.rs` | `DROP TABLE ip_profile` | `test_support::drop_table(conn, "ip_profile")` |
