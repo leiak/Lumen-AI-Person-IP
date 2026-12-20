@@ -675,7 +675,9 @@ mod tests {
             },
         )
         .expect("建文章");
-        let task_id = task_run::start_with_id(&c, 9101, JOB_GENERATE)
+        // **这个 id 不能与 `commands/article.rs` 的 `NEXT_TEST_TASK_ID` 撞号**
+        // ——取消标记是进程级全局集合，撞号会让两个用例互相串味。
+        let task_id = task_run::start_with_id(&c, 19101, JOB_GENERATE)
             .expect("建任务")
             .id;
         (article.id, task_id)
