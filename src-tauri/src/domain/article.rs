@@ -25,13 +25,17 @@ pub const STATUS_ARCHIVED: &str = "archived";
 /// **为什么状态值是英文的、文案却是中文的**：库里存的是机器值
 /// （`draft` / `approved` / `published` / `archived`），
 /// 用户看到的是中文。两边对不上时用户会以为程序坏了。
-pub fn status_label(status: &str) -> &'static str {
+///
+/// **兜底把原值带上**（`未知状态（xxx）`）：只回一句「未知状态」的话，
+/// 用户既不知道出了什么事、也没法把它报给我们——
+/// 那正是这个函数要避免的「以为程序坏了」。
+pub fn status_label(status: &str) -> String {
     match status {
-        STATUS_DRAFT => "草稿",
-        STATUS_APPROVED => "已批准",
-        STATUS_PUBLISHED => "已发布",
-        STATUS_ARCHIVED => "已归档",
-        _ => "未知状态",
+        STATUS_DRAFT => "草稿".to_string(),
+        STATUS_APPROVED => "已批准".to_string(),
+        STATUS_PUBLISHED => "已发布".to_string(),
+        STATUS_ARCHIVED => "已归档".to_string(),
+        other => format!("未知状态（{other}）"),
     }
 }
 
@@ -157,6 +161,26 @@ pub fn update_draft(
     get(conn, id)
 }
 
+/// 读一篇文章当前的状态。
+///
+/// **「查无此行」与「数据库真出错」是两回事**：
+/// 前者说明文章不存在，后者是故障。两者报同一句「文章不存在」
+/// 是**对用户说假话**——真出错了，用户会以为文章被删了，
+/// 而真正的错误被丢掉。
+///
+/// **`Ok(None)` = 文章不存在**；`Err` = 数据库真出错。
+fn read_status(conn: &rusqlite::Connection, article_id: i64) -> Result<Option<String>, String> {
+    match conn.query_row(
+        "SELECT status FROM article WHERE id = ?1",
+        params![article_id],
+        |r| r.get(0),
+    ) {
+        Ok(s) => Ok(Some(s)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(format!("读取文章状态失败: {}", brief_db_error(&e))),
+    }
+}
+
 /// **批准**一篇文章（`draft → approved`）。
 ///
 /// **只进不退**：已经是「已批准」的再批准一次是**幂等**的
@@ -165,6 +189,10 @@ pub fn update_draft(
 /// 以为这篇还能改，而它已经发出去了。
 ///
 /// **`updated_at` 必须显式写**：状态变了，文章也就变了。
+///
+/// **「文章不存在」与「数据库出错」报的是两句不同的话**：
+/// 前者说「文章不存在，可能已被删除」，后者说「读取文章状态失败: …」。
+/// 混成一句就是**对用户说假话**。
 pub fn approve(conn: &DbConn, article_id: i64) -> Result<Article, String> {
     let n = conn
         .execute(
@@ -175,17 +203,22 @@ pub fn approve(conn: &DbConn, article_id: i64) -> Result<Article, String> {
         .map_err(|e| format!("批准文章失败: {}", brief_db_error(&e)))?;
     if n == 0 {
         // **没改到行**：要么文章不存在，要么状态不是草稿。
-        // `get` 会把「不存在」变成一句中文（「文章不存在」）。
-        let current = get(conn, article_id)?;
-        // **已经是「已批准」**：**幂等**——返回那一份，**不报错**
-        // （界面上那个按钮可能连点两下，报错反而吓人）。
-        if current.status == STATUS_APPROVED {
-            return Ok(current);
+        match read_status(conn, article_id)? {
+            // **文章不存在**。
+            None => return Err("文章不存在，可能已被删除".to_string()),
+            // **已经是「已批准」**：**幂等**——返回那一份，**不报错**
+            // （界面上那个按钮可能连点两下，报错反而吓人）。
+            Some(s) if s == STATUS_APPROVED => return get(conn, article_id),
+            // **「已发布」**：倒退——把它退回「已批准」等于让用户
+            // 以为这篇还能改，而它已经发出去了。
+            Some(s) if s == STATUS_PUBLISHED => {
+                return Err("文章已发布，不能再改状态".to_string())
+            }
+            // **别的状态**（比如「已归档」）：说清当前是什么。
+            Some(s) => {
+                return Err(format!("文章当前是「{}」，不能批准", status_label(&s)))
+            }
         }
-        return Err(match current.status.as_str() {
-            STATUS_PUBLISHED => "文章已发布，不能再改状态".to_string(),
-            other => format!("文章当前是「{}」，不能批准", status_label(other)),
-        });
     }
     get(conn, article_id)
 }
@@ -196,6 +229,10 @@ pub fn approve(conn: &DbConn, article_id: i64) -> Result<Article, String> {
 /// 「已发布」是「用户确认发出去了」这个事实，
 /// 而「批准」才是用户说「可以发」的那一步。跳过它，
 /// 「已批准」这个状态就没有意义了。
+///
+/// **再标一次会报错**（**不像 `approve` 那样幂等**）：
+/// 已经是「已发布」的文章再标一次，报「文章已经是「已发布」」。
+/// **调用方要先查状态**（Task 4 的 `upsert` 就是这么做的）。
 ///
 /// **收 `&rusqlite::Connection` 而不是 `&DbConn`**：它要能进
 /// `domain::publish_record` 的那把事务——「写发布记录」与
@@ -211,15 +248,12 @@ pub fn mark_published(conn: &rusqlite::Connection, article_id: i64) -> Result<()
         .map_err(|e| format!("标记文章已发布失败: {}", brief_db_error(&e)))?;
     if n == 0 {
         // **没改到行**：要么文章不存在，要么状态不是「已批准」。
-        let status: Option<String> = conn
-            .query_row(
-                "SELECT status FROM article WHERE id = ?1",
-                params![article_id],
-                |r| r.get(0),
-            )
-            .ok();
-        return Err(match status {
+        return Err(match read_status(conn, article_id)? {
             None => "文章不存在，可能已被删除".to_string(),
+            // **已经是「已发布」**：说清楚是「已经」——
+            // 别写成「不能标成已发布」，那句话读起来像
+            // 「已发布的文章不能标成已发布」，自相矛盾。
+            Some(s) if s == STATUS_PUBLISHED => "文章已经是「已发布」".to_string(),
             Some(s) => format!("文章当前是「{}」，不能标成已发布", status_label(&s)),
         });
     }
@@ -963,13 +997,12 @@ mod tests {
         );
     }
 
-    /// **批准是「草稿 → 已批准」，而且只进不退**。
+    /// **批准是「草稿 → 已批准」，而且再批准一次是幂等的**。
     ///
-    /// **为什么要钉「只进不退」**：状态机一旦能倒退，
-    /// 「已批准」这个状态就没有意义了——用户看到「已批准」，
-    /// 不知道那是「现在能发」还是「曾经能发」。
+    /// **为什么要钉「幂等」**：界面上那个按钮可能连点两下，
+    /// 第二次报错反而吓人——用户会以为第一次其实没成。
     #[test]
-    fn approving_moves_a_draft_to_approved_and_never_backwards() {
+    fn approving_a_draft_moves_it_to_approved_and_is_idempotent() {
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
         let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
@@ -1000,6 +1033,36 @@ mod tests {
         );
     }
 
+    /// **不存在的文章不许批准**——而且要说清是「不存在」。
+    #[test]
+    fn approving_an_article_that_does_not_exist_is_refused() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+
+        let err = approve(&c, 999_999).expect_err("不存在的文章不许批准");
+        assert!(
+            err.contains("不存在"),
+            "错误文案要说清是文章不存在: {err}"
+        );
+    }
+
+    /// **「已归档」的文章不许批准**——归档是「不再发了」。
+    #[test]
+    fn an_archived_article_cannot_be_approved() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let mut a = draft(ip_id, "标题");
+        a.status = STATUS_ARCHIVED.to_string();
+        let a = insert(&c, &a).expect("写入");
+
+        let err = approve(&c, a.id).expect_err("已归档不许批准");
+        assert!(
+            err.contains("已归档"),
+            "错误文案要说清文章当前是什么状态: {err}"
+        );
+    }
+
     /// **「草稿」不能直接标成「已发布」**。
     ///
     /// **为什么要这条**：「已发布」是「用户确认发出去了」这个事实，
@@ -1019,6 +1082,36 @@ mod tests {
         );
     }
 
+    /// **不存在的文章不许标成已发布**。
+    #[test]
+    fn marking_a_missing_article_as_published_is_refused() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+
+        let err = mark_published(&c, 999_999).expect_err("不存在的文章不许标成已发布");
+        assert!(
+            err.contains("不存在"),
+            "错误文案要说清是文章不存在: {err}"
+        );
+    }
+
+    /// **「已发布」的文章再标一次要报错，但文案不许自相矛盾**。
+    #[test]
+    fn marking_a_published_article_as_published_again_says_so_plainly() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let a = insert(&c, &draft(ip_id, "标题")).expect("写入");
+        approve(&c, a.id).expect("批准");
+        mark_published(&c, a.id).expect("标成已发布");
+
+        let err = mark_published(&c, a.id).expect_err("已发布不许再标一次");
+        assert!(
+            err.contains("已经是「已发布」"),
+            "文案要一眼看出是「已经是已发布」，而不是「不能标成已发布」: {err}"
+        );
+    }
+
     /// **状态的中文名**：库里存的是英文机器值，用户看到的是中文。
     #[test]
     fn the_status_labels_are_chinese() {
@@ -1026,6 +1119,13 @@ mod tests {
         assert_eq!(status_label(STATUS_APPROVED), "已批准");
         assert_eq!(status_label(STATUS_PUBLISHED), "已发布");
         assert_eq!(status_label(STATUS_ARCHIVED), "已归档");
-        assert_eq!(status_label("瞎写的"), "未知状态");
+    }
+
+    /// **对不上的状态要把原值带上**：只回一句「未知状态」，
+    /// 用户既不知道出了什么事、也没法把它报给我们——
+    /// 那正是 `status_label` 要避免的「以为程序坏了」。
+    #[test]
+    fn an_unknown_status_is_reported_with_its_raw_value() {
+        assert_eq!(status_label("瞎写的"), "未知状态（瞎写的）");
     }
 }
