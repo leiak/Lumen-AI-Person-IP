@@ -1134,7 +1134,7 @@ mod tests {
                 "https://example.com/feed.xml",
                 true,
             )
-            .expect("插入停用源");
+            .expect("插入源");
             test_support::set_source_config_enabled(&c, id, false).expect("停用源");
         }
 

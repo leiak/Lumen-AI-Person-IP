@@ -850,7 +850,7 @@ mod tests {
 
         // **给线程一点时间**：让它们的 SELECT 落在写锁持有期间。
         std::thread::sleep(std::time::Duration::from_millis(300));
-        lock.release();
+        lock.release().expect("释放写锁");
 
         for h in handles {
             h.join().expect("线程不该 panic").expect("应存得住");

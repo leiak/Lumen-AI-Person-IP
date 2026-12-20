@@ -575,7 +575,7 @@ git commit -m "feat(task): task_run 加 cancelled 状态——用户主动取消
 //!
 //! **为什么有这一层**：硬约束是「SQL 只出现在 `domain/**`」，
 //! 而测试要造数据（插一行人设、插一篇文章、写一列坏 JSON……）——
-//! 这些 SQL 以前散在 `domain/<实体>.rs` 的 `mod tests` 与 `src-tauri/tests/**` 里，
+//! 这些 SQL 原本散在 `domain/<实体>.rs` 的 `mod tests` 与 `src-tauri/tests/**` 里，
 //! 等于把「业务 SQL 归 domain」这条约定漏了个窟窿。
 //!
 //! **它住在 domain 层**：`domain/**` 不许 `use tauri::`，这一层也不引入任何 Tauri 依赖。
@@ -779,6 +779,10 @@ pub fn set_material_used_count_null(
 }
 
 /// 读回一条素材的使用次数。
+///
+/// **列里是 NULL 时这次读会失败**（`i64` 装不下 NULL，rusqlite 报
+/// `InvalidColumnType`）——这正是「NULL 与 0 不是一回事」的证据：
+/// 存着 0 读得出 0，存着 NULL 读不出来。
 pub fn material_used_count(conn: &rusqlite::Connection, id: i64) -> Result<i64, String> {
     conn.query_row(
         "SELECT used_count FROM material WHERE id = ?1",
@@ -788,13 +792,19 @@ pub fn material_used_count(conn: &rusqlite::Connection, id: i64) -> Result<i64, 
     .map_err(|e| fail(&e, "读素材使用次数失败"))
 }
 
-/// 读回**某个人设下全部素材**的使用次数。
+/// 读回**某个人设下第一条**素材的使用次数。
+///
+/// **多行时只返回第一行，不做聚合**：要逐条断言就用按 id 读的
+/// [`material_used_count`]。
+///
+/// **跟 [`set_material_used_count_by_ip`] 是故意配对的**：那条把这个人设下
+/// **所有**素材都改成同一个值，所以读第一条就够了。
 pub fn material_used_count_by_ip(
     conn: &rusqlite::Connection,
     ip_id: i64,
 ) -> Result<i64, String> {
     conn.query_row(
-        "SELECT used_count FROM material WHERE ip_id = ?1",
+        "SELECT used_count FROM material WHERE ip_id = ?1 ORDER BY id LIMIT 1",
         params![ip_id],
         |r| r.get(0),
     )
@@ -1147,9 +1157,19 @@ impl WriteLock<'_> {
     ///
     /// **为什么需要**：并发那条测试要让「持有写锁」与「别的线程在排队」
     /// **同时成立**一段时间，然后放锁让排队的那几个写进去。
-    pub fn release(&mut self) {
-        let _ = self.conn.execute_batch("ROLLBACK;");
+    ///
+    /// **放锁失败要报错，不许吞掉**：这是显式调用，失败必须被调用方看见——
+    /// 否则测试会表现成「后续语句 database is locked / 超时」，
+    /// 排查方向会被带偏。（`Drop` 里吞掉是必须的：析构里 panic 会炸进程。）
+    ///
+    /// **`released` 只在放锁成功后才置位**：失败时事务可能还开着，
+    /// 让 `Drop` 再试一次回滚。
+    pub fn release(&mut self) -> Result<(), String> {
+        self.conn
+            .execute_batch("ROLLBACK;")
+            .map_err(|e| fail(&e, "释放写锁失败"))?;
         self.released = true;
+        Ok(())
     }
 }
 
@@ -1200,7 +1220,7 @@ pub mod test_support;
 | `article.rs` | `UPDATE article SET status = 'archived'` | `test_support::set_article_status(conn, id, "archived")` |
 | `article.rs` | `UPDATE article SET variants = ?1, updated_at = ...`（写坏 JSON） | `test_support::set_article_variants_raw(conn, id, "{这不是 json")` |
 | `article.rs` | `SELECT variants FROM article WHERE id = ?1` | `test_support::article_variants_raw(conn, id)` |
-| `article.rs` | 另一个连接 `BEGIN IMMEDIATE;` / `ROLLBACK;` | `test_support::hold_write_lock(&blocker)`（中途放锁用 `lock.release()`） |
+| `article.rs` | 另一个连接 `BEGIN IMMEDIATE;` / `ROLLBACK;` | `test_support::hold_write_lock(&blocker)`（中途放锁用 `lock.release().expect("释放写锁")`） |
 | `task_run.rs` | `UPDATE task_run SET attempt = NULL`（2 处：424/583） | `test_support::set_task_attempt_null(conn, id)` |
 | `task_run.rs` | `UPDATE task_run SET started_at = datetime(...'-1 day'...)` | `test_support::set_task_started_yesterday(conn, id)` |
 | `task_run.rs` | `SELECT sql FROM sqlite_master WHERE type='table' AND name='task_run'`（对称守卫那条测试要读**实际**建表 SQL） | `test_support::table_create_sql(conn, "task_run")` |

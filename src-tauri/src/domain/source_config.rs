@@ -552,8 +552,8 @@ mod tests {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
         let saved = save(&pool, &source()).expect("保存源");
-        test_support::insert_ip_profile(&conn).expect("插入人设");
-        test_support::insert_material_with(&conn, 1, "rss", Some(saved.id), "标题", Some("fp1"))
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
+        test_support::insert_material_with(&conn, ip_id, "rss", Some(saved.id), "标题", Some("fp1"))
             .expect("插入素材");
         let err = delete(&pool, saved.id).unwrap_err();
         assert!(err.contains("素材"), "实际: {err}");
