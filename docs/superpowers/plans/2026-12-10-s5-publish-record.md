@@ -127,16 +127,25 @@
 | 1 | 迁移 004 + `task_run` 的 `cancelled` 状态 | — |
 | 2 | `domain/test_support.rs`：造数的统一入口 + domain 层裸 SQL 搬迁 | 1 |
 | 3 | `src-tauri/tests/**` 的裸 SQL 搬迁 | 2 |
-| 4 | `domain/publish_record.rs`：回填 upsert + 列表 + 平台校验 | — |
-| 5 | `domain/article.rs`：状态流转 `draft → approved → published` | 4 |
-| 6 | `commands/publish.rs`：3 个命令 + 取消语义 | 5 |
-| 7 | 「文章已修改」守卫（`save_variant` 的陈旧比对） | 5 |
+| 4 | `domain/publish_record.rs`：回填 upsert + 列表 + 平台校验 | 2、**5** |
+| 5 | `domain/article.rs`：状态流转 `draft → approved → published` | 2 |
+| 6 | `commands/publish.rs`：3 个命令 + 取消语义 | 4、5 |
+| 7 | 「文章已修改」守卫（`save_variant` 的陈旧比对） | 2、5 |
 | 8 | 命令层公共 helper 搬家 + 分片闭包的 id 传递护栏 | 6 |
 | 9 | 模型服务错误文案 + 日志截断 | — |
 | 10 | 前端 API + store + 类型（`publish`）+ `hasChinese` 收一处 | 6 |
 | 11 | 发布管理页 + 创作台状态流转 + 任务中心轮询与 `cancelled` 显示 | 10 |
 | 12 | 前端小修：死代码与用例名 | 10 |
 | 13 | 验收：门禁 + 真机 + 更新总览与推迟项登记 | 1–12 |
+
+**执行顺序：Task 5 排在 Task 4 前面**（本文件里的编号是**文档顺序**，不是执行顺序）。
+
+**为什么**：Task 4 的 `domain/publish_record.rs` 要用 Task 5 才有的
+`article::STATUS_APPROVED` / `article::status_label` / `article::mark_published`
+——少了它们，Task 4 **编译不过**。
+反方向没有依赖：Task 5 只需要 Task 2 的 `domain::test_support`。
+
+**所以实际执行顺序是**：1 → 2 → 3 → **5 → 4** → 6 → 7 → 8 → 9 → 10 → 11 → 12 → 13。
 
 ---
 
@@ -440,16 +449,19 @@ pub fn set_ip_updated_at(
 
 /// 建一个测试采集源，返回它的 id。
 ///
-/// **默认启用**（`enabled` 列的默认值是 1）。
+/// **`enabled` 要显式传**：有一条测试要验的正是
+/// 「实体 `Default` 的 `enabled = true` 能被数据库的 CHECK 接受」——
+/// 靠列的默认值蒙混过关就等于没验。
 pub fn insert_source_config(
     conn: &rusqlite::Connection,
     kind: &str,
     name: &str,
     url: &str,
+    enabled: bool,
 ) -> Result<i64, String> {
     conn.execute(
-        "INSERT INTO source_config (kind, name, url) VALUES (?1, ?2, ?3)",
-        params![kind, name, url],
+        "INSERT INTO source_config (kind, name, url, enabled) VALUES (?1, ?2, ?3, ?4)",
+        params![kind, name, url, enabled],
     )
     .map_err(|e| fail(&e, "插入测试采集源失败"))?;
     Ok(conn.last_insert_rowid())
@@ -845,13 +857,17 @@ pub fn set_task_started_yesterday(
 // ---------- 评论 ----------
 
 /// 建一条评论，返回它的 id。
+///
+/// **`sentiment` / `intent` / `topic` 收 `Option<&str>`**：
+/// 那三列的默认值是 `None`（走 SQL NULL），
+/// 而「有没有传」正是那条测试要验的东西——传 `&str` 就验不到了。
 pub fn insert_comment(
     conn: &rusqlite::Connection,
     record_id: i64,
     content: &str,
-    sentiment: &str,
-    intent: &str,
-    topic: &str,
+    sentiment: Option<&str>,
+    intent: Option<&str>,
+    topic: Option<&str>,
 ) -> Result<i64, String> {
     conn.execute(
         "INSERT INTO comment (record_id, content, sentiment, intent, topic)
@@ -946,7 +962,7 @@ pub mod test_support;
 | `article.rs` | 另一个连接 `BEGIN IMMEDIATE;` / `ROLLBACK;` | `test_support::hold_write_lock(&blocker)`（中途放锁用 `lock.release()`） |
 | `task_run.rs` | `UPDATE task_run SET attempt = NULL`（2 处：424/583） | `test_support::set_task_attempt_null(conn, id)` |
 | `task_run.rs` | `UPDATE task_run SET started_at = datetime(...'-1 day'...)` | `test_support::set_task_started_yesterday(conn, id)` |
-| `material.rs` | `INSERT INTO source_config (kind, name, url)` | `test_support::insert_source_config(conn, "rss", "测试源", "https://a.com/feed")` |
+| `material.rs` | `INSERT INTO source_config (kind, name, url)` | `test_support::insert_source_config(conn, "rss", "测试源", "https://a.com/feed", true)` |
 | `material.rs` | `INSERT INTO ip_profile ...`（3 处：366/469/642） | `test_support::insert_ip_profile(conn)`；**名字不同的那两处**用 `insert_ip_profile_with(conn, "测试2", "技术", "人设2")` |
 | `material.rs` | `UPDATE material SET used_count = 7 WHERE ip_id = ?1` | `test_support::set_material_used_count_by_ip(conn, ip_id, 7)` |
 | `material.rs` | `SELECT used_count FROM material WHERE ip_id = ?1` | `test_support::material_used_count_by_ip(conn, ip_id)` |
@@ -955,7 +971,7 @@ pub mod test_support;
 | `material.rs` | `UPDATE material SET used_count = NULL WHERE id = ?1`（2 处：939/968） | `test_support::set_material_used_count_null(conn, id)` |
 | `material.rs` | `SELECT used_count FROM material WHERE id = ?1` | `test_support::material_used_count(conn, id)` |
 | `collector.rs` | `INSERT INTO ip_profile ...` | `test_support::insert_ip_profile(conn)` |
-| `collector.rs` | `INSERT INTO source_config (kind, name, url)`（2 处：535/1142） | `test_support::insert_source_config(conn, "rss", 名字, "https://example.com/feed.xml")`；**停用那个**（1142）在插完之后补一句 `set_source_config_enabled(conn, id, false)` |
+| `collector.rs` | `INSERT INTO source_config (kind, name, url)`（2 处：535/1142） | `test_support::insert_source_config(conn, "rss", 名字, "https://example.com/feed.xml", true)`；**停用那个**（1142）在插完之后补一句 `set_source_config_enabled(conn, id, false)` |
 | `collector.rs` | `UPDATE source_config SET enabled = 0 WHERE id = ?1` | `test_support::set_source_config_enabled(conn, id, false)` |
 | `collector.rs` | `DELETE FROM source_config WHERE id = ?1` | `test_support::delete_source_config(conn, id)` |
 | `source_config.rs` | `INSERT INTO ip_profile ...` | `test_support::insert_ip_profile(conn)` |
@@ -987,6 +1003,11 @@ pub mod test_support;
 3. **`article.rs` / `material.rs` / `collector.rs` 里的 `seed_ip()` helper**
    **删掉**（改用 `test_support::insert_ip_profile`）。`collector.rs` 的
    `seed_source()` 也删掉（改用 `test_support::insert_source_config`）。
+   **每个被改的文件的 `mod tests` 里要加一行 `use crate::domain::test_support;`**
+   ——`use super::*;` 只带进**父模块自己的** `use`，带不进**兄弟模块**的，
+   不加这一行，`test_support::insert_ip_profile` 会「找不到名字」。
+   **调用点一律写全路径 `test_support::xxx(...)`**（不要 `use` 成短名），
+   六个文件里的写法才一致。
 
 **搬完之后自查**（`mod tests` 里应该一处 SQL 都不剩）：
 
@@ -1102,11 +1123,11 @@ git commit -m "refactor(test): 造数统一进 domain/test_support.rs——domai
 | `INSERT INTO comment (record_id, content, sentiment, intent, topic) VALUES (?,?,?,?,?)` | `test_support::insert_comment(&conn, comment.record_id, &comment.content, None, None, None)` |
 | `SELECT created_at FROM article WHERE id = 1` | `test_support::article_created_at(&conn, 1)` |
 
-**三处签名要跟着改**（Task 2 的 `test_support` 必须提供这三个形状）：
+**三个签名 Task 2 已经按最终形状写好了**（本任务**不用**再改 `domain/test_support.rs`）：
 
-1. `insert_source_config` **多一个 `enabled: bool` 参数**——`SourceConfig::default()` 的 `enabled` 是 `true`，而那正是这条测试要验的 CHECK 值，不能靠列的默认值蒙混过关。**Task 2 里那个不带 `enabled` 的调用点（`material.rs` / `collector.rs`）改成传 `true`。**
+1. `insert_source_config` 有 **`enabled: bool` 参数**——`SourceConfig::default()` 的 `enabled` 是 `true`，而那正是这条测试要验的 CHECK 值，不能靠列的默认值蒙混过关。
 2. `insert_material_with` 的 `source` 收 `&str`——传 `&material.source`（`Material.source` 是 `String`）。
-3. `insert_comment` 的 `sentiment` / `intent` / `topic` 收 **`Option<&str>`**——那三列的默认值是 `None`（走 SQL NULL），而这正是这条测试要验的东西。**Task 2 里那个传 `&str` 的调用点（`model_defaults.rs` 之外的没人用）改成 `Option<&str>`。**
+3. `insert_comment` 的 `sentiment` / `intent` / `topic` 收 **`Option<&str>`**——那三列的默认值是 `None`（走 SQL NULL），而这正是这条测试要验的东西。
 
 - [ ] **Step 3：写护栏**
 
@@ -1331,7 +1352,7 @@ cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 - [ ] **Step 6：提交**
 
 ```bash
-git add src-tauri/tests/model_defaults.rs src-tauri/tests/material_commands.rs src-tauri/tests/collect_pipeline.rs src-tauri/tests/no_raw_sql.rs src-tauri/src/domain/test_support.rs
+git add src-tauri/tests/model_defaults.rs src-tauri/tests/material_commands.rs src-tauri/tests/collect_pipeline.rs src-tauri/tests/no_raw_sql.rs
 git commit -m "test: 集成测试里的裸 SQL 搬进 domain/test_support.rs，并加一条裸 SQL 护栏"
 ```
 
@@ -1343,6 +1364,10 @@ git commit -m "test: 集成测试里的裸 SQL 搬进 domain/test_support.rs，�
 - Create: `src-tauri/src/domain/publish_record.rs`
 - Modify: `src-tauri/src/domain/mod.rs`（加 `pub mod publish_record;`）
 - Modify: `src-tauri/src/models.rs`（加 `PublishRecordInput` 与 `PublishRecordRow`）
+
+**⚠ 这个任务要在 Task 5 之后做**：下面的代码要用 Task 5 才有的
+`article::STATUS_APPROVED` / `article::status_label` / `article::mark_published`。
+Task 5 没做完就写这个，**编译不过**。
 
 **背景**：`publish_record` 表**早就存在**（`001_init.sql:97`），唯一索引
 `idx_publish_article_platform(article_id, platform)` 也在——
@@ -1359,7 +1384,11 @@ git commit -m "test: 集成测试里的裸 SQL 搬进 domain/test_support.rs，�
 - [ ] **Step 1：先写失败测试**
 
 `src-tauri/src/domain/publish_record.rs` 的 `mod tests` 里写（**文件还不存在，
-先建文件骨架再写测试**）：
+先建文件骨架再写测试**）。
+
+**下面这条测试在 Step 3 的整文件代码块里也有一份**（同一份，两处逐字一致）——
+Step 3 要把整个文件写进仓库，那一块必须是**完整文件**，所以这条测试在里面。
+先在这里写一遍是为了走 TDD：**先让它红**。
 
 - Modify: `src-tauri/src/domain/publish_record.rs`
 
@@ -1376,9 +1405,15 @@ git commit -m "test: 集成测试里的裸 SQL 搬进 domain/test_support.rs，�
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
         let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
-        let article_id = test_support::insert_article(&c, ip_id, "标题", "正文").expect("插文章");
-        test_support::insert_article_with_status(&c, ip_id, "别篇", "正文", "approved")
-            .expect("插一篇已批准的");
+        // **必须是「已批准」**：草稿不许回填（那条另有测试守着）。
+        let article_id = test_support::insert_article_with_status(
+            &c,
+            ip_id,
+            "标题",
+            "正文",
+            article::STATUS_APPROVED,
+        )
+        .expect("插一篇已批准的");
 
         let first = input(article_id, "wechat", 10);
         upsert(&pool, &first).expect("第一次回填");
@@ -1523,9 +1558,15 @@ fn effective_limit(limit: Option<i64>) -> i64 {
 /// **没填的数值覆盖成 0**（不是「不填就保留旧值」）：
 /// 回填的是「这个平台截至此刻的累计数据」——用户把阅读数改小了就是改小了。
 ///
-/// **只有「已批准」的文章能回填**：状态机是 `draft → approved → published`，
-/// 「已发布」由**这个动作**触发——而它前面的「已批准」是用户说「可以发」的那一步。
-/// 跳过它，「已批准」这个状态就没有意义了。
+/// **「已批准」与「已发布」的文章都能回填**：状态机是
+/// `draft → approved → published`，「已发布」由**这个动作**触发——
+/// 而它前面的「已批准」是用户说「可以发」的那一步。跳过它，
+/// 「已批准」这个状态就没有意义了。
+///
+/// **为什么「已发布」也能回填**：回填是**更新**——
+/// 第一次回填之后文章就变成「已发布」了，而用户要把阅读数**改小**
+/// （上次填错了）时**必须还能再回填一次**。只认「已批准」的话，
+/// 回填这个功能一辈子只能用一次——那不叫回填。
 pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord, String> {
     // **平台值先自己拦一道**：那一列有 CHECK 约束，写坏了会被数据库拒掉——
     // 但那给出的错误是英文的 SQLite 原文。先拦一道，给用户一句中文。
@@ -1556,9 +1597,13 @@ pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord
             rusqlite::Error::QueryReturnedNoRows => "文章不存在，可能已被删除".to_string(),
             other => format!("回填发布数据失败: {}", brief_db_error(&other)),
         })?;
-    if status != article::STATUS_APPROVED {
+    //
+    // **「已发布」也放行**：回填是更新——第一次回填之后文章就变成
+    // 「已发布」了，用户要改一个填错的数字时**必须还能再回填一次**。
+    // 只认「已批准」的话，回填一辈子只能用一次。
+    if status != article::STATUS_APPROVED && status != article::STATUS_PUBLISHED {
         return Err(format!(
-            "回填发布数据失败: 文章当前是「{}」，只有「已批准」的文章才能回填",
+            "回填发布数据失败: 文章当前是「{}」，只有「已批准」或「已发布」的文章才能回填",
             article::status_label(&status)
         ));
     }
@@ -1597,7 +1642,13 @@ pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord
 
     // **把文章标成已发布**（**同一把事务里**）：人已经发出去了，
     // 库里的状态要跟上现实。
-    article::mark_published(&tx, input.article_id)?;
+    //
+    // **已经是「已发布」就别再标一遍**：`mark_published` 只认
+    // 「已批准」→「已发布」，对已发布的再调一次会报错——
+    // 而这次回填**不该**因为「它本来就是已发布」而失败。
+    if status == article::STATUS_APPROVED {
+        article::mark_published(&tx, input.article_id)?;
+    }
 
     let id: i64 = tx
         .query_row(
@@ -1747,7 +1798,44 @@ mod tests {
             .expect("插已批准的文章")
     }
 
-    /// （Step 1 那条测试在这里）
+    /// **回填是「更新」不是「插入」**：同一篇文章在同一平台回填两次，
+    /// 库里**只有一条**记录，数值是**后者**不是两者之和。
+    ///
+    /// **为什么要钉这条**：唯一索引只保证「不会插出两条」，
+    /// 但如果实现写成 `INSERT OR REPLACE`，第二次回填会把 `id` 换掉——
+    /// 而 `comment` 表有外键指向 `publish_record(id)`，
+    /// 换 id 等于**把已有的评论变成孤儿**。
+    #[test]
+    fn the_second_backfill_updates_instead_of_inserting() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        // **必须是「已批准」**：草稿不许回填（那条另有测试守着）。
+        let article_id = test_support::insert_article_with_status(
+            &c,
+            ip_id,
+            "标题",
+            "正文",
+            article::STATUS_APPROVED,
+        )
+        .expect("插一篇已批准的");
+
+        let first = input(article_id, "wechat", 10);
+        upsert(&pool, &first).expect("第一次回填");
+        let second = input(article_id, "wechat", 35);
+        let rec = upsert(&pool, &second).expect("第二次回填");
+
+        assert_eq!(rec.views, 35, "数值要是后者，不是 10 + 35");
+        let rows: Vec<(i64, i64)> = c
+            .prepare("SELECT id, views FROM publish_record WHERE article_id = ?1")
+            .expect("准备查询")
+            .query_map(params![article_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("查询")
+            .map(|r| r.expect("一行"))
+            .collect();
+        assert_eq!(rows.len(), 1, "同一篇文章在同一平台只能有一条记录: {rows:?}");
+        assert_eq!(rows[0].1, 35, "数值要被覆盖: {rows:?}");
+    }
 
     /// **只有「已批准」的文章能回填**。
     ///
@@ -1876,7 +1964,9 @@ cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 
 1. 把 upsert 的 `ON CONFLICT ... DO UPDATE SET` 改成 `DO NOTHING` → `the_second_backfill_updates_instead_of_inserting` 必须**红**（第二次回填的数值还是 10）。
 2. 把 `article::mark_published(&tx, ...)` 那一行删掉 → `backfilling_marks_the_article_as_published` 必须**红**。
-3. 把「只有已批准能回填」那道的 `if status != article::STATUS_APPROVED` 删掉 → `a_draft_article_cannot_be_backfilled` 必须**红**。
+3. 把「只有已批准/已发布能回填」那道闸门整个删掉
+   （`if status != article::STATUS_APPROVED && status != article::STATUS_PUBLISHED`）
+   → `a_draft_article_cannot_be_backfilled` 必须**红**。
 
 **用 `cp` 备份还原，`diff` 逐字一致，不许 `git checkout --`，不许删断言。**
 
@@ -1894,6 +1984,9 @@ git commit -m "feat(publish): 发布记录回填写入（upsert）与列表读�
 **Files:**
 - Modify: `src-tauri/src/domain/article.rs`
 - Modify: `src-tauri/src/domain/generate.rs`（`STATUS_DRAFT` 改成引用 article 的那一份）
+
+**⚠ 这个任务要在 Task 4 之前做**：Task 4 的 `domain/publish_record.rs` 要用本任务
+才有的 `article::STATUS_APPROVED` / `article::status_label` / `article::mark_published`。
 
 **背景**：`article.status` 是 `String`，CHECK 约束（`001_init.sql:88`）**本来就含**
 `'approved'` 与 `'published'` → **本任务不需要写迁移**。
@@ -1914,7 +2007,7 @@ git commit -m "feat(publish): 发布记录回填写入（upsert）与列表读�
     fn approving_moves_a_draft_to_approved_and_never_backwards() {
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&c);
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
         let a = insert(&c, &draft(ip_id, "标题")).expect("写入");
 
         let approved = approve(&c, a.id).expect("批准");
@@ -1930,7 +2023,7 @@ git commit -m "feat(publish): 发布记录回填写入（upsert）与列表读�
     fn a_published_article_cannot_be_approved_again() {
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&c);
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
         let a = insert(&c, &draft(ip_id, "标题")).expect("写入");
         approve(&c, a.id).expect("批准");
         mark_published(&c, a.id).expect("标成已发布");
@@ -1951,7 +2044,7 @@ git commit -m "feat(publish): 发布记录回填写入（upsert）与列表读�
     fn a_draft_article_cannot_be_marked_as_published() {
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&c);
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
         let a = insert(&c, &draft(ip_id, "标题")).expect("写入");
 
         let err = mark_published(&c, a.id).expect_err("草稿不许直接标成已发布");
@@ -1971,6 +2064,10 @@ git commit -m "feat(publish): 发布记录回填写入（upsert）与列表读�
         assert_eq!(status_label("瞎写的"), "未知状态");
     }
 ```
+
+**`mod tests` 里的 `use crate::domain::test_support;`（Task 2 已经加好了）不许删**——
+`use super::*;` 带不进**兄弟模块**的 `use`，删掉这一行
+`test_support::insert_ip_profile` 就「找不到名字」。
 
 **跑一遍，确认它红**（`approve` / `mark_published` / `status_label` 还不存在 → 编译不过）：
 
@@ -2038,8 +2135,12 @@ pub fn approve(conn: &DbConn, article_id: i64) -> Result<Article, String> {
         // **没改到行**：要么文章不存在，要么状态不是草稿。
         // `get` 会把「不存在」变成一句中文（「文章不存在」）。
         let current = get(conn, article_id)?;
+        // **已经是「已批准」**：**幂等**——返回那一份，**不报错**
+        // （界面上那个按钮可能连点两下，报错反而吓人）。
+        if current.status == STATUS_APPROVED {
+            return Ok(current);
+        }
         return Err(match current.status.as_str() {
-            STATUS_APPROVED => "这篇文章已经批准过了".to_string(),
             STATUS_PUBLISHED => "文章已发布，不能再改状态".to_string(),
             other => format!("文章当前是「{}」，不能批准", status_label(other)),
         });
@@ -2433,7 +2534,154 @@ pub fn store_generated(
         }
 ```
 
-- [ ] **Step 5：写 IPC 契约测试**
+- [ ] **Step 5：写三条取消语义的测试**
+
+- Modify: `src-tauri/src/commands/article.rs`
+
+**这三条分别对着三条变异**（见 Step 7）：少一条，就有一条变异没人挡。
+**放在 `mod tests` 末尾**——测的都是**私有函数**
+（`run_generate_job` / `store_new_article` / `cancel_task`），
+外部的集成测试碰不到。
+
+**本文件顶部的 `use` 已经带进来了** `article_store`（`domain::article` 的别名）、
+`task_run`、`generate`、`prompt`、`TextGenerator`——
+`mod tests` 里 `use super::*;` 就能用，**不用再写一遍**。
+
+```rust
+    /// **取消过的生成，任务行写 `cancelled` 而不是 `failed`**。
+    ///
+    /// 用户是自己点的取消——任务中心给它显示红色「失败」是误导（终审 P1-9）。
+    ///
+    /// **怎么造出「取消过」**：先 `mark_cancelled` 再跑作业。
+    /// 作业体跑到「拿到整篇之后」那道检查时会看到标记，走取消那条路。
+    #[tokio::test]
+    async fn a_cancelled_generation_marks_the_task_cancelled_not_failed() {
+        let (_dir, pool) = temp_pool();
+        let p = seed_profile(&pool);
+        let ip_id = p.id;
+        let task_id = seed_task(&pool, next_test_task_id());
+        // **先打上取消标记**：模拟用户在模型吐字期间点了取消。
+        mark_cancelled(task_id);
+
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        let generator: Arc<dyn TextGenerator> = Arc::new(FakeGenerator::ok(&format!(
+            "幂等设计三问\n\n{}",
+            good_body()
+        )));
+
+        let req = generate::build_request(
+            &p,
+            &prompt::PromptOptions::default(),
+            "qwen3:14b",
+            0.7,
+            4096,
+        );
+        let err = run_generate_job(
+            GenerateInput {
+                pool: pool.clone(),
+                generator,
+                profile: p,
+                req,
+                target: Target::NewArticle { material_id: None },
+                task_id,
+            },
+            sink,
+            Arc::new(|_: &str| {}),
+            ready_sink,
+        )
+        .await
+        .expect_err("取消过的生成该失败");
+
+        assert_eq!(err, "生成已取消", "错误文案应是取消: {err}");
+
+        let c = conn(&pool).expect("取连接");
+        let rows = task_run::list(&c, Some(10)).expect("列任务");
+        let row = rows.iter().find(|t| t.id == task_id).expect("任务行");
+        assert_eq!(
+            row.status,
+            task_run::STATUS_CANCELLED,
+            "用户自己点的取消，任务行不该写成失败"
+        );
+
+        // **取消没有回执**：前端据此判定这次生成没成。
+        assert!(
+            !log.tags().iter().any(|t| t == "ready"),
+            "取消不该有回执，实际: {:?}",
+            log.tags()
+        );
+
+        // **取消也不该落库**：正文是取消之后才吐出来的。
+        let articles = article_store::list(&c, ip_id, None, None).expect("列文章");
+        assert!(
+            articles.is_empty(),
+            "取消过的生成不该留下文章: {articles:?}"
+        );
+    }
+
+    /// **落库前要再问一次取消**（终审 P1-7）。
+    ///
+    /// **为什么这道检查不能省**：拿到整篇之后已经查过一次取消，
+    /// 但从那次查问到**真正插库**之间还隔着质检与相似度比对
+    /// （几十到几百毫秒）。用户在这个窗口里点取消，取消**被受理**了，
+    /// 结果却照样落库——用户看到的是一篇凭空出现的文章。
+    ///
+    /// **为什么直接测 `store_new_article`**：那正是「查取消 → 插库」
+    /// 这一段代码所在的地方；它收 `task_id`，标记在就拒绝。
+    #[tokio::test]
+    async fn a_cancelled_task_does_not_store_the_article() {
+        let (_dir, pool) = temp_pool();
+        let p = seed_profile(&pool);
+        let task_id = next_test_task_id();
+        // **先打上取消标记**：模拟用户在质检的那段时间里点了取消。
+        mark_cancelled(task_id);
+
+        let raw = format!("幂等设计三问\n\n{}", good_body());
+        let err = store_new_article(&pool, &p, None, &raw, task_id)
+            .await
+            .expect_err("取消过就不该落库");
+        assert_eq!(err, "生成已取消", "错误文案应是取消: {err}");
+
+        let c = conn(&pool).expect("取连接");
+        let articles = article_store::list(&c, p.id, None, None).expect("列文章");
+        assert!(
+            articles.is_empty(),
+            "取消过的生成不该留下文章: {articles:?}"
+        );
+
+        // **收尾**：取消标记是进程全局的，测完要清掉（别留给别的用例）。
+        clear_cancelled(task_id);
+    }
+
+    /// **取消过的任务不该被取消第二次**。
+    ///
+    /// `cancelled` 也是**终态**：取消过的任务再点一次取消，既没意义，
+    /// 又会留下一个**永远没人清**的取消标记（没有任务体会来清它）。
+    ///
+    /// **这条守的是终态清单**：命令层以前自己写了一份 `success` / `failed`，
+    /// 漏掉 `cancelled`——domain 那边一加状态，这里就会漏。
+    #[test]
+    fn cancelling_an_already_cancelled_task_is_refused() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task_id = seed_task(&pool, next_test_task_id());
+        task_run::mark_running(&c, task_id).expect("标记运行");
+        task_run::finish(&c, task_id, task_run::STATUS_CANCELLED, Some("生成已取消"))
+            .expect("写取消");
+
+        let err = cancel_task(&pool, task_id).expect_err("取消过的任务不该能取消第二次");
+        assert!(
+            err.contains("任务已经结束"),
+            "应说明任务已经结束，实际: {err}"
+        );
+        assert!(
+            !is_cancelled(task_id),
+            "拒绝取消时不该留下取消标记（没有任务体会来清它）"
+        );
+    }
+```
+
+- [ ] **Step 6：写 IPC 契约测试**
 
 - Create: `src-tauri/tests/publish_commands.rs`
 
@@ -2444,24 +2692,177 @@ pub fn store_generated(
 //! `argument_case = ArgumentCase::Camel`——前端必须发 `articleId` / `ipId`。
 //! 传 snake_case 会得到 "missing required key"，而那是**运行期**才炸，
 //! 编译期看不出来。
+//!
+//! **写法参照 `src-tauri/tests/ipc_contract.rs`**——那边是同一套写法：
+//! 用 Tauri 的 mock runtime **真的把命令调起来**，看它收不收这个键。
+//! 只在 Rust 侧钉「函数名」不够——**参数键对不上时命令根本进不来**。
 
-use ip_desk_lib::commands::publish::{
-    approve_article, list_publish_records, upsert_publish_record,
-};
-use ip_desk_lib::models::PublishRecordInput;
+use ip_desk_lib::commands::publish;
+use ip_desk_lib::domain::article;
+use ip_desk_lib::domain::ip_profile;
+use ip_desk_lib::infra::config::SettingsStore;
+use ip_desk_lib::infra::db;
+use ip_desk_lib::models::{Article, IpProfile, PublishRecordInput};
+use ip_desk_lib::state::AppState;
+use serde_json::{Value, json};
+use std::path::Path;
+use tauri::ipc::{CallbackFn, InvokeBody};
+use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context, noop_assets};
+use tauri::webview::InvokeRequest;
+use tauri::{Manager, WebviewWindowBuilder};
 
+/// 造一个带真实 SQLite 的 mock 应用，返回**人设 id** 与**文章 id**。
+fn mock_app(dir: &Path) -> (tauri::App<MockRuntime>, i64, i64) {
+    let pool = db::open(&dir.join("publish.db")).expect("打开数据库");
+    let store = SettingsStore::new(dir.join("settings.json"));
+
+    // **先建人设与文章**（走领域层的函数，**不写裸 SQL**）。
+    let profile = ip_profile::save(
+        &pool,
+        &IpProfile {
+            name: "测试人设".into(),
+            domain: "职场".into(),
+            persona: "说人话".into(),
+            ..Default::default()
+        },
+    )
+    .expect("存人设");
+    let conn = db::conn(&pool).expect("取连接");
+    let article = article::insert(
+        &conn,
+        &Article {
+            ip_id: profile.id,
+            title: "标题".into(),
+            content_md: "正文".into(),
+            status: "draft".into(),
+            ..Default::default()
+        },
+    )
+    .expect("建文章");
+    drop(conn);
+
+    let app = mock_builder()
+        .manage(AppState::new(pool, store))
+        .invoke_handler(tauri::generate_handler![
+            publish::approve_article,
+            publish::upsert_publish_record,
+            publish::list_publish_records,
+        ])
+        .build(mock_context(noop_assets()))
+        .expect("构建 mock 应用");
+    // mock_context 里没有默认窗口，invoke 需要一个 webview 来收 IPC 消息
+    WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("创建主窗口");
+    (app, profile.id, article.id)
+}
+
+/// 发一条 invoke，返回 JSON 结果（成功是 Ok，失败是 Err）。
+fn invoke(app: &tauri::App<MockRuntime>, cmd: &str, body: Value) -> Result<Value, Value> {
+    let webview = app.get_webview_window("main").expect("取主窗口");
+    get_ipc_response(
+        &webview,
+        InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "http://tauri.localhost".parse().unwrap(),
+            body: InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        },
+    )
+    .map(|body| body.deserialize::<Value>().expect("响应应是合法 JSON"))
+}
+
+/// 错误文案里有没有「missing required key」。
+fn is_missing_key(err: &Value) -> bool {
+    err.to_string().contains("missing required key")
+}
+
+/// **camelCase 的键必须被收下**。
+///
+/// **断言的是「命令真的跑起来了」**——这三个命令都只碰数据库，
+/// 在 mock runtime 里能真的跑通（不像改写那条要调模型）。
 #[test]
-fn the_publish_commands_are_wired_to_these_names() {
-    // **函数名就是命令名**：tauri-macros 用函数名注册命令。
-    // 这一条断言是「人肉对照表」——改函数名时它会红。
+fn camel_case_keys_are_accepted() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let (app, ip_id, article_id) = mock_app(dir.path());
+
+    // **批准**：草稿 → 已批准。
+    let approved = invoke(&app, "approve_article", json!({ "articleId": article_id }))
+        .expect("approve_article 应成功");
     assert_eq!(
-        [
-            approve_article as fn(_) -> _,
-            upsert_publish_record as fn(_) -> _,
-            list_publish_records as fn(_) -> _,
-        ]
-        .len(),
-        3
+        approved.get("status").and_then(|v| v.as_str()),
+        Some("approved"),
+        "批准之后状态要是已批准: {approved:?}"
+    );
+
+    // **回填**：载荷整个包在 `input` 里。
+    let rec = invoke(
+        &app,
+        "upsert_publish_record",
+        json!({ "input": { "articleId": article_id, "platform": "wechat", "views": 10 } }),
+    )
+    .expect("upsert_publish_record 应成功");
+    assert_eq!(
+        rec.get("views").and_then(|v| v.as_i64()),
+        Some(10),
+        "回填的数值要原样存着: {rec:?}"
+    );
+
+    // **列表**：连着文章一起带出来。
+    let list = invoke(&app, "list_publish_records", json!({ "ipId": ip_id, "limit": null }))
+        .expect("list_publish_records 应成功");
+    let rows = list.as_array().expect("应是数组");
+    assert_eq!(rows.len(), 1, "刚回填过，应该有一条: {list:?}");
+    assert_eq!(
+        rows[0].get("articleTitle").and_then(|v| v.as_str()),
+        Some("标题"),
+        "列表要连着文章标题: {list:?}"
+    );
+}
+
+/// **snake_case 的键必须被拒**。
+///
+/// 这是这条测试存在的另一半：camelCase 通过还不够——
+/// 万一宏的转换坏了、或者哪次重构把形参改名了，
+/// snake_case 也可能被收下（那前端与后端就各说各话了）。
+#[test]
+fn snake_case_keys_are_rejected() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let (app, ip_id, article_id) = mock_app(dir.path());
+
+    for (cmd, body) in [
+        ("approve_article", json!({ "article_id": article_id })),
+        ("list_publish_records", json!({ "ip_id": ip_id, "limit": null })),
+    ] {
+        let err = invoke(&app, cmd, body).expect_err("snake_case 的键应被拒");
+        assert!(
+            is_missing_key(&err),
+            "{cmd} 收到 snake_case 的键时应报 missing required key，实际: {err}"
+        );
+    }
+}
+
+/// **回填的载荷必须整个包在 `input` 里**。
+///
+/// 后端的命令签名是 `upsert_publish_record(input: PublishRecordInput)`——
+/// 平铺成 `articleId` / `platform` 会得到 "missing required key `input`"。
+#[test]
+fn the_backfill_payload_must_be_wrapped_in_input() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let (app, _ip_id, article_id) = mock_app(dir.path());
+
+    let err = invoke(
+        &app,
+        "upsert_publish_record",
+        json!({ "articleId": article_id, "platform": "wechat" }),
+    )
+    .expect_err("平铺的载荷应被拒");
+    assert!(
+        is_missing_key(&err),
+        "回填的载荷没包在 input 里，实际: {err}"
     );
 }
 
@@ -2502,7 +2903,7 @@ fn the_backfill_input_uses_camel_case_field_names() {
 }
 ```
 
-- [ ] **Step 6：跑门禁 + 变异验证**
+- [ ] **Step 7：跑门禁 + 变异验证**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -2510,15 +2911,19 @@ cd src-tauri && cargo test -j 1
 cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 ```
 
-**变异验证**（三条）：
+**变异验证**（三条，**每条都指名它该打红哪条测试**——
+「某处要红」不算验收标准，「某条测试要红」才算）：
 
-1. 把 `finish_task` 那处的 `task_run::STATUS_CANCELLED` 改回 `task_run::STATUS_FAILED` → 任务行那条测试必须**红**。
-2. 把 `store_new_article` 里 `if is_cancelled(task_id)` 那一段删掉 → 「落库前再查一次」那条测试必须**红**。
-3. 把 `is_terminal_status` 改成 `status == task_run::STATUS_SUCCESS`（漏掉 failed 与 cancelled）→ 「取消过的任务不该被取消第二次」那条测试必须**红**。
+1. 把取消路径上那处 `task_run::STATUS_CANCELLED` 改回 `task_run::STATUS_FAILED`
+   → `a_cancelled_generation_marks_the_task_cancelled_not_failed` 必须**红**。
+2. 把 `store_new_article` 里 `if is_cancelled(task_id)` 那一段删掉
+   → `a_cancelled_task_does_not_store_the_article` 必须**红**。
+3. 把 `is_terminal_status` 改成 `status == task_run::STATUS_SUCCESS`（漏掉 failed 与 cancelled）
+   → `cancelling_an_already_cancelled_task_is_refused` 必须**红**。
 
 **用 `cp` 备份还原，`diff` 逐字一致，不许 `git checkout --`，不许删断言。**
 
-- [ ] **Step 7：提交**
+- [ ] **Step 8：提交**
 
 ```bash
 git add src-tauri/src/commands/publish.rs src-tauri/src/commands/mod.rs src-tauri/src/lib.rs src-tauri/src/commands/article.rs src-tauri/src/domain/generate.rs src-tauri/src/domain/task_run.rs src-tauri/tests/publish_commands.rs
@@ -2563,14 +2968,14 @@ git commit -m "feat(publish): 发布回填与列表的三个命令；取消写 c
     fn saving_a_variant_over_a_changed_article_is_refused() {
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&c);
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
         let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
 
         // **改写发起时的快照**。
         let snapshot = snapshot_of(&c, article.id).expect("取快照");
 
         // **用户在这十几秒里改了正文**。
-        update_draft(&c, article.id, "新标题", "新的正文", None, None)
+        update_draft(&c, article.id, "新标题", "新的正文", 4, None, None)
             .expect("改稿");
 
         let err = save_variant(
@@ -2603,7 +3008,7 @@ git commit -m "feat(publish): 发布回填与列表的三个命令；取消写 c
     fn saving_a_variant_over_an_unchanged_article_still_works() {
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&c);
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
         let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
         let snapshot = snapshot_of(&c, article.id).expect("取快照");
 
@@ -2717,8 +3122,16 @@ pub fn save_variant(
 
 **`save_variant` 的其余部分一字不动**（序列化、UPDATE、影响 0 行的处理、commit）。
 
-**所有调用点跟着改**：`commands/rewrite.rs` 传 `Some(&snapshot)`；
-`domain/article.rs` 自己的测试传 `None`（除了上面那两条）。
+**所有调用点跟着改**（**自己 grep 一遍，别漏**）：
+
+```bash
+grep -rn "save_variant(" src-tauri/src src-tauri/tests
+```
+
+- `src-tauri/src/commands/rewrite.rs` **一处** → 传 `Some(&snapshot)`（见 Step 3）。
+- `src-tauri/src/domain/article.rs` 的 `mod tests` 里**六处** → 传 `None`
+  （除了上面那两条新测试）。**漏一处就编译不过**——
+  少一个参数编译器会指出来，但**别靠编译器替你数**，改完自己再 grep 一遍。
 
 - [ ] **Step 3：把快照从命令层传下去**
 
@@ -2753,13 +3166,89 @@ struct RewriteInput {
     };
 ```
 
-**(c) 传进 `RewriteInput`**，并在 `run_rewrite_job` 里传给 `save_variant`：
+**(c) `run_rewrite_job` 里把它解构出来**（**漏了这个字段就编译不过**——
+Rust 的解构模式必须把字段写全）：
 
 ```rust
-                // **`save_variant` 收的是连接池**（它自己开事务：
-                // 「比对」与「写入」要在同一把锁下）。
-                article::save_variant(&p, article_id, &v, Some(&snapshot))
+    let RewriteInput {
+        pool,
+        generator,
+        req,
+        article_id,
+        platform,
+        task_id,
+        snapshot,
+    } = input;
 ```
+
+**(d) 传给 `save_variant`**（**闭包要带走它**：`spawn_blocking` 的闭包是
+`move` 的，不 clone 一份进去就编译不过）：
+
+```rust
+    let saved = match tokio::task::spawn_blocking({
+        let p = pool.clone();
+        let v = variant.clone();
+        // **快照也要 clone 一份进闭包**：闭包是 `move` 的。
+        let s = snapshot.clone();
+        move || {
+            // **`save_variant` 收的是连接池**（它自己开事务：
+            // 「比对」与「写入」要在同一把锁下）。
+            article::save_variant(&p, article_id, &v, Some(&s))
+        }
+    })
+```
+
+**(e) 四处 `RewriteInput { … }` 的构造都要补 `snapshot`**：
+
+- `rewrite_article` 命令里那一处 → 传 (b) 取的 `snapshot`；
+- `mod tests` 里**三处** → 先让 `seed()` 把快照一起带出来。
+
+`mod tests` 里的 `seed` 改成返回**三个值**：
+
+```rust
+    /// 造一篇文章与一条任务，**连同那篇文章的快照**一起返回。
+    ///
+    /// **为什么把快照一起给**：快照**必须与库里那篇一致**——
+    /// 手写一份会与 `seed` 里的标题/正文对不上，
+    /// 而对不上就等于**每次改写都被守卫挡掉**（守卫会报「文章已修改」）。
+    fn seed(pool: &DbPool) -> (i64, i64, article::ArticleSnapshot) {
+        let c = crate::infra::db::conn(pool).expect("取连接");
+        let profile = ip_profile::save(
+            pool,
+            &IpProfile {
+                name: "测试".into(),
+                domain: "技术".into(),
+                persona: "写技术长文的人".into(),
+                ..Default::default()
+            },
+        )
+        .expect("建人设");
+        let article = article::insert(
+            &c,
+            &Article {
+                ip_id: profile.id,
+                title: "原稿标题".into(),
+                content_md: "原稿正文".into(),
+                ..Default::default()
+            },
+        )
+        .expect("建文章");
+        let task_id = task_run::start_with_id(&c, 9101, JOB_GENERATE)
+            .expect("建任务")
+            .id;
+        // **快照从库里取**，不手写：手写的会与上面那篇对不上。
+        let snapshot = crate::domain::article::snapshot_of(&c, article.id).expect("取快照");
+        (article.id, task_id, snapshot)
+    }
+```
+
+`mod tests` 里三处调用点改成：
+
+```rust
+        let (article_id, task_id, snapshot) = seed(&pool);
+```
+
+并把 `snapshot,` 加进那一处的 `RewriteInput { … }`。
 
 - [ ] **Step 4：先写失败测试（trim）**
 
@@ -2867,12 +3356,13 @@ cd src-tauri && cargo test -j 1
 cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 ```
 
-**变异验证**（四条）：
+**变异验证**（五条）：
 
 1. 把 `save_variant` 里的陈旧比对那一段删掉 → `saving_a_variant_over_a_changed_article_is_refused` 必须**红**。
-2. 把 `save_variant` 的比对**改成永远相等**（`if false`）→ `saving_a_variant_over_an_unchanged_article_still_works` 必须**红**。
-3. 把 `trim_blank_edges` 改成 `s.trim().to_string()` → `the_hard_line_break_at_the_end_survives_the_trim` 必须**红**。
-4. 把 `to_markdown` 里的 `trim_blank_edges(&variant.content_md)` 改回 `variant.content_md.trim()` → 同一条必须**红**。
+2. 把 `save_variant` 的比对**改成永远通过**（`if false`）→ 同样是 `saving_a_variant_over_a_changed_article_is_refused` 必须**红**（它该拒绝时没拒绝）。
+3. 把 `save_variant` 的比对**改成永远拒绝**（`if true { return Err(...) }`）→ `saving_a_variant_over_an_unchanged_article_still_works` 必须**红**（它该放行时挡掉了）。
+4. 把 `trim_blank_edges` 改成 `s.trim().to_string()` → `the_hard_line_break_at_the_end_survives_the_trim` 必须**红**。
+5. 把 `to_markdown` 里的 `trim_blank_edges(&variant.content_md)` 改回 `variant.content_md.trim()` → 同一条必须**红**。
 
 **用 `cp` 备份还原，`diff` 逐字一致，不许 `git checkout --`，不许删断言。**
 
@@ -2949,7 +3439,7 @@ use crate::commands::settings::api_key;
 **先看一眼它已经有什么**——`settings.rs` 里本来就有 `keyring` 与 `DEFAULT_KEYRING_SERVICE`
 （它自己调 `keyring::get_secret`），缺的才补。
 
-- [ ] **Step 2：搬 4 个任务 helper**
+- [ ] **Step 2：搬 5 个任务 helper**
 
 - Modify: `src-tauri/src/commands/job.rs`
 
@@ -3111,6 +3601,7 @@ git commit -m "refactor(commands): 任务与密钥的公共 helper 归位；分�
 
 **Files:**
 - Modify: `src-tauri/src/infra/llm.rs`
+- Modify: `src-tauri/tests/llm_client.rs`（错误文案那条断言**跟着改**）
 
 **两个主题**（终审 P2-15 / P2-16）：
 
@@ -3260,6 +3751,32 @@ pub fn error_message(status: u16) -> String {
         }
 ```
 
+**(c) `src-tauri/tests/llm_client.rs` 里那条断言跟着改**：
+
+**它现在断言的是旧文案**（「模型服务返回状态码 500」）——
+文案改了它就会红，而它红的**不是**因为改错了，是**因为它钉的是旧文案**。
+
+原来那条：
+
+```rust
+    assert!(
+        err.contains("模型服务返回状态码 500"),
+        "错误文案应为中文并带上状态码，实际: {err}"
+    );
+```
+
+改成：
+
+```rust
+    assert!(
+        err.contains("模型服务出了故障"),
+        "错误文案应说清是模型服务那边出了故障、可以稍后再试，实际: {err}"
+    );
+```
+
+**下面那两条断言（不许出现服务端返回体的英文原文）一个字都不改**——
+它们守的是「英文原文不进用户文案」，与本次改动无关。
+
 - [ ] **Step 3：跑门禁 + 变异验证**
 
 ```bash
@@ -3329,20 +3846,42 @@ export function hasChinese(s: string): boolean {
 
 - Modify: `src/stores/article.ts`
 
+**它现在那一行**（**别把原来 import 的东西弄丢**）：
+
 ```ts
-import { hasChinese, withToast } from '../api/client'
+import { toastError, toastInfo, withToast } from '../api/client'
 ```
+
+**改成**（**多一个 `hasChinese`，其余原样**）：
+
+```ts
+import { hasChinese, toastError, toastInfo, withToast } from '../api/client'
+```
+
+**为什么不能照抄「`import { hasChinese, withToast } from '../api/client'`」**：
+那个文件里 `toastError` 与 `toastInfo` **都在用**——
+照抄那一行等于**删掉两个还在用的 import**，
+`vue-tsc` 会报「找不到名称 `toastError`」（或者更糟：运行时才炸）。
 
 **`src/stores/variant.ts` 同样**：
 
 - Modify: `src/stores/variant.ts`
 
+**它现在那一行**：
+
 ```ts
-import { hasChinese, withToast } from '../api/client'
+import { toastError, toastInfo, toastSuccess, withToast } from '../api/client'
 ```
 
-（两个文件原来从 `'../api/client'` import 的是 `withToast` 等，
-**合并成一行 import**，别留两行同模块的 import。）
+**改成**（**多一个 `hasChinese`，其余原样**）：
+
+```ts
+import { hasChinese, toastError, toastInfo, toastSuccess, withToast } from '../api/client'
+```
+
+（两个文件原来从 `'../api/client'` import 的**不止 `withToast`**——
+`toastError` / `toastInfo` / `toastSuccess` 都在用，
+**合并成一行 import，别留两行同模块的 import，也别删掉还在用的名字**。）
 
 **两份测试的 mock 必须补上 `hasChinese`**——mock 掉整个模块时，
 少导出的名字在运行时是 `undefined`，一调用就抛
@@ -4107,13 +4646,18 @@ onBeforeUnmount(() => {
 import { approveArticle } from '../api/publish'
 ```
 
-**`toastSuccess` 现在没被 import**（这个文件现在只有
-`import { toastError, toastInfo, withToast } from '../api/client'`）——
-把那行**改成**：
+**`toastSuccess` 现在没被 import**——
+把那行**改成**（**`hasChinese` 是 Task 10 加进来的，别把它弄丢**）：
 
 ```ts
-import { toastError, toastInfo, toastSuccess, withToast } from '../api/client'
+import { hasChinese, toastError, toastInfo, toastSuccess, withToast } from '../api/client'
 ```
+
+> **执行顺序上的坑**：Task 10 已经把这一行改成了
+> `import { hasChinese, toastError, toastInfo, withToast } from '../api/client'`——
+> **Task 11 是接着 Task 10 做的**，所以这里要加的是 `toastSuccess`，
+> `hasChinese` **已经在里面了**。照抄一句「`import { toastError, toastInfo, toastSuccess, withToast }`」
+> 会把 `hasChinese` 删掉 → `vue-tsc` 报「找不到名称 `hasChinese`」。
 
 **return 里加上**：
 
@@ -4183,16 +4727,18 @@ function articleStatusTagType(status: Article['status']): 'default' | 'info' | '
 }
 ```
 
-**import 跟着加**：
+**import 跟着改**（**这个文件已经 import 过 `types/models` 了——
+合并进原来那两行，别再开一行同模块的 import**）：
 
 ```ts
-import { ARTICLE_STATUS_LABELS } from '../types/models'
-import type { Article } from '../types/models'
+import { ARTICLE_STATUS_LABELS, PLATFORM_LABELS } from '../types/models'
+import type { Article, Platform } from '../types/models'
 ```
 
-（`Article` 那个 type import 若已经有了，**不要重复导入**——
-`import type { Platform } from '../types/models'` 那一行改成
-`import type { Article, Platform } from '../types/models'`。）
+- 原来那行 `import { PLATFORM_LABELS } from '../types/models'`
+  → 改成 `import { ARTICLE_STATUS_LABELS, PLATFORM_LABELS } from '../types/models'`；
+- 原来那行 `import type { Platform } from '../types/models'`
+  → 改成 `import type { Article, Platform } from '../types/models'`。
 
 **(c) 在「正文」卡片的头部加「批准」按钮**
 
