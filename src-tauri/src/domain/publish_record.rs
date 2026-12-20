@@ -1,0 +1,412 @@
+//! 发布记录：回填写入（upsert）与列表读取。
+//!
+//! **为什么这一层自己开事务**：「回填发布数据」是**两个写动作**——
+//! 写一条发布记录 + 把文章标成已发布。两者必须**同时**成功或同时失败：
+//! 只成功一个的话，库里就有一篇「状态是已发布却没有发布记录」的文章，
+//! 或者一条「文章还是待发布却已经有数据了」的记录。
+//!
+//! **回填是更新，不是插入**：同一篇文章在同一平台**永远只有一条记录**
+//! （`001_init.sql` 的唯一索引 `idx_publish_article_platform`），
+//! 数值**不重复累加**——回填的是「这个平台截至此刻的累计数据」。
+//!
+//! **平台那一列的类型是 `String`**（不是 `Platform` 枚举）：
+//! 那一列直接承载库里的原始值，收紧类型会波及读库那一层
+//! （推迟项 P2-22 已登记）。**校验**照旧做——用的就是
+//! `Platform::from_value`，那四个值一个不多一个不少。
+
+use crate::domain::article;
+use crate::infra::db::{brief_db_error, DbConn, DbPool};
+use crate::models::{Platform, PublishRecord, PublishRecordInput, PublishRecordRow};
+use rusqlite::params;
+
+const COLUMNS: &str = "id, article_id, platform, url, published_at, views, likes, saves, \
+                       shares, fans, fetched_at, created_at";
+
+/// 列表默认条数。
+pub const DEFAULT_LIMIT: i64 = 100;
+
+/// 列表条数上限。
+pub const MAX_LIMIT: i64 = 1000;
+
+/// 把传入的 limit 夹到 `[1, MAX_LIMIT]`；`None` 用默认条数。
+fn effective_limit(limit: Option<i64>) -> i64 {
+    limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
+}
+
+/// 回填发布数据，**并把文章标成已发布**。
+///
+/// **两件事必须一起成功**：只成功一个的话，库里就有一篇
+/// 「状态是已发布却没有发布记录」的文章，或者一条
+/// 「文章还是待发布却已经有数据了」的记录。
+///
+/// **回填是更新，不是插入**：同一篇文章在同一平台永远只有一条记录。
+///
+/// **没填的数值覆盖成 0**（不是「不填就保留旧值」）：
+/// 回填的是「这个平台截至此刻的累计数据」——用户把阅读数改小了就是改小了。
+///
+/// **「已批准」与「已发布」的文章都能回填**：状态机是
+/// `draft → approved → published`，「已发布」由**这个动作**触发——
+/// 而它前面的「已批准」是用户说「可以发」的那一步。跳过它，
+/// 「已批准」这个状态就没有意义了。
+///
+/// **为什么「已发布」也能回填**：回填是**更新**——
+/// 第一次回填之后文章就变成「已发布」了，而用户要把阅读数**改小**
+/// （上次填错了）时**必须还能再回填一次**。只认「已批准」的话，
+/// 回填这个功能一辈子只能用一次——那不叫回填。
+pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord, String> {
+    // **平台值先自己拦一道**：那一列有 CHECK 约束，写坏了会被数据库拒掉——
+    // 但那给出的错误是英文的 SQLite 原文。先拦一道，给用户一句中文。
+    //
+    // **存的是枚举自己的规范值**（`platform.as_str()`）：解析通过了，
+    // 它与用户填的那个字符串**逐字相同**（`from_value` 只认那四个值），
+    // 用规范值入库，那一列里就只可能是那四个值之一。
+    let Some(platform) = Platform::from_value(&input.platform) else {
+        return Err(format!(
+            "回填发布数据失败: 「{}」不是可用平台（可用平台: {}）",
+            input.platform,
+            available_platforms()
+        ));
+    };
+    if input.article_id <= 0 {
+        return Err("回填发布数据失败: 文章 id 不对".to_string());
+    }
+
+    let mut c = crate::infra::db::conn(pool).map_err(|msg| format!("回填发布数据失败: {msg}"))?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("回填发布数据失败: {}", brief_db_error(&e)))?;
+
+    // **文章必须在，而且必须已经批准**。
+    //
+    // **状态从 `article::read_status` 读**：article 表的 SQL 只留在
+    // `domain/article.rs` 一处——这里自己再写一遍，
+    // 迟早会把「查无此行」与「真出错」混成一句。
+    let status = article::read_status(&tx, input.article_id)?
+        .ok_or_else(|| "文章不存在，可能已被删除".to_string())?;
+    //
+    // **「已发布」也放行**：回填是更新——第一次回填之后文章就变成
+    // 「已发布」了，用户要改一个填错的数字时**必须还能再回填一次**。
+    // 只认「已批准」的话，回填一辈子只能用一次。
+    if status != article::STATUS_APPROVED && status != article::STATUS_PUBLISHED {
+        return Err(format!(
+            "回填发布数据失败: 文章当前是「{}」，只有「已批准」或「已发布」的文章才能回填",
+            article::status_label(&status)
+        ));
+    }
+
+    // **插 SQL 不写 `created_at`**：那一列由数据库默认值填充。
+    // **冲突时也不改 `created_at`**：它是「这条记录第一次建的时间」，
+    // 覆盖成回填时间就丢了「这条记录是什么时候开始有的」。
+    //
+    // **`fetched_at` 每次都更新**：它是「这批数据是什么时候抓回来的」。
+    tx.execute(
+        "INSERT INTO publish_record
+           (article_id, platform, url, published_at, views, likes, saves, shares, fans, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now','localtime'))
+         ON CONFLICT(article_id, platform) DO UPDATE SET
+           url = excluded.url,
+           published_at = excluded.published_at,
+           views = excluded.views,
+           likes = excluded.likes,
+           saves = excluded.saves,
+           shares = excluded.shares,
+           fans = excluded.fans,
+           fetched_at = excluded.fetched_at",
+        params![
+            input.article_id,
+            platform.as_str(),
+            input.url,
+            input.published_at,
+            input.views,
+            input.likes,
+            input.saves,
+            input.shares,
+            input.fans,
+        ],
+    )
+    .map_err(|e| format!("回填发布数据失败: {}", brief_db_error(&e)))?;
+
+    // **把文章标成已发布**（**同一把事务里**）：人已经发出去了，
+    // 库里的状态要跟上现实。
+    //
+    // **已经是「已发布」就别再标一遍**：`mark_published` 只认
+    // 「已批准」→「已发布」，对已发布的再调一次会报错——
+    // 而这次回填**不该**因为「它本来就是已发布」而失败。
+    if status == article::STATUS_APPROVED {
+        article::mark_published(&tx, input.article_id)?;
+    }
+
+    let id: i64 = tx
+        .query_row(
+            "SELECT id FROM publish_record WHERE article_id = ?1 AND platform = ?2",
+            params![input.article_id, platform.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("回填发布数据失败: {}", brief_db_error(&e)))?;
+    let record = get_by_id(&tx, id)?;
+
+    // **出错时 `Transaction` 析构自动回滚**，不留半截状态。
+    tx.commit()
+        .map_err(|e| format!("回填发布数据失败: {}", brief_db_error(&e)))?;
+    Ok(record)
+}
+
+/// 列出某人设下的发布记录（**连文章标题与状态一起带出来**）。
+///
+/// **为什么按人设筛**：发布记录本身没有 `ip_id`——
+/// 它挂在文章上，而文章挂在人设上。发布页是「某个人设的发布情况」，
+/// 所以从 `article` 那边join 过来筛。
+pub fn list(
+    conn: &DbConn,
+    ip_id: i64,
+    limit: Option<i64>,
+) -> Result<Vec<PublishRecordRow>, String> {
+    let limit = effective_limit(limit);
+    let sql = "SELECT r.id, r.article_id, a.title, a.status, r.platform, r.url, r.published_at,
+                      r.views, r.likes, r.saves, r.shares, r.fans, r.fetched_at, r.created_at
+               FROM publish_record r
+               JOIN article a ON a.id = r.article_id
+               WHERE a.ip_id = ?1
+               ORDER BY r.created_at DESC, r.id DESC
+               LIMIT ?2";
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| format!("准备发布记录查询失败: {}", brief_db_error(&e)))?;
+    let rows = stmt
+        .query_map(params![ip_id, limit], row_to_row)
+        .map_err(|e| format!("查询发布记录失败: {}", brief_db_error(&e)))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("读取发布记录出错: {}", brief_db_error(&e)))?);
+    }
+    Ok(out)
+}
+
+/// 读一条发布记录。
+fn get_by_id(conn: &rusqlite::Connection, id: i64) -> Result<PublishRecord, String> {
+    let sql = format!("SELECT {COLUMNS} FROM publish_record WHERE id = ?1");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备发布记录查询失败: {}", brief_db_error(&e)))?;
+    let row = stmt
+        .query_row(params![id], row_to_record)
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => "发布记录不存在".to_string(),
+            other => format!("读取发布记录失败: {}", brief_db_error(&other)),
+        })?;
+    Ok(row)
+}
+
+/// 一行 → 一条发布记录。
+fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PublishRecord> {
+    Ok(PublishRecord {
+        id: row.get("id")?,
+        article_id: row.get("article_id")?,
+        platform: row.get("platform")?,
+        url: row.get("url")?,
+        published_at: row.get("published_at")?,
+        views: row.get("views")?,
+        likes: row.get("likes")?,
+        saves: row.get("saves")?,
+        shares: row.get("shares")?,
+        fans: row.get("fans")?,
+        fetched_at: row.get("fetched_at")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+/// 一行 → 一条「连着文章」的发布记录。
+fn row_to_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PublishRecordRow> {
+    Ok(PublishRecordRow {
+        id: row.get("id")?,
+        article_id: row.get("article_id")?,
+        article_title: row.get("title")?,
+        article_status: row.get("status")?,
+        platform: row.get("platform")?,
+        url: row.get("url")?,
+        published_at: row.get("published_at")?,
+        views: row.get("views")?,
+        likes: row.get("likes")?,
+        saves: row.get("saves")?,
+        shares: row.get("shares")?,
+        fans: row.get("fans")?,
+        fetched_at: row.get("fetched_at")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+/// **四个平台的中文名**（拼成「公众号 / 小红书 / 知乎 / 头条」）。
+///
+/// **为什么在这里拼**：错误文案要告诉用户「能填哪几个」，
+/// 而那四个中文名已经有一份了（`domain::platform::display_name`）——
+/// 再抄一份就会分叉。
+fn available_platforms() -> String {
+    Platform::ALL
+        .iter()
+        .map(|p| crate::domain::platform::display_name(*p))
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::domain::test_support;
+    use crate::infra::db::conn;
+
+    /// 建一个临时库。
+    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        (dir, pool)
+    }
+
+    /// 造一份回填输入。
+    fn input(article_id: i64, platform: &str, views: i64) -> PublishRecordInput {
+        PublishRecordInput {
+            article_id,
+            platform: platform.to_string(),
+            url: Some("https://example.com/a".to_string()),
+            published_at: Some("2026-12-20 10:00:00".to_string()),
+            views,
+            likes: 1,
+            saves: 2,
+            shares: 3,
+            fans: 4,
+        }
+    }
+
+    /// 造一篇**已批准**的文章，返回它的 id。
+    fn approved_article(conn: &rusqlite::Connection) -> i64 {
+        let ip_id = test_support::insert_ip_profile(conn).expect("插人设");
+        test_support::insert_article_with_status(conn, ip_id, "标题", "正文", article::STATUS_APPROVED)
+            .expect("插已批准的文章")
+    }
+
+    /// **回填是「更新」不是「插入」**：同一篇文章在同一平台回填两次，
+    /// 库里**只有一条**记录，数值是**后者**不是两者之和。
+    ///
+    /// **为什么要钉这条**：唯一索引只保证「不会插出两条」，
+    /// 但如果实现写成 `INSERT OR REPLACE`，第二次回填会把 `id` 换掉——
+    /// 而 `comment` 表有外键指向 `publish_record(id)`，
+    /// 换 id 等于**把已有的评论变成孤儿**。
+    #[test]
+    fn the_second_backfill_updates_instead_of_inserting() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        // **必须是「已批准」**：草稿不许回填（那条另有测试守着）。
+        let article_id = test_support::insert_article_with_status(
+            &c,
+            ip_id,
+            "标题",
+            "正文",
+            article::STATUS_APPROVED,
+        )
+        .expect("插一篇已批准的");
+
+        let first = input(article_id, "wechat", 10);
+        upsert(&pool, &first).expect("第一次回填");
+        let second = input(article_id, "wechat", 35);
+        let rec = upsert(&pool, &second).expect("第二次回填");
+
+        assert_eq!(rec.views, 35, "数值要是后者，不是 10 + 35");
+        let rows = list(&c, ip_id, None).expect("列发布记录");
+        assert_eq!(rows.len(), 1, "同一篇文章在同一平台只能有一条记录: {rows:?}");
+        assert_eq!(rows[0].views, 35, "数值要被覆盖: {rows:?}");
+    }
+
+    /// **只有「已批准」的文章能回填**。
+    ///
+    /// **为什么要这条**：状态机是 `draft → approved → published`，
+    /// 「已发布」由**回填**触发——而它前面的「已批准」是用户说「可以发」的那一步。
+    /// 跳过它，「已批准」这个状态就没有意义了。
+    #[test]
+    fn a_draft_article_cannot_be_backfilled() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let article_id =
+            test_support::insert_article(&c, ip_id, "草稿", "正文").expect("插草稿");
+
+        let err = upsert(&pool, &input(article_id, "wechat", 10))
+            .expect_err("草稿不许回填");
+        assert!(
+            err.contains("已批准"),
+            "错误文案要说清是哪一步不对: {err}"
+        );
+    }
+
+    /// **平台值不对要拦下来，并说清能填哪几个**。
+    #[test]
+    fn an_unknown_platform_is_refused_with_a_chinese_message() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let article_id = approved_article(&c);
+
+        let err = upsert(&pool, &input(article_id, "douyin", 10))
+            .expect_err("未知平台必须被拒");
+        assert!(err.contains("douyin"), "错误文案要带上用户填的值: {err}");
+        assert!(err.contains("公众号"), "错误文案要说清能填哪几个: {err}");
+    }
+
+    /// **回填完，文章的状态必须是「已发布」**。
+    ///
+    /// **为什么要这条**：「已发布」由回填这个动作触发——
+    /// 人已经发出去了，库里的状态要跟上现实。
+    /// 这一步与「写发布记录」在**同一把事务**里，所以要么都成，要么都不成。
+    #[test]
+    fn backfilling_marks_the_article_as_published() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let article_id = approved_article(&c);
+
+        upsert(&pool, &input(article_id, "wechat", 10)).expect("回填");
+        let article = article::get(&c, article_id).expect("读回文章");
+        assert_eq!(
+            article.status, article::STATUS_PUBLISHED,
+            "回填之后文章必须是已发布"
+        );
+    }
+
+    /// **列表要连着文章标题一起带出来**。
+    ///
+    /// **为什么**：发布记录自己只有 `article_id`——
+    /// 光有 id 没人认得出是哪篇。
+    #[test]
+    fn the_list_carries_the_article_title() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let article_id = test_support::insert_article_with_status(
+            &c, ip_id, "认得出的标题", "正文", article::STATUS_APPROVED,
+        )
+        .expect("插已批准的文章");
+
+        upsert(&pool, &input(article_id, "zhihu", 12)).expect("回填");
+        let rows = list(&c, ip_id, None).expect("列发布记录");
+        assert_eq!(rows.len(), 1, "应该有且只有一条: {rows:?}");
+        assert_eq!(rows[0].article_title, "认得出的标题");
+        assert_eq!(rows[0].platform, "zhihu");
+        assert_eq!(rows[0].views, 12);
+        assert_eq!(rows[0].article_status, article::STATUS_PUBLISHED);
+    }
+
+    /// **别人的文章不许出现在列表里**。
+    #[test]
+    fn the_list_is_scoped_to_one_persona() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_a = test_support::insert_ip_profile(&c).expect("插人设 A");
+        let ip_b = test_support::insert_ip_profile_with(&c, "人设B", "技术", "人设")
+            .expect("插人设 B");
+        let article_id =
+            test_support::insert_article_with_status(&c, ip_a, "A 的文章", "正文", article::STATUS_APPROVED)
+                .expect("插文章");
+
+        upsert(&pool, &input(article_id, "wechat", 10)).expect("回填");
+        let rows = list(&c, ip_b, None).expect("列 B 的发布记录");
+        assert!(rows.is_empty(), "B 名下不该看到 A 的记录: {rows:?}");
+    }
+}

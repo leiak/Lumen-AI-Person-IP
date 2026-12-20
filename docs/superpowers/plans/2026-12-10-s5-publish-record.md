@@ -1828,15 +1828,9 @@ Step 3 要把整个文件写进仓库，那一块必须是**完整文件**，所
         let rec = upsert(&pool, &second).expect("第二次回填");
 
         assert_eq!(rec.views, 35, "数值要是后者，不是 10 + 35");
-        let rows: Vec<(i64, i64)> = c
-            .prepare("SELECT id, views FROM publish_record WHERE article_id = ?1")
-            .expect("准备查询")
-            .query_map(params![article_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .expect("查询")
-            .map(|r| r.expect("一行"))
-            .collect();
+        let rows = list(&c, ip_id, None).expect("列发布记录");
         assert_eq!(rows.len(), 1, "同一篇文章在同一平台只能有一条记录: {rows:?}");
-        assert_eq!(rows[0].1, 35, "数值要被覆盖: {rows:?}");
+        assert_eq!(rows[0].views, 35, "数值要被覆盖: {rows:?}");
     }
 ```
 
@@ -1977,9 +1971,13 @@ fn effective_limit(limit: Option<i64>) -> i64 {
 pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord, String> {
     // **平台值先自己拦一道**：那一列有 CHECK 约束，写坏了会被数据库拒掉——
     // 但那给出的错误是英文的 SQLite 原文。先拦一道，给用户一句中文。
+    //
+    // **存的是枚举自己的规范值**（`platform.as_str()`）：解析通过了，
+    // 它与用户填的那个字符串**逐字相同**（`from_value` 只认那四个值），
+    // 用规范值入库，那一列里就只可能是那四个值之一。
     let Some(platform) = Platform::from_value(&input.platform) else {
         return Err(format!(
-            "回填发布数据失败: 「{}」不是可用平台（可用：{}）",
+            "回填发布数据失败: 「{}」不是可用平台（可用平台: {}）",
             input.platform,
             available_platforms()
         ));
@@ -1994,16 +1992,12 @@ pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord
         .map_err(|e| format!("回填发布数据失败: {}", brief_db_error(&e)))?;
 
     // **文章必须在，而且必须已经批准**。
-    let status: String = tx
-        .query_row(
-            "SELECT status FROM article WHERE id = ?1",
-            params![input.article_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => "文章不存在，可能已被删除".to_string(),
-            other => format!("回填发布数据失败: {}", brief_db_error(&other)),
-        })?;
+    //
+    // **状态从 `article::read_status` 读**：article 表的 SQL 只留在
+    // `domain/article.rs` 一处——这里自己再写一遍，
+    // 迟早会把「查无此行」与「真出错」混成一句。
+    let status = article::read_status(&tx, input.article_id)?
+        .ok_or_else(|| "文章不存在，可能已被删除".to_string())?;
     //
     // **「已发布」也放行**：回填是更新——第一次回填之后文章就变成
     // 「已发布」了，用户要改一个填错的数字时**必须还能再回填一次**。
@@ -2035,7 +2029,7 @@ pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord
            fetched_at = excluded.fetched_at",
         params![
             input.article_id,
-            input.platform,
+            platform.as_str(),
             input.url,
             input.published_at,
             input.views,
@@ -2060,7 +2054,7 @@ pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord
     let id: i64 = tx
         .query_row(
             "SELECT id FROM publish_record WHERE article_id = ?1 AND platform = ?2",
-            params![input.article_id, input.platform],
+            params![input.article_id, platform.as_str()],
             |r| r.get(0),
         )
         .map_err(|e| format!("回填发布数据失败: {}", brief_db_error(&e)))?;
@@ -2233,15 +2227,9 @@ mod tests {
         let rec = upsert(&pool, &second).expect("第二次回填");
 
         assert_eq!(rec.views, 35, "数值要是后者，不是 10 + 35");
-        let rows: Vec<(i64, i64)> = c
-            .prepare("SELECT id, views FROM publish_record WHERE article_id = ?1")
-            .expect("准备查询")
-            .query_map(params![article_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .expect("查询")
-            .map(|r| r.expect("一行"))
-            .collect();
+        let rows = list(&c, ip_id, None).expect("列发布记录");
         assert_eq!(rows.len(), 1, "同一篇文章在同一平台只能有一条记录: {rows:?}");
-        assert_eq!(rows[0].1, 35, "数值要被覆盖: {rows:?}");
+        assert_eq!(rows[0].views, 35, "数值要被覆盖: {rows:?}");
     }
 
     /// **只有「已批准」的文章能回填**。

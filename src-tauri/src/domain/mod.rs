@@ -9,6 +9,7 @@ pub mod ip_profile;
 pub mod material;
 pub mod platform;
 pub mod prompt;
+pub mod publish_record;
 pub mod qc;
 pub mod rewrite;
 pub mod score;

@@ -486,6 +486,65 @@ impl Default for PublishRecord {
     }
 }
 
+/// 回填发布数据时的**输入形状**。
+///
+/// **`#[serde(default)]` 是有意的**：**没填的数值就是 0**。
+///
+/// **为什么是 0 而不是「保留旧值」**：回填的是「这个平台**截至此刻**的
+/// 累计数据」——用户把阅读数改小了就是改小了，不是「这次不填阅读数」。
+/// 这与 `material` 的 last-non-null-wins **不同**（那里是「没填就留着旧的」）。
+///
+/// **为什么整个结构体都 default**：缺 `article_id` 或 `platform` 时，
+/// 后面那道校验会拦下来并给一句中文——比 serde 的英文「missing field」好。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PublishRecordInput {
+    /// 文章 id。
+    pub article_id: i64,
+    /// 平台。取值：`wechat` / `xiaohongshu` / `zhihu` / `toutiao`。
+    pub platform: String,
+    /// 平台上的文章链接。
+    pub url: Option<String>,
+    /// 平台上的发布时间。
+    pub published_at: Option<String>,
+    /// 阅读数。
+    pub views: i64,
+    /// 点赞数。
+    pub likes: i64,
+    /// 收藏数。
+    pub saves: i64,
+    /// 转发数。
+    pub shares: i64,
+    /// 涨粉数。
+    pub fans: i64,
+}
+
+/// 发布记录**连着文章**（发布页要显示「是哪一篇」）。
+///
+/// **为什么不用 `PublishRecord` 自己**：那一列存的是 `article_id`，
+/// 而用户看到的是**标题**——光有 id 没人认得出是哪篇。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishRecordRow {
+    pub id: i64,
+    pub article_id: i64,
+    /// 文章标题。
+    pub article_title: String,
+    /// 文章当前状态（`draft` / `approved` / `published` / `archived`）。
+    pub article_status: String,
+    /// 平台。
+    pub platform: String,
+    pub url: Option<String>,
+    pub published_at: Option<String>,
+    pub views: i64,
+    pub likes: i64,
+    pub saves: i64,
+    pub shares: i64,
+    pub fans: i64,
+    pub fetched_at: Option<String>,
+    pub created_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Comment {
