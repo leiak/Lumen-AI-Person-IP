@@ -4204,7 +4204,7 @@ cd src-tauri && cargo test -j 1
 cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 ```
 
-**变异验证**（八条，**每条都指名它该打红哪条测试**——
+**变异验证**（九条，**每条都指名它该打红哪条测试**——
 「某处要红」不算验收标准，「某条测试要红」才算）：
 
 1. 把取消路径上那处 `task_run::STATUS_CANCELLED` 改回 `task_run::STATUS_FAILED`
@@ -4228,6 +4228,13 @@ cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
    （**没有**取消标记时反而算取消）
    → `a_material_of_another_persona_is_refused` 必须**红**
    （分类矩阵的另一半：没有取消标记时的落库失败该写 `failed`）。
+   **这条同时改了返回的错误文案**，所以它先撞上的是老断言
+   `err.contains("素材不属于该人设")`；
+   **真正钉住「任务行状态」那一格的是第 9 条那条隔离变异**。
+9. **隔离变异**：只把落库失败分支里的 `status` 恒写成
+   `task_run::STATUS_CANCELLED`（**错误文案不动**）
+   → `a_material_of_another_persona_is_refused` 必须**红**
+   （红的正是任务行状态那条断言：`left: "cancelled"` / `right: "failed"`）。
 
 **用 `cp` 备份还原，`diff` 逐字一致，不许 `git checkout --`，不许删断言。**
 
