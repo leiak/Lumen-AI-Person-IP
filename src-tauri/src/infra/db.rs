@@ -366,6 +366,19 @@ mod tests {
             .collect()
     }
 
+    /// 读某个索引覆盖的列名（按索引内的顺序）。
+    ///
+    /// **索引不存在时 PRAGMA 返回 0 行而不是报错**——所以「索引在不在」
+    /// 要另外用 `sqlite_master` 断，这条只负责「在的话，它盖住了哪些列」。
+    fn index_columns(conn: &Connection, index_name: &str) -> Vec<String> {
+        let sql = format!("PRAGMA index_info({index_name})");
+        let mut stmt = conn.prepare(&sql).expect("准备 PRAGMA");
+        stmt.query_map([], |r| r.get::<_, String>(2))
+            .expect("执行 PRAGMA")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("读取索引列名")
+    }
+
     #[test]
     fn open_creates_file_and_pool_usable() {
         let (_dir, pool) = temp_db();
@@ -1078,6 +1091,23 @@ mod tests {
                 rusqlite::params![ip_id],
             )
             .expect("插素材");
+            // **一条老任务**：故意覆盖三种边界——`message` 非空、
+            // `attempt` 为 NULL、`started_at` 为 NULL、`ended_at` 非空。
+            //
+            // **为什么要造它**：004 是本仓库**第一个会搬数据的迁移**
+            // （重建表 + `INSERT ... SELECT`）。而上面两条新迁移测试
+            // 跑的都是**空库**——004 在空表上跑，`INSERT ... SELECT`
+            // 一行都没搬。于是「搬运语句漏掉一列」「搬运时把 id 弄错了」
+            // 「NULL 被搬成空串」这类改动**没有任何测试会红**。
+            //
+            // `status` 用 `'failed'`（v1 老库的 CHECK 里**还没有**
+            // `'cancelled'`）：老数据搬过去之后，状态值仍然是**合法的旧值**。
+            raw.execute(
+                "INSERT INTO task_run (id, job, status, message, attempt, started_at, ended_at)
+                 VALUES (7, 'generate_article', 'failed', '生成已取消', NULL, NULL, '2026-12-01 10:00:00')",
+                [],
+            )
+            .expect("插老任务");
         }
 
         // 再走正常路径打开：open() 会把没应用的 002 应用上
@@ -1165,6 +1195,75 @@ mod tests {
         assert!(
             published_at.is_none(),
             "老素材没有原文发布时间，应为 NULL，实际: {published_at:?}"
+        );
+
+        // **老任务也必须原样搬过去**（004 是本仓库**第一个会搬数据的迁移**）。
+        //
+        // **漏了这段的代价**：将来某个迁移只在**空库**上能跑，测试全绿，
+        // 而所有老用户升级即崩（老数据静默丢失或被改写）。
+        //
+        // **只看行数不够**：搬运语句漏掉一列（比如漏了 `message`）→
+        // 老任务的消息静默变 NULL；`id` 漏掉/写错 → 老任务的 id 变了；
+        // `started_at` / `ended_at` 的 NULL 被搬成空串 → 界面时间显示错。
+        // 所以要**逐列**断言原样（NULL 就是 NULL，不能变成空串）。
+        let task_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM task_run", [], |r| r.get(0))
+            .expect("统计任务行");
+        assert_eq!(task_rows, 1, "升级不能丢任务行：老任务这一行必须还在");
+
+        /// 老任务那一行的七列（逐列比对用）。
+        #[derive(Debug)]
+        struct OldTaskRow {
+            id: i64,
+            job: String,
+            status: String,
+            message: Option<String>,
+            attempt: Option<i64>,
+            started_at: Option<String>,
+            ended_at: Option<String>,
+        }
+
+        let row: OldTaskRow = conn
+            .query_row(
+                "SELECT id, job, status, message, attempt, started_at, ended_at
+                 FROM task_run WHERE id = 7",
+                [],
+                |r| {
+                    Ok(OldTaskRow {
+                        id: r.get(0)?,
+                        job: r.get(1)?,
+                        status: r.get(2)?,
+                        message: r.get(3)?,
+                        attempt: r.get(4)?,
+                        started_at: r.get(5)?,
+                        ended_at: r.get(6)?,
+                    })
+                },
+            )
+            .expect("读老任务");
+        assert_eq!(row.id, 7, "升级不能改写老任务的 id");
+        assert_eq!(row.job, "generate_article", "升级不能改写老任务的 job");
+        assert_eq!(
+            row.status, "failed",
+            "老任务的状态必须是**合法的旧值**——迁移后的 CHECK 仍要接受它"
+        );
+        assert_eq!(
+            row.message.as_deref(),
+            Some("生成已取消"),
+            "升级不能把老任务的 message 搬成 NULL"
+        );
+        assert_eq!(
+            row.attempt, None,
+            "老任务的 attempt 是 NULL，搬运后必须**仍然是 NULL**（不能变成 0）"
+        );
+        assert_eq!(
+            row.started_at, None,
+            "老任务的 started_at 是 NULL，搬运后必须**仍然是 NULL**（不能变成空串）"
+        );
+        assert_eq!(
+            row.ended_at.as_deref(),
+            Some("2026-12-01 10:00:00"),
+            "升级不能改写老任务的 ended_at"
         );
     }
 
@@ -2408,14 +2507,63 @@ mod tests {
     fn the_cancelled_status_is_accepted_after_the_migration() {
         let (_dir, pool) = temp_db();
         let conn = conn(&pool).expect("取连接");
-        conn.execute(
-            "INSERT INTO task_run (job, status) VALUES ('generate_article', 'cancelled')",
-            [],
-        )
-        .expect("cancelled 必须被 CHECK 接受");
+        let inserted = conn
+            .execute(
+                "INSERT INTO task_run (job, status) VALUES ('generate_article', 'cancelled')",
+                [],
+            )
+            .expect("cancelled 必须被 CHECK 接受");
+        // **断插入的行数**：若 INSERT 将来被改成 0 行的形式，
+        // 下面那句 `query_row` 会因「查无此行」而 panic——
+        // 失败信息是「读回状态」，而不是「插入没成功」，可读性差。
+        assert_eq!(inserted, 1, "插入必须真的写进去一行，实际: {inserted}");
+        // **不用硬编码 id = 1**：那依赖「空库首个自增 id 恰是 1」这个隐含前提。
+        let id = conn.last_insert_rowid();
         let status: String = conn
-            .query_row("SELECT status FROM task_run WHERE id = 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT status FROM task_run WHERE id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
             .expect("读回状态");
         assert_eq!(status, "cancelled", "状态必须原样存着");
+    }
+
+    /// **迁移 004 之后 `idx_taskrun_started` 索引必须还在，且建在 `started_at` 上**。
+    ///
+    /// **为什么要这条**：004 是**重建表**（`DROP TABLE task_run` +
+    /// `ALTER TABLE ... RENAME`）——`DROP TABLE` 会**连带删掉旧索引**，
+    /// 所以迁移末尾必须重建它（名字与定义与 `001_init.sql` 里那份一致）。
+    ///
+    /// **索引没了功能也正常**：只是 `count_started_today` 从
+    /// 「走 `idx_taskrun_started` 的范围扫描」退化成**全表扫描**——
+    /// 任务记录是随每次采集不断增长的单表，于是成本闸门会越来越慢。
+    /// **这种退化不会报任何错**，所以必须有测试盯着。
+    ///
+    /// **不许只看名字在不在**：名字对、列不对（比如建在了别的列上）
+    /// 一样是失效的索引，所以这里从 `sqlite_master` 读**实际**的建表 SQL，
+    /// 并用 `PRAGMA index_info` 读**实际的**索引列。
+    #[test]
+    fn the_task_run_started_index_survives_the_migration() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        let ddl: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_taskrun_started'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("迁移后应存在 idx_taskrun_started 索引（004 重建表时把旧索引删了）");
+        assert!(
+            ddl.contains("started_at"),
+            "索引必须建在 started_at 上，实际建表语句: {ddl}"
+        );
+        // **实际的索引列**（不靠字符串猜）。
+        let cols = index_columns(&conn, "idx_taskrun_started");
+        assert_eq!(
+            cols,
+            vec!["started_at".to_string()],
+            "索引覆盖的列应只有 started_at，实际: {cols:?}"
+        );
     }
 }

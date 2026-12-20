@@ -571,7 +571,8 @@ fn cancel_task(pool: &DbPool, task_id: i64) -> Result<(), String> {
 ///
 /// **三步，顺序有讲究**：
 /// 1. 读任务行。不存在 → 拒绝（用户点错了一个任务）。
-/// 2. 状态已是终态（`success` / `failed`）→ 拒绝（它已经跑完了，取消没有意义）。
+/// 2. 状态已是终态（`success` / `failed` / `cancelled`）→ 拒绝（它已经跑完了，取消没有意义）。
+///    终态清单来自 `task_run::TERMINAL_STATUSES`（**不自己抄一份**，见 `is_terminal_status`）。
 /// 3. 打上取消标记；**再读一次**任务行——任务可能刚好在这两步之间跑完了。
 ///    这时把标记**拿掉**并拒绝：标记留着的话，没有任务体会来清它。
 fn cancel_task_with(
@@ -620,8 +621,14 @@ fn map_task_read_error(msg: String) -> String {
 }
 
 /// 这个状态是不是**终态**（跑完了，再取消没有意义）。
+///
+/// **用 domain 的白名单，不在这里自己抄一份**：
+/// 抄一份的话，domain 那边一加状态（比如加过 `cancelled`），
+/// 这里就会漏——漏掉的后果是「已取消的任务再点取消时**不报**
+/// 『任务已经结束，无需取消』」，于是取消标记被插进去后**没人清**
+/// （没有任务体会来消费它），进程全局集合里的标记**永久泄漏**。
 fn is_terminal_status(status: &str) -> bool {
-    status == task_run::STATUS_SUCCESS || status == task_run::STATUS_FAILED
+    task_run::TERMINAL_STATUSES.contains(&status)
 }
 
 /// 列出某人设的文章。
