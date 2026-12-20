@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// 所有实体统一 camelCase 出参，前端 `src/types/models.ts` 与之一一对应
 /// （前端类型定义在 S0 Task 8 建立）。
@@ -486,9 +486,25 @@ impl Default for PublishRecord {
     }
 }
 
+/// **`null` 当 0**：某个数值没填时，前端可能发 `null` 而不是省略那个键。
+///
+/// **为什么要这样**：字段是 `i64`，serde 收到 `null` 会让**整条**反序列化失败，
+/// 回一句**英文**的 serde 错误——而用户可见文案不许出现英文原文。
+/// 字段类型不变（仍是 `i64`），只是把 `null` 当成「没填」。
+fn null_as_zero<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// 回填发布数据时的**输入形状**。
 ///
 /// **`#[serde(default)]` 是有意的**：**没填的数值就是 0**。
+///
+/// **`null` 也当 0**：前端发 `null` 与不发那个键是一回事——
+/// 否则 serde 会让整条反序列化失败，回一句英文的报错。
 ///
 /// **为什么是 0 而不是「保留旧值」**：回填的是「这个平台**截至此刻**的
 /// 累计数据」——用户把阅读数改小了就是改小了，不是「这次不填阅读数」。
@@ -508,14 +524,19 @@ pub struct PublishRecordInput {
     /// 平台上的发布时间。
     pub published_at: Option<String>,
     /// 阅读数。
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub views: i64,
     /// 点赞数。
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub likes: i64,
     /// 收藏数。
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub saves: i64,
     /// 转发数。
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub shares: i64,
     /// 涨粉数。
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub fans: i64,
 }
 

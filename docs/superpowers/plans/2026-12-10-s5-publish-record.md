@@ -1855,12 +1855,31 @@ cd src-tauri && cargo test -j 1 --lib the_second_backfill_updates_instead_of_ins
 
 `src-tauri/src/models.rs`（加在 `PublishRecord` 之后）：
 
+**顶部的 import 也要改**：`use serde::{Deserialize, Serialize};` →
+`use serde::{Deserialize, Deserializer, Serialize};`（`null_as_zero` 的 where 子句要用它）。
+
 - Modify: `src-tauri/src/models.rs`
 
 ```rust
+/// **`null` 当 0**：某个数值没填时，前端可能发 `null` 而不是省略那个键。
+///
+/// **为什么要这样**：字段是 `i64`，serde 收到 `null` 会让**整条**反序列化失败，
+/// 回一句**英文**的 serde 错误——而用户可见文案不许出现英文原文。
+/// 字段类型不变（仍是 `i64`），只是把 `null` 当成「没填」。
+fn null_as_zero<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// 回填发布数据时的**输入形状**。
 ///
 /// **`#[serde(default)]` 是有意的**：**没填的数值就是 0**。
+///
+/// **`null` 也当 0**：前端发 `null` 与不发那个键是一回事——
+/// 否则 serde 会让整条反序列化失败，回一句英文的报错。
 ///
 /// **为什么是 0 而不是「保留旧值」**：回填的是「这个平台**截至此刻**的
 /// 累计数据」——用户把阅读数改小了就是改小了，不是「这次不填阅读数」。
@@ -1880,14 +1899,19 @@ pub struct PublishRecordInput {
     /// 平台上的发布时间。
     pub published_at: Option<String>,
     /// 阅读数。
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub views: i64,
     /// 点赞数。
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub likes: i64,
     /// 收藏数。
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub saves: i64,
     /// 转发数。
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub shares: i64,
     /// 涨粉数。
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub fans: i64,
 }
 
@@ -1979,8 +2003,9 @@ fn effective_limit(limit: Option<i64>) -> i64 {
 /// （上次填错了）时**必须还能再回填一次**。只认「已批准」的话，
 /// 回填这个功能一辈子只能用一次——那不叫回填。
 pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord, String> {
-    // **平台值先自己拦一道**：那一列有 CHECK 约束，写坏了会被数据库拒掉——
-    // 但那给出的错误是英文的 SQLite 原文。先拦一道，给用户一句中文。
+    // **平台值先自己拦一道**：那一列有 CHECK 约束，写坏了数据库会拒掉——
+    // 但数据库给的是「数据不符合约束要求」，**说清不了能填哪几个**。
+    // 先拦一道，给用户一句「可用平台: 公众号 / 小红书 / 知乎 / 头条」。
     //
     // **存的是枚举自己的规范值**（`platform.as_str()`）：解析通过了，
     // 它与用户填的那个字符串**逐字相同**（`from_value` 只认那四个值），
@@ -2273,6 +2298,46 @@ mod tests {
         );
     }
 
+    /// **文章 id 不对要当场拒掉**。
+    ///
+    /// **为什么要这条**：id 是 0 或负数时，那不是「这篇文章」，
+    /// 而是一个根本没进过数据库的值——放它过去只会拿到一句
+    /// 「文章不存在」，说清不了真正的原因。
+    #[test]
+    fn an_invalid_article_id_is_refused() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let _ = approved_article(&c); // 插一篇，让库不是空的
+
+        let err = upsert(&pool, &input(0, "wechat", 10)).expect_err("id 不对必须被拒");
+        assert!(
+            err.contains("文章 id 不对"),
+            "错误文案要说清是 id 不对: {err}"
+        );
+    }
+
+    /// **文章不存在要说「不存在」**。
+    ///
+    /// **为什么这条要钉**：回填的文章早就被人删掉是常事——
+    /// 但「不存在」与「数据库坏了」是两回事，说混了用户会以为数据没了。
+    #[test]
+    fn a_missing_article_is_refused_with_a_missing_article_message() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let _ = approved_article(&c); // 插一篇，让库不是空的
+        let missing = 999_999;
+
+        let err = upsert(&pool, &input(missing, "wechat", 10)).expect_err("文章不存在必须被拒");
+        assert!(
+            err.contains("可能已被删除"),
+            "文章不存在要说「可能已被删除」: {err}"
+        );
+        assert!(
+            !err.contains("读取文章状态失败"),
+            "文章不存在不是数据库故障，不许说成故障: {err}"
+        );
+    }
+
     /// **平台值不对要拦下来，并说清能填哪几个**。
     #[test]
     fn an_unknown_platform_is_refused_with_a_chinese_message() {
@@ -2344,6 +2409,34 @@ mod tests {
         let rows = list(&c, ip_b, None).expect("列 B 的发布记录");
         assert!(rows.is_empty(), "B 名下不该看到 A 的记录: {rows:?}");
     }
+
+    /// **limit 要夹到 `[1, MAX_LIMIT]`**。
+    ///
+    /// **为什么要钉这条**：`LIMIT -1` 在 SQLite 里表示「不限」——
+    /// 负数漏过去的话，一次就把该人设的全部记录都拉出来了。
+    #[test]
+    fn the_limit_is_clamped_into_a_sane_range() {
+        assert_eq!(effective_limit(None), DEFAULT_LIMIT, "不填就用默认条数");
+        assert_eq!(effective_limit(Some(30)), 30, "正常的条数原样用");
+        assert_eq!(effective_limit(Some(0)), 1, "0 不是合法条数，夹到 1");
+        assert_eq!(effective_limit(Some(-1)), 1, "负数会变成 SQLite 的「不限」，必须夹住");
+        assert_eq!(effective_limit(Some(999_999)), MAX_LIMIT, "超上限要夹住");
+    }
+
+    /// **`null` 的数值要当 0**。
+    ///
+    /// **为什么**：前端可能发 `null` 而不是省略那个键——
+    /// serde 收到 `null` 本来会让**整条**反序列化失败，回一句英文的报错。
+    #[test]
+    fn a_null_counter_is_read_as_zero() {
+        use serde_json::json;
+
+        let raw = json!({ "articleId": 1, "platform": "wechat", "views": null, "likes": null });
+        let input: PublishRecordInput =
+            serde_json::from_value(raw).expect("null 的数值要当 0，不许整条失败");
+        assert_eq!(input.views, 0, "null 的数值当 0");
+        assert_eq!(input.likes, 0, "null 的数值当 0");
+    }
 }
 ```
 
@@ -2371,17 +2464,36 @@ pub mod publish_record;
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cd src-tauri && cargo test -j 1 --lib publish_record
+cd src-tauri && cargo test -j 1 --lib
 cd src-tauri && cargo test -j 1
 cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 ```
 
-**变异验证**（三条，各一次）：
+**变异验证**（每条各一次）：
 
 1. 把 upsert 的 `ON CONFLICT ... DO UPDATE SET` 改成 `DO NOTHING` → `the_second_backfill_updates_instead_of_inserting` 必须**红**（第二次回填的数值还是 10）。
 2. 把 `article::mark_published(&tx, ...)` 那一行删掉 → `backfilling_marks_the_article_as_published` 必须**红**。
 3. 把「只有已批准/已发布能回填」那道闸门整个删掉
    （`if status != article::STATUS_APPROVED && status != article::STATUS_PUBLISHED`）
    → `a_draft_article_cannot_be_backfilled` 必须**红**。
+4. 把 `INSERT ... ON CONFLICT ... DO UPDATE SET` 改成
+   `INSERT OR REPLACE INTO publish_record (...)`
+   → `the_second_backfill_updates_instead_of_inserting` 必须**红**
+   （`id` 被换掉：`rec.id` 2 ≠ `first_rec.id` 1——换 id 等于把已有的评论变成孤儿）。
+5. 把 `effective_limit` 里的 `.clamp(1, MAX_LIMIT)` 改成 `.max(0)`
+   → `the_limit_is_clamped_into_a_sane_range` 必须**红**
+   （`LIMIT -1` 在 SQLite 里表示「不限」，负数漏过去就一次拉光全部记录）。
+6. 把 `if input.article_id <= 0` 那道校验删掉
+   → `an_invalid_article_id_is_refused` 必须**红**
+   （会退化成一句「文章不存在」，说清不了真正的原因）。
+7. 把 `article::read_status` 返回的 `Ok(None)` 改成 `Ok(Some(STATUS_APPROVED))`
+   （把「不存在」当「已批准」）
+   → `a_missing_article_is_refused_with_a_missing_article_message` 必须**红**
+   （错误文案就不再是「可能已被删除」了）。
+8. 把 `views` 字段的 `deserialize_with = "null_as_zero"` 去掉
+   → `a_null_counter_is_read_as_zero` 必须**红**
+   （送 `null` 会让**整条**反序列化失败，回一句英文的
+   `invalid type: null, expected i64`——英文原文不许进用户可见文案）。
 
 **用 `cp` 备份还原，`diff` 逐字一致，不许 `git checkout --`，不许删断言。**
 

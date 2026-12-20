@@ -54,8 +54,9 @@ fn effective_limit(limit: Option<i64>) -> i64 {
 /// （上次填错了）时**必须还能再回填一次**。只认「已批准」的话，
 /// 回填这个功能一辈子只能用一次——那不叫回填。
 pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord, String> {
-    // **平台值先自己拦一道**：那一列有 CHECK 约束，写坏了会被数据库拒掉——
-    // 但那给出的错误是英文的 SQLite 原文。先拦一道，给用户一句中文。
+    // **平台值先自己拦一道**：那一列有 CHECK 约束，写坏了数据库会拒掉——
+    // 但数据库给的是「数据不符合约束要求」，**说清不了能填哪几个**。
+    // 先拦一道，给用户一句「可用平台: 公众号 / 小红书 / 知乎 / 头条」。
     //
     // **存的是枚举自己的规范值**（`platform.as_str()`）：解析通过了，
     // 它与用户填的那个字符串**逐字相同**（`from_value` 只认那四个值），
@@ -348,6 +349,46 @@ mod tests {
         );
     }
 
+    /// **文章 id 不对要当场拒掉**。
+    ///
+    /// **为什么要这条**：id 是 0 或负数时，那不是「这篇文章」，
+    /// 而是一个根本没进过数据库的值——放它过去只会拿到一句
+    /// 「文章不存在」，说清不了真正的原因。
+    #[test]
+    fn an_invalid_article_id_is_refused() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let _ = approved_article(&c); // 插一篇，让库不是空的
+
+        let err = upsert(&pool, &input(0, "wechat", 10)).expect_err("id 不对必须被拒");
+        assert!(
+            err.contains("文章 id 不对"),
+            "错误文案要说清是 id 不对: {err}"
+        );
+    }
+
+    /// **文章不存在要说「不存在」**。
+    ///
+    /// **为什么这条要钉**：回填的文章早就被人删掉是常事——
+    /// 但「不存在」与「数据库坏了」是两回事，说混了用户会以为数据没了。
+    #[test]
+    fn a_missing_article_is_refused_with_a_missing_article_message() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let _ = approved_article(&c); // 插一篇，让库不是空的
+        let missing = 999_999;
+
+        let err = upsert(&pool, &input(missing, "wechat", 10)).expect_err("文章不存在必须被拒");
+        assert!(
+            err.contains("可能已被删除"),
+            "文章不存在要说「可能已被删除」: {err}"
+        );
+        assert!(
+            !err.contains("读取文章状态失败"),
+            "文章不存在不是数据库故障，不许说成故障: {err}"
+        );
+    }
+
     /// **平台值不对要拦下来，并说清能填哪几个**。
     #[test]
     fn an_unknown_platform_is_refused_with_a_chinese_message() {
@@ -418,5 +459,33 @@ mod tests {
         upsert(&pool, &input(article_id, "wechat", 10)).expect("回填");
         let rows = list(&c, ip_b, None).expect("列 B 的发布记录");
         assert!(rows.is_empty(), "B 名下不该看到 A 的记录: {rows:?}");
+    }
+
+    /// **limit 要夹到 `[1, MAX_LIMIT]`**。
+    ///
+    /// **为什么要钉这条**：`LIMIT -1` 在 SQLite 里表示「不限」——
+    /// 负数漏过去的话，一次就把该人设的全部记录都拉出来了。
+    #[test]
+    fn the_limit_is_clamped_into_a_sane_range() {
+        assert_eq!(effective_limit(None), DEFAULT_LIMIT, "不填就用默认条数");
+        assert_eq!(effective_limit(Some(30)), 30, "正常的条数原样用");
+        assert_eq!(effective_limit(Some(0)), 1, "0 不是合法条数，夹到 1");
+        assert_eq!(effective_limit(Some(-1)), 1, "负数会变成 SQLite 的「不限」，必须夹住");
+        assert_eq!(effective_limit(Some(999_999)), MAX_LIMIT, "超上限要夹住");
+    }
+
+    /// **`null` 的数值要当 0**。
+    ///
+    /// **为什么**：前端可能发 `null` 而不是省略那个键——
+    /// serde 收到 `null` 本来会让**整条**反序列化失败，回一句英文的报错。
+    #[test]
+    fn a_null_counter_is_read_as_zero() {
+        use serde_json::json;
+
+        let raw = json!({ "articleId": 1, "platform": "wechat", "views": null, "likes": null });
+        let input: PublishRecordInput =
+            serde_json::from_value(raw).expect("null 的数值要当 0，不许整条失败");
+        assert_eq!(input.views, 0, "null 的数值当 0");
+        assert_eq!(input.likes, 0, "null 的数值当 0");
     }
 }
