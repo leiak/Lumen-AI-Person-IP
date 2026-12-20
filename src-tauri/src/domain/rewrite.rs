@@ -752,9 +752,10 @@ mod tests {
 
     /// **模型输出末尾的硬换行，从原始输出一路活到导出**。
     ///
-    /// **为什么要走全链路**：这条硬换行会被**两个地方**的 trim 盯上——
-    /// `split_title_content`（`domain/generate.rs`）与 `parse_variant`
-    /// （`domain/rewrite.rs`）——任一处用 `.trim()` 就会把它吃掉。
+    /// **为什么要走全链路**：这条硬换行会被**三处**的 trim 盯上——
+    /// `split_title_content`（`domain/generate.rs`）、`parse_variant`
+    /// （`domain/rewrite.rs`）与 `to_markdown`（导出那一步）——
+    /// 任一处用 `.trim()` 就会把它吃掉。
     /// 只测最后一步（手工造一个 `PlatformVariant`）的话，
     /// 上游那处照样能吃掉它，而测试照样绿。
     ///

@@ -54,6 +54,11 @@
 | 已受理的取消仍可能保住结果——插库之后、任务行变终态之前，取消仍会被受理，而文章已经落库 | **本切片不改**——要真正作废就得删掉刚落的文章（domain 层现在没有删除路径），代价太大；窗口只有几毫秒，且用户拿到的正是他想要的那篇文章。将来要做「取消即作废」时一起处理（先给 `domain/article.rs` 补删除路径） | — |
 | 平台改写那条路（`commands/rewrite.rs`）用 `JOB_GENERATE` 写任务行、失败恒写 `STATUS_FAILED`，**既不消费也不清理取消标记**；而 `cancel_generate` 不按 job 过滤——改写任务被取消时，取消标记会**永久泄漏**在进程级集合里 | **本切片不改**——前端只在生成流程给取消入口，改写被取消暂时不可达；将来给改写加取消入口时要一并处理 | — |
 
+**本切片新登记的两条推迟项**（「只去首尾换行」这条规则该有**一个**定义；
+选区改写路径上还有**同类**的 trim 在吃行尾空格）登记在 **Task 13 Step 6**
+的推迟项表里——它们是**本切片产生**的，不在 S4 复审的既有技术债里，
+所以不列进上表。
+
 ---
 
 ## 三、全局约定（本切片所有任务都遵守）
@@ -4382,9 +4387,15 @@ pub struct ArticleSnapshot {
 
 /// 取一篇文章的**快照**。
 ///
-/// **两个地方调它**：
-/// - **改写发起时**（`commands/rewrite.rs`）：取一份发给模型；
-/// - **写回之前**（[`save_variant`] 的守卫）：取一份与发出去的那份比。
+/// **两个地方用得上这份快照**：
+/// - **改写发起时**（`commands/rewrite.rs`）：从**已经读到的那篇文章**里拼一份
+///   （那一步**不发 SQL**——文章刚读过，不必再查一遍）；
+/// - **写回之前**（[`save_variant`] 的守卫）：用本函数从**库里**取一份，
+///   与发出去的那份比。
+///
+/// **两边的来源不一样，这是对的**：发出去的那一份是「刚才读到的那一行」，
+/// 守卫取的那一份是「事务里此刻的那一行」——
+/// 两者不一致，就说明用户在这几十秒里改过稿。
 pub fn snapshot_of(
     conn: &rusqlite::Connection,
     article_id: i64,
@@ -4755,7 +4766,8 @@ pub fn to_markdown(variant: &PlatformVariant) -> String {
 上游那两处 trim（`raw.trim_end()` 与 `body.join("\n").trim()`）
 **已经把行尾那两个空格吃掉了**——等下游拿到正文，硬换行早就没了，
 下游再怎么改 trim 都救不回来。
-**实测**：五种输入形状下，「`trim_blank_edges`」与「`.trim()`」的结果**完全一样**——
+**实测**（**这是修复前的实测**）：五种输入形状下，「`trim_blank_edges`」与
+「`.trim()`」的结果**完全一样**——
 上游早把它们抹平了。只测下游，等于什么都没测。
 
 - Modify: `src-tauri/src/domain/generate.rs`
@@ -4777,7 +4789,8 @@ pub fn to_markdown(variant: &PlatformVariant) -> String {
 /// 标题为空时由调用方报错，让用户重试。
 ///
 /// **首尾的处理各不相同**：
-/// - **原文的首部一律不动**：`trim()` 会把开头的空行也吃掉，于是
+/// - **原文的首部一律不动**（**标题那一步看的必须是原文**；正文那一份的首部
+///   在**标题定下来之后**才由 `trim_start()` 去掉空行）：`trim()` 会把开头的空行也吃掉，于是
 ///   「第一行是空行」这件事根本不会发生——第一行变成了后面那行非空内容，
 ///   标题就被「猜」出来了，正是这段注释说不许做的事。
 ///   原文开头的空行原样留着，让「标题留空」这条规则真的能生效。
@@ -4878,9 +4891,10 @@ trim 改成「只去换行」之后，全空白正文**不再**是空串，
 ```rust
     /// **模型输出末尾的硬换行，从原始输出一路活到导出**。
     ///
-    /// **为什么要走全链路**：这条硬换行会被**两个地方**的 trim 盯上——
-    /// `split_title_content`（`domain/generate.rs`）与 `parse_variant`
-    /// （`domain/rewrite.rs`）——任一处用 `.trim()` 就会把它吃掉。
+    /// **为什么要走全链路**：这条硬换行会被**三处**的 trim 盯上——
+    /// `split_title_content`（`domain/generate.rs`）、`parse_variant`
+    /// （`domain/rewrite.rs`）与 `to_markdown`（导出那一步）——
+    /// 任一处用 `.trim()` 就会把它吃掉。
     /// 只测最后一步（手工造一个 `PlatformVariant`）的话，
     /// 上游那处照样能吃掉它，而测试照样绿。
     ///
@@ -4974,7 +4988,7 @@ cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 1. 把 `save_variant` 里的陈旧比对那一段删掉 → `saving_a_variant_over_a_changed_article_is_refused` **红**（实测：那条 FAILED，另一条仍 ok）。
 2. 把 `save_variant` 的比对**改成永远通过**（`if false && current != *expected`）→ 同样是 `saving_a_variant_over_a_changed_article_is_refused` **红**（它该拒绝时没拒绝）。
 3. 把 `save_variant` 的比对**改成永远拒绝**（`if true { return Err(...) }`）→ `saving_a_variant_over_an_unchanged_article_still_works` **红**（它该放行时挡掉了；实测报「文章已修改，请重新发起改写」）。
-4. 把 `trim_blank_edges` 改成 `s.trim().to_string()` → `the_hard_line_break_at_the_end_survives_the_trim` **红**（实测导出变成「标题\n\n第一行\n第二行」，行尾两个空格没了）。
+4. 把 `trim_blank_edges` 改成 `s.trim().to_string()` → `the_hard_line_break_at_the_end_survives_the_trim` **红**（实测导出变成「标题\n\n第一行\n第二行」，行尾两个空格没了）；**端到端那条也跟着红**（`parse_variant` 也调它）——实测两条一起红。
 5. 把 `to_markdown` 里的 `trim_blank_edges(&variant.content_md)` 改回 `variant.content_md.trim()` → 同一条**红**（导出同上，硬换行消失）。
 6. 把 `split_title_content` 的 `raw.trim_end_matches(['\r', '\n'])` 改回 `raw.trim_end()` → `the_hard_line_break_survives_the_whole_way_from_the_model_output` **红**（实测**同时**让 `the_trailing_hard_line_break_survives_the_split` 红——上游那处正是真凶）。
 7. 把 `split_title_content` 里正文的 `.trim_start().trim_end_matches(['\r', '\n'])` 改成 `.trim()` → 同一条端到端用例**红**（**同时**让上游那条用例红）。
@@ -4996,18 +5010,27 @@ cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 
 - [ ] **Step 8：提交**
 
-**第一次提交**（Step 1–5：守卫 + 下游的 trim）：
+**提交次数不写死**——每条路径单独一次提交即可。
+本切片的实际历史是**四次**：
+
+| 次序 | 提交信息 | 装了什么 |
+|---|---|---|
+| 1 | `feat(rewrite): 写回前比快照防「文章已修改」；trim 只去首尾换行保住硬换行` | Step 1–5：守卫 + 下游的 trim |
+| 2 | `docs(rewrite): 补回计划书里 seed 块的尾巴；订正 save_variant 的注释口径` | 计划书里 `seed()` 块被截短的三行 + `save_variant` 的注释口径 |
+| 3 | `fix(rewrite): 上游的 trim 才是硬换行的真凶；端到端钉住模型输出到导出` | Step 6：**上游**那处 trim + 四条新用例 |
+| 4 | `docs(rewrite): 订正 snapshot_of 的调用点说法；登记两条推迟项` | 复审订正的注释 + 两条推迟项登记 |
+
+**每次都用显式路径**（**不许 `git add -A`**，`target_review/` 不许进版本库）：
 
 ```bash
 git add src-tauri/src/domain/article.rs src-tauri/src/domain/rewrite.rs src-tauri/src/commands/rewrite.rs docs/superpowers/plans/2026-12-10-s5-publish-record.md
 git commit -m "feat(rewrite): 写回前比快照防「文章已修改」；trim 只去首尾换行保住硬换行"
-```
 
-**第二次提交**（Step 6：**上游**那处 trim + 新用例）：
-
-```bash
 git add src-tauri/src/domain/generate.rs src-tauri/src/domain/rewrite.rs src-tauri/src/domain/article.rs src-tauri/src/commands/rewrite.rs src-tauri/src/commands/article.rs docs/superpowers/plans/2026-12-10-s5-publish-record.md
 git commit -m "fix(rewrite): 上游的 trim 才是硬换行的真凶；端到端钉住模型输出到导出"
+
+git add src-tauri/src/domain/article.rs src-tauri/src/domain/generate.rs src-tauri/src/domain/rewrite.rs docs/superpowers/plans/2026-12-10-s5-publish-record.md
+git commit -m "docs(rewrite): 订正 snapshot_of 的调用点说法；登记两条推迟项"
 ```
 
 ---
@@ -7012,10 +7035,12 @@ pnpm dev
 本切片**没有改依赖名**。处置要点改成
 「**S5 没有改依赖名**，本切片不涉及；改依赖名时必须同时改这条护栏」。
 
-**新登记三条本切片**产生的推迟项**（写进同一张表）：
+**新登记五条本切片**产生的推迟项**（写进同一张表）：
 
 | 项 | 问题 | 挂在 | 处置要点 |
 |---|---|---|---|
+| 「只去首尾换行」这条规则**写了两遍**，将来会悄悄漂 | `domain/rewrite.rs` 的 `trim_blank_edges`（`domain/rewrite.rs:329`，`s.trim_start().trim_end_matches(['\r', '\n'])`）与 `domain/generate.rs` 的 `split_title_content` 里那句 `body.join("\n").trim_start().trim_end_matches(['\r', '\n'])`（`domain/generate.rs:289`）**语义完全相同**，而 `domain/rewrite.rs` 本来就 `use` 了 `domain/generate.rs`——将来改一处、另一处悄悄漂，是真会发生的漂 | **下一个动改写/生成路径的切片** | **本切片不许顺手重构**：那会把 `parse_variant` 与 `to_markdown` 两处调用一起牵动，扩围已经扩过一次（P2-23 的真凶在上游）。下个切片把这条规则收成**一个**定义（放在 `domain/generate.rs` 里导出，`domain/rewrite.rs` 直接调它），并让那两条硬换行用例继续守着它 |
+| 选区改写路径上还有**同类**的 trim 在吃行尾空格 | `domain/generate.rs` 的 `extract_rewrite_body`（`domain/generate.rs:52`）→ `delimited_body(raw.trim())`，而 `delimited_body` 内部那句 `text[open + 3..close].trim()`（`domain/generate.rs:106`）——模型按 `<<< >>>` 协议输出时，那段正文的**行尾硬换行照样被吃掉**；兜底那条 `strip_leading_headings` 的 `kept.join("\n").trim_end()`（`domain/generate.rs:189`）也一样。**平台版本导出走的是 `split_title_content` + `parse_variant`（本切片已修）**，但**局部改写**回填进正文时，硬换行同样会被切掉——同一个 bug 类的另一条路径 | **下一个动选区改写的切片** | **本切片不许顺手扩**：改它要动局部改写的正文契约，扩围已经扩过一次。下个切片把这两处也改成「只去换行」，并补一条「从 `<<< >>>` 协议输出到回填正文」的端到端用例 |
 | 任务中心的轮询间隔没有测试覆盖 | `src/pages/Tasks.vue` 的 `POLL_MS` 是组件里的常量，而全局约定是**不许写组件测试**（vitest 是 `environment: 'node'`，jsdom 在本机装不上）——所以「5 秒」这个数字只能靠人盯 | **下一个动任务中心页面的切片** | 把间隔与「页面可见才拉」这两条**抽成一个纯模块**（比如 `src/api/poll.ts`），那时用 node 环境的单测钉住它。本切片已经把它写成模块级的常量，改的时候顺手抽出去 |
 | 发布记录的数值**抓回来**的时间只有一个 | `publish_record.fetched_at` 记的是「这批数据是什么时候写进去的」，没有「平台上的数据截止到什么时候」——用户填的 `published_at` 与它**不是一个意思** | **S6**（评论导入与数据抓取） | S6 做真正去平台抓数据时，加一列「平台侧的数据截止时间」 |
 | 回填表单的**发布时间是自由文本** | 现在填的是 `2026-12-20 10:00:00` 这样的字符串，后端原样存——填错格式（`2026/12/20`）不会被拦，列表里会显示成一串怪东西 | **S6** | S6 接真实数据源时，后端改成 `DateTime` 解析 + 格式校验，填错就拒 |
@@ -7034,7 +7059,7 @@ pnpm dev
   `python tools/sync_plan_code.py … --check` 退出码 0。
 - **真机**：发布管理页 / 创作台 / 任务中心三处都按上面第 4 步的清单走了一遍，
   结果是（照实写，不要写「一切正常」）。
-- **推迟项**：登记处更新了 13 行「S5 已做」，新增 3 条本切片的推迟项。
+- **推迟项**：登记处更新了 13 行「S5 已做」，新增 5 条本切片的推迟项。
 - **未做的**：照实列出（例如覆盖缺口、前端没有组件测试）。
 ```
 
