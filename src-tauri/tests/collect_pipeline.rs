@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use ip_desk_lib::domain::{collector, material, source_config};
+use ip_desk_lib::domain::{collector, material, source_config, test_support};
 use ip_desk_lib::infra::{db, http};
 use ip_desk_lib::models::SourceConfig;
 
@@ -285,7 +285,7 @@ fn setup(port: u16, path: &str) -> (tempfile::TempDir, db::DbPool, i64) {
     {
         let conn = db::conn(&pool).expect("取连接");
         let ip_id =
-            ip_desk_lib::domain::test_support::insert_ip_profile(&conn).expect("插入人设");
+            test_support::insert_ip_profile(&conn).expect("插入人设");
         source_config::save(
             &pool,
             &SourceConfig {

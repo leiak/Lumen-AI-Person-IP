@@ -1389,10 +1389,13 @@ git commit -m "refactor(test): 造数统一进 domain/test_support.rs——domai
 - Modify: `src-tauri/tests/collect_pipeline.rs`
 
 ```rust
-    ip_desk_lib::domain::test_support::insert_ip_profile(&conn).expect("插入人设");
+    test_support::insert_ip_profile(&conn).expect("插入人设");
 ```
 
-（`material_commands.rs` 与 `collect_pipeline.rs` 都是集成测试，用的是**完全限定路径** `ip_desk_lib::...`——它们是外部 crate。）
+（`material_commands.rs` 与 `collect_pipeline.rs` 都是集成测试，是**外部 crate**——
+所以要在顶部 `use ip_desk_lib::domain::test_support;`，
+之后就能用短名 `test_support::xxx(...)` 调用。
+**仓库里其它集成测试都是这个写法**，`article_commands.rs` / `ipc_contract.rs` 等都是。）
 
 - [ ] **Step 2：搬 `model_defaults.rs` 的 14 处**
 
@@ -1413,7 +1416,7 @@ git commit -m "refactor(test): 造数统一进 domain/test_support.rs——domai
 | `INSERT INTO material (ip_id, source, title) VALUES (?,?,?)` | `test_support::insert_material_with(&conn, material.ip_id, &material.source, None, &material.title, None)` |
 | `INSERT INTO article (ip_id, title, content_md) VALUES (1, 't', 'c')` | `test_support::insert_article(&conn, 1, "t", "c")` |
 | `INSERT INTO publish_record (article_id, platform) VALUES (1, 'wechat')` | `test_support::insert_publish_record(&conn, 1, "wechat")` |
-| `INSERT INTO comment (record_id, content, sentiment, intent, topic) VALUES (?,?,?,?,?)` | `test_support::insert_comment(&conn, comment.record_id, &comment.content, None, None, None)` |
+| `INSERT INTO comment (record_id, content, sentiment, intent, topic) VALUES (?,?,?,?,?)` | `test_support::insert_comment(&conn, comment.record_id, &comment.content, comment.sentiment.as_deref(), comment.intent.as_deref(), comment.topic.as_deref())`——**按实体值传**，不传字面量 `None`（理由见下） |
 | `SELECT created_at FROM article WHERE id = 1` | `test_support::article_created_at(&conn, 1)` |
 
 **三个签名 Task 2 已经按最终形状写好了**（本任务**不用**再改 `domain/test_support.rs`）：
@@ -1421,6 +1424,21 @@ git commit -m "refactor(test): 造数统一进 domain/test_support.rs——domai
 1. `insert_source_config` 有 **`enabled: bool` 参数**——`SourceConfig::default()` 的 `enabled` 是 `true`，而那正是这条测试要验的 CHECK 值，不能靠列的默认值蒙混过关。
 2. `insert_material_with` 的 `source` 收 `&str`——传 `&material.source`（`Material.source` 是 `String`）。
 3. `insert_comment` 的 `sentiment` / `intent` / `topic` 收 **`Option<&str>`**——那三列的默认值是 `None`（走 SQL NULL），而这正是这条测试要验的东西。
+
+**第 3 条为什么传 `comment.sentiment.as_deref()` 而不是字面量 `None`**：
+
+运行时两者**完全等价**（`Comment::default()` 的那三列就是 `None`，落库都是 SQL NULL），
+但**鉴别力不一样**：
+
+- 传字面量 `None`：将来有人把 `Option<String>` 改成 `String`（derive 默认空串），
+  `None` 仍能推断成 `Option<&str>` → **编译通过**、插入的仍是 NULL → **测试照样绿**。
+  而那条测试的文档注释明说「将来若有人把 `Option<String>` 改成 `String`，这里会红」——
+  注释就成了**假话**。
+- 传 `.as_deref()`：字段改成 `String` → **编译不过**（套件红）；
+  默认值改成 `Some("")` → 撞 CHECK → **断言红**。
+
+所以传**实体值**（原代码传的就是 `comment.sentiment` 等），
+这既符合上面「**值必须继续从实体上来**」那条硬要求，也让注释保持为真。
 
 - [ ] **Step 3：写护栏**
 
@@ -1435,7 +1453,8 @@ git commit -m "refactor(test): 造数统一进 domain/test_support.rs——domai
 //!
 //! **它扫哪几处**：
 //! - `src-tauri/tests/**`（整个文件）；
-//! - `src-tauri/src/domain/**`（**从 `mod tests {` 那一行往后**——那之后才是测试模块）；
+//! - `src-tauri/src/domain/**`（**从 `mod tests {` 那一行往后**——那之后才是测试模块；
+//!   `mod tests {` **必须顶格**，缩进了护栏会**报错**，而不是静默跳过整个文件）；
 //! - `src-tauri/src/commands/**`（整个文件——命令层一处 SQL 都不许有）。
 //!
 //! **它不扫哪几处（说真话）**：
@@ -1448,15 +1467,27 @@ git commit -m "refactor(test): 造数统一进 domain/test_support.rs——domai
 //! 而中文注释里提到「SELECT」不该被算成违规。
 //!
 //! **它扫不到自己**：本文件里写着 SQL 的开头词（那是判据本身），
-//! 扫自己会把自己判成违规。所以本文件被显式跳过。
+//! 扫自己会把自己判成违规。所以本文件被显式跳过——
+//! **但靠的是文件名**（见 `SELF` 常量的注释）：
+//! **本文件名不能改**——改名之后护栏会扫到自己、把自己判成违规。
 //!
-//! **已知边界**：它只认**十二种**语句开头。`WITH ... SELECT`、
+//! **已知边界（一）：只认十二种语句开头**。`WITH ... SELECT`、
 //! `CREATE INDEX`、`REPLACE INTO` 这些写法不会被认出来——
-//! 本仓库现在没有这种写法，将来有了这条护栏会漏掉它
-//! （**不会误报**，只会漏报）。
+//! 本仓库现在没有这种写法，将来有了这条护栏会漏掉它。
+//!
+//! **已知边界（二）：还会漏三种写法**：
+//! - `r#"…"#` **原始字符串**（`#` 紧跟引号，判据只看引号后面）；
+//! - **小写** SQL（`"select …"`）；
+//! - **跨行**字符串（引号与头词不在同一行）。
+//!
+//! **误报**：**基本不会误报**——只有「头词 + ASCII 字母」这种英文串会被误判
+//! （比如 `"COMMIT_FAILED"`、`"SELECT count"`）。
+//!
+//! **头词表本身没有自检**：漏了一个头词（比如 `WITH `），
+//! 护栏**不会报警**——只能靠 review 盯。
 //!
 //! **头词后面必须跟着一个「SQL 里的字符」**（ASCII 字母/数字/下划线、
-//! 引号、反引号，或者语句结束的分号）——
+//! 引号、反引号、分号，或者 `format!` 的占位符 `{` / `(`）——
 //! 否则中文断言消息（`"UPDATE 要把开关写进去"`）会被**误判成 SQL**。
 
 use std::fs;
@@ -1483,6 +1514,11 @@ const SQL_HEADS: [&str; 12] = [
 ];
 
 /// **本护栏自己**：扫自己会把自己判成违规（判据就写在本文件里）。
+///
+/// **本文件名不能改**——改名之后护栏会扫到自己、把自己判成违规：
+/// 它会命中本文件里的 13 行（`SQL_HEADS` 的 12 个字面量，
+/// 加上注释里那处 `"COMMIT;"`），
+/// 报错信息会指向一堆莫名其妙的行号。
 const SELF: &str = "no_raw_sql.rs";
 
 /// 仓库根目录。`CARGO_MANIFEST_DIR` 是 `src-tauri` 目录，它的上一级才是根。
@@ -1496,11 +1532,17 @@ fn repo_root() -> PathBuf {
 /// 引号后面是不是一条 SQL 语句。
 ///
 /// **头词后面必须跟着一个「SQL 里的字符」**：ASCII 字母/数字/下划线、
-/// 引号、反引号，或者语句结束的分号。
+/// 引号、反引号、分号，或者 `format!` 的占位符 `{` 与 `(`。
 ///
 /// **为什么要有这一条**：中文断言消息也可能以 `UPDATE ` 开头
 /// （`"UPDATE 要把开关写进去"`）——只看头词会把它**误判成 SQL**，
 /// 而一条误报的护栏比没有护栏更糟：它让人以为约定被守着。
+///
+/// **`{` 与 `(` 为什么也要算**：仓库自己的主力写法就是
+/// `format!("SELECT {COLUMNS} FROM article WHERE id = ?1", COLUMNS)`
+/// （`domain/article.rs` 等十几处）——头词后面紧跟的是 `{`。
+/// 不认它就等于**照抄 domain 的写法就能绕过护栏**，
+/// 而那正是这条护栏要堵的洞。
 fn looks_like_sql(after_quote: &str) -> bool {
     for head in SQL_HEADS {
         let Some(rest) = after_quote.strip_prefix(head) else {
@@ -1513,7 +1555,9 @@ fn looks_like_sql(after_quote: &str) -> bool {
                     || c == '_'
                     || c == '"'
                     || c == '`'
-                    || c == ';' =>
+                    || c == ';'
+                    || c == '{'
+                    || c == '(' =>
             {
                 return true;
             }
@@ -1547,7 +1591,7 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
     };
     for e in entries.flatten() {
         let p = e.path();
-        if p.is_dir() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
             out.extend(rust_files(&p));
         } else if p.extension().is_some_and(|x| x == "rs") {
             out.push(p);
@@ -1613,11 +1657,16 @@ fn integration_tests_have_no_raw_sql() {
 /// 不是 `#[cfg(test)]`——`domain/task_run.rs` 里有一个**受 `#[cfg(test)]`
 /// 门控的 domain 函数**（`start_with_id`），它的 SQL 归它自己，
 /// 不是测试模块里的造数。
+///
+/// **边界认不出来时要响**：文件里有 `mod tests` 却没有**顶格**的 `mod tests {`
+/// 时，整个文件（**含测试模块里的 SQL**）会被**静默跳过**——
+/// 「扫不到」和「没有」是两回事，所以这里要**报错**。
 #[test]
 fn domain_test_modules_have_no_raw_sql() {
     let root = repo_root();
     let dir = root.join("src-tauri").join("src").join("domain");
     let mut bad: Vec<String> = Vec::new();
+    let mut boundary: Vec<String> = Vec::new();
     for f in rust_files(&dir) {
         let Ok(text) = fs::read_to_string(&f) else {
             continue;
@@ -1627,6 +1676,18 @@ fn domain_test_modules_have_no_raw_sql() {
             .lines()
             .position(|l| l.starts_with("mod tests {"))
         else {
+            // **边界认不出来**：文件里有 `mod tests` 却没有**顶格**的 `mod tests {`。
+            // 这时整个文件（含测试模块里的 SQL）会被**静默跳过**——
+            // 「扫不到」和「没有」是两回事，所以这里要**响**。
+            //
+            // **判据是「去掉缩进后以 `mod tests` 开头」**：
+            // `//!` 开头的中文注释里提到 `mod tests` 不算（那是散文，不是声明）。
+            if text
+                .lines()
+                .any(|l| l.trim_start().starts_with("mod tests"))
+            {
+                boundary.push(format!("{}", f.display()));
+            }
             continue;
         };
         for line in scan_file(&f, pos + 1) {
@@ -1637,6 +1698,11 @@ fn domain_test_modules_have_no_raw_sql() {
         bad.is_empty(),
         "domain 的测试模块里不许直接写 SQL，改用 domain::test_support:\n{}",
         bad.join("\n")
+    );
+    assert!(
+        boundary.is_empty(),
+        "这些文件里的 `mod tests {{` 必须顶格（缩进了就认不出测试模块的边界）:\n{}",
+        boundary.join("\n")
     );
 }
 

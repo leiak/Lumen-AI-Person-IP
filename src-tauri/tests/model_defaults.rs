@@ -3,6 +3,7 @@
 //! 这条护栏在两个模块里各写一半：models.rs 的单元测试断言默认值字符串，
 //! 这里断言这些默认值真的能被数据库接受。任一侧漂移都会红。
 
+use ip_desk_lib::domain::test_support;
 use ip_desk_lib::infra::db;
 use ip_desk_lib::models::{Article, Comment, Material, PublishRecord, SourceConfig, TaskRun};
 
@@ -13,7 +14,7 @@ fn default_entities_pass_database_check_constraints() {
     let conn = db::conn(&pool).expect("取连接");
 
     // ip_profile 是 article 的外键父表，先插一条。
-    ip_desk_lib::domain::test_support::insert_ip_profile_with(&conn, "测试", "技术", "人设")
+    test_support::insert_ip_profile_with(&conn, "测试", "技术", "人设")
         .expect("插入 ip_profile");
 
     // Article::default() 的 status = 'draft'，必须能通过 CHECK。
@@ -24,7 +25,7 @@ fn default_entities_pass_database_check_constraints() {
         content_md: "正文".into(),
         ..Default::default()
     };
-    ip_desk_lib::domain::test_support::insert_article_with_status(
+    test_support::insert_article_with_status(
         &conn,
         article.ip_id,
         &article.title,
@@ -35,17 +36,17 @@ fn default_entities_pass_database_check_constraints() {
 
     // PublishRecord::default() 的 platform = 'wechat'。
     let record = PublishRecord { article_id: 1, ..Default::default() };
-    ip_desk_lib::domain::test_support::insert_publish_record(&conn, record.article_id, &record.platform)
+    test_support::insert_publish_record(&conn, record.article_id, &record.platform)
         .expect("PublishRecord 默认值应能入库");
 
     // TaskRun::default() 的 status = 'queued'。
     let task = TaskRun { job: "collect".into(), ..Default::default() };
-    ip_desk_lib::domain::test_support::insert_task_run(&conn, &task.job, &task.status)
+    test_support::insert_task_run(&conn, &task.job, &task.status)
         .expect("TaskRun 默认值应能入库");
 
     // SourceConfig::default() 的 kind = 'rss'、enabled = true。
     let source = SourceConfig { name: "源".into(), url: "http://example.com/rss".into(), ..Default::default() };
-    ip_desk_lib::domain::test_support::insert_source_config(
+    test_support::insert_source_config(
         &conn,
         &source.kind,
         &source.name,
@@ -65,12 +66,12 @@ fn material_default_passes_database_check_constraint() {
     let dir = tempfile::tempdir().expect("创建临时目录");
     let pool = db::open(&dir.path().join("material.db")).expect("打开数据库");
     let conn = db::conn(&pool).expect("取连接");
-    ip_desk_lib::domain::test_support::insert_ip_profile_with(&conn, "测试", "技术", "人设")
+    test_support::insert_ip_profile_with(&conn, "测试", "技术", "人设")
         .expect("插入 ip_profile");
 
     // Material::default() 的 source = 'rss'。
     let material = Material { ip_id: 1, title: "素材".into(), ..Default::default() };
-    ip_desk_lib::domain::test_support::insert_material_with(
+    test_support::insert_material_with(
         &conn,
         material.ip_id,
         &material.source,
@@ -90,10 +91,10 @@ fn comment_defaults_pass_database_check_constraints() {
     let pool = db::open(&dir.path().join("comment_defaults.db")).expect("打开数据库");
     let conn = db::conn(&pool).expect("取连接");
 
-    ip_desk_lib::domain::test_support::insert_ip_profile_with(&conn, "t", "d", "p")
+    test_support::insert_ip_profile_with(&conn, "t", "d", "p")
         .expect("插入 ip_profile");
-    ip_desk_lib::domain::test_support::insert_article(&conn, 1, "t", "c").expect("插入 article");
-    ip_desk_lib::domain::test_support::insert_publish_record(&conn, 1, "wechat")
+    test_support::insert_article(&conn, 1, "t", "c").expect("插入 article");
+    test_support::insert_publish_record(&conn, 1, "wechat")
         .expect("插入 publish_record");
 
     let comment = Comment {
@@ -101,7 +102,7 @@ fn comment_defaults_pass_database_check_constraints() {
         content: "评论".into(),
         ..Default::default()
     };
-    ip_desk_lib::domain::test_support::insert_comment(
+    test_support::insert_comment(
         &conn,
         comment.record_id,
         &comment.content,
@@ -120,11 +121,11 @@ fn timestamps_are_filled_by_database_default() {
     let dir = tempfile::tempdir().expect("创建临时目录");
     let pool = db::open(&dir.path().join("ts.db")).expect("打开数据库");
     let conn = db::conn(&pool).expect("取连接");
-    ip_desk_lib::domain::test_support::insert_ip_profile_with(&conn, "t", "d", "p")
+    test_support::insert_ip_profile_with(&conn, "t", "d", "p")
         .expect("插入 ip_profile");
-    ip_desk_lib::domain::test_support::insert_article(&conn, 1, "t", "c")
+    test_support::insert_article(&conn, 1, "t", "c")
         .expect("不列时间列插入");
-    let created = ip_desk_lib::domain::test_support::article_created_at(&conn, 1)
+    let created = test_support::article_created_at(&conn, 1)
         .expect("读回 created_at")
         .unwrap_or_default();
     assert!(!created.is_empty(), "created_at 应由数据库默认值填充，实际: {created:?}");
