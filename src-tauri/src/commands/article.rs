@@ -1024,7 +1024,9 @@ async fn store_new_article(
     if title.is_empty() {
         return Err("模型没有输出标题，请重试".to_string());
     }
-    if content.is_empty() {
+    // **正文判空用 `trim()`**：判的是「有没有真正的内容」，
+    // 不是「字符串长度是不是零」——正文只含空白时也要拒绝。
+    if content.trim().is_empty() {
         return Err("模型没有输出正文，请重试".to_string());
     }
     let p = pool.clone();

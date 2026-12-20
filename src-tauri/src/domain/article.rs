@@ -359,7 +359,11 @@ pub struct ArticleSnapshot {
     pub content_md: String,
 }
 
-/// 取一篇文章的**快照**（改写发起时调它）。
+/// 取一篇文章的**快照**。
+///
+/// **两个地方调它**：
+/// - **改写发起时**（`commands/rewrite.rs`）：取一份发给模型；
+/// - **写回之前**（[`save_variant`] 的守卫）：取一份与发出去的那份比。
 pub fn snapshot_of(
     conn: &rusqlite::Connection,
     article_id: i64,
@@ -442,7 +446,8 @@ pub fn save_variant(
     // 否则比对完到写入之间又有一个窗口。
     if let Some(expected) = expected {
         // **比对失败不是「保存失败」**：这里出错的话，
-        // 说的是「文章没了」或「文章被改过了」——
+        // 说的是「文章没了」（快照读不到）、「文章被改过了」（比对不上），
+        // 或者「读取文章快照失败: …」（真·数据库出错）——
         // 加上「保存平台版本失败: 」前缀会把「文章没了」说成「保存时挂了」，
         // 排查方向会被带偏。所以**原样透传**（与 `update_draft` 同一口径）。
         let current = snapshot_of(&tx, article_id)?;
@@ -1041,6 +1046,42 @@ mod tests {
         // **那一列不许被写进去**。
         let raw = test_support::article_variants_raw(&c, article.id).expect("读回");
         assert_eq!(raw, None, "不许写回: {raw:?}");
+    }
+
+    /// **只改了标题、正文没动** → 同样要拒绝写回。
+    ///
+    /// **为什么要这条**：`ArticleSnapshot` 的注释写着「标题也要比——
+    /// 平台稿的标题是从文章标题改出来的」。
+    /// 但现在那条守卫用例里标题和正文**一起**改了，
+    /// 所以「只比正文」的守卫也能让它绿——那句话就成了空话。
+    #[test]
+    fn saving_a_variant_over_a_retitled_article_is_refused() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
+        let snapshot = snapshot_of(&c, article.id).expect("取快照");
+
+        // **只改标题，正文一个字不动**（`draft` 的正文是「正文」、两个字）。
+        update_draft(&c, article.id, "新标题", "正文", 2, None, None).expect("改稿");
+
+        let err = save_variant(
+            &pool,
+            article.id,
+            &PlatformVariant {
+                platform: Platform::Wechat,
+                title: "标题".into(),
+                content_md: "正文".into(),
+                word_count: 2,
+                created_at: "2026-12-20 10:00:00".into(),
+            },
+            Some(&snapshot),
+        )
+        .expect_err("标题改过了，也不许写回");
+        assert!(
+            err.contains("文章已修改"),
+            "错误文案要告诉用户发生了什么: {err}"
+        );
     }
 
     /// **文章没被改过时，写回照常成功**。

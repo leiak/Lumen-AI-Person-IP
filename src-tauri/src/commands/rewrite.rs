@@ -494,8 +494,10 @@ async fn run_rewrite_job(
     let saved = match tokio::task::spawn_blocking({
         let p = pool.clone();
         let v = variant.clone();
-        // **快照也要 clone 一份进闭包**：闭包是 `move` 的。
-        let s = snapshot.clone();
+        // **快照按值移进闭包**：`move` 闭包按值捕获，
+        // 闭包之后 `snapshot` 不再被用——所以直接 move，不 clone
+        // （clone 会多拷一份整篇正文）。
+        let s = snapshot;
         move || {
             // **`save_variant` 收的是连接池**（它自己开事务：
             // 「比对」与「写入」要在同一把锁下）。

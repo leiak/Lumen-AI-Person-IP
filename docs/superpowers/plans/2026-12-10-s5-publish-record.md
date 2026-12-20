@@ -43,8 +43,8 @@
 | 终审 P2-17：`listening === mine` 守卫是死代码，用例名也不副实 | 删掉那行恒假的守卫；把用例改成它实际守的那条路径 | Task 12 |
 | 终审 P2-20：`hasChinese` 抄了多份 | 收进 `src/api/client.ts`，三处都从那里取 | Task 10 |
 | 终审 P2-21：任务中心不自动刷新 | 页面可见时每 5 秒轮询，切走就停 | Task 11 |
-| 终审 P2-23：正文末尾的 Markdown 硬换行会被 trim 掉 | trim 改成**只去首尾换行、保留行尾空格** | Task 7 |
-| 平台改写写回时没有「文章已修改」的守卫 | 参照 `rewrite_section` 的选区陈旧比对：重读文章比对正文/`updated_at`，不一致就拒绝写回并提示「文章已修改，请重新发起改写」 | Task 7 |
+| 终审 P2-23：正文末尾的 Markdown 硬换行会被 trim 掉 | trim 改成**只去首尾换行、保留行尾空格**——**上游的 `split_title_content`（`domain/generate.rs`）与下游的 `parse_variant`（`domain/rewrite.rs`）两处都要改**：上游那处是真凶，只改下游等于什么都没改 | Task 7 |
+| 平台改写写回时没有「文章已修改」的守卫 | 参照 `rewrite_section` 的选区陈旧比对：在写回事务里**逐字比对标题与正文**（不比 `updated_at`——它只有秒级精度），不一致就拒绝写回并提示「文章已修改，请重新发起改写」 | Task 7 |
 | 命令层公共 helper 的归属 | `finish_task` / `write_task_result` / `emit_terminal_progress` / `create_generate_task` 搬进 `commands/job.rs`；`api_key` 搬进 `commands/settings.rs` | Task 8 |
 | 命令层分片闭包里的 id 传递没有护栏 | 在 IPC 契约测试里断言分片事件里的 `taskId`/`articleId`/`platform` 与命令入参一致 | Task 8 |
 | 质检面板右上角的标签不区分「未检查」 | **本切片不改**——S5 不动质检面板（挂在「下一个动质检面板的切片」） | — |
@@ -132,7 +132,7 @@
 | 4 | `domain/publish_record.rs`：回填 upsert + 列表 + 平台校验 | 2、**5** |
 | 5 | `domain/article.rs`：状态流转 `draft → approved → published` | 2 |
 | 6 | `commands/publish.rs`：3 个命令 + 取消语义 | 4、5 |
-| 7 | 「文章已修改」守卫（`save_variant` 的陈旧比对） | 2、5 |
+| 7 | 「文章已修改」守卫（`save_variant` 的陈旧比对）+ trim 只去首尾换行（**上游**的 `split_title_content` 也在内） | 2、5 |
 | 8 | 命令层公共 helper 搬家 + 分片闭包的 id 传递护栏 | 6 |
 | 9 | 模型服务错误文案 + 日志截断 | — |
 | 10 | 前端 API + store + 类型（`publish`）+ `hasChinese` 收一处 | 6 |
@@ -4252,7 +4252,9 @@ git commit -m "feat(publish): 发布回填与列表的三个命令；取消写 c
 **Files:**
 - Modify: `src-tauri/src/domain/article.rs`（`save_variant` 加陈旧比对 + `ArticleSnapshot`）
 - Modify: `src-tauri/src/domain/rewrite.rs`（trim 改成只去首尾换行）
+- Modify: `src-tauri/src/domain/generate.rs`（**上游**的 `split_title_content`——硬换行的真凶）
 - Modify: `src-tauri/src/commands/rewrite.rs`（把快照传下去）
+- Modify: `src-tauri/src/commands/article.rs`（生成路径的正文判空改成 `trim()`）
 
 **两个主题**：
 
@@ -4265,6 +4267,13 @@ git commit -m "feat(publish): 发布回填与列表的三个命令；取消写 c
 2. **终审 P2-23**：`domain/rewrite.rs` 解析模型输出时对 `content` 的一次 trim，
    加上 `to_markdown` 里又一次 trim——正文最后一行若以**两个空格**结尾
    （Markdown 的硬换行），导出文件里那处硬换行**消失**。
+
+   **真凶在上游**：`domain/generate.rs` 的 `split_title_content` 先把模型输出
+   拆成标题与正文，它那两处 trim（`raw.trim_end()` 与 `body.join("\n").trim()`）
+   **已经**把行尾那两个空格吃掉了——等 `parse_variant` 拿到正文时，
+   硬换行早就没了。所以本切片**不止**改 `domain/rewrite.rs`，
+   还要改**上游**的 `domain/generate.rs`，并补一条**从模型原始输出一路走到导出**
+   的端到端用例（只测最后一步的话，上游那处照样能吃掉它，而测试照样绿）。
 
 - [ ] **Step 1：先写失败测试（守卫）**
 
@@ -4314,7 +4323,11 @@ git commit -m "feat(publish): 发布回填与列表的三个命令；取消写 c
         let raw = test_support::article_variants_raw(&c, article.id).expect("读回");
         assert_eq!(raw, None, "不许写回: {raw:?}");
     }
+```
 
+**另一条**（写回要照常成功的那条）：
+
+```rust
     /// **文章没被改过时，写回照常成功**。
     ///
     /// **为什么要这条**：上面那条守卫很容易写成「永远拒绝」——
@@ -4367,7 +4380,11 @@ pub struct ArticleSnapshot {
     pub content_md: String,
 }
 
-/// 取一篇文章的**快照**（改写发起时调它）。
+/// 取一篇文章的**快照**。
+///
+/// **两个地方调它**：
+/// - **改写发起时**（`commands/rewrite.rs`）：取一份发给模型；
+/// - **写回之前**（[`save_variant`] 的守卫）：取一份与发出去的那份比。
 pub fn snapshot_of(
     conn: &rusqlite::Connection,
     article_id: i64,
@@ -4454,7 +4471,8 @@ pub fn save_variant(
     // 否则比对完到写入之间又有一个窗口。
     if let Some(expected) = expected {
         // **比对失败不是「保存失败」**：这里出错的话，
-        // 说的是「文章没了」或「文章被改过了」——
+        // 说的是「文章没了」（快照读不到）、「文章被改过了」（比对不上），
+        // 或者「读取文章快照失败: …」（真·数据库出错）——
         // 加上「保存平台版本失败: 」前缀会把「文章没了」说成「保存时挂了」，
         // 排查方向会被带偏。所以**原样透传**（与 `update_draft` 同一口径）。
         let current = snapshot_of(&tx, article_id)?;
@@ -4548,14 +4566,17 @@ Rust 的解构模式必须把字段写全）：
 ```
 
 **(d) 传给 `save_variant`**（**闭包要带走它**：`spawn_blocking` 的闭包是
-`move` 的，不 clone 一份进去就编译不过）：
+`move` 的，不把它挪进去就编译不过；**按值 move 就行，不必 clone**——
+闭包之后 `snapshot` 不再被用，clone 只是多拷一份整篇正文）：
 
 ```rust
     let saved = match tokio::task::spawn_blocking({
         let p = pool.clone();
         let v = variant.clone();
-        // **快照也要 clone 一份进闭包**：闭包是 `move` 的。
-        let s = snapshot.clone();
+        // **快照按值移进闭包**：`move` 闭包按值捕获，
+        // 闭包之后 `snapshot` 不再被用——所以直接 move，不 clone
+        // （clone 会多拷一份整篇正文）。
+        let s = snapshot;
         move || {
             // **`save_variant` 收的是连接池**（它自己开事务：
             // 「比对」与「写入」要在同一把锁下）。
@@ -4611,6 +4632,7 @@ Rust 的解构模式必须把字段写全）：
         // **快照从库里取**，不手写：手写的会与上面那篇对不上。
         let snapshot = crate::domain::article::snapshot_of(&c, article.id).expect("取快照");
         (article.id, task_id, snapshot)
+    }
 ```
 
 `mod tests` 里三处调用点改成：
@@ -4638,7 +4660,8 @@ Rust 的解构模式必须把字段写全）：
     /// 贴到平台上变成两段而不是一段。
     ///
     /// **这条护栏钉的是「导出的那一份」**：
-    /// `to_markdown` 是导出与复制都走的那条路。
+    /// `to_markdown` 是**导出**走的那条路
+    /// （复制那条在前端 TS 里自己拼，不经过这里）。
     #[test]
     fn the_hard_line_break_at_the_end_survives_the_trim() {
         let variant = PlatformVariant {
@@ -4689,6 +4712,10 @@ Rust 的解构模式必须把字段写全）：
 ///
 /// **首部连行首空白一起去**：模型有时会给正文加缩进，
 /// 那不是内容。**尾部只去换行**——那正是硬换行要活下来的地方。
+///
+/// **已知代价**：首行若是**有意的缩进**（比如 Markdown 的缩进代码块），
+/// 那层缩进会被削平——这跟改之前的 `.trim()` 是同一个行为，
+/// 本切片没有改变它。
 fn trim_blank_edges(s: &str) -> String {
     s.trim_start().trim_end_matches(['\r', '\n']).to_string()
 }
@@ -4722,7 +4749,219 @@ pub fn to_markdown(variant: &PlatformVariant) -> String {
 }
 ```
 
-- [ ] **Step 6：跑门禁 + 变异验证**
+- [ ] **Step 6：上游的 `split_title_content` 才是硬换行的真凶**
+
+**为什么这一步不能省**：`parse_variant` 拿到的正文，是 `split_title_content` 的产物。
+上游那两处 trim（`raw.trim_end()` 与 `body.join("\n").trim()`）
+**已经把行尾那两个空格吃掉了**——等下游拿到正文，硬换行早就没了，
+下游再怎么改 trim 都救不回来。
+**实测**：五种输入形状下，「`trim_blank_edges`」与「`.trim()`」的结果**完全一样**——
+上游早把它们抹平了。只测下游，等于什么都没测。
+
+- Modify: `src-tauri/src/domain/generate.rs`
+
+**`split_title_content` 改成「只去换行」**（**注释也一起改**——
+原来那段注释写的是「只去尾不去头」，改完之后那个前提已经不成立了）：
+
+```rust
+/// 把模型输出拆成标题与正文。
+///
+/// **模型按提示词输出「标题 + 空行 + 正文」**（见 `prompt::CURRENT_TEMPLATE`）：
+/// 第一行是标题，其余是正文。
+///
+/// 标题前的 `#` 会被去掉：模型很爱输出 Markdown 标题标记，
+/// 而 `article.title` 是纯文本，前端直接显示它。
+///
+/// **第一行是空行时标题留空**（不往后找）：标题是给人看的，
+/// 猜一个「第一段非空行」当标题，常常把正文第一句当成了标题。
+/// 标题为空时由调用方报错，让用户重试。
+///
+/// **首尾的处理各不相同**：
+/// - **原文的首部一律不动**：`trim()` 会把开头的空行也吃掉，于是
+///   「第一行是空行」这件事根本不会发生——第一行变成了后面那行非空内容，
+///   标题就被「猜」出来了，正是这段注释说不许做的事。
+///   原文开头的空行原样留着，让「标题留空」这条规则真的能生效。
+/// - **尾部只去换行**：模型输出末尾常带换行，那要去掉；
+///   但**行尾的空格不能去**——那两个空格是 Markdown 的**硬换行**，
+///   去了就没了（终审 P2-23）。
+///
+/// **已知取舍**：正文末尾若是「只含空白的行」（例如 `内容\n  \n`），
+/// 那个空行会**留着**（结果是 `内容\n  `）。
+/// 本仓库的规矩是「**宁可少修，不误伤正文**」——
+/// 那两个空格**可能**就是硬换行，删掉它就是误伤正文，所以不删。
+pub fn split_title_content(raw: &str) -> (String, String) {
+    // **只去尾部的换行，不去尾部的空格**：
+    // 行尾那两个空格是 Markdown 的硬换行，去掉就没了（终审 P2-23）。
+    let cleaned = raw.trim_end_matches(['\r', '\n']).trim_start_matches('\u{feff}');
+    let mut title = String::new();
+    let mut body: Vec<&str> = Vec::new();
+    for (idx, line) in cleaned.lines().enumerate() {
+        if idx == 0 {
+            let t = line.trim().trim_start_matches('#').trim();
+            if !t.is_empty() {
+                title = t.to_string();
+                continue;
+            }
+        }
+        body.push(line);
+    }
+    (
+        title,
+        body.join("\n")
+            .trim_start()
+            .trim_end_matches(['\r', '\n'])
+            .to_string(),
+    )
+}
+```
+
+**这条改动会影响生成路径**：`split_title_content` 是**共享**函数
+（`commands/article.rs` 的 `store_new_article` 也走它），
+所以**生成出来的正文也会开始保留行尾空格**。
+这是**同一套存储契约**，可以接受；已核对过消费正文的地方
+（质检的字数/结构/相似度、禁用词、选区偏移换算），
+**没有一处假设正文首尾无空白**。
+
+- Modify: `src-tauri/src/domain/rewrite.rs`
+
+**两处正文判空都改成 `trim()`**——
+trim 改成「只去换行」之后，全空白正文**不再**是空串，
+不改这道判断，「模型只吐了空白」就会变成「生成一篇空白文章」而不是报错。
+**两处都要改**：漏一处，那条路径上就漏了。
+
+`domain/rewrite.rs` 的 `parse_variant`：
+
+```rust
+    // **正文判空用 `trim()`**：判的是「有没有真正的内容」，
+    // 不是「字符串长度是不是零」——正文只含空白时也要拒绝。
+    if content.trim().is_empty() {
+        return Err("平台改写没有产出正文".to_string());
+    }
+```
+
+`src-tauri/src/commands/article.rs` 的 `store_new_article`：
+
+```rust
+    // **正文判空用 `trim()`**：判的是「有没有真正的内容」，
+    // 不是「字符串长度是不是零」——正文只含空白时也要拒绝。
+    if content.trim().is_empty() {
+        return Err("模型没有输出正文，请重试".to_string());
+    }
+```
+
+**新增四条用例**（分属三个文件）：
+
+**(1) `src-tauri/src/domain/generate.rs`——入库前的第一站**：
+
+```rust
+    /// **正文末尾的 Markdown 硬换行不许被切掉**。
+    ///
+    /// **为什么要这条**：Markdown 的硬换行是「行尾两个空格」。
+    /// `trim_end()` 会把**行尾的空格**也去掉——那处硬换行就没了，
+    /// 贴到平台上变成两段而不是一段。
+    ///
+    /// **这条钉的是「入库前的第一站」**：拆标题与正文这一步要是吃了
+    /// 行尾空格，后面再怎么改 trim 都救不回来。
+    #[test]
+    fn the_trailing_hard_line_break_survives_the_split() {
+        let (_title, content) =
+            split_title_content("幂等设计三问\n\n第一问是什么\n第二问怎么做  \n");
+        assert!(
+            content.ends_with("第二问怎么做  "),
+            "正文末尾行尾的那两个空格不许被切掉: {content:?}"
+        );
+    }
+```
+
+**(2) `src-tauri/src/domain/rewrite.rs`——从模型原始输出一路走到导出**：
+
+```rust
+    /// **模型输出末尾的硬换行，从原始输出一路活到导出**。
+    ///
+    /// **为什么要走全链路**：这条硬换行会被**两个地方**的 trim 盯上——
+    /// `split_title_content`（`domain/generate.rs`）与 `parse_variant`
+    /// （`domain/rewrite.rs`）——任一处用 `.trim()` 就会把它吃掉。
+    /// 只测最后一步（手工造一个 `PlatformVariant`）的话，
+    /// 上游那处照样能吃掉它，而测试照样绿。
+    ///
+    /// **这条钉的是「导出文件里那处硬换行还在」**。
+    #[test]
+    fn the_hard_line_break_survives_the_whole_way_from_the_model_output() {
+        // **模型的原始输出**：最后一行以两个空格结尾。
+        let raw = "标题：三个技巧\n\n正文：第一问是什么\n第二问怎么做  \n";
+        let variant = parse_variant(raw, Platform::Wechat, "2026-12-20 10:00:00")
+            .expect("解析模型输出");
+        // **入库的那一份**就得带着硬换行。
+        assert!(
+            variant.content_md.contains("第二问怎么做  "),
+            "入库的正文不许丢掉行尾的两个空格: {:?}",
+            variant.content_md
+        );
+        // **导出的那一份**也得带着。
+        let md = to_markdown(&variant);
+        assert!(
+            md.contains("第二问怎么做  "),
+            "导出的正文不许丢掉行尾的两个空格: {md:?}"
+        );
+    }
+```
+
+**(3) `src-tauri/src/domain/rewrite.rs`——只吐空白仍然拒绝**：
+
+```rust
+    #[test]
+    fn a_whitespace_only_model_output_is_still_refused() {
+        let err = parse_variant(
+            "标题：三个技巧\n\n正文：   \n",
+            Platform::Wechat,
+            "2026-12-20 10:00:00",
+        )
+        .expect_err("只吐空白就该拒绝");
+        assert!(err.contains("没有产出正文"), "错误文案要说得清: {err}");
+    }
+```
+
+**(4) `src-tauri/src/domain/article.rs`——只改标题也要拒绝写回**：
+
+```rust
+    /// **只改了标题、正文没动** → 同样要拒绝写回。
+    ///
+    /// **为什么要这条**：`ArticleSnapshot` 的注释写着「标题也要比——
+    /// 平台稿的标题是从文章标题改出来的」。
+    /// 但现在那条守卫用例里标题和正文**一起**改了，
+    /// 所以「只比正文」的守卫也能让它绿——那句话就成了空话。
+    #[test]
+    fn saving_a_variant_over_a_retitled_article_is_refused() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
+        let snapshot = snapshot_of(&c, article.id).expect("取快照");
+
+        // **只改标题，正文一个字不动**（`draft` 的正文是「正文」、两个字）。
+        update_draft(&c, article.id, "新标题", "正文", 2, None, None).expect("改稿");
+
+        let err = save_variant(
+            &pool,
+            article.id,
+            &PlatformVariant {
+                platform: Platform::Wechat,
+                title: "标题".into(),
+                content_md: "正文".into(),
+                word_count: 2,
+                created_at: "2026-12-20 10:00:00".into(),
+            },
+            Some(&snapshot),
+        )
+        .expect_err("标题改过了，也不许写回");
+        assert!(
+            err.contains("文章已修改"),
+            "错误文案要告诉用户发生了什么: {err}"
+        );
+    }
+```
+
+- [ ] **Step 7：跑门禁 + 变异验证**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -4730,13 +4969,17 @@ cd src-tauri && cargo test -j 1
 cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 ```
 
-**变异验证**（五条，**实测已跑**）：
+**变异验证**（九条，**实测已跑**）：
 
 1. 把 `save_variant` 里的陈旧比对那一段删掉 → `saving_a_variant_over_a_changed_article_is_refused` **红**（实测：那条 FAILED，另一条仍 ok）。
 2. 把 `save_variant` 的比对**改成永远通过**（`if false && current != *expected`）→ 同样是 `saving_a_variant_over_a_changed_article_is_refused` **红**（它该拒绝时没拒绝）。
 3. 把 `save_variant` 的比对**改成永远拒绝**（`if true { return Err(...) }`）→ `saving_a_variant_over_an_unchanged_article_still_works` **红**（它该放行时挡掉了；实测报「文章已修改，请重新发起改写」）。
 4. 把 `trim_blank_edges` 改成 `s.trim().to_string()` → `the_hard_line_break_at_the_end_survives_the_trim` **红**（实测导出变成「标题\n\n第一行\n第二行」，行尾两个空格没了）。
 5. 把 `to_markdown` 里的 `trim_blank_edges(&variant.content_md)` 改回 `variant.content_md.trim()` → 同一条**红**（导出同上，硬换行消失）。
+6. 把 `split_title_content` 的 `raw.trim_end_matches(['\r', '\n'])` 改回 `raw.trim_end()` → `the_hard_line_break_survives_the_whole_way_from_the_model_output` **红**（实测**同时**让 `the_trailing_hard_line_break_survives_the_split` 红——上游那处正是真凶）。
+7. 把 `split_title_content` 里正文的 `.trim_start().trim_end_matches(['\r', '\n'])` 改成 `.trim()` → 同一条端到端用例**红**（**同时**让上游那条用例红）。
+8. 把 `parse_variant` 里的 `trim_blank_edges(...)` 改成 `.trim().to_string()` → 同一条端到端用例**红**（下游这处也会吃掉硬换行）。
+9. 把守卫的比对**改成只比正文**（`current.content_md != expected.content_md`，不比标题）→ `saving_a_variant_over_a_retitled_article_is_refused` **红**（只改标题就写回去，守卫没拦住）。
 
 **用 `cp` 备份还原，`diff` 逐字一致，不许 `git checkout --`，不许删断言。**
 
@@ -4746,15 +4989,25 @@ cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 核对办法：**块的内容要等于仓库里那一整段**，并确认**块的最后一行是自然的收尾**
 （函数末尾的 `}`、下一段文档注释之前……），而不是「停在一行恰好存在的代码上」。
 
-**门禁实测**：`cargo test -j 1` 全绿（`--lib` **552 passed** = 基线 548 + 新增 4）；
+**门禁实测**：`cargo test -j 1` 全绿（`--lib` **556 passed** = 基线 548 + 新增 8：
+守卫 3 条（含「只改标题」那条）+ 硬换行 3 条 + 首尾空行 1 条 + 空白输出 1 条）；
 `cargo clippy --all-targets -j 1 -- -D warnings` 退出码 **0**；
 `python tools/sync_plan_code.py <plan> --check` 退出码 **0**。
 
-- [ ] **Step 7：提交**
+- [ ] **Step 8：提交**
+
+**第一次提交**（Step 1–5：守卫 + 下游的 trim）：
 
 ```bash
 git add src-tauri/src/domain/article.rs src-tauri/src/domain/rewrite.rs src-tauri/src/commands/rewrite.rs docs/superpowers/plans/2026-12-10-s5-publish-record.md
 git commit -m "feat(rewrite): 写回前比快照防「文章已修改」；trim 只去首尾换行保住硬换行"
+```
+
+**第二次提交**（Step 6：**上游**那处 trim + 新用例）：
+
+```bash
+git add src-tauri/src/domain/generate.rs src-tauri/src/domain/rewrite.rs src-tauri/src/domain/article.rs src-tauri/src/commands/rewrite.rs src-tauri/src/commands/article.rs docs/superpowers/plans/2026-12-10-s5-publish-record.md
+git commit -m "fix(rewrite): 上游的 trim 才是硬换行的真凶；端到端钉住模型输出到导出"
 ```
 
 ---
@@ -6743,8 +6996,8 @@ pnpm dev
 | 终审 P2-17：`listening === mine` 守卫是死代码，用例名也不副实 | **S5 已做** |
 | 终审 P2-20：`hasChinese` 抄了多份 | **S5 已做** |
 | 终审 P2-21：任务中心不自动刷新 | **S5 已做**（策略：5 秒一次，只在页面可见时拉，组件卸载时停） |
-| 终审 P2-23：正文末尾的 Markdown 硬换行会被 trim 掉 | **S5 已做** |
-| 平台改写写回时没有「文章已修改」的守卫 | **S5 已做** |
+| 终审 P2-23：正文末尾的 Markdown 硬换行会被 trim 掉 | **S5 已做（真凶在上游，所以改了两处）**：上游 `domain/generate.rs` 的 `split_title_content`（`raw.trim_end()` 与 `body.join("\n").trim()` → **只去换行、不动行尾空格**）与下游 `domain/rewrite.rs` 的 `parse_variant` / `to_markdown`（`trim_blank_edges`：只去首尾换行）。**新增端到端用例**：从**模型原始输出**一路走到**导出**，那处硬换行不许消失；另有一条上游用例单独钉住「拆标题与正文」那一步 |
+| 平台改写写回时没有「文章已修改」的守卫 | **S5 已做**：写回事务里拿**发起时的快照**逐字比对**标题与正文**（`ArticleSnapshot`），对不上就拒绝写回并提示「文章已修改，请重新发起改写」。**不比 `updated_at`**——它只有秒级精度，同一秒里连按两次保存分不出来 |
 | 命令层公共 helper 的归属 | **S5 已做** |
 | 命令层分片闭包里的 id 传递没有护栏 | **S5 已做** |
 

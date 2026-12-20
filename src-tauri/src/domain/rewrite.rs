@@ -175,7 +175,9 @@ pub fn parse_variant(
     if title.is_empty() {
         return Err("平台改写没有产出标题".to_string());
     }
-    if content.is_empty() {
+    // **正文判空用 `trim()`**：判的是「有没有真正的内容」，
+    // 不是「字符串长度是不是零」——正文只含空白时也要拒绝。
+    if content.trim().is_empty() {
         return Err("平台改写没有产出正文".to_string());
     }
     Ok(PlatformVariant {
@@ -320,6 +322,10 @@ pub fn upsert(variants: &mut Vec<PlatformVariant>, variant: PlatformVariant) {
 ///
 /// **首部连行首空白一起去**：模型有时会给正文加缩进，
 /// 那不是内容。**尾部只去换行**——那正是硬换行要活下来的地方。
+///
+/// **已知代价**：首行若是**有意的缩进**（比如 Markdown 的缩进代码块），
+/// 那层缩进会被削平——这跟改之前的 `.trim()` 是同一个行为，
+/// 本切片没有改变它。
 fn trim_blank_edges(s: &str) -> String {
     s.trim_start().trim_end_matches(['\r', '\n']).to_string()
 }
@@ -719,7 +725,8 @@ mod tests {
     /// 贴到平台上变成两段而不是一段。
     ///
     /// **这条护栏钉的是「导出的那一份」**：
-    /// `to_markdown` 是导出与复制都走的那条路。
+    /// `to_markdown` 是**导出**走的那条路
+    /// （复制那条在前端 TS 里自己拼，不经过这里）。
     #[test]
     fn the_hard_line_break_at_the_end_survives_the_trim() {
         let variant = PlatformVariant {
@@ -741,5 +748,49 @@ mod tests {
     #[test]
     fn the_blank_lines_at_both_ends_are_trimmed() {
         assert_eq!(trim_blank_edges("\n\n正文\n\n"), "正文");
+    }
+
+    /// **模型输出末尾的硬换行，从原始输出一路活到导出**。
+    ///
+    /// **为什么要走全链路**：这条硬换行会被**两个地方**的 trim 盯上——
+    /// `split_title_content`（`domain/generate.rs`）与 `parse_variant`
+    /// （`domain/rewrite.rs`）——任一处用 `.trim()` 就会把它吃掉。
+    /// 只测最后一步（手工造一个 `PlatformVariant`）的话，
+    /// 上游那处照样能吃掉它，而测试照样绿。
+    ///
+    /// **这条钉的是「导出文件里那处硬换行还在」**。
+    #[test]
+    fn the_hard_line_break_survives_the_whole_way_from_the_model_output() {
+        // **模型的原始输出**：最后一行以两个空格结尾。
+        let raw = "标题：三个技巧\n\n正文：第一问是什么\n第二问怎么做  \n";
+        let variant = parse_variant(raw, Platform::Wechat, "2026-12-20 10:00:00")
+            .expect("解析模型输出");
+        // **入库的那一份**就得带着硬换行。
+        assert!(
+            variant.content_md.contains("第二问怎么做  "),
+            "入库的正文不许丢掉行尾的两个空格: {:?}",
+            variant.content_md
+        );
+        // **导出的那一份**也得带着。
+        let md = to_markdown(&variant);
+        assert!(
+            md.contains("第二问怎么做  "),
+            "导出的正文不许丢掉行尾的两个空格: {md:?}"
+        );
+    }
+
+    /// **模型只吐了空白** → 仍然报「没有产出正文」。
+    ///
+    /// **为什么**：trim 改成「只去换行」之后，全空白正文不再变成空串——
+    /// 不改这道判断，空白输出就会变成一篇空白文章。
+    #[test]
+    fn a_whitespace_only_model_output_is_still_refused() {
+        let err = parse_variant(
+            "标题：三个技巧\n\n正文：   \n",
+            Platform::Wechat,
+            "2026-12-20 10:00:00",
+        )
+        .expect_err("只吐空白就该拒绝");
+        assert!(err.contains("没有产出正文"), "错误文案要说得清: {err}");
     }
 }

@@ -271,12 +271,24 @@ pub fn replace_utf16_range(
 /// **第一行是空行时标题留空**（不往后找）：标题是给人看的，
 /// 猜一个「第一段非空行」当标题，常常把正文第一句当成了标题。
 /// 标题为空时由调用方报错，让用户重试。
+///
+/// **首尾的处理各不相同**：
+/// - **原文的首部一律不动**：`trim()` 会把开头的空行也吃掉，于是
+///   「第一行是空行」这件事根本不会发生——第一行变成了后面那行非空内容，
+///   标题就被「猜」出来了，正是这段注释说不许做的事。
+///   原文开头的空行原样留着，让「标题留空」这条规则真的能生效。
+/// - **尾部只去换行**：模型输出末尾常带换行，那要去掉；
+///   但**行尾的空格不能去**——那两个空格是 Markdown 的**硬换行**，
+///   去了就没了（终审 P2-23）。
+///
+/// **已知取舍**：正文末尾若是「只含空白的行」（例如 `内容\n  \n`），
+/// 那个空行会**留着**（结果是 `内容\n  `）。
+/// 本仓库的规矩是「**宁可少修，不误伤正文**」——
+/// 那两个空格**可能**就是硬换行，删掉它就是误伤正文，所以不删。
 pub fn split_title_content(raw: &str) -> (String, String) {
-    // **只去尾不去头**：`trim()` 会把开头的空行也吃掉，于是「第一行是空行」
-    // 这件事根本不会发生——第一行变成了后面那行非空内容，标题就被「猜」出来了，
-    // 正是这段注释说不许做的事。这里只去掉尾部空白（模型输出末尾常带换行），
-    // 开头的空行原样留着，让「标题留空」这条规则真的能生效。
-    let cleaned = raw.trim_end().trim_start_matches('\u{feff}');
+    // **只去尾部的换行，不去尾部的空格**：
+    // 行尾那两个空格是 Markdown 的硬换行，去掉就没了（终审 P2-23）。
+    let cleaned = raw.trim_end_matches(['\r', '\n']).trim_start_matches('\u{feff}');
     let mut title = String::new();
     let mut body: Vec<&str> = Vec::new();
     for (idx, line) in cleaned.lines().enumerate() {
@@ -289,7 +301,13 @@ pub fn split_title_content(raw: &str) -> (String, String) {
         }
         body.push(line);
     }
-    (title, body.join("\n").trim().to_string())
+    (
+        title,
+        body.join("\n")
+            .trim_start()
+            .trim_end_matches(['\r', '\n'])
+            .to_string(),
+    )
 }
 
 /// 把质检结果拼成一篇**待入库**的文章（**不写库**）。
@@ -477,6 +495,24 @@ mod tests {
         let (title, content) = split_title_content("\n正文第一句");
         assert_eq!(title, "", "标题不该猜");
         assert_eq!(content, "正文第一句");
+    }
+
+    /// **正文末尾的 Markdown 硬换行不许被切掉**。
+    ///
+    /// **为什么要这条**：Markdown 的硬换行是「行尾两个空格」。
+    /// `trim_end()` 会把**行尾的空格**也去掉——那处硬换行就没了，
+    /// 贴到平台上变成两段而不是一段。
+    ///
+    /// **这条钉的是「入库前的第一站」**：拆标题与正文这一步要是吃了
+    /// 行尾空格，后面再怎么改 trim 都救不回来。
+    #[test]
+    fn the_trailing_hard_line_break_survives_the_split() {
+        let (_title, content) =
+            split_title_content("幂等设计三问\n\n第一问是什么\n第二问怎么做  \n");
+        assert!(
+            content.ends_with("第二问怎么做  "),
+            "正文末尾行尾的那两个空格不许被切掉: {content:?}"
+        );
     }
 
     /// 落库：文章是草稿、质检报告进了 `quality_note`。
