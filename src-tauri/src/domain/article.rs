@@ -169,7 +169,15 @@ pub fn update_draft(
 /// 而真正的错误被丢掉。
 ///
 /// **`Ok(None)` = 文章不存在**；`Err` = 数据库真出错。
-fn read_status(conn: &rusqlite::Connection, article_id: i64) -> Result<Option<String>, String> {
+///
+/// **`pub(crate)` 是给 `domain::publish_record` 用的**：
+/// 回填发布数据时它也要读文章的状态——
+/// **article 表的 SQL 留在这一层**，别处不自己写一遍
+/// （自己写的那份迟早会把「查无此行」与「真出错」混成一句）。
+pub(crate) fn read_status(
+    conn: &rusqlite::Connection,
+    article_id: i64,
+) -> Result<Option<String>, String> {
     match conn.query_row(
         "SELECT status FROM article WHERE id = ?1",
         params![article_id],
@@ -1041,8 +1049,29 @@ mod tests {
 
         let err = approve(&c, 999_999).expect_err("不存在的文章不许批准");
         assert!(
-            err.contains("不存在"),
-            "错误文案要说清是文章不存在: {err}"
+            err.contains("可能已被删除"),
+            "错误文案要跟别处说同一句话（文章不存在，可能已被删除）: {err}"
+        );
+    }
+
+    /// **数据库真出错时要说「出错」，不许说「文章不存在」**。
+    ///
+    /// **为什么要这条**：这句话是上一个缺陷的**守卫**——
+    /// 少了它，把「数据库出错」重新说成「文章不存在」的话，
+    /// 其它测试照样全绿，缺陷就悄悄回来了。
+    #[test]
+    fn a_database_failure_is_not_reported_as_a_missing_article() {
+        // **故意开一个没有 `article` 表的库**：查询会失败，
+        // 于是走到「数据库真出错」那条分支。
+        let c = rusqlite::Connection::open_in_memory().expect("开一个内存库");
+        let err = read_status(&c, 1).expect_err("没有表的库必须报错，不许当成文章不存在");
+        assert!(
+            err.starts_with("读取文章状态失败"),
+            "数据库出错要说「读取文章状态失败」: {err}"
+        );
+        assert!(
+            !err.contains("不存在"),
+            "数据库出错不许说成「文章不存在」: {err}"
         );
     }
 
@@ -1090,8 +1119,8 @@ mod tests {
 
         let err = mark_published(&c, 999_999).expect_err("不存在的文章不许标成已发布");
         assert!(
-            err.contains("不存在"),
-            "错误文案要说清是文章不存在: {err}"
+            err.contains("可能已被删除"),
+            "错误文案要跟别处说同一句话（文章不存在，可能已被删除）: {err}"
         );
     }
 
@@ -1109,6 +1138,10 @@ mod tests {
         assert!(
             err.contains("已经是「已发布」"),
             "文案要一眼看出是「已经是已发布」，而不是「不能标成已发布」: {err}"
+        );
+        assert!(
+            !err.contains("不能标成已发布"),
+            "文案不许自相矛盾: {err}"
         );
     }
 
