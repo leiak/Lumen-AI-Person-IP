@@ -410,6 +410,11 @@ pub fn snapshot_of(
 /// **文章不存在时报「文章不存在，可能已被删除」**：与 `update_draft` 同一口径。
 /// 读旧列表那一步把「文章不存在」按空列表处理，
 /// 真正的结论由 UPDATE 的影响行数给出（见下面 `n == 0` 那段）。
+///
+/// **带 `expected` 时是守卫那一步先发现的**：那时文章已经被删了，
+/// 快照读不到，于是**原样透传**「文章不存在，可能已被删除」——
+/// **不加**「保存平台版本失败: 」前缀（加了就把「文章没了」说成
+/// 「保存时挂了」，排查方向会被带偏）。两条路径的用户可见文案因此一致。
 pub fn save_variant(
     pool: &DbPool,
     article_id: i64,
@@ -436,8 +441,11 @@ pub fn save_variant(
     // **比对在事务里做**：读文章与写版本要在同一把锁下，
     // 否则比对完到写入之间又有一个窗口。
     if let Some(expected) = expected {
-        let current = snapshot_of(&tx, article_id)
-            .map_err(|msg| format!("保存平台版本失败: {msg}"))?;
+        // **比对失败不是「保存失败」**：这里出错的话，
+        // 说的是「文章没了」或「文章被改过了」——
+        // 加上「保存平台版本失败: 」前缀会把「文章没了」说成「保存时挂了」，
+        // 排查方向会被带偏。所以**原样透传**（与 `update_draft` 同一口径）。
+        let current = snapshot_of(&tx, article_id)?;
         if current != *expected {
             return Err("文章已修改，请重新发起改写".to_string());
         }

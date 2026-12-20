@@ -4422,6 +4422,11 @@ pub fn snapshot_of(
 /// **文章不存在时报「文章不存在，可能已被删除」**：与 `update_draft` 同一口径。
 /// 读旧列表那一步把「文章不存在」按空列表处理，
 /// 真正的结论由 UPDATE 的影响行数给出（见下面 `n == 0` 那段）。
+///
+/// **带 `expected` 时是守卫那一步先发现的**：那时文章已经被删了，
+/// 快照读不到，于是**原样透传**「文章不存在，可能已被删除」——
+/// **不加**「保存平台版本失败: 」前缀（加了就把「文章没了」说成
+/// 「保存时挂了」，排查方向会被带偏）。两条路径的用户可见文案因此一致。
 pub fn save_variant(
     pool: &DbPool,
     article_id: i64,
@@ -4448,8 +4453,11 @@ pub fn save_variant(
     // **比对在事务里做**：读文章与写版本要在同一把锁下，
     // 否则比对完到写入之间又有一个窗口。
     if let Some(expected) = expected {
-        let current = snapshot_of(&tx, article_id)
-            .map_err(|msg| format!("保存平台版本失败: {msg}"))?;
+        // **比对失败不是「保存失败」**：这里出错的话，
+        // 说的是「文章没了」或「文章被改过了」——
+        // 加上「保存平台版本失败: 」前缀会把「文章没了」说成「保存时挂了」，
+        // 排查方向会被带偏。所以**原样透传**（与 `update_draft` 同一口径）。
+        let current = snapshot_of(&tx, article_id)?;
         if current != *expected {
             return Err("文章已修改，请重新发起改写".to_string());
         }
@@ -4463,6 +4471,10 @@ pub fn save_variant(
 ```
 
 **`save_variant` 的其余部分一字不动**（序列化、UPDATE、影响 0 行的处理、commit）。
+
+**守卫那一步的错误**用 `?` **原样透传**（不加「保存平台版本失败: 」前缀）：
+文章没了是**比对失败**，不是「保存时挂了」——加了前缀会把排查方向带偏；
+透传之后它与 `update_draft` 那条路径**用户可见文案完全一致**。
 
 **所有调用点跟着改**（**自己 grep 一遍，别漏**）：
 
@@ -4560,7 +4572,7 @@ Rust 的解构模式必须把字段写全）：
 `mod tests` 里的 `seed` 改成返回**三个值**：
 
 ```rust
-    /// 造一篇文章与一条任务，**连同那篇文章的快照**一起返回。
+    /// 造人设、文章与一条任务，**连同那篇文章的快照**一起返回。
     ///
     /// **为什么把快照一起给**：快照**必须与库里那篇一致**——
     /// 手写一份会与 `seed` 里的标题/正文对不上，
@@ -4596,6 +4608,9 @@ Rust 的解构模式必须把字段写全）：
         let task_id = task_run::start_with_id(&c, 19101, JOB_GENERATE)
             .expect("建任务")
             .id;
+        // **快照从库里取**，不手写：手写的会与上面那篇对不上。
+        let snapshot = crate::domain::article::snapshot_of(&c, article.id).expect("取快照");
+        (article.id, task_id, snapshot)
 ```
 
 `mod tests` 里三处调用点改成：
@@ -4724,6 +4739,12 @@ cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 5. 把 `to_markdown` 里的 `trim_blank_edges(&variant.content_md)` 改回 `variant.content_md.trim()` → 同一条**红**（导出同上，硬换行消失）。
 
 **用 `cp` 备份还原，`diff` 逐字一致，不许 `git checkout --`，不许删断言。**
+
+**计划书里的代码块要按「区间逐字相等」核对，不许只做子串匹配**：
+子串匹配查不出「少了几行」——被截短的块**也是**仓库的连续子串。
+（`seed()` 那个块就因此被截短过三行：有签名、没有 return 语句，照抄编译不过。）
+核对办法：**块的内容要等于仓库里那一整段**，并确认**块的最后一行是自然的收尾**
+（函数末尾的 `}`、下一段文档注释之前……），而不是「停在一行恰好存在的代码上」。
 
 **门禁实测**：`cargo test -j 1` 全绿（`--lib` **552 passed** = 基线 548 + 新增 4）；
 `cargo clippy --all-targets -j 1 -- -D warnings` 退出码 **0**；
