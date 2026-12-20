@@ -13,6 +13,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/001_init.sql")),
     (2, include_str!("../../migrations/002_material_published_at.sql")),
     (3, include_str!("../../migrations/003_qc_options.sql")),
+    (4, include_str!("../../migrations/004_task_cancelled.sql")),
 ];
 
 /// `schema_version` 建表语句。
@@ -2396,5 +2397,25 @@ mod tests {
             test_module_is_last_item(&code_skeleton(mentioned_in_string)),
             "字符串里提到的 `mod tests` 不该被当成测试模块起点"
         );
+    }
+
+    /// **迁移 004 之后 `cancelled` 必须是合法状态**。
+    ///
+    /// **为什么要这条**：`status` 的 CHECK 约束写在**迁移文件**里，
+    /// 而迁移文件没有测试的话，改坏了没人知道——
+    /// 界面上只会看到「取消任务失败」这种看不懂的报错。
+    #[test]
+    fn the_cancelled_status_is_accepted_after_the_migration() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        conn.execute(
+            "INSERT INTO task_run (job, status) VALUES ('generate_article', 'cancelled')",
+            [],
+        )
+        .expect("cancelled 必须被 CHECK 接受");
+        let status: String = conn
+            .query_row("SELECT status FROM task_run WHERE id = 1", [], |r| r.get(0))
+            .expect("读回状态");
+        assert_eq!(status, "cancelled", "状态必须原样存着");
     }
 }

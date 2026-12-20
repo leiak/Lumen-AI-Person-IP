@@ -13,6 +13,13 @@ pub const STATUS_SUCCESS: &str = "success";
 /// 任务状态：失败。
 pub const STATUS_FAILED: &str = "failed";
 
+/// 任务状态：已取消。
+///
+/// **为什么单独一档**：用户主动取消不是「失败」——
+/// 把它写成 failed 的话，任务中心显示成红色「失败」，
+/// 用户明明是自己点的取消，看到的却是「失败」。
+pub const STATUS_CANCELLED: &str = "cancelled";
+
 /// 「这条任务不存在」的错误文案。
 ///
 /// **为什么要它是一个常量**：命令层要区分「任务不存在」（用户取消了一个
@@ -91,15 +98,16 @@ pub fn mark_running(conn: &DbConn, id: i64) -> Result<(), String> {
 }
 
 /// 全部合法状态。`finish` 的 status 必须是其中之一。
-const ALL_STATUSES: [&str; 4] = [
+const ALL_STATUSES: [&str; 5] = [
     STATUS_QUEUED,
     STATUS_RUNNING,
     STATUS_SUCCESS,
     STATUS_FAILED,
+    STATUS_CANCELLED,
 ];
 
-/// 任务的**终态**（跑完了）。`finish_if_not_finished` 只接受这两种。
-const TERMINAL_STATUSES: [&str; 2] = [STATUS_SUCCESS, STATUS_FAILED];
+/// 任务的**终态**（跑完了）。`finish_if_not_finished` 只接受这几个。
+const TERMINAL_STATUSES: [&str; 3] = [STATUS_SUCCESS, STATUS_FAILED, STATUS_CANCELLED];
 
 /// 标记任务结束。
 pub fn finish(conn: &DbConn, id: i64, status: &str, message: Option<&str>) -> Result<(), String> {
@@ -803,6 +811,25 @@ mod tests {
         assert!(
             !err.contains("no such table") && !err.contains("SQL"),
             "不该漏出 SQLite 英文原文，实际: {err}"
+        );
+    }
+
+    /// **取消是一个独立状态，且是终态**。
+    ///
+    /// **为什么要这条**：终审 P1-9——用户主动取消的任务原来写的是 failed，
+    /// 任务中心显示成红色「失败」。而 `TERMINAL_STATUSES` 漏了它的话，
+    /// 取消过的任务还能被取消一次（第二次取消会说「任务已经结束」吗？说不准）。
+    #[test]
+    fn the_cancelled_status_is_a_terminal_state() {
+        let (_dir, pool) = temp_pool();
+        let conn = conn(&pool).expect("取连接");
+        let t = start(&conn, "generate_article").expect("建任务");
+        finish(&conn, t.id, STATUS_CANCELLED, Some("生成已取消")).expect("标成已取消");
+        let after = get(&conn, t.id).expect("读回任务");
+        assert_eq!(after.status, STATUS_CANCELLED, "状态必须原样存着");
+        assert!(
+            TERMINAL_STATUSES.contains(&after.status.as_str()),
+            "cancelled 必须是终态: {TERMINAL_STATUSES:?}"
         );
     }
 }
