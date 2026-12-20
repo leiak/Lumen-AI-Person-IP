@@ -337,6 +337,7 @@ fn row_to_material(row: &rusqlite::Row<'_>) -> rusqlite::Result<Material> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::test_support;
 
     /// 建一个空库 + 连接池。
     ///
@@ -351,23 +352,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("创建临时目录");
         let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
         let c = conn(&pool).expect("取连接");
-        c.execute(
-            "INSERT INTO source_config (kind, name, url) VALUES ('rss', '测试源', 'https://a.com/feed')",
-            [],
-        )
-        .expect("插入采集源");
+        test_support::insert_source_config(&c, "rss", "测试源", "https://a.com/feed", true)
+            .expect("插入采集源");
         assert_eq!(c.last_insert_rowid(), 1, "source_config 的首行 id 应为 1");
         (dir, pool)
-    }
-
-    /// 建一个 ip_profile，返回它的 id。
-    fn seed_ip(conn: &rusqlite::Connection) -> i64 {
-        conn.execute(
-            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
-            [],
-        )
-        .expect("插入人设");
-        conn.last_insert_rowid()
     }
 
     fn rss_material(ip_id: i64, title: &str, score: f64) -> Material {
@@ -396,7 +384,7 @@ mod tests {
     fn upsert_same_fingerprint_updates_instead_of_inserting() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
 
         let m = rss_material(ip_id, "标题", 1.5);
         let (first, inserted) = upsert(&conn, &m).expect("首次写入");
@@ -427,7 +415,7 @@ mod tests {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
         // 这一句已经把 last_insert_rowid 推到 1（ip_profile 的 rowid）。
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let (_stored, inserted) = upsert(&conn, &rss_material(ip_id, "标题", 1.0)).expect("首次写入");
         assert!(
             inserted,
@@ -440,22 +428,12 @@ mod tests {
     fn upsert_does_not_touch_used_count() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let m = rss_material(ip_id, "标题", 1.0);
         upsert(&conn, &m).expect("写入");
-        conn.execute(
-            "UPDATE material SET used_count = 7 WHERE ip_id = ?1",
-            params![ip_id],
-        )
-        .expect("改计数");
+        test_support::set_material_used_count_by_ip(&conn, ip_id, 7).expect("改计数");
         upsert(&conn, &m).expect("再次写入");
-        let n: i64 = conn
-            .query_row(
-                "SELECT used_count FROM material WHERE ip_id = ?1",
-                params![ip_id],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let n: i64 = test_support::material_used_count_by_ip(&conn, ip_id).unwrap();
         assert_eq!(n, 7, "采集器不得重置 used_count");
     }
 
@@ -464,13 +442,9 @@ mod tests {
     fn same_fingerprint_across_ips_is_allowed() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip1 = seed_ip(&conn);
-        conn.execute(
-            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试2', '技术', '人设2')",
-            [],
-        )
-        .expect("插入人设2");
-        let ip2 = conn.last_insert_rowid();
+        let ip1 = test_support::insert_ip_profile(&conn).expect("插入人设");
+        let ip2 = test_support::insert_ip_profile_with(&conn, "测试2", "技术", "人设2")
+            .expect("插入人设2");
 
         upsert(&conn, &rss_material(ip1, "标题", 1.0)).expect("写入人设1");
         upsert(&conn, &rss_material(ip2, "标题", 1.0)).expect("写入人设2");
@@ -483,7 +457,7 @@ mod tests {
     fn list_orders_by_hot_score_desc_with_nulls_last() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
 
         let mut low = rss_material(ip_id, "低分", 0.5);
         low.fingerprint = Some("fp-low".into());
@@ -503,13 +477,8 @@ mod tests {
 
         // 光看顺序不够：「未打分」若被写成 0.0，顺序仍然是「高分、低分、未打分」，
         // 断言照样绿。所以还要查库确认这一行的值**真的是 NULL**。
-        let stored: Option<f64> = conn
-            .query_row(
-                "SELECT hot_score FROM material WHERE title = '未打分'",
-                [],
-                |r| r.get(0),
-            )
-            .expect("读未打分的分数");
+        let stored: Option<f64> =
+            test_support::material_hot_score_by_title(&conn, "未打分").expect("读未打分的分数");
         assert!(
             stored.is_none(),
             "未打分的素材在库里必须存成 NULL，实际: {stored:?}"
@@ -525,7 +494,7 @@ mod tests {
     fn upsert_keeps_unscored_hot_score_as_null() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let mut m = rss_material(ip_id, "标题", 1.0);
         m.fingerprint = Some("fp-null".into());
         m.hot_score = None;
@@ -533,13 +502,8 @@ mod tests {
         let (stored, _) = upsert(&conn, &m).expect("写入");
         assert_eq!(stored.hot_score, None, "读回来应是「未打分」");
 
-        let raw: Option<f64> = conn
-            .query_row(
-                "SELECT hot_score FROM material WHERE fingerprint = 'fp-null'",
-                [],
-                |r| r.get(0),
-            )
-            .expect("读库里的值");
+        let raw: Option<f64> =
+            test_support::material_hot_score_by_fingerprint(&conn, "fp-null").expect("读库里的值");
         assert!(raw.is_none(), "库里必须存成 NULL，实际: {raw:?}");
     }
 
@@ -547,7 +511,7 @@ mod tests {
     fn list_filters_by_category() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let mut a = rss_material(ip_id, "甲", 1.0);
         a.fingerprint = Some("fp-a".into());
         a.category = Some("热点选题".into());
@@ -567,7 +531,7 @@ mod tests {
     fn list_clamps_limit() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let mut m = rss_material(ip_id, "标题", 1.0);
         m.fingerprint = Some("fp-1".into());
         upsert(&conn, &m).expect("写入");
@@ -599,7 +563,7 @@ mod tests {
     fn list_limit_zero_returns_exactly_one_of_two_rows() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let mut a = rss_material(ip_id, "甲", 1.0);
         a.fingerprint = Some("fp-lim-a".into());
         let mut b = rss_material(ip_id, "乙", 2.0);
@@ -620,7 +584,7 @@ mod tests {
     fn upsert_rejects_a_material_without_fingerprint() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let mut m = rss_material(ip_id, "标题", 1.0);
         m.fingerprint = None;
 
@@ -637,13 +601,9 @@ mod tests {
     fn list_only_returns_materials_of_the_given_ip() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip1 = seed_ip(&conn);
-        conn.execute(
-            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试2', '技术', '人设2')",
-            [],
-        )
-        .expect("插入人设2");
-        let ip2 = conn.last_insert_rowid();
+        let ip1 = test_support::insert_ip_profile(&conn).expect("插入人设");
+        let ip2 = test_support::insert_ip_profile_with(&conn, "测试2", "技术", "人设2")
+            .expect("插入人设2");
 
         let mut a = rss_material(ip1, "人设一的素材", 1.0);
         a.fingerprint = Some("fp-of-ip1".into());
@@ -667,7 +627,7 @@ mod tests {
     fn upsert_does_not_overwrite_title_url_or_source() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let m = rss_material(ip_id, "第一次的标题", 1.0);
         let (first, _) = upsert(&conn, &m).expect("首次写入");
 
@@ -693,7 +653,7 @@ mod tests {
     fn re_adding_the_same_manual_material_keeps_existing_content() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
 
         let first = add_manual(
             &pool,
@@ -729,7 +689,7 @@ mod tests {
     fn upsert_rejects_an_empty_title() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let mut m = rss_material(ip_id, "标题", 1.0);
         m.title = "   ".into();
         m.fingerprint = Some("fp-empty-title".into());
@@ -748,7 +708,7 @@ mod tests {
     fn add_manual_rejects_empty_title() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let err = add_manual(&pool, ip_id, "   ", Some("内容"), None, None).unwrap_err();
         assert!(err.contains("标题"), "实际: {err}");
         assert_eq!(count(&conn, ip_id).unwrap(), 0);
@@ -759,7 +719,7 @@ mod tests {
     fn add_manual_leaves_hot_score_unscored() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let m = add_manual(&pool, ip_id, "标题", Some("内容"), None, None).expect("录入");
         assert_eq!(m.hot_score, None, "手动录入不应打分");
         assert_eq!(m.source, "manual");
@@ -775,7 +735,7 @@ mod tests {
     fn manual_materials_without_url_do_not_overwrite_each_other() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         add_manual(&pool, ip_id, "同一个标题", Some("内容一"), None, None).expect("录入一");
         add_manual(&pool, ip_id, "同一个标题", Some("内容二"), None, None).expect("录入二");
         assert_eq!(
@@ -790,7 +750,7 @@ mod tests {
     fn add_manual_classifies_when_no_category_given() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let m = add_manual(&pool, ip_id, "千万别买这款", None, None, None).expect("录入");
         assert_eq!(m.category.as_deref(), Some("避雷内容"));
     }
@@ -800,7 +760,7 @@ mod tests {
     fn add_manual_respects_explicit_category() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let m = add_manual(&pool, ip_id, "千万别买这款", None, None, Some("干货素材")).expect("录入");
         assert_eq!(m.category.as_deref(), Some("干货素材"));
     }
@@ -810,7 +770,7 @@ mod tests {
     fn created_at_is_filled_by_database() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let (m, _) = upsert(&conn, &rss_material(ip_id, "标题", 1.0)).expect("写入");
         let s = m.created_at.expect("created_at 应有值");
         assert_eq!(s.len(), 19, "格式应为 YYYY-MM-DD HH:MM:SS，实际: {s}");
@@ -831,7 +791,7 @@ mod tests {
         // 后面线程里的 `conn(&pool)` 就会变成「拿连接变量当函数调用」，
         // 编译不过。改叫 `c`。
         let c = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&c);
+        let ip_id = test_support::insert_ip_profile(&c).expect("插入人设");
         // 把连接还回池，腾出全部 8 条槽位给子线程。
         drop(c);
         let handles: Vec<_> = (0..8)
@@ -871,7 +831,7 @@ mod tests {
         let pool = std::sync::Arc::new(pool);
         // 先把主线程占着的连接还回池，腾出槽位给子线程。
         let c = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&c);
+        let ip_id = test_support::insert_ip_profile(&c).expect("插入人设");
         drop(c);
 
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
@@ -904,7 +864,7 @@ mod tests {
     fn a_material_can_be_read_back_by_id() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let m = add_manual(&pool, ip_id, "标题", Some("正文"), None, None).expect("录入");
         let got = get(&conn, m.id).expect("读取");
         assert_eq!(got.id, m.id);
@@ -917,7 +877,7 @@ mod tests {
     fn bumping_the_used_count_adds_one_and_fails_for_a_missing_row() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let m = add_manual(&pool, ip_id, "标题", Some("正文"), None, None).expect("录入");
 
         bump_used_count(&conn, m.id).expect("第一次加一");
@@ -935,11 +895,7 @@ mod tests {
         // 这里必须**先把那一行置空**才能暴露差别：默认插出来的行是 0，
         // 0 与 NULL 在 `+ 1` 之后都是 1，光用默认行测不出 `COALESCE` 在不在。
         let blank = add_manual(&pool, ip_id, "标题二", Some("正文"), None, None).expect("录入");
-        conn.execute(
-            "UPDATE material SET used_count = NULL WHERE id = ?1",
-            params![blank.id],
-        )
-        .expect("把用过次数置空");
+        test_support::set_material_used_count_null(&conn, blank.id).expect("把用过次数置空");
         bump_used_count(&conn, blank.id).expect("对空计数加一");
         assert_eq!(
             get(&conn, blank.id).expect("读取").used_count,
@@ -959,26 +915,26 @@ mod tests {
     fn a_material_with_a_null_used_count_can_still_be_read() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let (stored, _) = upsert(&conn, &rss_material(ip_id, "标题", 1.0)).expect("写入");
 
         // **先把那一行置空**：默认插出来的行是 0，
         // 0 与 NULL 在读侧的行为完全不同（一个读得出，一个整行报错）。
-        conn.execute(
-            "UPDATE material SET used_count = NULL WHERE id = ?1",
-            params![stored.id],
-        )
-        .expect("把用过次数置空");
+        test_support::set_material_used_count_null(&conn, stored.id).expect("把用过次数置空");
 
-        // 前提：库里确实是 NULL。
-        let raw: Option<i64> = conn
-            .query_row(
-                "SELECT used_count FROM material WHERE id = ?1",
-                params![stored.id],
-                |r| r.get(0),
-            )
-            .expect("读库里的值");
-        assert!(raw.is_none(), "库里必须存成 NULL，实际: {raw:?}");
+        // 前提：那一行还在，而且**那一列是 NULL**。
+        //
+        // **为什么断言的是「读不出来」而不是「读出 None」**：
+        // `material_used_count` 把那一列读成**非空整数**——
+        // 列里存着 NULL 时读**必然失败**（这正是「NULL 与 0 不是一回事」的证据：
+        // 存着 0 时读得出 0，断言会红）。
+        // 而 `count` 数得到这一行，所以「读不出来」只能是「那一列是 NULL」。
+        assert_eq!(count(&conn, ip_id).expect("计数"), 1, "前提：那一行应该还在");
+        let raw = test_support::material_used_count(&conn, stored.id);
+        assert!(
+            raw.is_err(),
+            "库里必须存成 NULL（读成非空整数会失败），实际读出: {raw:?}"
+        );
 
         // `get` 要读得出来，且 NULL 回落成 0。
         let got = get(&conn, stored.id).expect("读取");

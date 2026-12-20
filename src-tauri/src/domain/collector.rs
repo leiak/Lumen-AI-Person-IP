@@ -487,6 +487,7 @@ fn limit_secs(limit: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::test_support;
 
     const RSS_SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
@@ -512,32 +513,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("创建临时目录");
         let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
         (dir, pool)
-    }
-
-    fn seed_ip(pool: &DbPool) -> i64 {
-        let c = conn(pool).expect("取连接");
-        c.execute(
-            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
-            [],
-        )
-        .expect("插入人设");
-        c.last_insert_rowid()
-    }
-
-    /// 插入一个采集源，返回它的 id。
-    ///
-    /// **必须真的插一行**：`material.source_id` 有外键指向 `source_config(id)`，
-    /// 而每条连接都开了 `PRAGMA foreign_keys = ON`——
-    /// 引用一个不存在的 source_id 会直接撞外键约束，素材一条都写不进去。
-    fn seed_source(pool: &DbPool, name: &str) -> i64 {
-        let c = conn(pool).expect("取连接");
-        c.execute(
-            "INSERT INTO source_config (kind, name, url)
-             VALUES ('rss', ?1, 'https://example.com/feed.xml')",
-            rusqlite::params![name],
-        )
-        .expect("插入采集源");
-        c.last_insert_rowid()
     }
 
     /// 造一个采集源实体（**不落库**）。
@@ -792,8 +767,15 @@ mod tests {
     #[test]
     fn persist_rolls_back_the_whole_batch_on_constraint_violation() {
         let (_dir, pool) = temp_pool();
-        let ip_id = seed_ip(&pool);
-        let source_id = seed_source(&pool, "测试源");
+        let ip_id = test_support::insert_ip_profile(&conn(&pool).expect("取连接")).expect("插入人设");
+        let source_id = test_support::insert_source_config(
+            &conn(&pool).expect("取连接"),
+            "rss",
+            "测试源",
+            "https://example.com/feed.xml",
+            true,
+        )
+        .expect("插入采集源");
 
         let batch = vec![
             material_stub(ip_id, source_id, "第一条", "fp-1"),
@@ -1028,7 +1010,7 @@ mod tests {
     #[tokio::test]
     async fn collect_all_with_no_sources_finishes_with_a_final_progress() {
         let (_dir, pool) = temp_pool();
-        let ip_id = seed_ip(&pool);
+        let ip_id = test_support::insert_ip_profile(&conn(&pool).expect("取连接")).expect("插入人设");
 
         // 回调签名是 `FnMut(u8, &str) + Send + 'static`，
         // 直接捕获 `&mut Vec` 不满足 `'static`——用 `Arc<Mutex<_>>`。
@@ -1072,10 +1054,17 @@ mod tests {
     #[tokio::test]
     async fn collect_all_stops_when_the_time_limit_is_reached() {
         let (_dir, pool) = temp_pool();
-        let ip_id = seed_ip(&pool);
+        let ip_id = test_support::insert_ip_profile(&conn(&pool).expect("取连接")).expect("插入人设");
         // 库里**有一个源**——上限检查在循环**里面**，一个源都没有的话
         // 那个分支根本不会走到。
-        seed_source(&pool, "源A");
+        test_support::insert_source_config(
+            &conn(&pool).expect("取连接"),
+            "rss",
+            "源A",
+            "https://example.com/feed.xml",
+            true,
+        )
+        .expect("插入采集源");
 
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u8, String)>::new()));
         let sink = seen.clone();
@@ -1134,16 +1123,19 @@ mod tests {
     #[tokio::test]
     async fn collect_all_skips_a_disabled_source_without_fetching_it() {
         let (_dir, pool) = temp_pool();
-        let ip_id = seed_ip(&pool);
+        let ip_id = test_support::insert_ip_profile(&conn(&pool).expect("取连接")).expect("插入人设");
         {
-            // 裸 SQL 插一行停用的 RSS 源（`enabled = 0`）。
+            // 插一行 RSS 源，再把它**停用**（`enabled = 0`）。
             let c = conn(&pool).expect("取连接");
-            c.execute(
-                "INSERT INTO source_config (kind, name, url, enabled)
-                 VALUES ('rss', '停用的源', 'https://example.com/feed.xml', 0)",
-                [],
+            let id = test_support::insert_source_config(
+                &c,
+                "rss",
+                "停用的源",
+                "https://example.com/feed.xml",
+                true,
             )
             .expect("插入停用源");
+            test_support::set_source_config_enabled(&c, id, false).expect("停用源");
         }
 
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u8, String)>::new()));
@@ -1233,18 +1225,23 @@ mod tests {
     #[test]
     fn persist_waits_for_the_write_lock_instead_of_failing_immediately() {
         let (_dir, pool) = temp_pool();
-        let ip_id = seed_ip(&pool);
-        let source_id = seed_source(&pool, "测试源");
+        let ip_id = test_support::insert_ip_profile(&conn(&pool).expect("取连接")).expect("插入人设");
+        let source_id = test_support::insert_source_config(
+            &conn(&pool).expect("取连接"),
+            "rss",
+            "测试源",
+            "https://example.com/feed.xml",
+            true,
+        )
+        .expect("插入采集源");
 
         // 另一条连接（从池里取，但**不是** `persist` 用的那条）持住写锁。
         let blocker = conn(&pool).expect("取连接");
-        blocker
-            .execute_batch("BEGIN IMMEDIATE;")
-            .expect("持住写锁");
+        test_support::begin_immediate(&blocker).expect("持住写锁");
         // 200ms 后放掉写锁。
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(200));
-            blocker.execute_batch("COMMIT;").expect("释放写锁");
+            test_support::commit(&blocker).expect("释放写锁");
         });
 
         let mats = vec![material_stub(ip_id, source_id, "一条", "fp-1")];
@@ -1263,9 +1260,8 @@ mod tests {
         max_size: u32,
         timeout: std::time::Duration,
     ) -> DbPool {
-        let manager = r2d2_sqlite::SqliteConnectionManager::file(path).with_init(|c| {
-            c.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
-        });
+        let manager = r2d2_sqlite::SqliteConnectionManager::file(path)
+            .with_init(test_support::init_connection);
         let pool = r2d2::Pool::builder()
             .max_size(max_size)
             .connection_timeout(timeout)
@@ -1339,17 +1335,27 @@ mod tests {
     #[tokio::test]
     async fn collect_all_records_an_error_when_the_source_state_cannot_be_read() {
         let (_dir, pool) = temp_pool();
-        let ip_id = seed_ip(&pool);
-        let a_id = seed_source(&pool, "源A");
-        let b_id = seed_source(&pool, "源B");
+        let ip_id = test_support::insert_ip_profile(&conn(&pool).expect("取连接")).expect("插入人设");
+        let a_id = test_support::insert_source_config(
+            &conn(&pool).expect("取连接"),
+            "rss",
+            "源A",
+            "https://example.com/feed.xml",
+            true,
+        )
+        .expect("插入采集源");
+        let b_id = test_support::insert_source_config(
+            &conn(&pool).expect("取连接"),
+            "rss",
+            "源B",
+            "https://example.com/feed.xml",
+            true,
+        )
+        .expect("插入采集源");
         {
             // A 停用、B 启用。
             let c = conn(&pool).expect("取连接");
-            c.execute(
-                "UPDATE source_config SET enabled = 0 WHERE id = ?1",
-                rusqlite::params![a_id],
-            )
-            .expect("停用 A");
+            test_support::set_source_config_enabled(&c, a_id, false).expect("停用 A");
         }
 
         // 回调在「A 已被跳过」的那一刻触发——正好是复查 B 之前。
@@ -1360,11 +1366,7 @@ mod tests {
             sink.lock().expect("锁进度").push((pct, msg.to_string()));
             // 把源 B 删掉——模拟「用户在采集途中删掉了源」。
             let c = conn(&pool_for_cb).expect("取连接");
-            c.execute(
-                "DELETE FROM source_config WHERE id = ?1",
-                rusqlite::params![b_id],
-            )
-            .expect("删除源 B");
+            test_support::delete_source_config(&c, b_id).expect("删除源 B");
         })
         .await;
 
@@ -1413,8 +1415,15 @@ mod tests {
     #[test]
     fn persist_is_idempotent_for_same_batch() {
         let (_dir, pool) = temp_pool();
-        let ip_id = seed_ip(&pool);
-        let source_id = seed_source(&pool, "测试源");
+        let ip_id = test_support::insert_ip_profile(&conn(&pool).expect("取连接")).expect("插入人设");
+        let source_id = test_support::insert_source_config(
+            &conn(&pool).expect("取连接"),
+            "rss",
+            "测试源",
+            "https://example.com/feed.xml",
+            true,
+        )
+        .expect("插入采集源");
         let source = source_stub(source_id);
         let entries = parse_feed(RSS_SAMPLE.as_bytes()).expect("解析");
         let mats = build_materials(ip_id, &source, &entries, now());

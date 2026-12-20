@@ -15,3 +15,4 @@ pub mod score;
 pub mod similarity;
 pub mod source_config;
 pub mod task_run;
+pub mod test_support;

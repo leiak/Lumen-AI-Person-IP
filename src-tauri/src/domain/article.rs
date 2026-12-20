@@ -347,6 +347,7 @@ fn row_to_article(row: &rusqlite::Row<'_>) -> rusqlite::Result<Article> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::test_support;
     use crate::infra::db::conn;
     use crate::models::Platform;
 
@@ -368,16 +369,6 @@ mod tests {
         (dir, pool)
     }
 
-    /// 建一个人设，返回它的 id。
-    fn seed_ip(conn: &DbConn) -> i64 {
-        conn.execute(
-            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
-            [],
-        )
-        .expect("插入人设");
-        conn.last_insert_rowid()
-    }
-
     fn draft(ip_id: i64, title: &str) -> Article {
         Article {
             ip_id,
@@ -397,7 +388,7 @@ mod tests {
     fn insert_writes_sim_score_explicitly() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
 
         let a = draft(ip_id, "标题");
         assert!(a.sim_score.is_none(), "前提：这条没比过");
@@ -405,11 +396,8 @@ mod tests {
         assert_eq!(stored.sim_score, None, "读回来应是「没比过」");
 
         // 直接查库确认存的是 NULL 而不是 0.0。
-        let raw: Option<f64> = conn
-            .query_row("SELECT sim_score FROM article WHERE id = ?1", params![stored.id], |r| {
-                r.get(0)
-            })
-            .expect("读库");
+        let raw: Option<f64> =
+            test_support::article_sim_score(&conn, stored.id).expect("读库");
         assert!(raw.is_none(), "库里必须存成 NULL，实际: {raw:?}");
     }
 
@@ -418,7 +406,7 @@ mod tests {
     fn unscored_and_zero_similarity_are_different_in_the_database() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
 
         let none = insert(&conn, &draft(ip_id, "没比过")).expect("写入");
         let zero = insert(
@@ -432,13 +420,8 @@ mod tests {
 
         assert_eq!(none.sim_score, None);
         assert_eq!(zero.sim_score, Some(0.0));
-        let raw: Option<f64> = conn
-            .query_row(
-                "SELECT sim_score FROM article WHERE title = '没比过'",
-                [],
-                |r| r.get(0),
-            )
-            .expect("读库");
+        let raw: Option<f64> =
+            test_support::article_sim_score_by_title(&conn, "没比过").expect("读库");
         assert!(raw.is_none(), "没比过必须是 NULL，实际: {raw:?}");
     }
 
@@ -455,18 +438,10 @@ mod tests {
     fn article_sim_score_column_defaults_to_zero() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
-        conn.execute(
-            "INSERT INTO article (ip_id, title, content_md) VALUES (?1, 't', 'c')",
-            params![ip_id],
-        )
-        .expect("省略 sim_score 插入");
-        let id = conn.last_insert_rowid();
-        let raw: Option<f64> = conn
-            .query_row("SELECT sim_score FROM article WHERE id = ?1", params![id], |r| {
-                r.get(0)
-            })
-            .expect("读回 sim_score");
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
+        let id = test_support::insert_article(&conn, ip_id, "t", "c").expect("省略 sim_score 插入");
+        let raw: Option<f64> =
+            test_support::article_sim_score(&conn, id).expect("读回 sim_score");
         assert_eq!(
             raw,
             Some(0.0),
@@ -478,7 +453,7 @@ mod tests {
     fn insert_rejects_an_empty_title() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let err = insert(&conn, &draft(ip_id, "   ")).expect_err("空标题应被拒绝");
         assert!(err.contains("标题"), "实际: {err}");
     }
@@ -487,17 +462,14 @@ mod tests {
     fn update_draft_keeps_the_status_and_bumps_updated_at() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let a = insert(&conn, &draft(ip_id, "标题")).expect("写入");
 
         // **先把修改时间钉成一个旧值**：INSERT 时这两列由数据库默认值填，
         // 直接断言 `updated_at.is_some()` 证明不了 UPDATE 真的 bump 了它——
         // 把 UPDATE 里那一列整列删掉，断言照样会绿。
-        conn.execute(
-            "UPDATE article SET updated_at = '2000-01-01 00:00:00' WHERE id = ?1",
-            params![a.id],
-        )
-        .expect("钉住修改时间");
+        test_support::set_article_updated_at(&conn, a.id, "2000-01-01 00:00:00")
+            .expect("钉住修改时间");
 
         let updated = update_draft(&conn, a.id, "新标题", "新正文", 3, Some("{}"), None)
             .expect("更新");
@@ -531,7 +503,7 @@ mod tests {
     fn update_draft_writes_the_similarity_score_into_the_column() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let a = insert(&conn, &draft(ip_id, "标题")).expect("写入");
 
         let updated = update_draft(&conn, a.id, "标题", "正文", 2, Some("{}"), Some(0.42))
@@ -539,11 +511,7 @@ mod tests {
         assert_eq!(updated.sim_score, Some(0.42), "相似度应写进列并能读回来");
 
         // 直接查库确认列里就是那个值。
-        let raw: Option<f64> = conn
-            .query_row("SELECT sim_score FROM article WHERE id = ?1", params![a.id], |r| {
-                r.get(0)
-            })
-            .expect("读库");
+        let raw: Option<f64> = test_support::article_sim_score(&conn, a.id).expect("读库");
         assert_eq!(raw, Some(0.42), "库里应存着 0.42，实际: {raw:?}");
     }
 
@@ -555,18 +523,14 @@ mod tests {
     fn update_draft_keeps_none_as_null_not_zero() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let a = insert(&conn, &draft(ip_id, "标题")).expect("写入");
 
         let updated = update_draft(&conn, a.id, "标题", "正文", 2, Some("{}"), None)
             .expect("更新");
         assert_eq!(updated.sim_score, None, "没比过应读回 None");
 
-        let raw: Option<f64> = conn
-            .query_row("SELECT sim_score FROM article WHERE id = ?1", params![a.id], |r| {
-                r.get(0)
-            })
-            .expect("读库");
+        let raw: Option<f64> = test_support::article_sim_score(&conn, a.id).expect("读库");
         assert!(raw.is_none(), "库里必须存成 NULL，实际: {raw:?}");
     }
 
@@ -574,14 +538,10 @@ mod tests {
     fn list_filters_by_status() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         insert(&conn, &draft(ip_id, "甲")).expect("写入");
         let b = insert(&conn, &draft(ip_id, "乙")).expect("写入");
-        conn.execute(
-            "UPDATE article SET status = 'archived' WHERE id = ?1",
-            params![b.id],
-        )
-        .expect("改状态");
+        test_support::set_article_status(&conn, b.id, "archived").expect("改状态");
 
         let drafts = list(&conn, ip_id, Some("draft"), None).expect("列出");
         assert_eq!(drafts.len(), 1);
@@ -594,7 +554,7 @@ mod tests {
     fn list_clamps_limit() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         insert(&conn, &draft(ip_id, "甲")).expect("写入");
         insert(&conn, &draft(ip_id, "乙")).expect("写入");
         assert_eq!(list(&conn, ip_id, None, Some(0)).expect("列出").len(), 1);
@@ -621,7 +581,7 @@ mod tests {
     fn insert_trims_the_title() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let stored = insert(&conn, &draft(ip_id, "  甲  ")).expect("写入");
         assert_eq!(stored.title, "甲", "标题应被裁掉首尾空白");
     }
@@ -631,7 +591,7 @@ mod tests {
     fn history_contents_excludes_the_article_being_edited() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&conn);
+        let ip_id = test_support::insert_ip_profile(&conn).expect("插入人设");
         let a = insert(&conn, &draft(ip_id, "甲")).expect("写入");
         let b = insert(&conn, &draft(ip_id, "乙")).expect("写入");
 
@@ -650,7 +610,7 @@ mod tests {
         // 存进去、读出来，必须一模一样。
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&c);
+        let ip_id = test_support::insert_ip_profile(&c).expect("插入人设");
         let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
 
         let v = PlatformVariant {
@@ -673,7 +633,7 @@ mod tests {
     fn saving_a_new_version_replaces_the_old_one_of_the_same_platform() {
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&c);
+        let ip_id = test_support::insert_ip_profile(&c).expect("插入人设");
         let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
 
         for title in ["旧标题", "新标题"] {
@@ -703,7 +663,7 @@ mod tests {
     fn clearing_removes_every_version() {
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&c);
+        let ip_id = test_support::insert_ip_profile(&c).expect("插入人设");
         let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
 
         save_variant(
@@ -795,16 +755,12 @@ mod tests {
     fn saving_a_version_over_a_broken_json_fails_and_keeps_the_column() {
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&c);
+        let ip_id = test_support::insert_ip_profile(&c).expect("插入人设");
         let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
 
         // **把那一列弄坏**：写一段不是 JSON 的字符串。
-        c.execute(
-            "UPDATE article SET variants = ?1, updated_at = datetime('now','localtime')
-             WHERE id = ?2",
-            params!["{这不是 json", article.id],
-        )
-        .expect("写坏 JSON");
+        test_support::set_article_variants_raw(&c, article.id, "{这不是 json")
+            .expect("写坏 JSON");
 
         let err = save_variant(
             &pool,
@@ -831,13 +787,8 @@ mod tests {
         );
 
         // **那一列不许被改掉**：整列覆盖会把别的平台的版本无声抹掉。
-        let raw: Option<String> = c
-            .query_row(
-                "SELECT variants FROM article WHERE id = ?1",
-                params![article.id],
-                |r| r.get(0),
-            )
-            .expect("读回那一列");
+        let raw: Option<String> =
+            test_support::article_variants_raw(&c, article.id).expect("读回那一列");
         assert_eq!(
             raw.as_deref(),
             Some("{这不是 json"),
@@ -865,16 +816,14 @@ mod tests {
     fn concurrent_saves_do_not_lose_versions() {
         let (_dir, pool, path) = temp_pool_with_path();
         let c = conn(&pool).expect("取连接");
-        let ip_id = seed_ip(&c);
+        let ip_id = test_support::insert_ip_profile(&c).expect("插入人设");
         let article = insert(&c, &draft(ip_id, "标题")).expect("写入");
         let article_id = article.id;
 
         // **另开一条连接当「写锁持有者」**：它把写锁攥在手里不放，
         // 四个线程的 UPDATE 全都排队等着。
         let blocker = rusqlite::Connection::open(&path).expect("打开阻塞连接");
-        blocker
-            .execute_batch("BEGIN IMMEDIATE;")
-            .expect("持住写锁");
+        let mut lock = test_support::hold_write_lock(&blocker).expect("持住写锁");
 
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(Platform::ALL.len()));
         let handles: Vec<_> = Platform::ALL
@@ -901,7 +850,7 @@ mod tests {
 
         // **给线程一点时间**：让它们的 SELECT 落在写锁持有期间。
         std::thread::sleep(std::time::Duration::from_millis(300));
-        blocker.execute_batch("ROLLBACK;").expect("释放写锁");
+        lock.release();
 
         for h in handles {
             h.join().expect("线程不该 panic").expect("应存得住");

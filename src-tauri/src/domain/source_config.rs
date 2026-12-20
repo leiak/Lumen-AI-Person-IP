@@ -356,6 +356,7 @@ fn row_to_source(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::test_support;
 
     fn temp_pool() -> (tempfile::TempDir, DbPool) {
         let dir = tempfile::tempdir().expect("创建临时目录");
@@ -551,17 +552,9 @@ mod tests {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
         let saved = save(&pool, &source()).expect("保存源");
-        conn.execute(
-            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
-            [],
-        )
-        .expect("插入人设");
-        conn.execute(
-            "INSERT INTO material (ip_id, source, source_id, title, fingerprint)
-             VALUES (1, 'rss', ?1, '标题', 'fp1')",
-            params![saved.id],
-        )
-        .expect("插入素材");
+        test_support::insert_ip_profile(&conn).expect("插入人设");
+        test_support::insert_material_with(&conn, 1, "rss", Some(saved.id), "标题", Some("fp1"))
+            .expect("插入素材");
         let err = delete(&pool, saved.id).unwrap_err();
         assert!(err.contains("素材"), "实际: {err}");
     }
@@ -667,11 +660,7 @@ mod tests {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
         let saved = save(&pool, &source()).expect("保存");
-        conn.execute(
-            "UPDATE source_config SET weight = NULL WHERE id = ?1",
-            params![saved.id],
-        )
-        .expect("把权重置空");
+        test_support::set_source_config_weight_null(&conn, saved.id).expect("把权重置空");
         let rows = list(&pool).expect("列表不该被一行 NULL 拖垮");
         assert_eq!(rows.len(), 1);
         assert!(

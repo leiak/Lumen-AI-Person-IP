@@ -312,6 +312,7 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRun> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::test_support;
     // `conn` / `DbPool` 只有测试用得上（正式 API 收的是 `&DbConn`），
     // 放在模块顶层会让非测试构建报 unused import。
     use crate::infra::db::{conn, DbPool};
@@ -446,11 +447,7 @@ mod tests {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
         let t = start(&conn, "collect").expect("创建");
-        conn.execute(
-            "UPDATE task_run SET attempt = NULL WHERE id = ?1",
-            params![t.id],
-        )
-        .expect("把尝试次数置空");
+        test_support::set_task_attempt_null(&conn, t.id).expect("把尝试次数置空");
         let rows = list(&conn, Some(10)).expect("列出");
         assert_eq!(rows[0].attempt, 0, "NULL 应回落到 0");
     }
@@ -605,11 +602,7 @@ mod tests {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
         let t = start(&conn, "collect").expect("创建");
-        conn.execute(
-            "UPDATE task_run SET attempt = NULL WHERE id = ?1",
-            params![t.id],
-        )
-        .expect("把尝试次数置空");
+        test_support::set_task_attempt_null(&conn, t.id).expect("把尝试次数置空");
         mark_running(&conn, t.id).expect("标记运行");
         let rows = list(&conn, Some(10)).expect("列出");
         assert_eq!(rows[0].attempt, 1, "NULL 应按 0 次起算，自增后是 1");
@@ -720,12 +713,7 @@ mod tests {
         let c = conn(&pool).expect("取连接");
         let t = start(&c, "generate_article").expect("创建任务");
         mark_running(&c, t.id).expect("标记运行");
-        c.execute(
-            "UPDATE task_run SET started_at = datetime(date('now','localtime','-1 day'), '23:59:59')
-             WHERE id = ?1",
-            params![t.id],
-        )
-        .expect("把开始时间挪到昨天");
+        test_support::set_task_started_yesterday(&c, t.id).expect("把开始时间挪到昨天");
         assert_eq!(
             count_started_today(&c, "generate_article").expect("计数"),
             0,
@@ -926,13 +914,8 @@ mod tests {
     fn the_task_run_status_check_matches_the_rust_side() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        let ddl: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name='task_run'",
-                [],
-                |r| r.get(0),
-            )
-            .expect("读 task_run 的建表 SQL");
+        let ddl: String =
+            test_support::table_create_sql(&conn, "task_run").expect("读 task_run 的建表 SQL");
         let db_values = status_check_values(&ddl);
         let rust_values = super::ALL_STATUSES.to_vec();
 

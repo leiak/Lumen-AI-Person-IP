@@ -240,6 +240,7 @@ fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<IpProfile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::test_support;
 
     fn profile() -> IpProfile {
         IpProfile {
@@ -333,11 +334,7 @@ mod tests {
         let mut saved = save(&pool, &profile()).expect("保存人设");
         // 让 updated_at 与 created_at 不同，才能看出它被刷新了
         let conn = conn(&pool).expect("取连接");
-        conn.execute(
-            "UPDATE ip_profile SET updated_at = '2000-01-01 00:00:00' WHERE id = ?1",
-            params![saved.id],
-        )
-        .expect("改时间");
+        test_support::set_ip_updated_at(&conn, saved.id, "2000-01-01 00:00:00").expect("改时间");
 
         saved.name = "老李".into();
         let updated = save(&pool, &saved).expect("更新人设");
@@ -484,9 +481,9 @@ mod tests {
         assert_eq!(
             updated.ending_markers.as_deref(),
             Some("欢迎留言"),
-            "UPDATE 要把结尾标志词写进去"
+            "要把结尾标志词写进去"
         );
-        assert!(updated.banned_whole_word, "UPDATE 要把整词匹配的开关写进去");
+        assert!(updated.banned_whole_word, "要把整词匹配的开关写进去");
 
         // 再改回默认值：标志词清空 → NULL，开关关掉 → false。
         // 这一步还顺带钉住「SET 列表里不能漏列」：漏了的话，
@@ -508,8 +505,7 @@ mod tests {
     fn db_errors_are_not_leaked_in_english() {
         let (_dir, pool) = temp_pool();
         let conn = conn(&pool).expect("取连接");
-        conn.execute("DROP TABLE ip_profile", [])
-            .expect("删掉人设表");
+        test_support::drop_table(&conn, "ip_profile").expect("删掉人设表");
 
         let err = list(&pool).expect_err("表没了，列出人设应该失败");
         assert!(
