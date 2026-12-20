@@ -222,6 +222,18 @@ cd src-tauri && cargo test -j 1 --lib the_cancelled_status_is_accepted_after_the
 -- 为什么重建是安全的：**没有任何表外键引用 task_run**
 -- （它是一张没人指向的日志表），所以 DROP 旧表不牵动任何别的表。
 --
+-- **老数据不回填**：老库里「用户主动取消」的任务**仍然是 `failed`**
+-- （取消路径写的是 `status = 'failed', message = '生成已取消'`），
+-- 迁移之后它们在任务中心**仍然显示「失败」**——
+-- 也就是说这个特性**对存量用户暂时不生效**。
+--
+-- **为什么选择不回填**：回填要靠 `message` 的**中文文案**去认
+-- （「生成已取消」）——**文案一改规则就失效**，而且失效是**静默**的
+-- （没有测试会发现「回填规则与文案对不上」）；
+-- 而存量数据量很小，用户自己看一眼任务中心就够了。
+-- 换句话说：**宁可让存量数据保持原样，也不要用一条靠文案匹配的
+-- 启发式规则去改写用户的历史数据**。
+--
 -- 注意：不要写 BEGIN / COMMIT —— 迁移执行器（infra/db.rs:107）
 -- 已经把每个迁移文件包在一把 IMMEDIATE 事务里了，
 -- 自己再开事务会撞「不能在事务里开事务」。
@@ -238,7 +250,20 @@ INSERT INTO task_run_new (id, job, status, message, attempt, started_at, ended_a
   SELECT id, job, status, message, attempt, started_at, ended_at FROM task_run;
 DROP TABLE task_run;
 ALTER TABLE task_run_new RENAME TO task_run;
+-- `DROP TABLE` 会**连带删掉旧索引**，所以这里必须重建它
+-- （名字与定义与 `001_init.sql` 里那份一致，否则索引会静默消失）。
 CREATE INDEX idx_taskrun_started ON task_run(started_at DESC);
+
+-- **迁移之后 `sqlite_sequence` 的自增高水位会降到「现存最大 id」**：
+-- `DROP TABLE task_run` 删掉了旧行（连同它在 `sqlite_sequence` 里的记录），
+-- `ALTER TABLE task_run_new RENAME TO task_run` 又把 `sqlite_sequence` 里
+-- 那条**表名**同步改掉（`'task_run_new'` → `'task_run'`），
+-- 新表的自增高水位由搬过去的**最大 id** 决定。
+--
+-- **今天没有实际影响**：还没有「清理旧任务行」的功能，
+-- 所以最大 id 就是历史最大值，高水位不会倒退。
+-- **将来若加了清理功能**：被删掉的 id 会在迁移后被**复用**
+-- （没有外键指向 `task_run`，所以影响有限——但要知道这件事）。
 ```
 
 - [ ] **Step 3：注册迁移**
@@ -359,17 +384,17 @@ git commit -m "feat(task): task_run 加 cancelled 状态——用户主动取消
 
 **背景**：硬约束是「SQL 只出现在 `domain/**`」，**测试里也不许直接写 SQL**。但测试要造数据——插一行人设、插一篇文章、把 `variants` 那一列写成坏 JSON、把任务的 `attempt` 置空、造一条「昨天开始的任务」。这些 SQL 现在散在 **6 个 domain 文件的 `mod tests`** 与 **3 个集成测试文件**里。
 
-**先数一遍（这是本任务的验收口径）**：domain 层 `mod tests` 里一共 **40 处**真的裸 SQL 语句：
+**先数一遍（这是本任务的验收口径）**：domain 层 `mod tests` 里一共 **41 处**真的裸 SQL 语句：
 
 | 文件 | DML/DDL（`INSERT`/`UPDATE`/`SELECT`/`DELETE`/`CREATE`/`ALTER`/`DROP`） | 事务与连接设置（`BEGIN`/`COMMIT`/`ROLLBACK`/`PRAGMA`） |
 |---|---|---|
 | `article.rs` | 11 | 2（`BEGIN IMMEDIATE;`、`ROLLBACK;`） |
 | `material.rs` | 11 | 0 |
 | `collector.rs` | 5 | 3（`BEGIN IMMEDIATE;`、`COMMIT;`、`PRAGMA foreign_keys = ON; …`） |
-| `task_run.rs` | 3 | 0 |
+| `task_run.rs` | 4（第 4 处是「读 `sqlite_master` 的建表 SQL」，见下） | 0 |
 | `source_config.rs` | 3 | 0 |
 | `ip_profile.rs` | 4（**其中 2 处是断言消息**，不是 SQL，见下） | 0 |
-| **合计** | **37**（真的 SQL 是 35） | **5** |
+| **合计** | **38**（真的 SQL 是 36） | **5** |
 
 集成测试里 16 处（Task 3 处理）。
 
@@ -922,6 +947,22 @@ pub fn init_connection(conn: &mut rusqlite::Connection) -> Result<(), rusqlite::
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
 }
 
+// ---------- 表结构 ----------
+
+/// 读一张表的**建表 SQL**（从 `sqlite_master` 读**实际**的结构）。
+///
+/// **为什么要这个后门**：要验「数据库里的 CHECK 清单与 Rust 侧的清单一致」，
+/// 就得先读出数据库**实际**长什么样——照着自己写一份字符串去比对，
+/// 比的是「我抄的」与「我抄的」，那种断言永远绿。
+pub fn table_create_sql(conn: &rusqlite::Connection, name: &str) -> Result<String, String> {
+    conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![name],
+        |r| r.get(0),
+    )
+    .map_err(|e| fail(&e, "读建表 SQL 失败"))
+}
+
 // ---------- 通用后门 ----------
 
 /// **删掉一张表**（造「表没了」的场景：查询要真的失败一次）。
@@ -991,7 +1032,9 @@ pub mod test_support;
 
 - Modify: `src-tauri/src/domain/ip_profile.rs`
 
-**下面这张表是全部 37 处**（`ip_profile.rs` 那两条是**断言消息**不是 SQL，另说）：
+**下面这张表是全部 41 处**——按「文件 + 原来在干什么」归并，
+同一类的多处在一格里（格子里的行号是那几处的位置）：
+`ip_profile.rs` 那两条是**断言消息**不是 SQL，另说：
 
 | 文件 | 原来在干什么 | 换成 |
 |---|---|---|
@@ -1006,6 +1049,7 @@ pub mod test_support;
 | `article.rs` | 另一个连接 `BEGIN IMMEDIATE;` / `ROLLBACK;` | `test_support::hold_write_lock(&blocker)`（中途放锁用 `lock.release()`） |
 | `task_run.rs` | `UPDATE task_run SET attempt = NULL`（2 处：424/583） | `test_support::set_task_attempt_null(conn, id)` |
 | `task_run.rs` | `UPDATE task_run SET started_at = datetime(...'-1 day'...)` | `test_support::set_task_started_yesterday(conn, id)` |
+| `task_run.rs` | `SELECT sql FROM sqlite_master WHERE type='table' AND name='task_run'`（对称守卫那条测试要读**实际**建表 SQL） | `test_support::table_create_sql(conn, "task_run")` |
 | `material.rs` | `INSERT INTO source_config (kind, name, url)` | `test_support::insert_source_config(conn, "rss", "测试源", "https://a.com/feed", true)` |
 | `material.rs` | `INSERT INTO ip_profile ...`（3 处：366/469/642） | `test_support::insert_ip_profile(conn)`；**名字不同的那两处**用 `insert_ip_profile_with(conn, "测试2", "技术", "人设2")` |
 | `material.rs` | `UPDATE material SET used_count = 7 WHERE ip_id = ?1` | `test_support::set_material_used_count_by_ip(conn, ip_id, 7)` |
@@ -1137,7 +1181,7 @@ git commit -m "refactor(test): 造数统一进 domain/test_support.rs——domai
 - Modify: `src-tauri/tests/collect_pipeline.rs`
 - Create: `src-tauri/tests/no_raw_sql.rs`
 
-**背景**：Task 2 把 domain 层 37 处裸 SQL 搬进了 `domain/test_support.rs`，但**集成测试**里还有 16 处（`model_defaults.rs` 14、`material_commands.rs` 1、`collect_pipeline.rs` 1）。
+**背景**：Task 2 把 domain 层 41 处裸 SQL 搬进了 `domain/test_support.rs`，但**集成测试**里还有 16 处（`model_defaults.rs` 14、`material_commands.rs` 1、`collect_pipeline.rs` 1）。
 
 **为什么这次要连护栏一起做**：搬 SQL 是一次性的；没有护栏，下一个写测试的人会**顺手**在测试里插一行 SQL，半年后约定又漏了。所以搬完必须**钉一条测试**。
 
@@ -2451,8 +2495,9 @@ pub mod publish;
 
 **三处改动，都在 `src-tauri/src/commands/article.rs`**：
 
-**(a) 终态判断改用 domain 的白名单**（原来命令层自己写了一份 `success` / `failed`，
-和 `domain::task_run::TERMINAL_STATUSES` **各写一份**——迟早分叉）：
+**(a) 终态判断改用 domain 的白名单**（**Task 1 已经改好了**——Task 1 把
+`TERMINAL_STATUSES` 提成 `pub` 并让命令层改用它，所以**这一处不用再动**。
+下面是改好之后的最终形状，留在这儿是为了让你知道它长什么样）：
 
 ```rust
 /// 这个状态是不是**终态**（跑完了，再取消没有意义）。
@@ -2465,7 +2510,7 @@ fn is_terminal_status(status: &str) -> bool {
 }
 ```
 
-**`domain/task_run.rs` 里 `TERMINAL_STATUSES` 必须改成 `pub`**：
+**`domain/task_run.rs` 里 `TERMINAL_STATUSES` 已经是 `pub`**（Task 1 改的）：
 
 ```rust
 /// 终态清单。
