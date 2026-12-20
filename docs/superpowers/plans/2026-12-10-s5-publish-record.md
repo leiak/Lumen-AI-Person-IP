@@ -359,7 +359,23 @@ git commit -m "feat(task): task_run 加 cancelled 状态——用户主动取消
 
 **背景**：硬约束是「SQL 只出现在 `domain/**`」，**测试里也不许直接写 SQL**。但测试要造数据——插一行人设、插一篇文章、把 `variants` 那一列写成坏 JSON、把任务的 `attempt` 置空、造一条「昨天开始的任务」。这些 SQL 现在散在 **6 个 domain 文件的 `mod tests`** 与 **3 个集成测试文件**里。
 
-**先数一遍（这是本任务的验收口径）**：domain 层 `mod tests` 里一共 **37 处**裸 SQL（`article.rs` 11、`material.rs` 11、`collector.rs` 5、`task_run.rs` 3、`source_config.rs` 3、`ip_profile.rs` 4——后两处是**断言消息**不是 SQL，见下）。集成测试里 16 处（Task 3 处理）。
+**先数一遍（这是本任务的验收口径）**：domain 层 `mod tests` 里一共 **40 处**真的裸 SQL 语句：
+
+| 文件 | DML/DDL（`INSERT`/`UPDATE`/`SELECT`/`DELETE`/`CREATE`/`ALTER`/`DROP`） | 事务与连接设置（`BEGIN`/`COMMIT`/`ROLLBACK`/`PRAGMA`） |
+|---|---|---|
+| `article.rs` | 11 | 2（`BEGIN IMMEDIATE;`、`ROLLBACK;`） |
+| `material.rs` | 11 | 0 |
+| `collector.rs` | 5 | 3（`BEGIN IMMEDIATE;`、`COMMIT;`、`PRAGMA foreign_keys = ON; …`） |
+| `task_run.rs` | 3 | 0 |
+| `source_config.rs` | 3 | 0 |
+| `ip_profile.rs` | 4（**其中 2 处是断言消息**，不是 SQL，见下） | 0 |
+| **合计** | **37**（真的 SQL 是 35） | **5** |
+
+集成测试里 16 处（Task 3 处理）。
+
+**为什么事务语句也算**：它们**就是 SQL**——
+`execute_batch("BEGIN IMMEDIATE;")` 与裸 INSERT 没有本质区别，
+而「SQL 只出现在 domain 层、测试里不许直接写」这条约定**不留例外**。
 
 **为什么新建一个模块而不是每个实体各开一个后门**：造数据经常**跨实体**——插一条评论要先有发布记录，发布记录要先有文章；插一条素材要先有人设与采集源。散在 6 个实体模块里的话，调用点会变成一串跨模块调用；而集中在一个模块里，「造数」这件事只有**一个**入口。
 
@@ -878,6 +894,34 @@ pub fn insert_comment(
     Ok(conn.last_insert_rowid())
 }
 
+// ---------- 事务与连接 ----------
+
+/// 开一把 IMMEDIATE 事务（造「另一条连接正持着写锁」的场景）。
+///
+/// **为什么不用 [`hold_write_lock`]**：那条路走的是「守卫对象」——
+/// 守卫持有连接的**借用**，而用得着它的那处要把连接**搬进另一个线程**里提交，
+/// 借用搬不过去（`WriteLock<'a>` 不是 `'static`）。
+pub fn begin_immediate(conn: &rusqlite::Connection) -> Result<(), String> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| fail(&e, "开 IMMEDIATE 事务失败"))
+}
+
+/// 提交一把已经开着的 IMMEDIATE 事务。
+pub fn commit(conn: &rusqlite::Connection) -> Result<(), String> {
+    conn.execute_batch("COMMIT;")
+        .map_err(|e| fail(&e, "提交 IMMEDIATE 事务失败"))
+}
+
+/// 给一条连接**开外键约束**并设一个较长的忙等超时。
+///
+/// **错误类型为什么是 `rusqlite::Error` 而不是 `String`**：
+/// 它是给 `r2d2_sqlite` 的 `with_init` 用的——
+/// 那个闭包的类型是 `Fn(&mut Connection) -> Result<(), rusqlite::Error>`，
+/// 换个错误类型就接不上（`with_init` 不接受 `String`）。
+pub fn init_connection(conn: &mut rusqlite::Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+}
+
 // ---------- 通用后门 ----------
 
 /// **删掉一张表**（造「表没了」的场景：查询要真的失败一次）。
@@ -974,6 +1018,9 @@ pub mod test_support;
 | `collector.rs` | `INSERT INTO source_config (kind, name, url)`（2 处：535/1142） | `test_support::insert_source_config(conn, "rss", 名字, "https://example.com/feed.xml", true)`；**停用那个**（1142）在插完之后补一句 `set_source_config_enabled(conn, id, false)` |
 | `collector.rs` | `UPDATE source_config SET enabled = 0 WHERE id = ?1` | `test_support::set_source_config_enabled(conn, id, false)` |
 | `collector.rs` | `DELETE FROM source_config WHERE id = ?1` | `test_support::delete_source_config(conn, id)` |
+| `collector.rs` | `BEGIN IMMEDIATE;`（另一条连接持住写锁） | `test_support::begin_immediate(&blocker)` |
+| `collector.rs` | `COMMIT;`（**在另一个线程里提交**——所以用不了 `hold_write_lock` 那种带析构的守卫：守卫借着连接，借用搬不进线程） | `test_support::commit(&blocker)` |
+| `collector.rs` | `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`（`tiny_pool` 的 `with_init` 闭包里） | **整个闭包换成 `test_support::init_connection`**（`.with_init(test_support::init_connection)`）——那个闭包的类型是 `Fn(&mut Connection) -> Result<(), rusqlite::Error>`，所以这个后门的错误类型也必须是 `rusqlite::Error` |
 | `source_config.rs` | `INSERT INTO ip_profile ...` | `test_support::insert_ip_profile(conn)` |
 | `source_config.rs` | `INSERT INTO material (ip_id, source, source_id, title, fingerprint)` | `test_support::insert_material_with(conn, 1, "rss", Some(saved.id), "标题", Some("fp1"))` |
 | `source_config.rs` | `UPDATE source_config SET weight = NULL WHERE id = ?1` | `test_support::set_source_config_weight_null(conn, id)` |
@@ -984,16 +1031,37 @@ pub mod test_support;
 
 1. **`ip_profile.rs` 的两条断言消息**（487/489 行）——它们是**文案**，不是 SQL：
    ```rust
-   assert!(updated.banned_whole_word, "UPDATE 要把结尾标志词写进去");
+   assert_eq!(
+       updated.ending_markers.as_deref(),
+       Some("欢迎留言"),
+       "UPDATE 要把结尾标志词写进去"
+   );
    assert!(updated.banned_whole_word, "UPDATE 要把整词匹配的开关写进去");
    ```
-   **它们必须改**：Task 3 的护栏按「引号后面是 SQL 开头词」来判，
-   这两条消息开头正好是 `UPDATE `——护栏会误判成 SQL。
-   **改成**（意思一个字不少，护栏也不会误判）：
+   **它们必须改**，理由有两条：
+
+   - **自查脚本会判它们是 SQL**：那一句的正则只认「引号后面是 SQL 开头词」，
+     而这两条消息开头正好是 `UPDATE ` → 搬完之后自查脚本照样打印出来，
+     「一处 SQL 都不剩」就成了一句**假话**。
+   - **文案本来就该改**：一句中文断言消息以 `UPDATE ` 开头，
+     读着像半句 SQL 漏进了中文里。
+
+   **改成**（意思一个字不少，断言的**形式一个字不改**——
+   `assert_eq!` 还是 `assert_eq!`，别把它改成 `assert!`，
+   那样会**丢掉「值相等」这一层检查**）：
    ```rust
-   assert!(updated.banned_whole_word, "要把结尾标志词写进去");
+   assert_eq!(
+       updated.ending_markers.as_deref(),
+       Some("欢迎留言"),
+       "要把结尾标志词写进去"
+   );
    assert!(updated.banned_whole_word, "要把整词匹配的开关写进去");
    ```
+
+   **（Task 3 的护栏本身不会再误判它们**——它的判据是
+   「头词后面要跟一个 ASCII 标识符字符」，`UPDATE 要…` 后面是汉字，不算。
+   **但文案照样要改**：自查脚本与护栏的口径要对齐，
+   而且这两句文案读着确实别扭。）
 
 2. **`domain/material.rs` 的 `temp_pool()` 里那句插 `source_config`**（355 行）
    **要留着那句的断言**——它还断言「`source_config` 的首行 id 应为 1」，
@@ -1015,7 +1083,7 @@ pub mod test_support;
 python - <<'PY'
 import io,os,re
 d='src-tauri/src/domain'
-pat=re.compile(r'"(?:INSERT|UPDATE|SELECT|DELETE|CREATE|ALTER|DROP)\s')
+pat=re.compile(r'"(?:INSERT|UPDATE|SELECT|DELETE|CREATE|ALTER|DROP|BEGIN|COMMIT|ROLLBACK|PRAGMA)(?:\s|;)')
 for fn in sorted(os.listdir(d)):
     if not fn.endswith('.rs'): continue
     lines=io.open(os.path.join(d,fn),encoding='utf-8').read().split('\n')
@@ -1027,6 +1095,12 @@ PY
 ```
 
 期望：**无输出**。（`domain/test_support.rs` 没有 `mod tests {` 那一行 → 天然不在扫描范围内。）
+
+**正则为什么带 `BEGIN|COMMIT|ROLLBACK|PRAGMA`**：
+只认 DML/DDL 的话，搬完了 domain 的测试模块里**仍然留着**几行
+`execute_batch("BEGIN IMMEDIATE;")`——而自查脚本**照样打印「无输出」**。
+那就是一句**假话**：它在说「一处 SQL 都不剩」，而实际上还剩着。
+`(?:\s|;)` 那个尾巴是因为 `"COMMIT;"` 后面**没有空格**。
 
 - [ ] **Step 4：跑门禁**
 
@@ -1147,7 +1221,8 @@ git commit -m "refactor(test): 造数统一进 domain/test_support.rs——domai
 //!
 //! **它不扫哪几处（说真话）**：
 //! - `src-tauri/src/infra/db.rs`——它是**迁移层**，测 CHECK 约束**必须**写 SQL；
-//! - `src-tauri/src/domain/test_support.rs`——它就是**约定的家**。
+//! - `src-tauri/src/domain/test_support.rs`——它就是**约定的家**，
+//!   而且它**没有 `mod tests {`**（下面那条按「测试模块」扫的规则扫不到它）。
 //!
 //! **怎么判「这是 SQL」**：只看**引号后面**那个词。
 //! SQL 一定出现在字符串字面量里（`conn.execute("SELECT ...")`），
@@ -1156,16 +1231,24 @@ git commit -m "refactor(test): 造数统一进 domain/test_support.rs——domai
 //! **它扫不到自己**：本文件里写着 SQL 的开头词（那是判据本身），
 //! 扫自己会把自己判成违规。所以本文件被显式跳过。
 //!
-//! **已知边界**：它只认**七种**语句开头。`WITH ... SELECT` 这种
-//! 以 `WITH` 开头的写法不会被认出来——本仓库现在没有这种写法，
-//! 将来有了这条护栏会漏掉它（**不会误报**，只会漏报）。
+//! **已知边界**：它只认**十二种**语句开头。`WITH ... SELECT`、
+//! `CREATE INDEX`、`REPLACE INTO` 这些写法不会被认出来——
+//! 本仓库现在没有这种写法，将来有了这条护栏会漏掉它
+//! （**不会误报**，只会漏报）。
+//!
+//! **头词后面必须跟着一个「SQL 里的字符」**（ASCII 字母/数字/下划线、
+//! 引号、反引号，或者语句结束的分号）——
+//! 否则中文断言消息（`"UPDATE 要把开关写进去"`）会被**误判成 SQL**。
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// SQL 语句的开头词。**末尾的空格是词的一部分**——
 /// `UPDATE ` 认的是「UPDATE 后面跟着东西」，不认光秃秃的 `UPDATE`。
-const SQL_HEADS: [&str; 7] = [
+///
+/// **`BEGIN` / `COMMIT` / `ROLLBACK` 后面不带空格**：
+/// 它们后面可能**直接跟分号**（`"COMMIT;"`）。
+const SQL_HEADS: [&str; 12] = [
     "INSERT INTO",
     "INSERT OR",
     "UPDATE ",
@@ -1173,6 +1256,11 @@ const SQL_HEADS: [&str; 7] = [
     "DELETE FROM",
     "CREATE TABLE",
     "ALTER TABLE",
+    "DROP TABLE",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "PRAGMA ",
 ];
 
 /// **本护栏自己**：扫自己会把自己判成违规（判据就写在本文件里）。
@@ -1186,6 +1274,36 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// 引号后面是不是一条 SQL 语句。
+///
+/// **头词后面必须跟着一个「SQL 里的字符」**：ASCII 字母/数字/下划线、
+/// 引号、反引号，或者语句结束的分号。
+///
+/// **为什么要有这一条**：中文断言消息也可能以 `UPDATE ` 开头
+/// （`"UPDATE 要把开关写进去"`）——只看头词会把它**误判成 SQL**，
+/// 而一条误报的护栏比没有护栏更糟：它让人以为约定被守着。
+fn looks_like_sql(after_quote: &str) -> bool {
+    for head in SQL_HEADS {
+        let Some(rest) = after_quote.strip_prefix(head) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        match rest.chars().next() {
+            Some(c)
+                if c.is_ascii_alphanumeric()
+                    || c == '_'
+                    || c == '"'
+                    || c == '`'
+                    || c == ';' =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// 一行里有没有「字符串字面量里的 SQL」。
 ///
 /// **只看引号后面**：引号后面紧跟着 SQL 开头词才算。
@@ -1194,8 +1312,7 @@ fn line_has_sql(line: &str) -> bool {
     let mut rest = line;
     while let Some(pos) = rest.find('"') {
         let after = &rest[pos + 1..];
-        let trimmed = after.trim_start();
-        if SQL_HEADS.iter().any(|h| trimmed.starts_with(h)) {
+        if looks_like_sql(after) {
             return true;
         }
         rest = after;
