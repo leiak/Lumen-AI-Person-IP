@@ -284,12 +284,8 @@ fn setup(port: u16, path: &str) -> (tempfile::TempDir, db::DbPool, i64) {
     let pool = db::open(&dir.path().join("ip.db")).expect("打开数据库");
     {
         let conn = db::conn(&pool).expect("取连接");
-        conn.execute(
-            "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
-            [],
-        )
-        .expect("插入人设");
-        let ip_id = conn.last_insert_rowid();
+        let ip_id =
+            ip_desk_lib::domain::test_support::insert_ip_profile(&conn).expect("插入人设");
         source_config::save(
             &pool,
             &SourceConfig {

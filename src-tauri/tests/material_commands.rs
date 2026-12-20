@@ -66,12 +66,7 @@ fn invoke(app: &tauri::App<MockRuntime>, cmd: &str, body: Value) -> Result<Value
 fn seed_ip(app: &tauri::App<MockRuntime>) -> i64 {
     let pool = app.state::<AppState>().db().clone();
     let conn = db::conn(&pool).expect("取连接");
-    conn.execute(
-        "INSERT INTO ip_profile (name, domain, persona) VALUES ('测试', '技术', '人设')",
-        [],
-    )
-    .expect("插入人设");
-    conn.last_insert_rowid()
+    ip_desk_lib::domain::test_support::insert_ip_profile(&conn).expect("插入人设")
 }
 
 /// 前端 `saveSource` 发的形状——camelCase。
