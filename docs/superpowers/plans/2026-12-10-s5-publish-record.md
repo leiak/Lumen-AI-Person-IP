@@ -1861,11 +1861,13 @@ cd src-tauri && cargo test -j 1 --lib the_second_backfill_updates_instead_of_ins
 - Modify: `src-tauri/src/models.rs`
 
 ```rust
-/// **`null` 当 0**：某个数值没填时，前端可能发 `null` 而不是省略那个键。
+/// **`null` 当没填**：某个字段没填时，前端可能发 `null` 而不是省略那个键。
 ///
-/// **为什么要这样**：字段是 `i64`，serde 收到 `null` 会让**整条**反序列化失败，
+/// **为什么要这样**：字段是非 `Option` 的类型（`i64` / `String`），
+/// serde 收到 `null` 会让**整条**反序列化失败，
 /// 回一句**英文**的 serde 错误——而用户可见文案不许出现英文原文。
-/// 字段类型不变（仍是 `i64`），只是把 `null` 当成「没填」。
+/// 字段类型不变，只是把 `null` 当成「没填」
+/// （数值当 0，字符串当空串）。
 fn null_as_zero<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -1878,8 +1880,9 @@ where
 ///
 /// **`#[serde(default)]` 是有意的**：**没填的数值就是 0**。
 ///
-/// **`null` 也当 0**：前端发 `null` 与不发那个键是一回事——
-/// 否则 serde 会让整条反序列化失败，回一句英文的报错。
+/// **`null` 也当没填**：五个计数字段、`article_id`、`platform` 送 `null`
+/// 与不送那个键是一回事——否则 serde 会让整条反序列化失败，
+/// 回一句英文的报错。
 ///
 /// **为什么是 0 而不是「保留旧值」**：回填的是「这个平台**截至此刻**的
 /// 累计数据」——用户把阅读数改小了就是改小了，不是「这次不填阅读数」。
@@ -1891,8 +1894,10 @@ where
 #[serde(rename_all = "camelCase", default)]
 pub struct PublishRecordInput {
     /// 文章 id。
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub article_id: i64,
     /// 平台。取值：`wechat` / `xiaohongshu` / `zhihu` / `toutiao`。
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub platform: String,
     /// 平台上的文章链接。
     pub url: Option<String>,
@@ -2003,6 +2008,11 @@ fn effective_limit(limit: Option<i64>) -> i64 {
 /// （上次填错了）时**必须还能再回填一次**。只认「已批准」的话，
 /// 回填这个功能一辈子只能用一次——那不叫回填。
 pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord, String> {
+    // **平台不能是空串**：前端表单还没选平台时会发空串或 `null`
+    // （`null` 已被 serde 归一成空串），那句「「」不是可用平台」读着别扭。
+    if input.platform.is_empty() {
+        return Err("回填发布数据失败: 平台不能为空".to_string());
+    }
     // **平台值先自己拦一道**：那一列有 CHECK 约束，写坏了数据库会拒掉——
     // 但数据库给的是「数据不符合约束要求」，**说清不了能填哪几个**。
     // 先拦一道，给用户一句「可用平台: 公众号 / 小红书 / 知乎 / 头条」。
@@ -2338,6 +2348,23 @@ mod tests {
         );
     }
 
+    /// **平台不能是空串**。
+    ///
+    /// **为什么**：前端还没选平台时会发空串或 `null`——
+    /// 说一句「平台不能为空」比说「「」不是可用平台」清楚。
+    #[test]
+    fn an_empty_platform_is_refused_with_a_clear_message() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let article_id = approved_article(&c);
+
+        let err = upsert(&pool, &input(article_id, "", 10)).expect_err("空平台必须被拒");
+        assert!(
+            err.contains("平台不能为空"),
+            "空平台要说清是平台没填: {err}"
+        );
+    }
+
     /// **平台值不对要拦下来，并说清能填哪几个**。
     #[test]
     fn an_unknown_platform_is_refused_with_a_chinese_message() {
@@ -2431,11 +2458,22 @@ mod tests {
     fn a_null_counter_is_read_as_zero() {
         use serde_json::json;
 
-        let raw = json!({ "articleId": 1, "platform": "wechat", "views": null, "likes": null });
+        let raw = json!({
+            "articleId": null,
+            "platform": null,
+            "views": null,
+            "likes": null,
+            "saves": 7
+        });
         let input: PublishRecordInput =
             serde_json::from_value(raw).expect("null 的数值要当 0，不许整条失败");
+        assert_eq!(input.article_id, 0, "null 的文章 id 当 0");
+        assert_eq!(input.platform, "", "null 的平台当空串（后面那道校验会说清「平台不能为空」）");
         assert_eq!(input.views, 0, "null 的数值当 0");
         assert_eq!(input.likes, 0, "null 的数值当 0");
+        // **正常的数字要照常解析**：否则 `null_as_zero` 改成永远返回 0，
+        // 这条用例照样绿，而所有从 JSON 来的计数都会变成 0。
+        assert_eq!(input.saves, 7, "正常的数字要照原样解析: {input:?}");
     }
 }
 ```
@@ -2482,7 +2520,8 @@ cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
    （`id` 被换掉：`rec.id` 2 ≠ `first_rec.id` 1——换 id 等于把已有的评论变成孤儿）。
 5. 把 `effective_limit` 里的 `.clamp(1, MAX_LIMIT)` 改成 `.max(0)`
    → `the_limit_is_clamped_into_a_sane_range` 必须**红**
-   （`LIMIT -1` 在 SQLite 里表示「不限」，负数漏过去就一次拉光全部记录）。
+   （`Some(-1)` 被 `.max(0)` 变成 0，而 `LIMIT 0` 一条都不返回；
+   真正会「一次拉光全部记录」的是**完全不夹**——`LIMIT -1` 在 SQLite 里表示「不限」）。
 6. 把 `if input.article_id <= 0` 那道校验删掉
    → `an_invalid_article_id_is_refused` 必须**红**
    （会退化成一句「文章不存在」，说清不了真正的原因）。
@@ -2494,6 +2533,13 @@ cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
    → `a_null_counter_is_read_as_zero` 必须**红**
    （送 `null` 会让**整条**反序列化失败，回一句英文的
    `invalid type: null, expected i64`——英文原文不许进用户可见文案）。
+9. 把 `article_id` 字段的 `deserialize_with = "null_as_zero"` 去掉
+   → `a_null_counter_is_read_as_zero` 必须**红**
+   （`"articleId": null` 同样会让整条反序列化失败，回一句英文的
+   `invalid type: null, expected i64`）。
+10. 把 `upsert` 里的 `if input.platform.is_empty()` 那道校验删掉
+    → `an_empty_platform_is_refused_with_a_clear_message` 必须**红**
+    （文案会退化成「「」不是可用平台」，说清不了真正的原因是「平台没填」）。
 
 **用 `cp` 备份还原，`diff` 逐字一致，不许 `git checkout --`，不许删断言。**
 

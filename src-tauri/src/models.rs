@@ -486,11 +486,13 @@ impl Default for PublishRecord {
     }
 }
 
-/// **`null` 当 0**：某个数值没填时，前端可能发 `null` 而不是省略那个键。
+/// **`null` 当没填**：某个字段没填时，前端可能发 `null` 而不是省略那个键。
 ///
-/// **为什么要这样**：字段是 `i64`，serde 收到 `null` 会让**整条**反序列化失败，
+/// **为什么要这样**：字段是非 `Option` 的类型（`i64` / `String`），
+/// serde 收到 `null` 会让**整条**反序列化失败，
 /// 回一句**英文**的 serde 错误——而用户可见文案不许出现英文原文。
-/// 字段类型不变（仍是 `i64`），只是把 `null` 当成「没填」。
+/// 字段类型不变，只是把 `null` 当成「没填」
+/// （数值当 0，字符串当空串）。
 fn null_as_zero<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -503,8 +505,9 @@ where
 ///
 /// **`#[serde(default)]` 是有意的**：**没填的数值就是 0**。
 ///
-/// **`null` 也当 0**：前端发 `null` 与不发那个键是一回事——
-/// 否则 serde 会让整条反序列化失败，回一句英文的报错。
+/// **`null` 也当没填**：五个计数字段、`article_id`、`platform` 送 `null`
+/// 与不送那个键是一回事——否则 serde 会让整条反序列化失败，
+/// 回一句英文的报错。
 ///
 /// **为什么是 0 而不是「保留旧值」**：回填的是「这个平台**截至此刻**的
 /// 累计数据」——用户把阅读数改小了就是改小了，不是「这次不填阅读数」。
@@ -516,8 +519,10 @@ where
 #[serde(rename_all = "camelCase", default)]
 pub struct PublishRecordInput {
     /// 文章 id。
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub article_id: i64,
     /// 平台。取值：`wechat` / `xiaohongshu` / `zhihu` / `toutiao`。
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub platform: String,
     /// 平台上的文章链接。
     pub url: Option<String>,

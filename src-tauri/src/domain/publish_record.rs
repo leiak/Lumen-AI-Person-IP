@@ -54,6 +54,11 @@ fn effective_limit(limit: Option<i64>) -> i64 {
 /// （上次填错了）时**必须还能再回填一次**。只认「已批准」的话，
 /// 回填这个功能一辈子只能用一次——那不叫回填。
 pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord, String> {
+    // **平台不能是空串**：前端表单还没选平台时会发空串或 `null`
+    // （`null` 已被 serde 归一成空串），那句「「」不是可用平台」读着别扭。
+    if input.platform.is_empty() {
+        return Err("回填发布数据失败: 平台不能为空".to_string());
+    }
     // **平台值先自己拦一道**：那一列有 CHECK 约束，写坏了数据库会拒掉——
     // 但数据库给的是「数据不符合约束要求」，**说清不了能填哪几个**。
     // 先拦一道，给用户一句「可用平台: 公众号 / 小红书 / 知乎 / 头条」。
@@ -389,6 +394,23 @@ mod tests {
         );
     }
 
+    /// **平台不能是空串**。
+    ///
+    /// **为什么**：前端还没选平台时会发空串或 `null`——
+    /// 说一句「平台不能为空」比说「「」不是可用平台」清楚。
+    #[test]
+    fn an_empty_platform_is_refused_with_a_clear_message() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let article_id = approved_article(&c);
+
+        let err = upsert(&pool, &input(article_id, "", 10)).expect_err("空平台必须被拒");
+        assert!(
+            err.contains("平台不能为空"),
+            "空平台要说清是平台没填: {err}"
+        );
+    }
+
     /// **平台值不对要拦下来，并说清能填哪几个**。
     #[test]
     fn an_unknown_platform_is_refused_with_a_chinese_message() {
@@ -482,10 +504,21 @@ mod tests {
     fn a_null_counter_is_read_as_zero() {
         use serde_json::json;
 
-        let raw = json!({ "articleId": 1, "platform": "wechat", "views": null, "likes": null });
+        let raw = json!({
+            "articleId": null,
+            "platform": null,
+            "views": null,
+            "likes": null,
+            "saves": 7
+        });
         let input: PublishRecordInput =
             serde_json::from_value(raw).expect("null 的数值要当 0，不许整条失败");
+        assert_eq!(input.article_id, 0, "null 的文章 id 当 0");
+        assert_eq!(input.platform, "", "null 的平台当空串（后面那道校验会说清「平台不能为空」）");
         assert_eq!(input.views, 0, "null 的数值当 0");
         assert_eq!(input.likes, 0, "null 的数值当 0");
+        // **正常的数字要照常解析**：否则 `null_as_zero` 改成永远返回 0，
+        // 这条用例照样绿，而所有从 JSON 来的计数都会变成 0。
+        assert_eq!(input.saves, 7, "正常的数字要照原样解析: {input:?}");
     }
 }
