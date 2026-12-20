@@ -825,7 +825,7 @@ async fn run_generate_job(
             &pool,
             JOB_GENERATE,
             task_id,
-            task_run::STATUS_FAILED,
+            task_run::STATUS_CANCELLED,
             &msg,
             "生成已取消",
             &sink,
@@ -841,17 +841,30 @@ async fn run_generate_job(
     let ready = match store_result(&pool, &profile, &target, &raw, task_id).await {
         Ok(r) => r,
         Err(e) => {
+            // **取消导致的失败写 `cancelled`，不是 `failed`**：
+            // 用户是自己点的取消，任务中心显示红色「失败」是误导
+            // （终审 P1-9）。
+            //
+            // **靠取消标记认，不靠文案**：文案会改，标记不会。
+            let cancelled = is_cancelled(task_id);
+            let status = if cancelled {
+                task_run::STATUS_CANCELLED
+            } else {
+                task_run::STATUS_FAILED
+            };
+            let msg = if cancelled { "生成已取消".to_string() } else { e };
+            let progress_message = if cancelled { "生成已取消" } else { "生成失败" };
             finish_task(
                 &pool,
                 JOB_GENERATE,
                 task_id,
-                task_run::STATUS_FAILED,
-                &e,
-                "生成失败",
+                status,
+                &msg,
+                progress_message,
                 &sink,
             )
             .await;
-            return Err(e);
+            return Err(msg);
         }
     };
 
@@ -951,7 +964,23 @@ async fn store_new_article(
         }
         // **历史正文**用来比相似度：新文章不能跟旧文章长得一模一样。
         let history = article_store::history_contents(&c, profile.id, 0, 20)?;
-        generate::store_generated(&c, &profile, material_id, &title, &content, &history)
+
+        // **先算，不写**：质检与相似度比对要几十到几百毫秒——
+        // 那段时间里用户可能点了取消。
+        let (draft, report) = generate::build_draft(&profile, material_id, &title, &content, &history)?;
+
+        // **落库前再问一次取消**（终审 P1-7）。
+        //
+        // **为什么要在质检之后问**：问得太早（比如拿到整篇就问），
+        // 问与写之间还隔着质检——那个窗口里取消会被受理、结果却照样落库。
+        // 现在问与写之间**只剩一次 INSERT**。
+        if is_cancelled(task_id) {
+            return Err("生成已取消".to_string());
+        }
+
+        // **最后才写**。
+        let article = article_store::insert(&c, &draft)?;
+        Ok((article, report))
     })
     .await
     .map_err(|e| crate::error::blocked_task_failed("落库生成的文章", &e))??;
@@ -1019,6 +1048,11 @@ async fn rewrite_section(
             tracing::error!(error = %e, "序列化质检报告失败");
             "序列化质检报告失败".to_string()
         })?;
+        // **写回前再问一次取消**（终审 P1-7）：与整篇生成同一道理。
+        if is_cancelled(task_id) {
+            return Err("生成已取消".to_string());
+        }
+
         let updated = article_store::update_draft(
             &c,
             article_id,
@@ -2379,8 +2413,9 @@ mod tests {
     /// **生产路径要自己去取历史**——新文章必须跟**库里已有**的文章比相似度。
     ///
     /// **为什么这条不能省**：`generate_pipeline.rs` 里那条相似度用例
-    /// **自己**调 `history_contents` 再**手传**给 `store_generated`——
+    /// **自己**调 `history_contents` 再**手传**给 `generate::store_generated`——
     /// 那是**测试路径**。生产路径是 `store_new_article` **自己**取历史，
+    /// 再交给 `generate::build_draft`（落库是它**之后**的一步）——
     /// 那条接线一旦断掉（历史取空），**全仓库没有一条断言会红**。
     ///
     /// **所以这条走的是生产入口**：`store_new_article` 两次，
@@ -2425,6 +2460,138 @@ mod tests {
             second.report.notes.iter().any(|n| n.contains("偏高")),
             "应提示相似度偏高，实际: {:?}",
             second.report.notes
+        );
+    }
+
+    /// **取消过的生成，任务行写 `cancelled` 而不是 `failed`**。
+    ///
+    /// 用户是自己点的取消——任务中心给它显示红色「失败」是误导（终审 P1-9）。
+    ///
+    /// **怎么造出「取消过」**：先 `mark_cancelled` 再跑作业。
+    /// 作业体跑到「拿到整篇之后」那道检查时会看到标记，走取消那条路。
+    #[tokio::test]
+    async fn a_cancelled_generation_marks_the_task_cancelled_not_failed() {
+        let (_dir, pool) = temp_pool();
+        let p = seed_profile(&pool);
+        let ip_id = p.id;
+        let task_id = seed_task(&pool, next_test_task_id());
+        // **先打上取消标记**：模拟用户在模型吐字期间点了取消。
+        mark_cancelled(task_id);
+
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        let generator: Arc<dyn TextGenerator> = Arc::new(FakeGenerator::ok(&format!(
+            "幂等设计三问\n\n{}",
+            good_body()
+        )));
+
+        let req = generate::build_request(
+            &p,
+            &prompt::PromptOptions::default(),
+            "qwen3:14b",
+            0.7,
+            4096,
+        );
+        let err = run_generate_job(
+            GenerateInput {
+                pool: pool.clone(),
+                generator,
+                profile: p,
+                req,
+                target: Target::NewArticle { material_id: None },
+                task_id,
+            },
+            sink,
+            Arc::new(|_: &str| {}),
+            ready_sink,
+        )
+        .await
+        .expect_err("取消过的生成该失败");
+
+        assert_eq!(err, "生成已取消", "错误文案应是取消: {err}");
+
+        let c = conn(&pool).expect("取连接");
+        let rows = task_run::list(&c, Some(10)).expect("列任务");
+        let row = rows.iter().find(|t| t.id == task_id).expect("任务行");
+        assert_eq!(
+            row.status,
+            task_run::STATUS_CANCELLED,
+            "用户自己点的取消，任务行不该写成失败"
+        );
+
+        // **取消没有回执**：前端据此判定这次生成没成。
+        assert!(
+            !log.tags().iter().any(|t| t == "ready"),
+            "取消不该有回执，实际: {:?}",
+            log.tags()
+        );
+
+        // **取消也不该落库**：正文是取消之后才吐出来的。
+        let articles = article_store::list(&c, ip_id, None, None).expect("列文章");
+        assert!(
+            articles.is_empty(),
+            "取消过的生成不该留下文章: {articles:?}"
+        );
+    }
+
+    /// **落库前要再问一次取消**（终审 P1-7）。
+    ///
+    /// **为什么这道检查不能省**：拿到整篇之后已经查过一次取消，
+    /// 但从那次查问到**真正插库**之间还隔着质检与相似度比对
+    /// （几十到几百毫秒）。用户在这个窗口里点取消，取消**被受理**了，
+    /// 结果却照样落库——用户看到的是一篇凭空出现的文章。
+    ///
+    /// **为什么直接测 `store_new_article`**：那正是「查取消 → 插库」
+    /// 这一段代码所在的地方；它收 `task_id`，标记在就拒绝。
+    #[tokio::test]
+    async fn a_cancelled_task_does_not_store_the_article() {
+        let (_dir, pool) = temp_pool();
+        let p = seed_profile(&pool);
+        let task_id = next_test_task_id();
+        // **先打上取消标记**：模拟用户在质检的那段时间里点了取消。
+        mark_cancelled(task_id);
+
+        let raw = format!("幂等设计三问\n\n{}", good_body());
+        let err = store_new_article(&pool, &p, None, &raw, task_id)
+            .await
+            .expect_err("取消过就不该落库");
+        assert_eq!(err, "生成已取消", "错误文案应是取消: {err}");
+
+        let c = conn(&pool).expect("取连接");
+        let articles = article_store::list(&c, p.id, None, None).expect("列文章");
+        assert!(
+            articles.is_empty(),
+            "取消过的生成不该留下文章: {articles:?}"
+        );
+
+        // **收尾**：取消标记是进程全局的，测完要清掉（别留给别的用例）。
+        clear_cancelled(task_id);
+    }
+
+    /// **取消过的任务不该被取消第二次**。
+    ///
+    /// `cancelled` 也是**终态**：取消过的任务再点一次取消，既没意义，
+    /// 又会留下一个**永远没人清**的取消标记（没有任务体会来清它）。
+    ///
+    /// **这条守的是终态清单**：命令层以前自己写了一份 `success` / `failed`，
+    /// 漏掉 `cancelled`——domain 那边一加状态，这里就会漏。
+    #[test]
+    fn cancelling_an_already_cancelled_task_is_refused() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let task_id = seed_task(&pool, next_test_task_id());
+        task_run::mark_running(&c, task_id).expect("标记运行");
+        task_run::finish(&c, task_id, task_run::STATUS_CANCELLED, Some("生成已取消"))
+            .expect("写取消");
+
+        let err = cancel_task(&pool, task_id).expect_err("取消过的任务不该能取消第二次");
+        assert!(
+            err.contains("任务已经结束"),
+            "应说明任务已经结束，实际: {err}"
+        );
+        assert!(
+            !is_cancelled(task_id),
+            "拒绝取消时不该留下取消标记（没有任务体会来清它）"
         );
     }
 }

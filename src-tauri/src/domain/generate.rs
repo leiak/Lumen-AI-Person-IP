@@ -292,22 +292,16 @@ pub fn split_title_content(raw: &str) -> (String, String) {
     (title, body.join("\n").trim().to_string())
 }
 
-/// 质检 + 落库：把生成出来的正文存成一篇草稿。
+/// 把质检结果拼成一篇**待入库**的文章（**不写库**）。
 ///
-/// **落库顺序**：先质检再落库——质检报告要写进 `article.quality_note`，
-/// 所以必须先拿到报告再插。
+/// **为什么要拆出来**：写库之前要再问一次「用户是不是取消了」——
+/// 那个问题必须问在**质检之后、插库之前**。不拆的话，
+/// 「问」与「写」之间隔着整个质检过程（几十到几百毫秒），
+/// 那个窗口里取消会被受理、结果却照样落库（终审 P1-7）。
 ///
-/// **命中禁用词也照常落库**（状态 `draft`）：拦截的语义是
-/// 「改干净之前存不进草稿」，不是「不生成」。
-/// 真正拒绝的是 `save_draft`——见 `domain::qc::blocked_message`。
-///
-/// **`sim_score` 显式写**：报告里的 `sim_score` 是 `Option<f64>`，
-/// 「没比过」时是 `None`——省略这一列会存成 `0.0`（列默认值），
-/// 「没比过」与「打了 0 分」就混成了一件事。
-///
-/// **不写 `created_at` / `updated_at`**：两列由数据库默认值填充。
-pub fn store_generated(
-    conn: &DbConn,
+/// **拆出来的另一个好处**：调用方能自己决定**写不写**——
+/// 命令层要在这里插一道「取消了吗」的检查。
+pub fn build_draft(
     profile: &IpProfile,
     material_id: Option<i64>,
     title: &str,
@@ -339,6 +333,35 @@ pub fn store_generated(
         created_at: None,
         updated_at: None,
     };
+    Ok((draft, report))
+}
+
+/// 质检并落库。**给「不关心取消」的调用方用**。
+///
+/// **落库顺序**：先质检再落库——质检报告要写进 `article.quality_note`，
+/// 所以必须先拿到报告再插。
+///
+/// **命中禁用词也照常落库**（状态 `draft`）：拦截的语义是
+/// 「改干净之前存不进草稿」，不是「不生成」。
+/// 真正拒绝的是 `save_draft`——见 `domain::qc::blocked_message`。
+///
+/// **`sim_score` 显式写**：报告里的 `sim_score` 是 `Option<f64>`，
+/// 「没比过」时是 `None`——省略这一列会存成 `0.0`（列默认值），
+/// 「没比过」与「打了 0 分」就混成了一件事。
+///
+/// **不写 `created_at` / `updated_at`**：两列由数据库默认值填充。
+///
+/// **命令层走的是 `build_draft` + 自己插库**——
+/// 它要在质检与插库之间插一道「用户是不是取消了」的检查。
+pub fn store_generated(
+    conn: &DbConn,
+    profile: &IpProfile,
+    material_id: Option<i64>,
+    title: &str,
+    content: &str,
+    history: &[String],
+) -> Result<(Article, QualityReport), String> {
+    let (draft, report) = build_draft(profile, material_id, title, content, history)?;
     let stored = article_store::insert(conn, &draft)?;
     Ok((stored, report))
 }

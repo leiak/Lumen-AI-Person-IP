@@ -7,6 +7,7 @@ pub mod article;
 pub mod ip;
 pub mod job;
 pub mod material;
+pub mod publish;
 pub mod rewrite;
 pub mod settings;
 pub mod task;

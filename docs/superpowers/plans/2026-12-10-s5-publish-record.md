@@ -2984,8 +2984,8 @@ pub async fn approve_article(
 
 /// 回填发布数据。
 ///
-/// **入参是一整个 `input` 对象**：它有 8 个字段，
-/// 平铺成 8 个命令参数的话，参数名一改前端就传不对。
+/// **入参是一整个 `input` 对象**：它有 9 个字段，
+/// 平铺成 9 个命令参数的话，参数名一改前端就传不对。
 #[tauri::command]
 pub async fn upsert_publish_record(
     state: tauri::State<'_, AppState>,
@@ -3047,9 +3047,11 @@ pub mod publish;
 ```rust
 /// 这个状态是不是**终态**（跑完了，再取消没有意义）。
 ///
-/// **用 domain 的白名单**，不自己写一份：
-/// `cancelled` 也是终态——取消过的任务**不该**被取消第二次。
-/// 自己写一份的话，domain 那边一加状态，这里就会漏。
+/// **用 domain 的白名单，不在这里自己抄一份**：
+/// 抄一份的话，domain 那边一加状态（比如加过 `cancelled`），
+/// 这里就会漏——漏掉的后果是「已取消的任务再点取消时**不报**
+/// 『任务已经结束，无需取消』」，于是取消标记被插进去后**没人清**
+/// （没有任务体会来消费它），进程全局集合里的标记**永久泄漏**。
 fn is_terminal_status(status: &str) -> bool {
     task_run::TERMINAL_STATUSES.contains(&status)
 }
@@ -3058,10 +3060,22 @@ fn is_terminal_status(status: &str) -> bool {
 **`domain/task_run.rs` 里 `TERMINAL_STATUSES` 已经是 `pub`**（Task 1 改的）：
 
 ```rust
-/// 终态清单。
+/// 任务的**终态**（跑完了）。
 ///
-/// **`pub`**：命令层要靠它判断「这个任务还能不能取消」——
-/// 自己再抄一份的话，domain 那边一加状态，命令层就会漏。
+/// **这是 `finish_if_not_finished` 允许的终态入参白名单**——
+/// 它管的是「**允许把任务写成哪些终态**」，不是「哪些行算已结束」。
+/// 后者由那条 UPDATE 自带的 `AND status IN ('queued','running')` 守卫管：
+/// 已结束的行**不再被改**。
+///
+/// **`cancelled` 在这里意味着**：取消是一个终态——
+/// `finish_if_not_finished` **接受**它（不会报「未知的任务终态」），
+/// 且**已经结束的行不再被改成别的终态**。
+///
+/// **为什么是 `pub`**：命令层要靠它判断「这个任务还能不能取消」
+/// （`commands/article.rs` 的 `is_terminal_status`）。
+/// **命令层自己再抄一份的话，domain 那边一加状态，命令层就会漏**——
+/// 漏掉的后果是「已取消的任务再点取消时不报『任务已经结束』」，
+/// 取消标记插进去后没人清，进程全局集合里的标记**永久泄漏**。
 pub const TERMINAL_STATUSES: [&str; 3] = [STATUS_SUCCESS, STATUS_FAILED, STATUS_CANCELLED];
 ```
 
@@ -3166,7 +3180,7 @@ pub fn build_draft(
         title: title.to_string(),
         content_md: content.to_string(),
         variants: None,
-        status: crate::domain::article::STATUS_DRAFT.to_string(),
+        status: STATUS_DRAFT.to_string(),
         quality_note: Some(note),
         content_words: report.words,
         sim_score: report.sim_score,
@@ -3178,10 +3192,23 @@ pub fn build_draft(
 
 /// 质检并落库。**给「不关心取消」的调用方用**。
 ///
+/// **落库顺序**：先质检再落库——质检报告要写进 `article.quality_note`，
+/// 所以必须先拿到报告再插。
+///
+/// **命中禁用词也照常落库**（状态 `draft`）：拦截的语义是
+/// 「改干净之前存不进草稿」，不是「不生成」。
+/// 真正拒绝的是 `save_draft`——见 `domain::qc::blocked_message`。
+///
+/// **`sim_score` 显式写**：报告里的 `sim_score` 是 `Option<f64>`，
+/// 「没比过」时是 `None`——省略这一列会存成 `0.0`（列默认值），
+/// 「没比过」与「打了 0 分」就混成了一件事。
+///
+/// **不写 `created_at` / `updated_at`**：两列由数据库默认值填充。
+///
 /// **命令层走的是 `build_draft` + 自己插库**——
 /// 它要在质检与插库之间插一道「用户是不是取消了」的检查。
 pub fn store_generated(
-    conn: &crate::infra::db::DbConn,
+    conn: &DbConn,
     profile: &IpProfile,
     material_id: Option<i64>,
     title: &str,
@@ -3189,7 +3216,7 @@ pub fn store_generated(
     history: &[String],
 ) -> Result<(Article, QualityReport), String> {
     let (draft, report) = build_draft(profile, material_id, title, content, history)?;
-    let stored = crate::domain::article::insert(conn, &draft)?;
+    let stored = article_store::insert(conn, &draft)?;
     Ok((stored, report))
 }
 ```
