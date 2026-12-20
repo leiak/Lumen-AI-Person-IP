@@ -11,6 +11,30 @@ pub const DEFAULT_LIMIT: i64 = 100;
 /// 列表条数上限。
 pub const MAX_LIMIT: i64 = 1000;
 
+/// 文章状态：草稿。
+pub const STATUS_DRAFT: &str = "draft";
+/// 文章状态：已批准（用户说「可以发了」）。
+pub const STATUS_APPROVED: &str = "approved";
+/// 文章状态：已发布（人已经发出去了）。
+pub const STATUS_PUBLISHED: &str = "published";
+/// 文章状态：已归档。
+pub const STATUS_ARCHIVED: &str = "archived";
+
+/// 文章状态的**中文名**（用户可见文案用）。
+///
+/// **为什么状态值是英文的、文案却是中文的**：库里存的是机器值
+/// （`draft` / `approved` / `published` / `archived`），
+/// 用户看到的是中文。两边对不上时用户会以为程序坏了。
+pub fn status_label(status: &str) -> &'static str {
+    match status {
+        STATUS_DRAFT => "草稿",
+        STATUS_APPROVED => "已批准",
+        STATUS_PUBLISHED => "已发布",
+        STATUS_ARCHIVED => "已归档",
+        _ => "未知状态",
+    }
+}
+
 /// 把传入的 limit 夹到 `[1, MAX_LIMIT]`；`None` 用默认条数。
 fn effective_limit(limit: Option<i64>) -> i64 {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
@@ -131,6 +155,75 @@ pub fn update_draft(
         return Err("文章不存在，可能已被删除".to_string());
     }
     get(conn, id)
+}
+
+/// **批准**一篇文章（`draft → approved`）。
+///
+/// **只进不退**：已经是「已批准」的再批准一次是**幂等**的
+/// （界面上那个按钮可能连点两下，报错反而吓人）；
+/// 已经是「已发布」的**拒绝**——把它退回「已批准」等于让用户
+/// 以为这篇还能改，而它已经发出去了。
+///
+/// **`updated_at` 必须显式写**：状态变了，文章也就变了。
+pub fn approve(conn: &DbConn, article_id: i64) -> Result<Article, String> {
+    let n = conn
+        .execute(
+            "UPDATE article SET status = 'approved', updated_at = datetime('now','localtime')
+             WHERE id = ?1 AND status = 'draft'",
+            params![article_id],
+        )
+        .map_err(|e| format!("批准文章失败: {}", brief_db_error(&e)))?;
+    if n == 0 {
+        // **没改到行**：要么文章不存在，要么状态不是草稿。
+        // `get` 会把「不存在」变成一句中文（「文章不存在」）。
+        let current = get(conn, article_id)?;
+        // **已经是「已批准」**：**幂等**——返回那一份，**不报错**
+        // （界面上那个按钮可能连点两下，报错反而吓人）。
+        if current.status == STATUS_APPROVED {
+            return Ok(current);
+        }
+        return Err(match current.status.as_str() {
+            STATUS_PUBLISHED => "文章已发布，不能再改状态".to_string(),
+            other => format!("文章当前是「{}」，不能批准", status_label(other)),
+        });
+    }
+    get(conn, article_id)
+}
+
+/// 把一篇文章标成「已发布」（`approved → published`）。
+///
+/// **只进不退**：`draft` 的文章**不能**直接标成已发布——
+/// 「已发布」是「用户确认发出去了」这个事实，
+/// 而「批准」才是用户说「可以发」的那一步。跳过它，
+/// 「已批准」这个状态就没有意义了。
+///
+/// **收 `&rusqlite::Connection` 而不是 `&DbConn`**：它要能进
+/// `domain::publish_record` 的那把事务——「写发布记录」与
+/// 「改文章状态」必须**同时**成功或同时失败。
+/// 手里是 `&DbConn` 的地方**直接传 `conn`** 即可（解引用一次）。
+pub fn mark_published(conn: &rusqlite::Connection, article_id: i64) -> Result<(), String> {
+    let n = conn
+        .execute(
+            "UPDATE article SET status = 'published', updated_at = datetime('now','localtime')
+             WHERE id = ?1 AND status = 'approved'",
+            params![article_id],
+        )
+        .map_err(|e| format!("标记文章已发布失败: {}", brief_db_error(&e)))?;
+    if n == 0 {
+        // **没改到行**：要么文章不存在，要么状态不是「已批准」。
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM article WHERE id = ?1",
+                params![article_id],
+                |r| r.get(0),
+            )
+            .ok();
+        return Err(match status {
+            None => "文章不存在，可能已被删除".to_string(),
+            Some(s) => format!("文章当前是「{}」，不能标成已发布", status_label(&s)),
+        });
+    }
+    Ok(())
 }
 
 /// 取 `variants` 那一列的原始值。
@@ -868,5 +961,71 @@ mod tests {
             platforms, expected,
             "每个平台各自的版本都该在（并发改写不许丢版本）: {back:?}"
         );
+    }
+
+    /// **批准是「草稿 → 已批准」，而且只进不退**。
+    ///
+    /// **为什么要钉「只进不退」**：状态机一旦能倒退，
+    /// 「已批准」这个状态就没有意义了——用户看到「已批准」，
+    /// 不知道那是「现在能发」还是「曾经能发」。
+    #[test]
+    fn approving_moves_a_draft_to_approved_and_never_backwards() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let a = insert(&c, &draft(ip_id, "标题")).expect("写入");
+
+        let approved = approve(&c, a.id).expect("批准");
+        assert_eq!(approved.status, STATUS_APPROVED, "草稿批准后要是已批准");
+
+        // **再批准一次是幂等的**（不是错）：界面上那个按钮可能连点两下。
+        let again = approve(&c, a.id).expect("再批准一次不该报错");
+        assert_eq!(again.status, STATUS_APPROVED);
+    }
+
+    /// **「已发布」的文章不能再批准**——那是倒退。
+    #[test]
+    fn a_published_article_cannot_be_approved_again() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let a = insert(&c, &draft(ip_id, "标题")).expect("写入");
+        approve(&c, a.id).expect("批准");
+        mark_published(&c, a.id).expect("标成已发布");
+
+        let err = approve(&c, a.id).expect_err("已发布不许再批准");
+        assert!(
+            err.contains("已发布"),
+            "错误文案要说清为什么不行: {err}"
+        );
+    }
+
+    /// **「草稿」不能直接标成「已发布」**。
+    ///
+    /// **为什么要这条**：「已发布」是「用户确认发出去了」这个事实，
+    /// 而「批准」才是用户说「可以发」的那一步。跳过它，
+    /// 「已批准」这个状态就没有意义了。
+    #[test]
+    fn a_draft_article_cannot_be_marked_as_published() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let a = insert(&c, &draft(ip_id, "标题")).expect("写入");
+
+        let err = mark_published(&c, a.id).expect_err("草稿不许直接标成已发布");
+        assert!(
+            err.contains("草稿"),
+            "错误文案要说清文章当前是什么状态: {err}"
+        );
+    }
+
+    /// **状态的中文名**：库里存的是英文机器值，用户看到的是中文。
+    #[test]
+    fn the_status_labels_are_chinese() {
+        assert_eq!(status_label(STATUS_DRAFT), "草稿");
+        assert_eq!(status_label(STATUS_APPROVED), "已批准");
+        assert_eq!(status_label(STATUS_PUBLISHED), "已发布");
+        assert_eq!(status_label(STATUS_ARCHIVED), "已归档");
+        assert_eq!(status_label("瞎写的"), "未知状态");
     }
 }

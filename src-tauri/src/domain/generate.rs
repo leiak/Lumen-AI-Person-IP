@@ -1,10 +1,8 @@
+use crate::domain::article::STATUS_DRAFT;
 use crate::domain::{article as article_store, prompt, qc};
 use crate::infra::db::DbConn;
 use crate::infra::llm::LlmRequest;
 use crate::models::{Article, IpProfile, QualityReport};
-
-/// 草稿状态。`article.status` 的 CHECK 约束允许它。
-pub const STATUS_DRAFT: &str = "draft";
 
 /// 生成用的系统段。
 ///
