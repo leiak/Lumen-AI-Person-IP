@@ -301,6 +301,19 @@ pub fn split_title_content(raw: &str) -> (String, String) {
 ///
 /// **拆出来的另一个好处**：调用方能自己决定**写不写**——
 /// 命令层要在这里插一道「取消了吗」的检查。
+///
+/// **下面四条落库不变量就挂在里**（**生产路径走的就是它**：
+/// `build_draft` + `article_store::insert`）：
+///
+/// 1. **落库顺序**：先质检再落库——质检报告要写进 `article.quality_note`，
+///    所以必须先拿到报告再插。
+/// 2. **命中禁用词也照常落库**（状态 `draft`）：拦截的语义是
+///    「改干净之前存不进草稿」，不是「不生成」。
+///    真正拒绝的是 `save_draft`——见 `domain::qc::blocked_message`。
+/// 3. **`sim_score` 显式写**：报告里的 `sim_score` 是 `Option<f64>`，
+///    「没比过」时是 `None`——省略这一列会存成 `0.0`（列默认值），
+///    「没比过」与「打了 0 分」就混成了一件事。
+/// 4. **不写 `created_at` / `updated_at`**：两列由数据库默认值填充。
 pub fn build_draft(
     profile: &IpProfile,
     material_id: Option<i64>,
@@ -338,21 +351,11 @@ pub fn build_draft(
 
 /// 质检并落库。**给「不关心取消」的调用方用**。
 ///
-/// **落库顺序**：先质检再落库——质检报告要写进 `article.quality_note`，
-/// 所以必须先拿到报告再插。
-///
-/// **命中禁用词也照常落库**（状态 `draft`）：拦截的语义是
-/// 「改干净之前存不进草稿」，不是「不生成」。
-/// 真正拒绝的是 `save_draft`——见 `domain::qc::blocked_message`。
-///
-/// **`sim_score` 显式写**：报告里的 `sim_score` 是 `Option<f64>`，
-/// 「没比过」时是 `None`——省略这一列会存成 `0.0`（列默认值），
-/// 「没比过」与「打了 0 分」就混成了一件事。
-///
-/// **不写 `created_at` / `updated_at`**：两列由数据库默认值填充。
-///
 /// **命令层走的是 `build_draft` + 自己插库**——
 /// 它要在质检与插库之间插一道「用户是不是取消了」的检查。
+///
+/// **那四条落库不变量写在 [`build_draft`] 上**（生产路径走的是它）：
+/// 落库顺序／命中禁用词也照常落库／`sim_score` 显式写／不写 `created_at`。
 pub fn store_generated(
     conn: &DbConn,
     profile: &IpProfile,

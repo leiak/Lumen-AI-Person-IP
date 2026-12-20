@@ -38,6 +38,7 @@
 | `domain/<实体>.rs` 的测试里有裸 SQL（造坏数据用） | 同上；「造坏数据」（坏 JSON、NULL 的尝试次数、昨天的时间戳）也收进 `test_support` | Task 2 |
 | 终审 P1-7：已受理的取消可能仍保住结果 | 取消标记在**落库前**再查一次 | Task 6 |
 | 终审 P1-9：用户主动取消的任务在任务中心显示成红色「失败」 | `task_run` 加 `cancelled` 状态（迁移 004）+ 任务行文案与配色分开 | Task 1 / 11 |
+| 平台改写那条路（`commands/rewrite.rs`）用 `JOB_GENERATE` 写任务行、失败恒写 `STATUS_FAILED`，**既不消费也不清理取消标记**；而 `cancel_generate` 不按 job 过滤——改写任务被取消时，取消标记会**永久泄漏**在进程级集合里 | **本切片不改**——前端只在生成流程给取消入口，改写被取消暂时不可达；将来给改写加取消入口时要一并处理 | — |
 | 终审 P2-15：模型服务报错只给状态码 | 按状态码写一组中文文案（401/403 查密钥、404 查模型名与端点、429 讲额度、5xx 讲稍后再试），英文原文仍只进 `tracing` | Task 9 |
 | 终审 P2-16：错误响应体原样进日志 | 日志只留**前 N 个字符**的摘要，不记整段响应体 | Task 9 |
 | 终审 P2-17：`listening === mine` 守卫是死代码，用例名也不副实 | 删掉那行恒假的守卫；把用例改成它实际守的那条路径 | Task 12 |
@@ -3038,7 +3039,7 @@ pub mod publish;
 
 - Modify: `src-tauri/src/commands/article.rs`
 
-**三处改动，都在 `src-tauri/src/commands/article.rs`**：
+**几处改动，都在 `src-tauri/src/commands/article.rs`**（(a) 是 Task 1 已经改好的）：
 
 **(a) 终态判断改用 domain 的白名单**（**Task 1 已经改好了**——Task 1 把
 `TERMINAL_STATUSES` 提成 `pub` 并让命令层改用它，所以**这一处不用再动**。
@@ -3079,44 +3080,108 @@ fn is_terminal_status(status: &str) -> bool {
 pub const TERMINAL_STATUSES: [&str; 3] = [STATUS_SUCCESS, STATUS_FAILED, STATUS_CANCELLED];
 ```
 
-**(b) 取消路径写 `cancelled`**（原来写的是 `STATUS_FAILED`）：
+**(b) 模型报错那条路：取消标记在场就写 `cancelled`**（原来写的是 `STATUS_FAILED`）：
+
+**先加一个模块级常量**（取消的**各个出口**都返回它，分类时也拿它比对）：
 
 ```rust
-    // **取消在拿到整篇之后才生效**：一次 `await` 中途砍流会漏掉半个响应。
-    if is_cancelled(task_id) {
-        let msg = "生成已取消".to_string();
-        finish_task(
-            &pool,
-            JOB_GENERATE,
-            task_id,
-            task_run::STATUS_CANCELLED,
-            &msg,
-            "生成已取消",
-            &sink,
-        )
-        .await;
-        return Err(msg);
-    }
+/// 取消这条路的**固定文案**（模块级常量）。
+///
+/// **为什么用常量而不是各写各的**：分类时要认「这次失败是不是取消造成的」，
+/// 认法就是比对这句话——**两边共用同一个常量**，
+/// 改文案时只改这一处，比对不会失配。
+///
+/// **注意与另一处的区别**：「用户有没有点过取消」靠**取消标记**认
+/// （标记不会变）；这里判断的是「**这次失败是不是取消造成的**」，
+/// 是另一件事——所以才看取消出口返回的那句话。
+const CANCELLED_MESSAGE: &str = "生成已取消";
 ```
 
-**(c) 失败路径按「是不是取消」分开**：
+**模型报错那条路**（`generator.generate` 的 `Err` 分支）：
 
 ```rust
+    let raw = match generator.generate(req, chunk_sink).await {
+        Ok(raw) => raw,
+        Err(e) => {
+            // **取消标记在场 → 写 `cancelled`，不是 `failed`**（终审 P1-9）：
+            // 用户是自己点的取消，模型这一次的错（超时／5xx／断流）**只进日志**——
+            // 结果本来就要丢弃，给用户显示红色「失败」是误导。
+            //
+            // **错误不许凭空消失**：它进 `tracing`（英文原文只进日志），
+            // 用户可见的文案只说「生成已取消」。
+            if is_cancelled(task_id) {
+                tracing::warn!(error = %e, "取消期间模型报错");
+                let msg = CANCELLED_MESSAGE.to_string();
+                finish_task(
+                    &pool,
+                    JOB_GENERATE,
+                    task_id,
+                    task_run::STATUS_CANCELLED,
+                    &msg,
+                    "生成已取消",
+                    &sink,
+                )
+                .await;
+                return Err(msg);
+            }
+            finish_task(
+                &pool,
+                JOB_GENERATE,
+                task_id,
+                task_run::STATUS_FAILED,
+                &e,
+                "生成失败",
+                &sink,
+            )
+            .await;
+            return Err(e);
+        }
+    };
+```
+
+**顺带删掉「拿到整篇之后」那道单独的取消检查**：取消的那道检查在
+**质检之后、插库之前**（见 Step 4(b)）——它问得更晚、窗口更紧。
+留着前面那道的话，「拿到整篇就取消」会**盖住后面所有的真实失败**
+（模型没吐标题、素材不属于该人设、数据库出错……），
+那些原因就彻底消失了——而**落库/质检的错是另一回事**（终审 P1-9 的另一半）。
+
+**(c) 落库失败那条路：按「这次失败是不是取消造成的」分**：
+
+```rust
+    // **这里不再单独问一次取消**：取消的那道检查在**质检之后、插库之前**
+    // （见 `store_new_article` / `rewrite_section`）——它问得更晚，窗口更紧。
+    //
+    // **为什么不在「拿到整篇之后」就问**：那样问出来的取消会**盖住后面
+    // 所有的真实失败**（模型没吐标题、素材不属于该人设、数据库出错……），
+    // 那些原因就彻底消失了——而**落库/质检的错是另一回事**
+    // （终审 P1-9 的另一半，见下面那段分类）。
+    //
+    // **落库/回填失败也要把任务标成失败**。
+    //
+    // 少了这一段，这条任务会永远停在「执行中」——任务中心里看得见，
+    // 但它既不是成功也不是失败，用户完全没法判断发生了什么。
     let ready = match store_result(&pool, &profile, &target, &raw, task_id).await {
         Ok(r) => r,
         Err(e) => {
-            // **取消导致的失败写 `cancelled`，不是 `failed`**：
-            // 用户是自己点的取消，任务中心显示红色「失败」是误导
-            // （终审 P1-9）。
+            // **按「这次失败是不是取消造成的」分**：
+            // - 取消检查那条路返回的 → `cancelled`（用户自己点的取消）；
+            // - 别的错误（数据库出错／素材归属不符／质检失败）→ `failed`，
+            //   **原错误文案如实进任务行**——原因不许被「生成已取消」吃掉。
             //
-            // **靠取消标记认，不靠文案**：文案会改，标记不会。
-            let cancelled = is_cancelled(task_id);
+            // **为什么不能只看取消标记**：标记只说明「用户点过取消」，
+            // 不说明「这次失败是取消造成的」。用户在质检窗口里点了取消、
+            // 同一时刻数据库又出了错——那是**一次真实的失败**，
+            // 记成「已取消」会让原因彻底消失。
+            let cancelled = e == CANCELLED_MESSAGE;
+            if !cancelled && is_cancelled(task_id) {
+                tracing::warn!(error = %e, "用户取消期间仍发生一次真实失败，按真实原因记");
+            }
             let status = if cancelled {
                 task_run::STATUS_CANCELLED
             } else {
                 task_run::STATUS_FAILED
             };
-            let msg = if cancelled { "生成已取消".to_string() } else { e };
+            let msg = if cancelled { CANCELLED_MESSAGE.to_string() } else { e };
             let progress_message = if cancelled { "生成已取消" } else { "生成失败" };
             finish_task(
                 &pool,
@@ -3155,6 +3220,19 @@ pub const TERMINAL_STATUSES: [&str; 3] = [STATUS_SUCCESS, STATUS_FAILED, STATUS_
 ///
 /// **拆出来的另一个好处**：调用方能自己决定**写不写**——
 /// 命令层要在这里插一道「取消了吗」的检查。
+///
+/// **下面四条落库不变量就挂在里**（**生产路径走的就是它**：
+/// `build_draft` + `article_store::insert`）：
+///
+/// 1. **落库顺序**：先质检再落库——质检报告要写进 `article.quality_note`，
+///    所以必须先拿到报告再插。
+/// 2. **命中禁用词也照常落库**（状态 `draft`）：拦截的语义是
+///    「改干净之前存不进草稿」，不是「不生成」。
+///    真正拒绝的是 `save_draft`——见 `domain::qc::blocked_message`。
+/// 3. **`sim_score` 显式写**：报告里的 `sim_score` 是 `Option<f64>`，
+///    「没比过」时是 `None`——省略这一列会存成 `0.0`（列默认值），
+///    「没比过」与「打了 0 分」就混成了一件事。
+/// 4. **不写 `created_at` / `updated_at`**：两列由数据库默认值填充。
 pub fn build_draft(
     profile: &IpProfile,
     material_id: Option<i64>,
@@ -3192,21 +3270,11 @@ pub fn build_draft(
 
 /// 质检并落库。**给「不关心取消」的调用方用**。
 ///
-/// **落库顺序**：先质检再落库——质检报告要写进 `article.quality_note`，
-/// 所以必须先拿到报告再插。
-///
-/// **命中禁用词也照常落库**（状态 `draft`）：拦截的语义是
-/// 「改干净之前存不进草稿」，不是「不生成」。
-/// 真正拒绝的是 `save_draft`——见 `domain::qc::blocked_message`。
-///
-/// **`sim_score` 显式写**：报告里的 `sim_score` 是 `Option<f64>`，
-/// 「没比过」时是 `None`——省略这一列会存成 `0.0`（列默认值），
-/// 「没比过」与「打了 0 分」就混成了一件事。
-///
-/// **不写 `created_at` / `updated_at`**：两列由数据库默认值填充。
-///
 /// **命令层走的是 `build_draft` + 自己插库**——
 /// 它要在质检与插库之间插一道「用户是不是取消了」的检查。
+///
+/// **那四条落库不变量写在 [`build_draft`] 上**（生产路径走的是它）：
+/// 落库顺序／命中禁用词也照常落库／`sim_score` 显式写／不写 `created_at`。
 pub fn store_generated(
     conn: &DbConn,
     profile: &IpProfile,
@@ -3243,11 +3311,14 @@ pub fn store_generated(
 
         // **落库前再问一次取消**（终审 P1-7）。
         //
-        // **为什么要在质检之后问**：问得太早（比如拿到整篇就问），
-        // 问与写之间还隔着质检——那个窗口里取消会被受理、结果却照样落库。
-        // 现在问与写之间**只剩一次 INSERT**。
+        // **这是整条路上唯一的一道取消检查**：问得太早（比如拿到整篇就问），
+        // 问与写之间还隔着质检——那个窗口里取消会被受理、结果却照样落库；
+        // 而在这里问，问与写之间**只剩一次 INSERT**。
+        //
+        // **返回的是那个模块级常量**：命令层要靠比对这句话
+        // 认出「这次失败是不是取消造成的」（见 `run_generate_job`）。
         if is_cancelled(task_id) {
-            return Err("生成已取消".to_string());
+            return Err(CANCELLED_MESSAGE.to_string());
         }
 
         // **最后才写**。
@@ -3263,16 +3334,24 @@ pub fn store_generated(
 
 ```rust
         // **写回前再问一次取消**（终审 P1-7）：与整篇生成同一道理。
+        // **返回的是那个模块级常量**：命令层要靠比对这句话
+        // 认出「这次失败是不是取消造成的」（见 `run_generate_job`）。
         if is_cancelled(task_id) {
-            return Err("生成已取消".to_string());
+            return Err(CANCELLED_MESSAGE.to_string());
         }
 ```
 
-- [ ] **Step 5：写三条取消语义的测试**
+- [ ] **Step 5：写五条取消语义的测试**
 
 - Modify: `src-tauri/src/commands/article.rs`
 
-**这三条分别对着三条变异**（见 Step 7）：少一条，就有一条变异没人挡。
+**前三条对着三条变异**（见 Step 7），**后两条对着取消分类的两条新变异**：
+- `a_cancelled_generation_with_a_failing_model_is_still_cancelled`：
+  取消期间模型报错 → 任务行写 `cancelled`（不是 `failed`）；
+- `a_real_storage_failure_is_not_hidden_by_a_cancellation`：
+  **一次真实的失败**不许被「用户点过取消」吃掉。
+
+**少一条，就有一条变异没人挡**。
 **放在 `mod tests` 末尾**——测的都是**私有函数**
 （`run_generate_job` / `store_new_article` / `cancel_task`），
 外部的集成测试碰不到。
@@ -3327,7 +3406,7 @@ pub fn store_generated(
         .await
         .expect_err("取消过的生成该失败");
 
-        assert_eq!(err, "生成已取消", "错误文案应是取消: {err}");
+        assert_eq!(err, CANCELLED_MESSAGE, "错误文案应是取消: {err}");
 
         let c = conn(&pool).expect("取连接");
         let rows = task_run::list(&c, Some(10)).expect("列任务");
@@ -3374,7 +3453,7 @@ pub fn store_generated(
         let err = store_new_article(&pool, &p, None, &raw, task_id)
             .await
             .expect_err("取消过就不该落库");
-        assert_eq!(err, "生成已取消", "错误文案应是取消: {err}");
+        assert_eq!(err, CANCELLED_MESSAGE, "错误文案应是取消: {err}");
 
         let c = conn(&pool).expect("取连接");
         let articles = article_store::list(&c, p.id, None, None).expect("列文章");
@@ -3412,6 +3491,183 @@ pub fn store_generated(
             !is_cancelled(task_id),
             "拒绝取消时不该留下取消标记（没有任务体会来清它）"
         );
+    }
+
+    /// **取消过、而模型又报错 → 任务行写 `cancelled`，不是 `failed`**。
+    ///
+    /// **失败场景**：生成中用户点了取消 → 取消被受理、标记入库 →
+    /// 但模型客户端没有中断能力，请求继续跑 → 随后它超时／5xx／断流。
+    /// 那时用户**已经不要这个结果了**，给他显示红色「失败」是误导
+    /// （终审 P1-9）——而且同一个用户动作会因为「模型恰好有没有报错」
+    /// 而落到 `cancelled` 或 `failed` 两个状态。
+    ///
+    /// **错误不许凭空消失**：模型那一次的原始报错进 `tracing`，
+    /// 用户可见的文案只说「生成已取消」。
+    ///
+    /// **为什么现有用例抓不住**：它们都走 `FakeGenerator::ok`（成功分支）。
+    #[tokio::test]
+    async fn a_cancelled_generation_with_a_failing_model_is_still_cancelled() {
+        let (_dir, pool) = temp_pool();
+        let p = seed_profile(&pool);
+        let task_id = seed_task(&pool, next_test_task_id());
+        // **先打上取消标记**：模拟用户在模型请求还在跑的时候点了取消。
+        mark_cancelled(task_id);
+
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        // **模型又报错**：取消被受理之后，请求并没有真的停掉。
+        let generator: Arc<dyn TextGenerator> =
+            Arc::new(FakeGenerator::failing("模型服务返回状态码 400"));
+
+        let req = generate::build_request(
+            &p,
+            &prompt::PromptOptions::default(),
+            "qwen3:14b",
+            0.7,
+            4096,
+        );
+        let err = run_generate_job(
+            GenerateInput {
+                pool: pool.clone(),
+                generator,
+                profile: p,
+                req,
+                target: Target::NewArticle { material_id: None },
+                task_id,
+            },
+            sink,
+            Arc::new(|_: &str| {}),
+            ready_sink,
+        )
+        .await
+        .expect_err("模型报错该失败");
+
+        assert_eq!(
+            err, CANCELLED_MESSAGE,
+            "取消期间模型报错，错误文案应是取消: {err}"
+        );
+
+        let c = conn(&pool).expect("取连接");
+        let rows = task_run::list(&c, Some(10)).expect("列任务");
+        let row = rows.iter().find(|t| t.id == task_id).expect("任务行");
+        assert_eq!(
+            row.status,
+            task_run::STATUS_CANCELLED,
+            "用户自己点的取消，任务行不该写成失败（哪怕模型恰好又报错了）"
+        );
+        // **模型那一次的报错不许出现在任务行里**：结果本来就要丢弃。
+        let msg = row.message.as_deref().expect("取消的任务行应有说明");
+        assert!(
+            !msg.contains("400"),
+            "取消之后不该把模型的原始报错当成失败原因，实际: {msg}"
+        );
+
+        // **取消没有回执**：前端据此判定这次生成没成。
+        assert!(
+            !log.tags().iter().any(|t| t == "ready"),
+            "取消不该有回执，实际: {:?}",
+            log.tags()
+        );
+
+        // **终态进度只说「生成已取消」**（不带模型的原始报错）。
+        assert_eq!(
+            log.last_terminal_progress(),
+            "生成已取消",
+            "取消的终态进度该说生成已取消"
+        );
+
+        // **收尾**：取消标记是进程全局的，测完要清掉（别留给别的用例）。
+        clear_cancelled(task_id);
+    }
+
+    /// **一次真实的失败不许被「用户点过取消」吃掉**。
+    ///
+    /// **失败场景**：用户在质检窗口里点了取消（标记在场），
+    /// 同一时刻素材归属校验又失败了（数据库出错／素材不属于该人设／
+    /// 质检序列化失败……）。那是**一次真实的失败**——
+    /// 记成「已取消」的话，原因就彻底消失了，用户只能看到一句
+    /// 「生成已取消」，完全不知道出了什么事。
+    ///
+    /// **所以按「这次失败是不是取消造成的」分**，不按「有没有标记」一刀切：
+    /// - 取消检查那条路返回的 → `cancelled`；
+    /// - 别的错误 → `failed`，**原错误文案如实进任务行**。
+    ///
+    /// **怎么造出「这次失败」**：给 A 人设用 B 人设的素材——
+    /// `store_new_article` 里的归属兜底会报「素材不属于该人设」。
+    /// 那是**系统自己的毛病**，与取消无关。
+    #[tokio::test]
+    async fn a_real_storage_failure_is_not_hidden_by_a_cancellation() {
+        let (_dir, pool) = temp_pool();
+        let a = seed_profile(&pool);
+        let b = seed_profile(&pool);
+        // **B 人设的素材**：拿它去生成 A 人设的文章 → 归属兜底会拦住。
+        let material = material_store::add_manual(
+            &pool,
+            b.id,
+            "别人的素材",
+            Some("素材正文"),
+            None,
+            None,
+        )
+        .expect("录入素材");
+
+        let task_id = seed_task(&pool, next_test_task_id());
+        // **用户也点过取消**：标记在场，但这次失败**不是**取消造成的。
+        mark_cancelled(task_id);
+
+        let log = EventLog::new();
+        let (ready_sink, sink) = sinks(&log);
+        let generator: Arc<dyn TextGenerator> = Arc::new(FakeGenerator::ok("标题\n\n正文"));
+
+        let err = run_generate_job(
+            GenerateInput {
+                pool: pool.clone(),
+                generator,
+                profile: a.clone(),
+                req: generate::build_request(
+                    &a,
+                    &prompt::PromptOptions::default(),
+                    "qwen3:14b",
+                    0.7,
+                    4096,
+                ),
+                target: Target::NewArticle {
+                    material_id: Some(material.id),
+                },
+                task_id,
+            },
+            sink,
+            Arc::new(|_: &str| {}),
+            ready_sink,
+        )
+        .await
+        .expect_err("素材归属不对就该失败");
+
+        assert!(
+            err.contains("素材不属于该人设"),
+            "真实失败的原因要如实返回，实际: {err}"
+        );
+
+        let c = conn(&pool).expect("取连接");
+        let rows = task_run::list(&c, Some(10)).expect("列任务");
+        let row = rows.iter().find(|t| t.id == task_id).expect("任务行");
+        assert_eq!(
+            row.status,
+            task_run::STATUS_FAILED,
+            "真实失败就该写 failed（不是被「用户点过取消」吃掉）"
+        );
+        let msg = row.message.as_deref().expect("失败的任务行应有说明");
+        assert!(
+            msg.contains("素材不属于该人设"),
+            "真实失败的原因要如实进任务行，实际: {msg}"
+        );
+        assert!(
+            !msg.contains("生成已取消"),
+            "真实失败不该被写成取消，实际: {msg}"
+        );
+
+        // **收尾**：取消标记是进程全局的，测完要清掉（别留给别的用例）。
+        clear_cancelled(task_id);
     }
 ```
 
@@ -3579,6 +3835,42 @@ fn snake_case_keys_are_rejected() {
     }
 }
 
+/// **回填命令的 snake_case 键名也必须被拒**。
+///
+/// 补上这条是因为原先只有 `approve_article` 与 `list_publish_records`
+/// 两条命令钉住了「snake_case 的键不被收下」——
+/// 而 `upsert_publish_record` 的载荷**包在 `input` 里**，
+/// 键名一旦漂移（前端发 `article_id`、后端收 `articleId`），
+/// 后果是**静默**的：`article_id` 不被认识，文章 id 变成 0，
+/// 用户只看到一句「文章 id 不对」，完全不知道是键名写错了。
+#[test]
+fn snake_case_keys_are_rejected_by_the_backfill_command() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let (app, _ip_id, article_id) = mock_app(dir.path());
+
+    // **外层**：这个命令的键是 `input`——发 snake_case 的 `article_id` 会被拒。
+    let err = invoke(&app, "upsert_publish_record", json!({ "article_id": article_id }))
+        .expect_err("snake_case 的键应被拒");
+    assert!(
+        is_missing_key(&err),
+        "回填命令收到 snake_case 的键时应报 missing required key，实际: {err}"
+    );
+
+    // **内层**：载荷里的键名必须是 camelCase——
+    // `article_id` 不被认识，文章 id 落到 0，命令于是拒收
+    // （不是静默回填到别的文章上）。
+    let err = invoke(
+        &app,
+        "upsert_publish_record",
+        json!({ "input": { "article_id": article_id, "platform": "wechat" } }),
+    )
+    .expect_err("载荷里的 snake_case 键应被拒");
+    assert!(
+        err.to_string().contains("文章 id 不对"),
+        "载荷里的 snake_case 键应让文章 id 变成 0 并被拒，实际: {err}"
+    );
+}
+
 /// **回填的载荷必须整个包在 `input` 里**。
 ///
 /// 后端的命令签名是 `upsert_publish_record(input: PublishRecordInput)`——
@@ -3645,7 +3937,7 @@ cd src-tauri && cargo test -j 1
 cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 ```
 
-**变异验证**（三条，**每条都指名它该打红哪条测试**——
+**变异验证**（六条，**每条都指名它该打红哪条测试**——
 「某处要红」不算验收标准，「某条测试要红」才算）：
 
 1. 把取消路径上那处 `task_run::STATUS_CANCELLED` 改回 `task_run::STATUS_FAILED`
@@ -3654,6 +3946,13 @@ cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
    → `a_cancelled_task_does_not_store_the_article` 必须**红**。
 3. 把 `is_terminal_status` 改成 `status == task_run::STATUS_SUCCESS`（漏掉 failed 与 cancelled）
    → `cancelling_an_already_cancelled_task_is_refused` 必须**红**。
+4. 把模型报错那条路里的 `if is_cancelled(task_id) { … }` 删掉（恒写 `STATUS_FAILED`）
+   → `a_cancelled_generation_with_a_failing_model_is_still_cancelled` 必须**红**。
+5. 把落库失败分支里的 `let cancelled = e == CANCELLED_MESSAGE;` 改成
+   `let cancelled = is_cancelled(task_id);`（回到旧的一刀切）
+   → `a_real_storage_failure_is_not_hidden_by_a_cancellation` 必须**红**。
+6. 把落库失败分支改成恒写 `cancelled`（`let cancelled = true;`）
+   → `a_real_storage_failure_is_not_hidden_by_a_cancellation` 必须**红**。
 
 **用 `cp` 备份还原，`diff` 逐字一致，不许 `git checkout --`，不许删断言。**
 

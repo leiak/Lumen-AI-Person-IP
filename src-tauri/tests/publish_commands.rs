@@ -157,6 +157,42 @@ fn snake_case_keys_are_rejected() {
     }
 }
 
+/// **回填命令的 snake_case 键名也必须被拒**。
+///
+/// 补上这条是因为原先只有 `approve_article` 与 `list_publish_records`
+/// 两条命令钉住了「snake_case 的键不被收下」——
+/// 而 `upsert_publish_record` 的载荷**包在 `input` 里**，
+/// 键名一旦漂移（前端发 `article_id`、后端收 `articleId`），
+/// 后果是**静默**的：`article_id` 不被认识，文章 id 变成 0，
+/// 用户只看到一句「文章 id 不对」，完全不知道是键名写错了。
+#[test]
+fn snake_case_keys_are_rejected_by_the_backfill_command() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let (app, _ip_id, article_id) = mock_app(dir.path());
+
+    // **外层**：这个命令的键是 `input`——发 snake_case 的 `article_id` 会被拒。
+    let err = invoke(&app, "upsert_publish_record", json!({ "article_id": article_id }))
+        .expect_err("snake_case 的键应被拒");
+    assert!(
+        is_missing_key(&err),
+        "回填命令收到 snake_case 的键时应报 missing required key，实际: {err}"
+    );
+
+    // **内层**：载荷里的键名必须是 camelCase——
+    // `article_id` 不被认识，文章 id 落到 0，命令于是拒收
+    // （不是静默回填到别的文章上）。
+    let err = invoke(
+        &app,
+        "upsert_publish_record",
+        json!({ "input": { "article_id": article_id, "platform": "wechat" } }),
+    )
+    .expect_err("载荷里的 snake_case 键应被拒");
+    assert!(
+        err.to_string().contains("文章 id 不对"),
+        "载荷里的 snake_case 键应让文章 id 变成 0 并被拒，实际: {err}"
+    );
+}
+
 /// **回填的载荷必须整个包在 `input` 里**。
 ///
 /// 后端的命令签名是 `upsert_publish_record(input: PublishRecordInput)`——
