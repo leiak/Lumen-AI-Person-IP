@@ -150,6 +150,17 @@ describe('任务中心 store', () => {
     expect(store.statusLabel('success')).toBe('成功')
   })
 
+  /**
+   * **「已取消」的中文名**：用户自己点的取消**不是失败**——
+   * 显示成红色「失败」是误导（终审 P1-9）。
+   */
+  it('取消翻成「已取消」而不是「失败」', () => {
+    const store = useTaskStore()
+
+    expect(store.statusLabel('cancelled')).toBe('已取消')
+    expect(store.statusLabel('cancelled')).not.toBe('失败')
+  })
+
   it('没见过的机器名原样返回而不是空串', () => {
     const store = useTaskStore()
 

@@ -12,6 +12,7 @@ import {
   READY_EVENT,
   STREAM_EVENT,
 } from '../api/article'
+import { approveArticle } from '../api/publish'
 /**
  * 进度事件名**从 api 层 import**，不在这里另抄一份。
  *
@@ -21,7 +22,7 @@ import {
  */
 import { PROGRESS_EVENT } from '../api/material'
 import { onEvent } from '../api/events'
-import { hasChinese, toastError, toastInfo, withToast } from '../api/client'
+import { hasChinese, toastError, toastInfo, toastSuccess, withToast } from '../api/client'
 import type { Article, ArticleReady, Progress, QualityReport, StreamChunk } from '../types/models'
 
 /**
@@ -609,6 +610,26 @@ export const useArticleStore = defineStore('article', () => {
   }
 
   /**
+   * **批准当前这篇文章**（`draft → approved`）。
+   *
+   * **成功后要换掉当前那篇与列表里那一条**：状态变了，
+   * 界面上的状态标签与「批准」按钮的显示都靠它——
+   * 不换的话按钮还在，用户会再点一次（那会撞上「已经批准过了」）。
+   *
+   * **不改草稿**：批准不改标题与正文，编辑框里的内容**一个字都不该动**。
+   */
+  async function approveCurrent(): Promise<boolean> {
+    const a = current.value
+    if (!a) return false
+    const updated = await withToast(approveArticle(a.id), '批准文章')
+    if (!updated) return false
+    current.value = updated
+    articles.value = articles.value.map((x) => (x.id === updated.id ? updated : x))
+    toastSuccess('已批准')
+    return true
+  }
+
+  /**
    * 任务记录回来之后，先看有没有**早到**的事件。
    *
    * 有 → 这次生成**已经结束了**：不能再把它算成「正在生成」，
@@ -914,7 +935,7 @@ export const useArticleStore = defineStore('article', () => {
   return {
     ipId, articles, current, streaming, streamingTaskId, report, lastError, generating,
     draftTitle, draftBody, streamingIpId,
-    loadArticles, selectArticle, generate, save, rewriteSection, cancel,
+    loadArticles, selectArticle, generate, save, rewriteSection, cancel, approveCurrent,
     stopListening,
   }
 })

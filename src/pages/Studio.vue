@@ -6,8 +6,8 @@ import { useIpStore } from '../stores/ip'
 import { useMaterialStore } from '../stores/material'
 import { useVariantStore } from '../stores/variant'
 import { PLATFORMS } from '../api/article'
-import { PLATFORM_LABELS } from '../types/models'
-import type { Platform } from '../types/models'
+import { ARTICLE_STATUS_LABELS, PLATFORM_LABELS } from '../types/models'
+import type { Article, Platform } from '../types/models'
 import { toastError } from '../api/client'
 
 const ip = useIpStore()
@@ -139,6 +139,19 @@ const qcTag = computed<{ type: 'error' | 'warning' | 'success'; text: string }>(
   if (qcRows.value.some((r) => r.state === 'warn')) return { type: 'warning', text: '需确认' }
   return { type: 'success', text: '通过' }
 })
+
+/**
+ * 文章状态标签的颜色。
+ *
+ * **「已发布」用 `success`**（绿）——那是最该被看见的状态；
+ * 「已批准」用 `info`（蓝）——可以发了但还没发。
+ */
+function articleStatusTagType(status: Article['status']): 'default' | 'info' | 'success' | 'warning' {
+  if (status === 'published') return 'success'
+  if (status === 'approved') return 'info'
+  if (status === 'archived') return 'warning'
+  return 'default'
+}
 
 /** 当前选中的平台。 */
 const activePlatform = ref<Platform>('wechat')
@@ -529,6 +542,13 @@ watch(
               style="text-align: left"
               @click="art.selectArticle(a.id)"
             >
+              <!--
+                **状态标签**：文章在哪一步（草稿 / 已批准 / 已发布），
+                用户不点进去是看不到的——而「能不能回填」就取决于它。
+              -->
+              <n-tag :type="articleStatusTagType(a.status)" size="small" style="margin-right: 6px">
+                {{ ARTICLE_STATUS_LABELS[a.status] }}
+              </n-tag>
               {{ a.title }}
             </n-button>
           </n-space>
@@ -548,6 +568,19 @@ watch(
                 @click="onGenerate"
               >
                 生成
+              </n-button>
+              <!--
+                **只有草稿才给「批准」**：状态机是
+                `draft → approved → published`，一步只走一格。
+                「已批准」的文章再点一次批准，后端会说「已经批准过了」——
+                与其让用户撞那个错，不如**把按钮收起来**。
+              -->
+              <n-button
+                size="small"
+                :disabled="!art.current || art.current.status !== 'draft' || art.generating || starting"
+                @click="art.approveCurrent()"
+              >
+                批准
               </n-button>
               <n-button size="small" :disabled="!art.generating" @click="onCancel">取消</n-button>
               <!--

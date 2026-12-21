@@ -1,9 +1,390 @@
 <script setup lang="ts">
-import { NCard, NEmpty } from 'naive-ui'
+import { computed, onMounted, ref } from 'vue'
+import {
+  NAlert,
+  NButton,
+  NCard,
+  NEmpty,
+  NInput,
+  NInputNumber,
+  NModal,
+  NSelect,
+  NSpace,
+  NTag,
+  NText,
+} from 'naive-ui'
+import { useIpStore } from '../stores/ip'
+import { usePublishStore } from '../stores/publish'
+import { PLATFORMS } from '../api/article'
+import { ARTICLE_STATUS_LABELS, PLATFORM_LABELS } from '../types/models'
+import { toastSuccess } from '../api/client'
+import type { Platform } from '../types/models'
+
+const ip = useIpStore()
+const pub = usePublishStore()
+
+/** 当前人设 id。 */
+const currentIpId = computed(() => ip.currentId)
+
+/** 人设下拉框的选项。 */
+const ipOptions = computed(() =>
+  ip.ips.map((p) => ({ label: p.name || `未命名 #${p.id}`, value: p.id })),
+)
+
+/** 平台下拉框的选项。 */
+const platformOptions = PLATFORMS.map((p) => ({ label: PLATFORM_LABELS[p], value: p }))
+
+/**
+ * 正在回填的那篇文章（`null` = 弹窗关着）。
+ *
+ * **只要 id 与标题**：待发布清单里给的是完整的 `Article`，
+ * 发布记录那边只有 `articleId` 与 `articleTitle`——
+ * 回填表单要的就是这两样，多存整个 `Article` 只是为了省两个字段。
+ */
+const editing = ref<{ id: number; title: string } | null>(null)
+/** 正在提交回填。 */
+const submitting = ref(false)
+/**
+ * 回填表单。
+ *
+ * **五个数值字段是 `number | null`**：naive-ui 的 `n-input-number`
+ * 发的就是 `number | null`（用户清空输入框时发 `null`），
+ * 写成 `number` 的话 `vue-tsc` 会报
+ * 「Type 'number | null' is not assignable to type 'number'」。
+ * **提交时 `?? 0`**——没填就是 0（后端侧也是 `#[serde(default)]`）。
+ */
+const form = ref({
+  platform: 'wechat' as Platform,
+  url: '',
+  publishedAt: '',
+  views: null as number | null,
+  likes: null as number | null,
+  saves: null as number | null,
+  shares: null as number | null,
+  fans: null as number | null,
+})
+
+/**
+ * 平台下拉框换值。
+ *
+ * **不用 `v-model`**：naive-ui 的 `n-select` 发的是 `string | number`，
+ * 而 `form.platform` 的类型是 `Platform`（四个字面量的联合）——
+ * 直接 `v-model` 的话 `vue-tsc` 会拦下。
+ * 这里**收窄一次**再存（与 `src/pages/Materials.vue` 的 `onCategory` 同一做法）。
+ */
+function onPlatformChange(value: string | number | null): void {
+  if (typeof value !== 'string') return
+  const p = PLATFORMS.find((x) => x === value)
+  if (p) form.value.platform = p
+}
+
+/** 弹窗关闭。 */
+function onModalShow(show: boolean): void {
+  if (!show) editing.value = null
+}
+
+/** 「取消」按钮。 */
+function closeBackfill(): void {
+  editing.value = null
+}
+
+/**
+ * 空状态的文案。
+ *
+ * **没人设的时候不能还在教用户「去批准」**——没有人设就没有文章，
+ * 而批准文章是人设页与创作台的事。
+ *
+ * **「不知道」不等于「没有」**：读失败时说「还没有发布记录」
+ * 是在断言「从来没有过发布记录」。
+ */
+const emptyDescription = computed(() => {
+  if (ipOptions.value.length === 0) {
+    return '还没有人设。先到「人设配置」建一个，才能回填发布数据。'
+  }
+  if (currentIpId.value == null) {
+    return '先在上方选择人设，才能查看与回填发布数据。'
+  }
+  if (pub.loading) return '正在读取发布记录…'
+  if (pub.failed) return '读取失败，请点「刷新」重试'
+  return '还没有发布记录'
+})
+
+/**
+ * 待发布清单的空状态文案。
+ *
+ * **「不知道」不等于「没有」**：清单拉失败时界面若还说
+ * 「没有待发布的文章」，那是在断言「真的没有待发布的文章」，
+ * 而真相只是这一次没拉到。
+ *
+ * **没人设的时候不能还在教用户「去批准」**——没有人设就没有文章，
+ * 而批准文章是人设页与创作台的事。
+ */
+const pendingEmptyDescription = computed(() => {
+  if (ipOptions.value.length === 0) {
+    return '还没有人设。先到「人设配置」建一个，才能回填发布数据。'
+  }
+  if (currentIpId.value == null) {
+    return '先在上方选择人设，才能查看待发布清单。'
+  }
+  if (pub.loading) return '正在读取…'
+  if (pub.pendingFailed) return '读取失败，请点「刷新」重试'
+  return '没有待发布的文章。先在创作台把文章批准。'
+})
+
+/**
+ * 打开回填弹窗。
+ *
+ * **「已发布」的文章也能开**：回填是**更新**——
+ * 用户把上次填错的数字改回来，靠的就是这条路
+ * （后端 `domain/publish_record.rs` 明确放行「已发布」的文章，
+ * 它的注释里写着「只认「已批准」的话，回填这个功能一辈子只能用一次」）。
+ */
+function openBackfill(a: { id: number; title: string }): void {
+  editing.value = { id: a.id, title: a.title }
+  // **每次打开都重置表单**：上一次填的数字留在下一次里，
+  // 用户会以为那是这次的。
+  form.value = {
+    platform: 'wechat',
+    url: '',
+    publishedAt: '',
+    views: null,
+    likes: null,
+    saves: null,
+    shares: null,
+    fans: null,
+  }
+}
+
+/** 提交回填。 */
+async function submit(): Promise<void> {
+  const a = editing.value
+  if (!a) return
+  submitting.value = true
+  try {
+    const ok = await pub.backfill({
+      articleId: a.id,
+      platform: form.value.platform,
+      url: form.value.url.trim() === '' ? null : form.value.url.trim(),
+      publishedAt: form.value.publishedAt.trim() === '' ? null : form.value.publishedAt.trim(),
+      views: form.value.views ?? 0,
+      likes: form.value.likes ?? 0,
+      saves: form.value.saves ?? 0,
+      shares: form.value.shares ?? 0,
+      fans: form.value.fans ?? 0,
+    })
+    // **成功才提示**：失败时 `withToast` 已经弹过一句原因了，
+    // 再弹一句「已回填」是撒谎。
+    if (ok) {
+      toastSuccess('已回填发布数据')
+      editing.value = null
+    }
+  } finally {
+    submitting.value = false
+  }
+}
+
+/** 平台的中文名。 */
+function platformName(p: Platform): string {
+  return PLATFORM_LABELS[p] ?? p
+}
+
+/** 切人设。 */
+function onIpChange(value: string | number | null): void {
+  if (value == null) return
+  // **只改「在看谁」，不动人设配置页的草稿**：
+  // 这里换人设是「我要看这个人设的发布记录」，不是「我要编辑它」。
+  ip.view(Number(value))
+  // **自己拉，不用 watcher**：watcher 在 `ensureSelected()` 改了
+  // `currentId` 时也会触发，那就会在挂载时白白发两次请求
+  // （store 的序号守卫会让先发的那次作废，结果不会写错，只是白费）。
+  // **这个页面上只有这里改 `currentId`**，所以不必 watch。
+  void reload()
+}
+
+/** 重新拉。 */
+async function reload(): Promise<void> {
+  if (currentIpId.value == null) {
+    // **没人选中就把列表清空**：否则界面上没有任何筛选条件，
+    // 内容却还是上一个人设的记录——用户会以为那是自己的。
+    pub.clear()
+    return
+  }
+  await pub.load(currentIpId.value)
+}
+
+onMounted(async () => {
+  await ip.loadIps()
+  // **不要无条件选默认人设**：`ips[0]` 是最早建的那个。
+  // `ensureSelected()` 只在「一个都没选」或「选中的已不存在」时才挑默认项。
+  await ip.ensureSelected()
+  await reload()
+})
 </script>
 
 <template>
-  <n-card title="发布管理" :bordered="false">
-    <n-empty description="S5 切片实现：待发布清单、回填数据、评论导入" />
-  </n-card>
+  <n-space vertical size="large">
+    <n-card title="发布管理" :bordered="false">
+      <template #header-extra>
+        <n-space align="center">
+          <n-select
+            v-if="ipOptions.length"
+            :value="ip.currentId"
+            :options="ipOptions"
+            placeholder="选择人设"
+            style="width: 200px"
+            @update:value="onIpChange"
+          />
+          <n-button size="small" :loading="pub.loading" @click="reload()">刷新</n-button>
+        </n-space>
+      </template>
+
+      <n-space vertical size="medium">
+        <!--
+          **待发布清单**：状态是「已批准」的文章。
+          它们是**能回填**的那些——后端接受「已批准」或「已发布」的文章
+          （回填是更新，同一篇可以再回填改数），
+          草稿回填会被拒（状态机一步只走一格）。
+        -->
+        <n-card title="待发布" size="small">
+          <n-space vertical size="small">
+            <n-card
+              v-for="a in pub.pending"
+              :key="a.id"
+              size="small"
+              :title="a.title"
+            >
+              <template #header-extra>
+                <n-space align="center">
+                  <n-tag type="info" size="small">{{ ARTICLE_STATUS_LABELS[a.status] }}</n-tag>
+                  <n-button size="small" type="primary" @click="openBackfill(a)">
+                    回填数据
+                  </n-button>
+                </n-space>
+              </template>
+            </n-card>
+          </n-space>
+          <!--
+            **刷新失败要说出来**：store 在同一人设刷新失败时会**保留旧列表**，
+            所以失败提示不能只挂在空状态上——列表非空时那句「读取失败」
+            就看不见了，用户会把过期数据当成最新的。
+            **只在列表非空时挂**：列表空的时候，下面那个空状态已经说了
+            「读取失败，请点「刷新」重试」，两处都说就重复了。
+          -->
+          <n-alert
+            v-if="pub.pendingFailed && pub.pending.length > 0"
+            type="error"
+            size="small"
+            :show-icon="false"
+          >
+            待发布清单读取失败，下面这份可能不是最新的，请点「刷新」重试
+          </n-alert>
+          <n-empty
+            v-if="pub.pending.length === 0"
+            :description="pendingEmptyDescription"
+            size="small"
+          />
+        </n-card>
+
+        <!--
+          **发布记录**：已经回填过的。
+          **连着文章标题**——光有 id 没人认得出是哪篇。
+        -->
+        <n-card title="发布记录" size="small">
+          <n-space vertical size="small">
+            <n-card
+              v-for="r in pub.visibleRecords"
+              :key="r.id"
+              size="small"
+              :title="r.articleTitle"
+            >
+              <template #header-extra>
+                <n-space align="center">
+                  <n-tag size="small">{{ platformName(r.platform) }}</n-tag>
+                  <n-tag type="success" size="small">{{ ARTICLE_STATUS_LABELS[r.articleStatus] }}</n-tag>
+                  <!--
+                    **「改数」**：填错了要能改。
+                    后端 `domain/publish_record.rs` **放行**「已发布」的文章再回填
+                    （它自己的注释写着：只认「已批准」的话，
+                    回填这个功能一辈子只能用一次）。
+                    所以已发布的记录也要能再开一次回填弹窗。
+                  -->
+                  <n-button
+                    size="small"
+                    @click="openBackfill({ id: r.articleId, title: r.articleTitle })"
+                  >
+                    改数
+                  </n-button>
+                </n-space>
+              </template>
+              <n-space vertical size="small">
+                <n-text depth="3" style="font-size: 12px">
+                  发布 {{ r.publishedAt ?? '—' }}　抓回 {{ r.fetchedAt ?? '—' }}
+                </n-text>
+                <n-text style="font-size: 12px">
+                  阅读 {{ r.views }}　点赞 {{ r.likes }}　收藏 {{ r.saves }}
+                  转发 {{ r.shares }}　涨粉 {{ r.fans }}
+                </n-text>
+                <n-text v-if="r.url" style="font-size: 12px">
+                  {{ r.url }}
+                </n-text>
+              </n-space>
+            </n-card>
+          </n-space>
+          <!--
+            **刷新失败要说出来**（与上面那条同一口径）：
+            store 在同一人设刷新失败时**保留旧列表**，
+            列表非空时那句「读取失败」就看不见了。
+          -->
+          <n-alert
+            v-if="pub.failed && pub.visibleRecords.length > 0"
+            type="error"
+            size="small"
+            :show-icon="false"
+          >
+            发布记录读取失败，下面这份可能不是最新的，请点「刷新」重试
+          </n-alert>
+          <n-empty v-if="pub.visibleRecords.length === 0" :description="emptyDescription" />
+        </n-card>
+      </n-space>
+    </n-card>
+
+    <!--
+      **回填表单**。
+      **弹窗而不是内嵌表单**：回填是**低频**动作，
+      把 8 个字段常驻在页面上会把「发布记录」这条主线挤没了。
+    -->
+    <n-modal
+      :show="editing !== null"
+      preset="card"
+      :title="editing ? `回填：${editing.title}` : '回填'"
+      style="width: 420px"
+      @update:show="onModalShow"
+    >
+      <n-space vertical size="small">
+        <n-select
+          :value="form.platform"
+          :options="platformOptions"
+          placeholder="平台"
+          @update:value="onPlatformChange"
+        />
+        <n-input v-model:value="form.url" placeholder="平台上的文章链接" size="small" />
+        <n-input v-model:value="form.publishedAt" placeholder="发布时间，如 2026-12-20 10:00:00" size="small" />
+        <n-space>
+          <n-input-number v-model:value="form.views" placeholder="阅读" size="small" :min="0" />
+          <n-input-number v-model:value="form.likes" placeholder="点赞" size="small" :min="0" />
+        </n-space>
+        <n-space>
+          <n-input-number v-model:value="form.saves" placeholder="收藏" size="small" :min="0" />
+          <n-input-number v-model:value="form.shares" placeholder="转发" size="small" :min="0" />
+        </n-space>
+        <n-input-number v-model:value="form.fans" placeholder="涨粉" size="small" :min="0" />
+        <n-space justify="end">
+          <n-button size="small" @click="closeBackfill()">取消</n-button>
+          <n-button size="small" type="primary" :loading="submitting" @click="submit">
+            回填
+          </n-button>
+        </n-space>
+      </n-space>
+    </n-modal>
+  </n-space>
 </template>

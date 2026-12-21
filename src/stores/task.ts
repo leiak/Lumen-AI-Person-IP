@@ -29,6 +29,13 @@ export const STATUS_LABELS: Record<string, string> = {
   running: '执行中',
   success: '成功',
   failed: '失败',
+  /**
+   * **取消不是失败**（终审 P1-9）。
+   *
+   * 早先后端把取消写成 `failed` ——用户在任务中心看到一条红色「失败」，
+   * 以为出了故障，而那是他自己点的取消。
+   */
+  cancelled: '已取消',
 }
 
 export const useTaskStore = defineStore('task', () => {

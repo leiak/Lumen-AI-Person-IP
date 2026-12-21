@@ -1,14 +1,20 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue'
+import { computed, onBeforeUnmount, onMounted } from 'vue'
 import { NButton, NCard, NEmpty, NSpace, NSwitch, NTag, NText } from 'naive-ui'
 import { useTaskStore } from '../stores/task'
 
 const tasks = useTaskStore()
 
-/** 状态标签的颜色。 */
-function statusTagType(status: string): 'default' | 'info' | 'success' | 'error' {
+/**
+ * 状态标签的颜色。
+ *
+ * **`cancelled` 用 `warning`（黄）不是 `error`（红）**：
+ * 用户是自己点的取消，不是出了故障。
+ */
+function statusTagType(status: string): 'default' | 'info' | 'success' | 'warning' | 'error' {
   if (status === 'success') return 'success'
   if (status === 'failed') return 'error'
+  if (status === 'cancelled') return 'warning'
   if (status === 'running') return 'info'
   return 'default'
 }
@@ -36,8 +42,54 @@ const emptyDescription = computed(() => {
   return '还没有任务记录'
 })
 
+/**
+ * 轮询间隔（毫秒）。
+ *
+ * **5 秒**：任务跑几分钟，5 秒跟得上；又不至于把数据库问爆。
+ * **不用更短**：界面上的进度条本来就是流式推的（`task://progress`），
+ * 秒级刷新看不到更多。
+ */
+const POLL_MS = 5000
+
+/** 轮询定时器。`null` = 当前没有定时器。 */
+let timer: ReturnType<typeof setTimeout> | null = null
+
+/**
+ * 排下一次轮询。
+ *
+ * **用 `setTimeout` 不用 `setInterval`**：`setInterval` 在请求还没回来时
+ * 就会再排一次，界面慢一点就会**请求叠请求**。
+ * `setTimeout` 是「这次结束了再排下一次」。
+ */
+function scheduleNext(): void {
+  timer = setTimeout(() => {
+    timer = null
+    // **页面不可见时不拉**：切到别的页面还继续问数据库是白费。
+    if (document.visibilityState === 'visible') {
+      void tasks.loadTasks()
+    }
+    scheduleNext()
+  }, POLL_MS)
+}
+
 onMounted(() => {
   void tasks.loadTasks()
+  scheduleNext()
+})
+
+/**
+ * 组件卸载时停掉轮询。
+ *
+ * **为什么必须在页面里做**：store 里的 `onScopeDispose` 只在
+ * `store.$dispose()` 时才触发，而本应用的 pinia 从不被 dispose
+ * （`main.ts` 只 `app.use(createPinia())`）——所以组件卸载走不到那条注册。
+ * 不停掉的话，路由切走后定时器还在跑，一直拉到进程结束。
+ */
+onBeforeUnmount(() => {
+  if (timer) {
+    clearTimeout(timer)
+    timer = null
+  }
 })
 </script>
 
