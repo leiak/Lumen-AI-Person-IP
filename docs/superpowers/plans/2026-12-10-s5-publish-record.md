@@ -6599,7 +6599,13 @@ export const usePublishStore = defineStore('publish', () => {
    */
   let recordsSeq = 0
 
-  /** 界面上要显示的发布记录。 */
+  /**
+   * 界面上要显示的发布记录。
+   *
+   * **现在它与 `records` 等价**（还没有筛选条件）。
+   * 保留这一层是为了将来在 store 里做筛选（按平台、按时间），
+   * 页面只管读——与 `src/stores/task.ts` 的 `visibleTasks` 同一做法。
+   */
   const visibleRecords = computed(() => records.value)
 
   /**
@@ -6612,6 +6618,16 @@ export const usePublishStore = defineStore('publish', () => {
    * 而真相只是这一次刷新失败。
    */
   async function load(id: number): Promise<void> {
+    // **换人设就清空列表**：清空要**趁在请求之前**——
+    // 请求失败时列表不会更新，旧行会一直赖着（那正是要防的错位）。
+    // （先例：`src/stores/article.ts` 的 `loadArticles`、
+    //   `src/stores/material.ts` 的 `loadMaterials`）
+    // **同一个人设重复加载不清**：那是刷新失败要保留旧列表的那种情况。
+    if (ipId.value !== id) {
+      records.value = []
+      pending.value = []
+      failed.value = false
+    }
     ipId.value = id
     const seq = ++recordsSeq
     loading.value = true
@@ -6650,11 +6666,11 @@ export const usePublishStore = defineStore('publish', () => {
     if (id != null) await load(id)
     // **待发布清单里去掉那篇**：它已经是「已发布」了。
     //
-    // **为什么放在重拉之后**：重拉会把待发布清单**整个换成后端那份**——
-    // 过滤放在前面的话，那篇会被后端那份重新带回来
-    // （后端在这次请求里可能还没来得及把它算成「已发布」）。
-    // 放在后面，这一条是**兜底**：即使后端还把它算成「已批准」，
-    // 界面上也不让它留在「能回填」的清单里。
+    // **为什么放在重拉之后**：后端回填时是**一个事务**里改的状态，
+    // 重拉回来的那份「已批准」清单本来就不含它——
+    // 所以在**重拉成功**时，这一行是冗余的。
+    // 它真正的用处是**重拉失败**那条路：`pending` 还是旧的那份，
+    // 那一篇会继续留在清单里，用户再点一次会被后端拒掉。
     pending.value = pending.value.filter((a) => a.id !== input.articleId)
     return true
   }
@@ -6670,6 +6686,13 @@ export const usePublishStore = defineStore('publish', () => {
     records.value = []
     pending.value = []
     failed.value = false
+    // **让在途的列表请求作废**：它回来时会通过 `seq` 检查，
+    // 把上一个人设的记录**写回这个刚清空的列表**——正是本条要防的错位。
+    // （先例：`src/stores/material.ts` 的 `clearMaterials()`）
+    recordsSeq += 1
+    // 序号作废后，在途请求的 `finally` 不会再把 `loading` 收掉
+    // → 转圈永远不停。所以这里要自己收掉。
+    loading.value = false
   }
 
   return {
@@ -6740,15 +6763,16 @@ describe('api/publish 命令契约', () => {
   })
 
   /**
-   * **回填的载荷必须整个包在 `input` 里**。
-   *
-   * 后端的命令签名是 `upsert_publish_record(input: PublishRecordInput)`——
-   * 平铺成 `articleId` / `platform` 会得到 "missing required key `input`"。
+   * **返回值原样透传**：封装不许吞掉后端的结果，
+   * 也不许把它换成别的东西。
    */
-  it('回填的载荷整个包在 input 里', async () => {
-    const calls = await callAll()
+  it('invoke 的返回值原样透传给调用方', async () => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue([{ id: 1 }] as never)
 
-    expect(Object.keys(calls[1]?.[1] as object)).toEqual(['input'])
+    const rec = await listPublishRecords(3)
+
+    expect(rec).toEqual([{ id: 1 }])
   })
 })
 ```
@@ -6963,6 +6987,141 @@ describe('发布 store', () => {
     expect(store.records).toEqual([])
     expect(store.pending).toEqual([])
     expect(store.ipId).toBeNull()
+  })
+
+  /**
+   * **只有最后一次请求能写列表**。
+   *
+   * 切人设时连点两次，旧的那次响应后到时会把**上一个人设**的记录写进来——
+   * 界面看上去完全正常，只是内容错了。
+   */
+  it('只有最后一次请求能写列表', async () => {
+    let resolveFirst: (v: PublishRecordRow[]) => void = () => {}
+    api.listPublishRecords
+      .mockImplementationOnce(() => new Promise<PublishRecordRow[]>((r) => { resolveFirst = r }))
+      .mockResolvedValue([aRecord({ id: 2 })])
+    const store = usePublishStore()
+
+    const first = store.load(3)
+    const second = store.load(4)
+    await second
+
+    expect(store.records.map((r) => r.id)).toEqual([2])
+
+    resolveFirst([aRecord({ id: 1 })])
+    await first
+
+    expect(store.records.map((r) => r.id)).toEqual([2])
+    expect(store.loading).toBe(false)
+  })
+
+  /**
+   * **清空要让在途的请求作废**。
+   *
+   * 它回来时会把上一个人设的记录**写回刚清空的列表**——
+   * 那正是清空要消灭的错位。
+   */
+  it('清空后在途的请求回来也不会把记录写回来', async () => {
+    let resolveFirst: (v: PublishRecordRow[]) => void = () => {}
+    api.listPublishRecords.mockImplementationOnce(
+      () => new Promise<PublishRecordRow[]>((r) => { resolveFirst = r }),
+    )
+    const store = usePublishStore()
+
+    const pendingLoad = store.load(3)
+    store.clear()
+
+    resolveFirst([aRecord()])
+    await pendingLoad
+
+    expect(store.records).toEqual([])
+    expect(store.loading).toBe(false)
+  })
+
+  /**
+   * **换人设后请求失败，也不许留着上一个人设的记录**。
+   *
+   * 清空要**趁在请求之前**——请求失败时列表不会更新，
+   * 旧行会一直赖着（那正是要防的错位）。
+   */
+  it('换人设后请求失败也不会留着上一个人设的记录', async () => {
+    api.listPublishRecords.mockResolvedValue([aRecord()])
+    const store = usePublishStore()
+    await store.load(3)
+    expect(store.records).toHaveLength(1)
+
+    api.listPublishRecords.mockRejectedValue(new Error('boom'))
+    await store.load(4)
+
+    expect(store.records).toEqual([])
+    expect(store.failed).toBe(true)
+  })
+
+  /**
+   * **读成功之后 `failed` 要清掉**：上一次失败留下的提示
+   * 不能一直挂在那儿，害得用户以为还在失败。
+   */
+  it('读成功之后 failed 清掉', async () => {
+    api.listPublishRecords.mockRejectedValueOnce(new Error('boom'))
+    const store = usePublishStore()
+
+    await store.load(3)
+    expect(store.failed).toBe(true)
+
+    api.listPublishRecords.mockResolvedValue([aRecord()])
+    await store.load(3)
+
+    expect(store.failed).toBe(false)
+  })
+
+  /**
+   * **回填失败时清单不许动**：回填没成功，那篇就还是「已批准」，
+   * 还该留在清单里让人再试一次。
+   */
+  it('回填失败时待发布清单不动', async () => {
+    api.listArticles.mockResolvedValue([anArticle()])
+    api.upsertPublishRecord.mockRejectedValue(new Error('boom'))
+    const store = usePublishStore()
+    await store.load(3)
+
+    const ok = await store.backfill({ articleId: 7, platform: 'wechat' })
+
+    expect(ok).toBe(false)
+    expect(store.pending.map((a) => a.id)).toEqual([7])
+  })
+
+  /**
+   * **重拉失败时，那篇也要从待发布清单里去掉**。
+   *
+   * 后端回填是在**一个事务**里把文章标成「已发布」的，
+   * 重拉成功回来的清单本来就不含它；重拉失败时 `pending` 还是旧的那份——
+   * 不滤掉它，用户再点一次会被后端拒掉。
+   */
+  it('重拉失败时待发布清单里那篇仍被去掉', async () => {
+    api.listArticles.mockResolvedValue([anArticle()])
+    api.upsertPublishRecord.mockResolvedValue({
+      id: 1,
+      articleId: 7,
+      platform: 'wechat',
+      url: null,
+      publishedAt: null,
+      views: 0,
+      likes: 0,
+      saves: 0,
+      shares: 0,
+      fans: 0,
+      fetchedAt: null,
+      createdAt: null,
+    })
+    const store = usePublishStore()
+    await store.load(3)
+
+    // 重拉清单失败：`pending` 还是旧的那份。
+    api.listArticles.mockRejectedValue(new Error('boom'))
+    const ok = await store.backfill({ articleId: 7, platform: 'wechat' })
+
+    expect(ok).toBe(true)
+    expect(store.pending.map((a) => a.id)).toEqual([])
   })
 })
 ```

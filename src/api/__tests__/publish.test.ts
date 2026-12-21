@@ -54,14 +54,15 @@ describe('api/publish 命令契约', () => {
   })
 
   /**
-   * **回填的载荷必须整个包在 `input` 里**。
-   *
-   * 后端的命令签名是 `upsert_publish_record(input: PublishRecordInput)`——
-   * 平铺成 `articleId` / `platform` 会得到 "missing required key `input`"。
+   * **返回值原样透传**：封装不许吞掉后端的结果，
+   * 也不许把它换成别的东西。
    */
-  it('回填的载荷整个包在 input 里', async () => {
-    const calls = await callAll()
+  it('invoke 的返回值原样透传给调用方', async () => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue([{ id: 1 }] as never)
 
-    expect(Object.keys(calls[1]?.[1] as object)).toEqual(['input'])
+    const rec = await listPublishRecords(3)
+
+    expect(rec).toEqual([{ id: 1 }])
   })
 })

@@ -31,7 +31,13 @@ export const usePublishStore = defineStore('publish', () => {
    */
   let recordsSeq = 0
 
-  /** 界面上要显示的发布记录。 */
+  /**
+   * 界面上要显示的发布记录。
+   *
+   * **现在它与 `records` 等价**（还没有筛选条件）。
+   * 保留这一层是为了将来在 store 里做筛选（按平台、按时间），
+   * 页面只管读——与 `src/stores/task.ts` 的 `visibleTasks` 同一做法。
+   */
   const visibleRecords = computed(() => records.value)
 
   /**
@@ -44,6 +50,16 @@ export const usePublishStore = defineStore('publish', () => {
    * 而真相只是这一次刷新失败。
    */
   async function load(id: number): Promise<void> {
+    // **换人设就清空列表**：清空要**趁在请求之前**——
+    // 请求失败时列表不会更新，旧行会一直赖着（那正是要防的错位）。
+    // （先例：`src/stores/article.ts` 的 `loadArticles`、
+    //   `src/stores/material.ts` 的 `loadMaterials`）
+    // **同一个人设重复加载不清**：那是刷新失败要保留旧列表的那种情况。
+    if (ipId.value !== id) {
+      records.value = []
+      pending.value = []
+      failed.value = false
+    }
     ipId.value = id
     const seq = ++recordsSeq
     loading.value = true
@@ -82,11 +98,11 @@ export const usePublishStore = defineStore('publish', () => {
     if (id != null) await load(id)
     // **待发布清单里去掉那篇**：它已经是「已发布」了。
     //
-    // **为什么放在重拉之后**：重拉会把待发布清单**整个换成后端那份**——
-    // 过滤放在前面的话，那篇会被后端那份重新带回来
-    // （后端在这次请求里可能还没来得及把它算成「已发布」）。
-    // 放在后面，这一条是**兜底**：即使后端还把它算成「已批准」，
-    // 界面上也不让它留在「能回填」的清单里。
+    // **为什么放在重拉之后**：后端回填时是**一个事务**里改的状态，
+    // 重拉回来的那份「已批准」清单本来就不含它——
+    // 所以在**重拉成功**时，这一行是冗余的。
+    // 它真正的用处是**重拉失败**那条路：`pending` 还是旧的那份，
+    // 那一篇会继续留在清单里，用户再点一次会被后端拒掉。
     pending.value = pending.value.filter((a) => a.id !== input.articleId)
     return true
   }
@@ -102,6 +118,13 @@ export const usePublishStore = defineStore('publish', () => {
     records.value = []
     pending.value = []
     failed.value = false
+    // **让在途的列表请求作废**：它回来时会通过 `seq` 检查，
+    // 把上一个人设的记录**写回这个刚清空的列表**——正是本条要防的错位。
+    // （先例：`src/stores/material.ts` 的 `clearMaterials()`）
+    recordsSeq += 1
+    // 序号作废后，在途请求的 `finally` 不会再把 `loading` 收掉
+    // → 转圈永远不停。所以这里要自己收掉。
+    loading.value = false
   }
 
   return {
