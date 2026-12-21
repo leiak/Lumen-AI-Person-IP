@@ -418,6 +418,10 @@ async fn a_server_error_yields_a_chinese_message_without_the_server_text() {
         "错误文案应说清是模型服务那边出了故障、可以稍后再试，实际: {err}"
     );
     assert!(
+        err.contains("稍后"),
+        "错误文案要告诉用户可以稍后再试，实际: {err}"
+    );
+    assert!(
         !err.contains("upstream"),
         "服务端返回体的英文原文不许进错误文案，实际: {err}"
     );

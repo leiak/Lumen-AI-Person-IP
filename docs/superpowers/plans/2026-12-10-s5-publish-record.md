@@ -38,7 +38,7 @@
 | `domain/<实体>.rs` 的测试里有裸 SQL（造坏数据用） | 同上；「造坏数据」（坏 JSON、NULL 的尝试次数、昨天的时间戳）也收进 `test_support` | Task 2 |
 | 终审 P1-7：已受理的取消可能仍保住结果 | 取消标记在**落库前**再查一次 | Task 6 |
 | 终审 P1-9：用户主动取消的任务在任务中心显示成红色「失败」 | `task_run` 加 `cancelled` 状态（迁移 004）+ 任务行文案与配色分开 | Task 1 / 11 |
-| 终审 P2-15：模型服务报错只给状态码 | 按状态码写一组中文文案（401/403 查密钥、404 查模型名与端点、429 讲额度、5xx 讲稍后再试），英文原文仍只进 `tracing` | Task 9 |
+| 终审 P2-15：模型服务报错只给状态码 | 按状态码写一组中文文案（401/403 查密钥、402 讲余额、404 查模型名与端点、429 讲额度、5xx 讲稍后再试，其余走兜底分支），**每个状态码一条带独占关键词的文案**——跨分支换文案会被测试挡住；英文原文仍只进 `tracing` | Task 9 |
 | 终审 P2-16：错误响应体原样进日志 | 日志只留**前 N 个字符**的摘要，不记整段响应体 | Task 9 |
 | 终审 P2-17：`listening === mine` 守卫是死代码，用例名也不副实 | 删掉那行恒假的守卫；把用例改成它实际守的那条路径 | Task 12 |
 | 终审 P2-20：`hasChinese` 抄了多份 | 收进 `src/api/client.ts`，三处都从那里取 | Task 10 |
@@ -6031,62 +6031,111 @@ git commit -m "refactor(commands): 任务与密钥的公共 helper 归位；分�
     /// **为什么要这条**：用户看到「模型服务返回状态码 401」时
     /// **不知道该改什么**——改密钥？改模型名？改地址？
     /// 一句「状态码」把人挡在门外。
+    ///
+    /// **关键词要互斥**：每条文案各带一个**只有它自己**有的词——
+    /// 不然把 404 的文案换成 403 的，断言照样绿，
+    /// 「按状态码分流」就成了一句空话。
     #[test]
     fn the_error_message_tells_the_user_what_to_check() {
-        assert!(
-            error_message(401).contains("密钥"),
-            "401 要说清是密钥的事: {}",
-            error_message(401)
-        );
-        assert!(
-            error_message(403).contains("密钥"),
-            "403 要说清是密钥的事: {}",
-            error_message(403)
-        );
-        assert!(
-            error_message(404).contains("模型"),
-            "404 要说清是模型名或地址的事: {}",
-            error_message(404)
-        );
-        assert!(
-            error_message(429).contains("额度"),
-            "429 要说清是额度的事: {}",
-            error_message(429)
-        );
-        assert!(
-            error_message(503).contains("稍后"),
-            "5xx 要说清是稍后再试的事: {}",
-            error_message(503)
-        );
+        /// 每条文案一个**独占**的关键词。
+        const CASES: [(u16, &str); 11] = [
+            (400, "参数配置"),
+            (401, "设置里的密钥"),
+            (402, "余额"),
+            (403, "权限"),
+            (404, "找不到"),
+            (408, "等得太久"),
+            (413, "太长了"),
+            (422, "参数不合法"),
+            (429, "额度"),
+            (503, "出了故障"),
+            (418, "意外的结果"),
+        ];
+        for (code, keyword) in CASES {
+            let msg = error_message(code);
+            assert!(
+                msg.contains(keyword),
+                "{code} 的文案要说清是「{keyword}」的事: {msg}"
+            );
+            // **别人的关键词不许出现在这条里**：
+            // 不然换个分支也照样过，分流就白做了。
+            for (other_code, other_keyword) in CASES {
+                if other_code == code {
+                    continue;
+                }
+                assert!(
+                    !msg.contains(other_keyword),
+                    "{code} 的文案里混进了 {other_code} 的关键词「{other_keyword}」: {msg}"
+                );
+            }
+        }
     }
+```
 
+```rust
     /// **文案里不许出现英文原文**。
     ///
     /// **为什么要这条**：服务端返回的英文报错**只该进日志**——
     /// 漏到界面上既看不懂也不是我们的问题。
+    ///
+    /// **不许是空串**：空串里没有英文，断言照样过——
+    /// 那等于「报错什么都不说」。
+    ///
+    /// **兜底那一支也要过**：418 落在 `_` 分支上，
+    /// 而那一支最容易被人写成一句英文。
     #[test]
     fn the_error_message_is_chinese_only() {
-        for code in [400, 401, 403, 404, 408, 429, 500, 502, 503, 504] {
+        for code in [400, 401, 402, 403, 404, 408, 413, 418, 422, 429, 500, 502, 503, 504] {
             let msg = error_message(code);
+            assert!(!msg.is_empty(), "{code} 的文案不许是空串");
             assert!(
                 !msg.chars().any(|c| c.is_ascii_alphabetic()),
                 "{code} 的文案里有英文: {msg}"
             );
         }
     }
+```
 
+```rust
     /// **日志只留前 N 个字符**——响应体可能有几十万字。
+    ///
+    /// **边界也要钉**：正好到上限的**一个字都不许动**，
+    /// 超一个字的才截——这两条分支不测，
+    /// 有人把 `<=` 写成 `<`，测试照样绿。
     #[test]
     fn the_log_summary_is_truncated() {
+        // 正好到上限：原样返回，一个字都不动。
+        let exact = "x".repeat(LOG_SUMMARY_CHARS);
+        assert_eq!(log_summary(&exact), exact, "正好到上限的正文不该动");
+        // 超一个字符：截到上限（上限含省略号本身）。
+        let over = "x".repeat(LOG_SUMMARY_CHARS + 1);
+        let summary = log_summary(&over);
+        assert_eq!(
+            summary.chars().count(),
+            LOG_SUMMARY_CHARS,
+            "超限的正文要截到上限（含省略号）"
+        );
+        assert!(summary.ends_with('…'), "截断要留个记号: {summary}");
+        // 空串：空还是空。
+        assert_eq!(log_summary(""), "", "空串别变成省略号");
+        // 汉字按**字**算，不是按**字节**算。
+        let zh = "字".repeat(300);
+        assert_eq!(
+            log_summary(&zh).chars().count(),
+            LOG_SUMMARY_CHARS,
+            "要按字算不是按字节算"
+        );
+        // 长正文：摘要不许超上限。
         let long = "x".repeat(10_000);
         let summary = log_summary(&long);
         assert!(
-            summary.chars().count() <= 200,
-            "摘要不许超过 200 个字符，实际 {}",
+            summary.chars().count() <= LOG_SUMMARY_CHARS,
+            "摘要不许超过 {} 个字符，实际 {}",
+            LOG_SUMMARY_CHARS,
             summary.chars().count()
         );
         assert!(summary.contains("…"), "截断要留个记号: {summary}");
-    }
+    
 ```
 
 - [ ] **Step 2：写实现**
@@ -6114,9 +6163,9 @@ const LOG_SUMMARY_CHARS: usize = 200;
 ///
 /// **截断要留个记号**（`…`）：不然看日志的人会以为那就是全部。
 ///
-/// **不开 `pub`**：只在 `infra/llm.rs` 内部用，
-/// 免得随手扩大 crate 的公开 API 面。
-pub(crate) fn log_summary(body: &str) -> String {
+/// **只在本模块里用**：不写 `pub`/`pub(crate)`，
+/// crate 里的别的模块也用不到它——免得随手把 crate 的 API 面撑大。
+fn log_summary(body: &str) -> String {
     let total = body.chars().count();
     if total <= LOG_SUMMARY_CHARS {
         return body.to_string();
@@ -6130,18 +6179,26 @@ pub(crate) fn log_summary(body: &str) -> String {
 ///
 /// **为什么按状态码分**：同一个「模型服务报错」，
 /// 用户要改的东西完全不同——401 是密钥、404 是模型名或地址、
-/// 429 是额度、5xx 是等服务方。一句「状态码 401」把人挡在门外。
+/// 429 是额度、5xx 是服务方自己的事。一句「状态码 401」把人挡在门外。
+///
+/// **402 单列**：国内 OpenAI 兼容网关（one-api、DeepSeek、智谱这些）
+/// 在**余额不足**时普遍返回 402——它**不是** 5xx。
+/// 落进兜底分支的话，用户会被引去改模型名和接口地址，
+/// 而真实原因是**服务端的账务**——照着改到天荒地老也改不对。
 ///
 /// **英文原文只进日志**，不进这里。
 ///
-/// **不开 `pub`**：只在 `infra/llm.rs` 内部用。
-pub(crate) fn error_message(status: u16) -> String {
+/// **只在本模块里用**：不写 `pub`/`pub(crate)`。
+fn error_message(status: u16) -> String {
     match status {
         400 => "模型服务拒绝了这次请求，请检查模型名与参数配置".to_string(),
         401 => "模型服务的密钥不对，请检查设置里的密钥".to_string(),
+        402 => "模型服务的余额不足，请到模型服务方充值后重试".to_string(),
         403 => "模型服务拒绝了这次访问，请检查密钥的权限".to_string(),
         404 => "模型服务找不到这个模型或地址，请检查模型名与接口地址".to_string(),
         408 => "模型服务等得太久，请稍后再试".to_string(),
+        413 => "提交给模型服务的内容太长了，请减少内容后重试".to_string(),
+        422 => "模型服务认为参数不合法，请检查模型名与请求内容".to_string(),
         429 => "模型服务的调用额度用完了，请稍后再试或调整额度设置".to_string(),
         500..=599 => "模型服务出了故障，请稍后再试".to_string(),
         _ => "模型服务返回了意外的结果，请检查模型名与接口地址".to_string(),
@@ -6159,12 +6216,18 @@ pub(crate) fn error_message(status: u16) -> String {
             //
             // **只留摘要**：响应体可能几十万字，原样写进日志
             // 一次失败就能把日志文件撑爆（终审 P2-16）。
+            //
+            // **内存里仍是完整的响应体**：截断只发生在**写日志那一步**——
+            // 读的时候还是整段读进来的。
             let detail = resp.text().await.unwrap_or_default();
             let summary = log_summary(&detail);
+            // **两个字段不是一个口径**：`body` 是**摘要**（最多 200 字），
+            // `body_chars` 是**截之前**原响应体的字数（可能几十万）——
+            // 看日志的人别把 `body_chars` 当成 `body` 的长度。
             tracing::warn!(
                 status = status.as_u16(),
                 body = %summary,
-                body_len = detail.chars().count(),
+                body_chars = detail.chars().count(),
                 "模型服务返回错误"
             );
             // **给用户一句能照着改的中文**，不是光一个状态码（终审 P2-15）。
@@ -6177,21 +6240,16 @@ pub(crate) fn error_message(status: u16) -> String {
 **它现在断言的是旧文案**（「模型服务返回状态码 500」）——
 文案改了它就会红，而它红的**不是**因为改错了，是**因为它钉的是旧文案**。
 
-原来那条：
-
-```rust
-    assert!(
-        err.contains("模型服务返回状态码 500"),
-        "错误文案应为中文并带上状态码，实际: {err}"
-    );
-```
-
-改成：
+改成（**两条都要**——一条钉「出了故障」，一条钉「稍后再试」）：
 
 ```rust
     assert!(
         err.contains("模型服务出了故障"),
         "错误文案应说清是模型服务那边出了故障、可以稍后再试，实际: {err}"
+    );
+    assert!(
+        err.contains("稍后"),
+        "错误文案要告诉用户可以稍后再试，实际: {err}"
     );
 ```
 
@@ -6206,13 +6264,17 @@ cd src-tauri && cargo test -j 1
 cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 ```
 
-**变异验证**（四条）：
+**变异验证**（九条）：
 
-1. 把 `error_message` 的 `401` 分支改回 `"模型服务返回状态码 401"` → `the_error_message_tells_the_user_what_to_check` 必须**红**。
-2. 把 `log_summary` 里的 `.take(LOG_SUMMARY_CHARS - 1)` 去掉 → `the_log_summary_is_truncated` 必须**红**。
+1. `error_message` 的 `401` 分支改回 `"模型服务返回状态码 401"` → `the_error_message_tells_the_user_what_to_check` 必须**红**。
+2. 把 404 分支的文案换成 403 的（`"模型服务拒绝了这次访问，请检查密钥的权限"`）→ `the_error_message_tells_the_user_what_to_check` 必须**红**（独占关键词守着）。
 3. 把 `error_message` 里某个中文词换成英文（比如「密钥」→「key」）→ `the_error_message_is_chinese_only` 必须**红**。
-4. 把 `log_summary` 里的 `- 1` 去掉（也就是先截满 200 字再补 `…`）→ `the_log_summary_is_truncated` **也必须红**——
-   这是「摘要 201 字、超出自己定的上限」那个坑，必须钉住。
+4. 把 `_` 兜底分支改成空串 `""` → `the_error_message_is_chinese_only` 必须**红**（空串不许放过）。
+5. 把 `log_summary` 里的 `.take(LOG_SUMMARY_CHARS - 1)` 那个截断去掉 → `the_log_summary_is_truncated` 必须**红**。
+6. 把 `log_summary` 里的 `- 1` 去掉（先截满 200 字再补 `…`）→ `the_log_summary_is_truncated` **也必须红**（201 字那个坑）。
+7. 把 `log_summary` 里的 `total <= LOG_SUMMARY_CHARS` 改成 `total < LOG_SUMMARY_CHARS` → `the_log_summary_is_truncated` 必须**红**（正好 200 字那条分支）。
+8. 把 `log_summary` 改成按**字节**截（`String::from_utf8_lossy(&body.as_bytes()[..LOG_SUMMARY_CHARS - 1])`）→ `the_log_summary_is_truncated` 必须**红**（按字算不是按字节算）。
+9. 把 5xx 的文案改成 `"模型服务出了故障"`（去掉「请稍后再试」）→ `src-tauri/tests/llm_client.rs` 里那条集成测试必须**红**。
 
 **用 `cp` 备份还原，`diff` 逐字一致，不许 `git checkout --`，不许删断言。**
 
