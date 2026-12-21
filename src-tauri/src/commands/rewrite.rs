@@ -88,8 +88,9 @@ pub fn variant_chunk(
 /// **注意护栏的边界**：编译期只挡住**调用点**写反；
 /// 两个 sink **内部**取裸值时（`ids.task_id.0` / `ids.article_id.0`）
 /// 又都是 `i64`——那里写反编译器照样不管，
-/// **靠 `the_chunk_sink_carries_the_command_arguments` 与
-/// `the_ready_sink_carries_the_command_arguments` 两条单测钉住**。
+/// **靠 `the_chunk_sink_carries_the_ids_it_was_given`、
+/// `the_ready_sink_carries_the_ids_it_was_given` 与
+/// `the_ready_payload_carries_the_ids_it_was_given` 三条单测钉住**。
 ///
 /// **写反的后果**：平台版本的分片事件带着**别的文章的 id** 发出去，
 /// 前端按 `article_id` 分流，这一版就**被拼到别的文章的卡片上**——
@@ -98,11 +99,11 @@ pub fn variant_chunk(
 #[derive(Clone, Copy)]
 pub(crate) struct VariantIds {
     /// 任务 id。**类型与文章 id 不同**——写不反。
-    pub task_id: TaskId,
+    pub(crate) task_id: TaskId,
     /// 文章 id。**类型与任务 id 不同**——写不反。
-    pub article_id: ArticleId,
+    pub(crate) article_id: ArticleId,
     /// 目标平台。
-    pub platform: Platform,
+    pub(crate) platform: Platform,
 }
 
 /// 任务 id。**只用于 [`VariantIds`]**。
@@ -123,7 +124,13 @@ pub(crate) struct ArticleId(pub i64);
 /// **没有护栏的时候，这个 bug 只在真机上前端才看得出来。**
 ///
 /// **id 收成 [`VariantIds`]**：位置参数写反了编译器不管（两个都是 `i64`），
-/// 收成具名结构体、且两个 id **各用一种类型**之后，写反在**编译期**就过不去了。
+/// 收成具名结构体、且两个 id **各用一种类型**之后，
+/// **在拼这个结构的调用点上**写反在**编译期**就过不去了。
+///
+/// **注意护栏的边界**：编译期只挡住**调用点**写反；
+/// 本函数**内部**取裸值时（`ids.task_id.0` / `ids.article_id.0`）
+/// 又都是 `i64`——那里写反编译器照样不管，
+/// **靠 `the_chunk_sink_carries_the_ids_it_was_given` 一条单测钉住**。
 pub(crate) fn variant_chunk_sink(
     ids: VariantIds,
     emit: impl Fn(VariantChunk) + Send + Sync + 'static,
@@ -177,6 +184,29 @@ pub fn variant_ready(
         platform,
         variant,
     }
+}
+
+/// 用 [`VariantIds`] 造完成回执。**纯函数**。
+///
+/// **为什么要有这一层**：回执载荷里的两个 id **原来是在任务体里
+/// 拆回裸 `i64` 再手写的**——两个位置参数都是 `i64`，
+/// 写反了编译器不管、单测也管不着，
+/// 而前端**两条通道都按 `article_id` 分流**：
+/// 回执里的 id 对不上，这一版会被**丢掉**（卡片上什么都没有），
+/// 界面**不报任何错**。
+///
+/// **从 `VariantIds` 取**：两个 id 各自带着自己的类型进来，
+/// 这里只负责把它们**还原成裸值**（载荷的形状是线上契约）——
+/// 写反的那一行由 `the_ready_payload_carries_the_ids_it_was_given` 钉住。
+fn variant_ready_with(ids: VariantIds, variant: PlatformVariant) -> VariantReady {
+    variant_ready(
+        // **这里拆回裸 `i64`**：载荷的形状是线上契约，
+        // 新类型只管「这两个 id 别写反」，到了载荷边界就得还原。
+        ids.task_id.0,
+        ids.article_id.0,
+        ids.platform,
+        variant,
+    )
 }
 
 /// 跑平台改写的任务体，**panic 也不丢终态进度**。
@@ -633,7 +663,7 @@ async fn run_rewrite_job(
         variant.word_count
     );
     let written = write_task_result(&pool, task_id, task_run::STATUS_SUCCESS, &task_message).await;
-    ready_sink(&variant_ready(task_id, article_id, platform, variant));
+    ready_sink(&variant_ready_with(ids, variant));
     let progress_message = if written {
         "平台版本已生成".to_string()
     } else {
@@ -1116,13 +1146,17 @@ mod tests {
         );
     }
 
-    /// **分片事件里的 id 必须就是命令入参那三个**。
+    /// **出口拿到的 id 原样发出去**。
     ///
     /// **为什么要这条**：闭包捕获的三个数写错了编译器不管，
     /// 而前端**靠 id 分流**——id 错了，那一版会被拼到**别的文章**的卡片上，
     /// 看起来还挺正常，界面不会报任何错。
+    ///
+    /// **这条守的是哪一段**：出口**拿到什么就发什么**。
+    /// 「命令那一步把哪个变量塞进哪个字段」**不在这一条的射程里**——
+    /// 那一段由**编译期**（两个 id 各用一种类型）守着。
     #[test]
-    fn the_chunk_sink_carries_the_command_arguments() {
+    fn the_chunk_sink_carries_the_ids_it_was_given() {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<VariantChunk>::new()));
         let sink = variant_chunk_sink(
             VariantIds {
@@ -1140,20 +1174,24 @@ mod tests {
 
         let chunks = seen.lock().expect("锁").clone();
         assert_eq!(chunks.len(), 1, "应该只有一片: {chunks:?}");
-        assert_eq!(chunks[0].task_id, 11, "task id 必须是命令入参那个");
-        assert_eq!(chunks[0].article_id, 7, "文章 id 必须是命令入参那个");
-        assert_eq!(chunks[0].platform, Platform::Zhihu, "平台必须是命令入参那个");
+        assert_eq!(chunks[0].task_id, 11, "task id 必须是出口拿到的那个");
+        assert_eq!(chunks[0].article_id, 7, "文章 id 必须是出口拿到的那个");
+        assert_eq!(chunks[0].platform, Platform::Zhihu, "平台必须是出口拿到的那个");
         assert_eq!(chunks[0].delta, "片段");
         assert!(!chunks[0].done, "中间的分片不是最后一片");
     }
 
-    /// **回执出口里的 id 必须也是命令入参那三个**。
+    /// **出口拿到的 id 原样发出去**。
     ///
     /// **为什么要这条**：前端**两条通道都按 `article_id` 分流**
     /// ——中途分片对不上就丢弃，回执对不上就把这一版丢掉。
     /// id 写错了，界面**不报任何错**，只是卡片上什么都没有。
+    ///
+    /// **这条守的是哪一段**：出口**拿到什么就发什么**。
+    /// 「命令那一步把哪个变量塞进哪个字段」**不在这一条的射程里**——
+    /// 那一段由**编译期**（两个 id 各用一种类型）守着。
     #[test]
-    fn the_ready_sink_carries_the_command_arguments() {
+    fn the_ready_sink_carries_the_ids_it_was_given() {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(VariantChunk, VariantReady)>::new()));
         let sink = variant_ready_sink(
             VariantIds {
@@ -1179,13 +1217,42 @@ mod tests {
         let all = seen.lock().expect("锁").clone();
         assert_eq!(all.len(), 1, "应该只有一次回执: {all:?}");
         let (chunk, ready) = &all[0];
-        assert_eq!(chunk.task_id, 11, "task id 必须是命令入参那个");
-        assert_eq!(chunk.article_id, 7, "文章 id 必须是命令入参那个");
-        assert_eq!(chunk.platform, Platform::Zhihu, "平台必须是命令入参那个");
+        assert_eq!(chunk.task_id, 11, "task id 必须是出口拿到的那个");
+        assert_eq!(chunk.article_id, 7, "文章 id 必须是出口拿到的那个");
+        assert_eq!(chunk.platform, Platform::Zhihu, "平台必须是出口拿到的那个");
         assert!(chunk.done, "这条是终态分片");
-        assert_eq!(ready.task_id, 11, "回执的 task id 必须是命令入参那个");
-        assert_eq!(ready.article_id, 7, "回执的文章 id 必须是命令入参那个");
-        assert_eq!(ready.platform, Platform::Zhihu, "回执的平台必须是命令入参那个");
+        assert_eq!(
+            ready.variant.content_md, "正文",
+            "回执载荷要原样透传，不许被出口改写"
+        );
+    }
+
+    /// **回执载荷里的 id 必须就是出口拿到的那个**。
+    ///
+    /// **为什么要这条**：回执载荷原来是在任务体里拆成裸 `i64` 手写的，
+    /// 写反了编译器不管——而前端**按 `article_id` 分流**，
+    /// id 对不上就把这一版丢掉，界面**不报任何错**。
+    #[test]
+    fn the_ready_payload_carries_the_ids_it_was_given() {
+        let ids = VariantIds {
+            task_id: TaskId(11),
+            article_id: ArticleId(7),
+            platform: Platform::Zhihu,
+        };
+        let v = PlatformVariant {
+            platform: Platform::Zhihu,
+            title: "标题".into(),
+            content_md: "正文".into(),
+            word_count: 2,
+            created_at: "2026-12-14 10:00:00".into(),
+        };
+
+        let r = variant_ready_with(ids, v.clone());
+
+        assert_eq!(r.task_id, 11, "task id 必须是出口拿到的那个");
+        assert_eq!(r.article_id, 7, "文章 id 必须是出口拿到的那个");
+        assert_eq!(r.platform, Platform::Zhihu, "平台必须是出口拿到的那个");
+        assert_eq!(r.variant, v, "版本内容要原样带上");
     }
 
     #[test]

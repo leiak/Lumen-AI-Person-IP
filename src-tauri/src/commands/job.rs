@@ -246,13 +246,14 @@ pub(crate) async fn create_generate_task(
     start_task(pool, job_name, ctx).await
 }
 
-/// 给任务收尾：**失败路径**专用——写任务行 + 发终态进度。
+/// 给任务收尾：**非成功路径**专用（失败与取消）——写任务行 + 发终态进度。
 ///
 /// **任务行**是错误文案（半角「: 」）；**进度文案不嵌错误详情**
 /// （原因去任务中心看），所以两句话是分开的两个参数。
 ///
 /// **成功路径不走这里**：成功要先发完成回执再发终态进度，
-/// 顺序由生成任务体自己排（见 `commands/article.rs` 的 `run_generate_job`）。
+/// 顺序由**两个任务体各自排**（见 `commands/article.rs` 的 `run_generate_job_with`
+/// 与 `commands/rewrite.rs` 的 `run_rewrite_job`）。
 ///
 /// **`job_name` 是进度事件的 job 名**：整篇生成传 `JOB_GENERATE`，
 /// 平台改写传 `JOB_REWRITE`（见 `commands/rewrite.rs`）。
@@ -285,8 +286,11 @@ pub(crate) async fn finish_task(
 ///
 /// 返回 `true` = 写进去了；`false` = 写失败了（已尽力把任务标成失败）。
 ///
-/// **`pub(crate)`**：平台改写（`commands/rewrite.rs`）也要写任务行，
-/// 成功路径的「先写任务行、再发回执」这个顺序由**同一个函数**保证。
+/// **`pub(crate)`**：平台改写（`commands/rewrite.rs`）也要写任务行。
+///
+/// **本函数只管「写任务行」这一步**：成功路径的「先写任务行、再发回执」
+/// 这个顺序由**两个任务体各自排**（`commands/article.rs` 的 `run_generate_job_with`
+/// 与 `commands/rewrite.rs` 的 `run_rewrite_job`）——**不是本函数保证的**。
 pub(crate) async fn write_task_result(
     pool: &DbPool,
     task_id: i64,
