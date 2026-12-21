@@ -45,8 +45,8 @@
 | 终审 P2-21：任务中心不自动刷新 | 页面可见时每 5 秒轮询，切走就停 | Task 11 |
 | 终审 P2-23：正文末尾的 Markdown 硬换行会被 trim 掉 | trim 改成**只去首尾换行、保留行尾空格**——**上游的 `split_title_content`（`domain/generate.rs`）与下游的 `parse_variant`（`domain/rewrite.rs`）两处都要改**：上游那处是真凶，只改下游等于什么都没改 | Task 7 |
 | 平台改写写回时没有「文章已修改」的守卫 | 参照 `rewrite_section` 的选区陈旧比对：在写回事务里**逐字比对标题与正文**（不比 `updated_at`——它只有秒级精度），不一致就拒绝写回并提示「文章已修改，请重新发起改写」 | Task 7 |
-| 命令层公共 helper 的归属 | `finish_task` / `write_task_result` / `emit_terminal_progress` / `create_generate_task` 搬进 `commands/job.rs`；`api_key` 搬进 `commands/settings.rs` | Task 8 |
-| 命令层分片闭包里的 id 传递没有护栏 | 在 IPC 契约测试里断言分片事件里的 `taskId`/`articleId`/`platform` 与命令入参一致 | Task 8 |
+| 命令层公共 helper 的归属 | `finish_task` / `write_task_result` / `write_task_result_with` / `emit_terminal_progress` / `create_generate_task` 搬进 `commands/job.rs`（`write_task_result_with` 是私有的，也一起搬）；`api_key` 搬进 `commands/settings.rs` | Task 8 |
+| 命令层分片闭包里的 id 传递没有护栏 | 在 `commands/rewrite.rs` 的单元测试里断言分片事件里的 `taskId`/`articleId`/`platform` 与命令入参一致 | Task 8 |
 | 质检面板右上角的标签不区分「未检查」 | **本切片不改**——S5 不动质检面板（挂在「下一个动质检面板的切片」） | — |
 | 终审 P2-22：`Platform` 反序列化没有未知值兜底 | **今天不可达**——现在只写四个平台。S5 不扩平台 → 不改 | — |
 | 终审 P2-24：日志护栏把 crate 名硬编码成 `tracing` | **不改依赖名就不必改**——本切片不动 `Cargo.toml` 的依赖名 | — |
@@ -100,7 +100,7 @@
 | `src-tauri/src/domain/mod.rs` | Modify | 加 `pub mod publish_record;` |
 | `src-tauri/src/commands/publish.rs` | Create | 3 个命令（回填 / 列表 / 批准） |
 | `src-tauri/src/commands/article.rs` | Modify | 5 个 helper 搬走；取消语义改成 `cancelled` |
-| `src-tauri/src/commands/job.rs` | Modify | 接收 4 个 helper |
+| `src-tauri/src/commands/job.rs` | Modify | 接收 5 个 helper + 3 条测试 |
 | `src-tauri/src/commands/settings.rs` | Modify | 接收 `api_key` |
 | `src-tauri/src/commands/rewrite.rs` | Modify | import 跟着改；分片闭包的 id 传递 |
 | `src-tauri/src/commands/mod.rs` | Modify | 加 `pub mod publish;` |
@@ -5041,8 +5041,7 @@ git commit -m "docs(rewrite): 订正 snapshot_of 的调用点说法；登记两�
 - Modify: `src-tauri/src/commands/job.rs`（接收 5 个 helper + 3 条测试）
 - Modify: `src-tauri/src/commands/settings.rs`（接收 `api_key`）
 - Modify: `src-tauri/src/commands/article.rs`（helper 搬走；改 import）
-- Modify: `src-tauri/src/commands/rewrite.rs`（改 import）
-- Modify: `src-tauri/src/commands/rewrite.rs`（分片闭包抽成可单测的函数）
+- Modify: `src-tauri/src/commands/rewrite.rs`（改 import；分片闭包抽成可单测的函数）
 
 **两个主题**：
 
