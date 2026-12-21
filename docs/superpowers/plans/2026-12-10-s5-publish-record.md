@@ -8394,8 +8394,9 @@ git commit -m "feat(publish): 发布管理页做成真的；创作台加批准�
           // **这里不需要清 `listening`**：作废分支只可能在 `stopListening()`
           // 之后到达（`listenGeneration` 只在那里 bump），而 `stopListening()`
           // 末尾已经把 `listening` 清成 null 了——
-          // 此刻 `listening` 里装的是**后来那次**的 promise，不是自己那个。
-          // 那行 `listening === mine` 恒为 false，是**恒假的死代码**（终审 P2-17）。
+          // 此刻它要么是 **null**（清掉之后还没人重订），要么是**后来那次**的
+          // promise；两种情况都不是自己那个。
+          // 所以原先那行 `listening === mine` 恒为 false，是**恒假的死代码**（终审 P2-17）。
           return false
         }
 ```
@@ -8408,11 +8409,50 @@ git commit -m "feat(publish): 发布管理页做成真的；创作台加批准�
         if (gen !== listenGeneration) {
           for (const u of unsubs) u()
           // **这里不需要清 `listening`**：与 `stores/article.ts` 同一道理——
-          // 此刻 `listening` 里装的是**后来那次**的 promise，
-          // 那行 `listening === mine` 恒为 false（终审 P2-17）。
+          // `listenGeneration` 只在 `stopListening()` 里 bump，而那里末尾会把
+          // `listening` 清成 null；此刻它要么是 **null**（清掉之后还没人重订），
+          // 要么是**后来那次**的 promise，两种情况都不是自己那个。
+          // 所以原先那行 `listening === mine` 恒为 false（终审 P2-17）。
           return false
         }
 ```
+
+**顺带把「bump 必须与清缓存成对」这条约束落到 bump 点上**（复审加的）：
+
+`src/stores/article.ts` 的 `stopListening()`：
+
+- Modify: `src/stores/article.ts`
+
+```ts
+  function stopListening(): void {
+    // **bump 必须与 `listening = null` 成对**：作废分支不再兜底
+    // （终审 P2-17 已把那行恒假的守卫删了）——
+    // 只 bump 不清缓存、且**若 bump 时那次订阅还在途**的话，
+    // `listening` 里会留着一个已经 resolve(false) 的 promise，
+    // 之后每次 `ensureListening()` 都 `await` 它、恒返回 false，
+    // 用户再点「生成」／「重写」**什么也不发生、连报错都没有**。
+    listenGeneration += 1
+```
+
+`src/stores/variant.ts` 的 `stopListening()`：
+
+- Modify: `src/stores/variant.ts`
+
+```ts
+  function stopListening(): void {
+    // **bump 必须与 `listening = null` 成对**：作废分支不再兜底
+    // （终审 P2-17 已把那行恒假的守卫删了）——
+    // 只 bump 不清缓存、且**若 bump 时那次订阅还在途**的话，
+    // `listening` 里会留着一个已经 resolve(false) 的 promise，
+    // 之后每次 `ensureListening()` 都 `await` 它、恒返回 false，
+    // 用户再点「改写」**什么也不发生、连报错都没有**。
+    listenGeneration += 1
+```
+
+**为什么**：删掉那行恒假的守卫之后，「作废分支不再兜底」这件事**只写在作废分支里**——
+将来有人新增一处 bump 却忘了清 `listening`，症状是「用户再点「生成」什么也不发生、
+连报错都没有」，而那条说明在作废分支里，**读它的人未必会想到自己正要写的那处 bump**。
+把约束落到 bump 点上，才是对着「要写新代码的人」说话。
 
 **失败分支里的那一行**（`if (results.some(...))` 那个分支里的
 `if (listening === mine) listening = null`）**不许删**——那一行是**活的**：
@@ -8443,8 +8483,11 @@ git commit -m "feat(publish): 发布管理页做成真的；创作台加批准�
   /**
    * **早先那次订阅作废时，不许把后来那次的订阅缓存冲掉。**
    *
-   * `listening` 缓存的是「在途的订阅动作」。作废分支原来**无条件**把它置 null，
+   * `listening` 缓存的是「在途的订阅动作」。**失败分支**原来**无条件**把它置 null
+   * （早先是裸的 `listening = null`，后来才加上「只有自己仍是当前那一次」的守卫），
    * 而它并不知道此刻 `listening` 里装的已经不是自己那个 promise 了。
+   * 作废分支里那行 `listening === mine` 是从失败分支抄过来的，
+   * 在那边是**活的**、在这边是**恒假的**。
    *
    * 后果：后来那次（在途的）订阅被冲掉 → 再点一次「生成」就**又订一遍** →
    * 两套监听器同时活着 → 同一条流式分片被两个 handler 各拼一次 → **正文变成双份**。
@@ -8460,7 +8503,17 @@ git commit -m "feat(publish): 发布管理页做成真的；创作台加批准�
    */
 ```
 
-**用例体一个字不改**——它守的就是「作废分支不许冲掉后来那次的缓存」。
+**断言一个字不改**——它守的就是「作废分支不许冲掉后来那次的缓存」。
+
+**用例体里那行内联注释要改**（复审加的）：原来写「第 0 次里「ready」那个订阅会失败」，
+与上面「走的是作废分支——**不是**失败分支」并列摆着像自相矛盾——
+两句都真，但要点明那个失败是**故意的**：
+
+```ts
+    // **三次订阅尝试**，各自一道闸门。
+    // 第 0 次里「ready」那个订阅**故意**失败——这一路同时踩「失败」与「作废」，
+    // 但走的是**作废**分支（作废判定排在失败判定前面）。
+```
 
 - [ ] **Step 3：跑门禁 + 变异验证**
 
