@@ -5470,7 +5470,8 @@ grep -rn "create_generate_task\|finish_task\|write_task_result\|emit_terminal_pr
 /// **编译期**就过不去了。
 ///
 /// **注意护栏的边界**：编译期只挡住**调用点**写反；
-/// 两个 sink **内部**取裸值时（`ids.task_id.0` / `ids.article_id.0`）
+/// 两个 sink 与 `variant_ready_with` **内部**取裸值时
+/// （`ids.task_id.0` / `ids.article_id.0`）
 /// 又都是 `i64`——那里写反编译器照样不管，
 /// **靠 `the_chunk_sink_carries_the_ids_it_was_given`、
 /// `the_ready_sink_carries_the_ids_it_was_given` 与
@@ -5491,10 +5492,85 @@ pub(crate) struct VariantIds {
 }
 ```
 
+```rust
+/// 任务 id。**只用于 [`VariantIds`]**。
+#[derive(Clone, Copy)]
+pub(crate) struct TaskId(pub i64);
+```
+
+```rust
+/// 文章 id。**只用于 [`VariantIds`]**。
+#[derive(Clone, Copy)]
+pub(crate) struct ArticleId(pub i64);
+```
+
+```rust
+/// 构造平台改写的**分片出口**。
+///
+/// **抽成函数是为了能单测**：闭包捕获的 `task_id` / `article_id` / `platform`
+/// **写错了编译器不管**——它们只是被 move 进去的三个数。
+/// 而写错了的后果是「分片事件带着别的文章的 id」——
+/// 前端会把这一版拼到**别的文章**的卡片上（那一版看起来还挺正常）。
+///
+/// **没有护栏的时候，这个 bug 只在真机上前端才看得出来。**
+///
+/// **id 收成 [`VariantIds`]**：位置参数写反了编译器不管（两个都是 `i64`），
+/// 收成具名结构体、且两个 id **各用一种类型**之后，
+/// **在拼这个结构的调用点上**写反在**编译期**就过不去了。
+///
+/// **注意护栏的边界**：编译期只挡住**调用点**写反；
+/// 本函数**内部**取裸值时（`ids.task_id.0` / `ids.article_id.0`）
+/// 又都是 `i64`——那里写反编译器照样不管，
+/// **靠 `the_chunk_sink_carries_the_ids_it_was_given` 一条单测钉住**。
+pub(crate) fn variant_chunk_sink(
+    ids: VariantIds,
+    emit: impl Fn(VariantChunk) + Send + Sync + 'static,
+) -> ChunkSink {
+    Arc::new(move |delta: &str| {
+        emit(variant_chunk(
+            // **这里拆回裸 `i64`**：载荷的形状是**线上契约**
+            // （`variant_chunk` 的形参是 `i64`，`tests/stream_contract.rs`
+            // 的 fixture 钉着）。新类型只在**命令层内部**用来防写反，
+            // 到了载荷边界就必须还原成裸值。
+            ids.task_id.0,
+            ids.article_id.0,
+            ids.platform,
+            delta,
+            false,
+        ));
+    })
+}
+```
+
+```rust
+/// 构造平台改写的**回执出口**（连同那条终态分片）。
+///
+/// **为什么要抽**：跟 [`variant_chunk_sink`] 同一个理由——
+/// 三个值手写进闭包，写错了编译器不管。
+///
+/// **终态分片与回执一起发**：前端两条通道**都按 `article_id` 分流**——
+/// 哪一条带错了 id，那一版都会被丢掉。
+pub(crate) fn variant_ready_sink(
+    ids: VariantIds,
+    emit: impl Fn(VariantChunk, VariantReady) + Send + Sync + 'static,
+) -> VariantReadySink {
+    Arc::new(move |ready: &VariantReady| {
+        emit(
+            // **拆回裸 `i64`**：理由同 `variant_chunk_sink`——
+            // 载荷的形状是线上契约，新类型只管命令层内部。
+            variant_chunk(ids.task_id.0, ids.article_id.0, ids.platform, "", true),
+            ready.clone(),
+        );
+    })
+}
+```
+
 > **`variant_chunk` / `variant_ready` 的签名不许动**：它们是**跨语言契约**
 > （`tests/stream_contract.rs` 的 fixture 钉着，载荷里那两个 id 是裸 `i64`）。
 > **新增的 `VariantIds` / `TaskId` / `ArticleId` 与两个 sink 都是 `pub(crate)`**——
 > 它们只是命令层的内部接线，不该是 crate 的公开 API。
+> **`variant_ready_with` 更收一层（模块私有）**——
+> 它只被同模块的 `run_rewrite_job` 与测试用到。
 > **为什么两个 id 要用两种类型**：`task_id` 与 `article_id` **都是 `i64`**，
 > 位置参数写反了编译器不管、运行期的单测也管不着（单测能验的是
 > 「出口函数收到什么就发什么」，验不到「命令把哪个变量塞进了哪个字段」）。
@@ -5523,7 +5599,7 @@ pub(crate) struct VariantIds {
 /// 回执里的 id 对不上，这一版会被**丢掉**（卡片上什么都没有），
 /// 界面**不报任何错**。
 ///
-/// **从 `VariantIds` 取**：两个 id 各自带着自己的类型进来，
+/// **从 `VariantIds` 取**：`VariantIds` 里那两个 id 各自带着自己的类型，
 /// 这里只负责把它们**还原成裸值**（载荷的形状是线上契约）——
 /// 写反的那一行由 `the_ready_payload_carries_the_ids_it_was_given` 钉住。
 fn variant_ready_with(ids: VariantIds, variant: PlatformVariant) -> VariantReady {
@@ -5600,7 +5676,10 @@ fn variant_ready_with(ids: VariantIds, variant: PlatformVariant) -> VariantReady
     ///
     /// **这条守的是哪一段**：出口**拿到什么就发什么**。
     /// 「命令那一步把哪个变量塞进哪个字段」**不在这一条的射程里**——
-    /// 那一段由**编译期**（两个 id 各用一种类型）守着。
+    /// 那一段由**编译期**（两个 id 各用一种类型）守着
+    /// **拼 `VariantIds` 字面量那一步**；
+    /// 边界上那次「裸 `i64` → 新类型」的转换**只挡得住两个同时对调**，
+    /// 已登记在计划书推迟项表的**缺口 (二)**。
     #[test]
     fn the_chunk_sink_carries_the_ids_it_was_given() {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<VariantChunk>::new()));
@@ -5637,7 +5716,10 @@ fn variant_ready_with(ids: VariantIds, variant: PlatformVariant) -> VariantReady
     ///
     /// **这条守的是哪一段**：出口**拿到什么就发什么**。
     /// 「命令那一步把哪个变量塞进哪个字段」**不在这一条的射程里**——
-    /// 那一段由**编译期**（两个 id 各用一种类型）守着。
+    /// 那一段由**编译期**（两个 id 各用一种类型）守着
+    /// **拼 `VariantIds` 字面量那一步**；
+    /// 边界上那次「裸 `i64` → 新类型」的转换**只挡得住两个同时对调**，
+    /// 已登记在计划书推迟项表的**缺口 (二)**。
     #[test]
     fn the_ready_sink_carries_the_ids_it_was_given() {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(VariantChunk, VariantReady)>::new()));
@@ -5653,26 +5735,28 @@ fn variant_ready_with(ids: VariantIds, variant: PlatformVariant) -> VariantReady
             },
         );
 
+        // **载荷带的是另一对 id 与另一个平台**——
+        // 出口若偷偷按自己的 `ids` 重造载荷，下面那几条断言就会红。
         let v = PlatformVariant {
-            platform: Platform::Zhihu,
+            platform: Platform::Wechat,
             title: "标题".into(),
             content_md: "正文".into(),
             word_count: 2,
             created_at: "2026-12-14 10:00:00".into(),
         };
-        sink(&variant_ready(11, 7, Platform::Zhihu, v));
+        sink(&variant_ready(99, 88, Platform::Wechat, v));
 
         let all = seen.lock().expect("锁").clone();
         assert_eq!(all.len(), 1, "应该只有一次回执: {all:?}");
         let (chunk, ready) = &all[0];
-        assert_eq!(chunk.task_id, 11, "task id 必须是出口拿到的那个");
-        assert_eq!(chunk.article_id, 7, "文章 id 必须是出口拿到的那个");
-        assert_eq!(chunk.platform, Platform::Zhihu, "平台必须是出口拿到的那个");
+        assert_eq!(chunk.task_id, 11, "终态分片带的是出口拿到的那个");
+        assert_eq!(chunk.article_id, 7, "终态分片带的是出口拿到的那个");
+        assert_eq!(chunk.platform, Platform::Zhihu, "终态分片带的是出口拿到的那个");
         assert!(chunk.done, "这条是终态分片");
-        assert_eq!(
-            ready.variant.content_md, "正文",
-            "回执载荷要原样透传，不许被出口改写"
-        );
+        assert_eq!(ready.task_id, 99, "载荷要原样透传，不许被出口按自己的 ids 改写");
+        assert_eq!(ready.article_id, 88, "载荷要原样透传，不许被出口按自己的 ids 改写");
+        assert_eq!(ready.platform, Platform::Wechat, "载荷要原样透传，不许被出口按自己的 ids 改写");
+        assert_eq!(ready.variant.content_md, "正文", "载荷内容也要原样透传");
     }
 ```
 
@@ -5835,6 +5919,16 @@ python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s5-publish-reco
    `ids.task_id.0` / `ids.article_id.0` **对调**
    → `the_ready_payload_carries_the_ids_it_was_given` 必须**红**。
    （**实测**：红——断言「文章 id 必须是出口拿到的那个」，left `11` / right `7`。）
+3c. **（本轮加的）** 把 `variant_ready_sink` 里的 `ready.clone()` 换成
+   **按自己的 `ids` 重造载荷**（`variant_ready(ids.task_id.0, ids.article_id.0,
+   ids.platform, PlatformVariant { .. })`）
+   → `the_ready_sink_carries_the_ids_it_was_given` 必须**红**。
+   （**实测**：红——断言「载荷要原样透传，不许被出口按自己的 ids 改写」，
+   left `11` / right `99`。
+   **这条是那条断言的牙齿**：载荷带的 id 与出口自己的 `ids` **取值不同**
+   （载荷 `99` / `88` / `Wechat`，出口 `11` / `7` / `Zhihu`），
+   出口若偷偷重造载荷，下面那几条断言立刻就红。
+   载荷与出口取值相同的话，「透传」与「重造」分不清——那条断言等于没有。）
 4. **「调用点写反」**：把命令里那个 `VariantIds { task_id, article_id, platform }`
    改成 `VariantIds { task_id: TaskId(article_id), article_id: ArticleId(task_id), platform }`
    → **编译不过**（护栏生效）。
