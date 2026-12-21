@@ -272,6 +272,11 @@ export const useArticleStore = defineStore('article', () => {
    * **草稿的口径：只回退正文，不动标题**——理由见下面那段注释。
    */
   function stopListening(): void {
+    // **bump 必须与 `listening = null` 成对**：作废分支不再兜底
+    // （终审 P2-17 已把那行恒假的守卫删了）——
+    // 只 bump 不清缓存的话，`listening` 里会留着一个已经 resolve(false) 的 promise，
+    // 之后每次 `ensureListening()` 都 `await` 它、恒返回 false，
+    // 用户再点「生成」**什么也不发生、连报错都没有**。
     listenGeneration += 1
     streamingTaskId.value = null
     // **正文回到当前文章的正文**（与生成失败那条路径同口径）：
@@ -505,8 +510,9 @@ export const useArticleStore = defineStore('article', () => {
           // **这里不需要清 `listening`**：作废分支只可能在 `stopListening()`
           // 之后到达（`listenGeneration` 只在那里 bump），而 `stopListening()`
           // 末尾已经把 `listening` 清成 null 了——
-          // 此刻 `listening` 里装的是**后来那次**的 promise，不是自己那个。
-          // 那行 `listening === mine` 恒为 false，是**恒假的死代码**（终审 P2-17）。
+          // 此刻它要么是 **null**（清掉之后还没人重订），要么是**后来那次**的
+          // promise；两种情况都不是自己那个。
+          // 所以原先那行 `listening === mine` 恒为 false，是**恒假的死代码**（终审 P2-17）。
           return false
         }
         // **任一个订阅失败 → 把已经装上的那几个退掉**：
