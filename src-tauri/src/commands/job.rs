@@ -252,7 +252,7 @@ pub(crate) async fn create_generate_task(
 /// （原因去任务中心看），所以两句话是分开的两个参数。
 ///
 /// **成功路径不走这里**：成功要先发完成回执再发终态进度，
-/// 顺序由生成任务体自己排（见那里的说明）。
+/// 顺序由生成任务体自己排（见 `commands/article.rs` 的 `run_generate_job`）。
 ///
 /// **`job_name` 是进度事件的 job 名**：整篇生成传 `JOB_GENERATE`，
 /// 平台改写传 `JOB_REWRITE`（见 `commands/rewrite.rs`）。

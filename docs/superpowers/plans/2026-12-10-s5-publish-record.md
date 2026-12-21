@@ -5201,7 +5201,7 @@ pub(crate) async fn create_generate_task(
 /// （原因去任务中心看），所以两句话是分开的两个参数。
 ///
 /// **成功路径不走这里**：成功要先发完成回执再发终态进度，
-/// 顺序由生成任务体自己排（见那里的说明）。
+/// 顺序由生成任务体自己排（见 `commands/article.rs` 的 `run_generate_job`）。
 ///
 /// **`job_name` 是进度事件的 job 名**：整篇生成传 `JOB_GENERATE`，
 /// 平台改写传 `JOB_REWRITE`（见 `commands/rewrite.rs`）。
@@ -5462,7 +5462,14 @@ grep -rn "create_generate_task\|finish_task\|write_task_result\|emit_terminal_pr
 /// 位置参数写反了编译器不管，运行期的单测也管不着
 /// （单测能验的是「出口函数收到什么就发什么」，
 /// 验不到「命令把哪个变量塞进了哪个字段」）。
-/// 写成**两个不同的类型**之后，写反在**编译期**就过不去了。
+/// 写成**两个不同的类型**之后，**在拼这个结构的调用点上**写反，
+/// **编译期**就过不去了。
+///
+/// **注意护栏的边界**：编译期只挡住**调用点**写反；
+/// 两个 sink **内部**取裸值时（`ids.task_id.0` / `ids.article_id.0`）
+/// 又都是 `i64`——那里写反编译器照样不管，
+/// **靠 `the_chunk_sink_carries_the_command_arguments` 与
+/// `the_ready_sink_carries_the_command_arguments` 两条单测钉住**。
 ///
 /// **写反的后果**：平台版本的分片事件带着**别的文章的 id** 发出去，
 /// 前端按 `article_id` 分流，这一版就**被拼到别的文章的卡片上**——
