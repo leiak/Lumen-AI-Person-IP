@@ -6577,10 +6577,16 @@ export const usePublishStore = defineStore('publish', () => {
   async function backfill(input: PublishRecordInput): Promise<boolean> {
     const rec = await withToast(upsertPublishRecord(input), '回填发布数据')
     if (!rec) return false
-    // **待发布清单里去掉那篇**：它已经是「已发布」了。
-    pending.value = pending.value.filter((a) => a.id !== input.articleId)
     const id = ipId.value
     if (id != null) await load(id)
+    // **待发布清单里去掉那篇**：它已经是「已发布」了。
+    //
+    // **为什么放在重拉之后**：重拉会把待发布清单**整个换成后端那份**——
+    // 过滤放在前面的话，那篇会被后端那份重新带回来
+    // （后端在这次请求里可能还没来得及把它算成「已发布」）。
+    // 放在后面，这一条是**兜底**：即使后端还把它算成「已批准」，
+    // 界面上也不让它留在「能回填」的清单里。
+    pending.value = pending.value.filter((a) => a.id !== input.articleId)
     return true
   }
 
