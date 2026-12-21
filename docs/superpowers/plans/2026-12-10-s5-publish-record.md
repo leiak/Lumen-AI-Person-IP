@@ -6139,7 +6139,7 @@ git commit -m "refactor(commands): 任务与密钥的公共 helper 归位；分�
             summary.chars().count()
         );
         assert!(summary.contains("…"), "截断要留个记号: {summary}");
-    
+    }
 ```
 
 - [ ] **Step 2：写实现**
