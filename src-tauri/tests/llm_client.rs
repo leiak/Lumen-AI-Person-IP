@@ -414,8 +414,8 @@ async fn a_server_error_yields_a_chinese_message_without_the_server_text() {
     server.join();
 
     assert!(
-        err.contains("模型服务返回状态码 500"),
-        "错误文案应为中文并带上状态码，实际: {err}"
+        err.contains("模型服务出了故障"),
+        "错误文案应说清是模型服务那边出了故障、可以稍后再试，实际: {err}"
     );
     assert!(
         !err.contains("upstream"),

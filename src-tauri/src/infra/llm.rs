@@ -151,9 +151,19 @@ impl OpenAiCompatClient {
         if !status.is_success() {
             // 原始响应体**只进日志**：它是服务端自己的英文报错，
             // 漏给用户既看不懂也不是我们的问题。
+            //
+            // **只留摘要**：响应体可能几十万字，原样写进日志
+            // 一次失败就能把日志文件撑爆（终审 P2-16）。
             let detail = resp.text().await.unwrap_or_default();
-            tracing::warn!(status = status.as_u16(), body = %detail, "模型服务返回错误");
-            return Err(format!("模型服务返回状态码 {}", status.as_u16()));
+            let summary = log_summary(&detail);
+            tracing::warn!(
+                status = status.as_u16(),
+                body = %summary,
+                body_len = detail.chars().count(),
+                "模型服务返回错误"
+            );
+            // **给用户一句能照着改的中文**，不是光一个状态码（终审 P2-15）。
+            return Err(error_message(status.as_u16()));
         }
 
         let mut resp = resp;
@@ -194,6 +204,56 @@ impl TextGenerator for OpenAiCompatClient {
         on_chunk: ChunkSink,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
         Box::pin(async move { self.stream(&req, on_chunk).await })
+    }
+}
+
+/// **日志里响应体的摘要长度上限**。
+///
+/// **为什么要截断**：错误响应体可能**几十万字**（服务端把整篇报错页
+/// 塞了回来）。原样写进日志，一次失败就能把日志文件撑爆——
+/// 而出事时人要看的恰恰是日志。
+const LOG_SUMMARY_CHARS: usize = 200;
+
+/// 把响应体截成一段**日志摘要**。
+///
+/// **上限含省略号本身**：摘要最多 `LOG_SUMMARY_CHARS` 个字符。
+/// 先截 `LOG_SUMMARY_CHARS - 1` 个字再补 `…`——
+/// 不然「200 字 + 省略号」是 **201** 个字，超出自己定的上限，
+/// 那条「不许超过 200 个字符」的断言就会**红**。
+///
+/// **截断要留个记号**（`…`）：不然看日志的人会以为那就是全部。
+///
+/// **不开 `pub`**：只在 `infra/llm.rs` 内部用，
+/// 免得随手扩大 crate 的公开 API 面。
+pub(crate) fn log_summary(body: &str) -> String {
+    let total = body.chars().count();
+    if total <= LOG_SUMMARY_CHARS {
+        return body.to_string();
+    }
+    let mut out: String = body.chars().take(LOG_SUMMARY_CHARS - 1).collect();
+    out.push('…');
+    out
+}
+
+/// **按状态码给一句能照着改的中文文案**。
+///
+/// **为什么按状态码分**：同一个「模型服务报错」，
+/// 用户要改的东西完全不同——401 是密钥、404 是模型名或地址、
+/// 429 是额度、5xx 是等服务方。一句「状态码 401」把人挡在门外。
+///
+/// **英文原文只进日志**，不进这里。
+///
+/// **不开 `pub`**：只在 `infra/llm.rs` 内部用。
+pub(crate) fn error_message(status: u16) -> String {
+    match status {
+        400 => "模型服务拒绝了这次请求，请检查模型名与参数配置".to_string(),
+        401 => "模型服务的密钥不对，请检查设置里的密钥".to_string(),
+        403 => "模型服务拒绝了这次访问，请检查密钥的权限".to_string(),
+        404 => "模型服务找不到这个模型或地址，请检查模型名与接口地址".to_string(),
+        408 => "模型服务等得太久，请稍后再试".to_string(),
+        429 => "模型服务的调用额度用完了，请稍后再试或调整额度设置".to_string(),
+        500..=599 => "模型服务出了故障，请稍后再试".to_string(),
+        _ => "模型服务返回了意外的结果，请检查模型名与接口地址".to_string(),
     }
 }
 
@@ -411,5 +471,67 @@ mod tests {
         handle_sse_line(line, &mut text, &cb);
         assert_eq!(text, "");
         assert!(seen.lock().expect("锁增量").is_empty());
+    }
+
+    /// **按状态码给一句能照着改的中文文案**。
+    ///
+    /// **为什么要这条**：用户看到「模型服务返回状态码 401」时
+    /// **不知道该改什么**——改密钥？改模型名？改地址？
+    /// 一句「状态码」把人挡在门外。
+    #[test]
+    fn the_error_message_tells_the_user_what_to_check() {
+        assert!(
+            error_message(401).contains("密钥"),
+            "401 要说清是密钥的事: {}",
+            error_message(401)
+        );
+        assert!(
+            error_message(403).contains("密钥"),
+            "403 要说清是密钥的事: {}",
+            error_message(403)
+        );
+        assert!(
+            error_message(404).contains("模型"),
+            "404 要说清是模型名或地址的事: {}",
+            error_message(404)
+        );
+        assert!(
+            error_message(429).contains("额度"),
+            "429 要说清是额度的事: {}",
+            error_message(429)
+        );
+        assert!(
+            error_message(503).contains("稍后"),
+            "5xx 要说清是稍后再试的事: {}",
+            error_message(503)
+        );
+    }
+
+    /// **文案里不许出现英文原文**。
+    ///
+    /// **为什么要这条**：服务端返回的英文报错**只该进日志**——
+    /// 漏到界面上既看不懂也不是我们的问题。
+    #[test]
+    fn the_error_message_is_chinese_only() {
+        for code in [400, 401, 403, 404, 408, 429, 500, 502, 503, 504] {
+            let msg = error_message(code);
+            assert!(
+                !msg.chars().any(|c| c.is_ascii_alphabetic()),
+                "{code} 的文案里有英文: {msg}"
+            );
+        }
+    }
+
+    /// **日志只留前 N 个字符**——响应体可能有几十万字。
+    #[test]
+    fn the_log_summary_is_truncated() {
+        let long = "x".repeat(10_000);
+        let summary = log_summary(&long);
+        assert!(
+            summary.chars().count() <= 200,
+            "摘要不许超过 200 个字符，实际 {}",
+            summary.chars().count()
+        );
+        assert!(summary.contains("…"), "截断要留个记号: {summary}");
     }
 }
