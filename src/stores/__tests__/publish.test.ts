@@ -197,29 +197,40 @@ describe('发布 store', () => {
   /**
    * **清空**：没人选中人设时，界面上不能还留着上一个人设的记录。
    *
-   * **失败提示也要清掉**：没人选中人设时，界面不该对着一个空列表
-   * 挂「读取失败」——那是上一轮读失败留下的。
-   *
-   * **得先弄出一次失败**：没有失败可清，那两条断言就是恒真的空话。
+   * **先把两样都读进来再清**：空列表清空后还是空列表——
+   * 那条断言就恒真了，说不出任何事。
    */
   it('清空之后列表是空的', async () => {
     api.listPublishRecords.mockResolvedValue([aRecord()])
+    api.listArticles.mockResolvedValue([anArticle()])
     const store = usePublishStore()
     await store.load(3)
-
-    // **再读失败一次**：同一个人设刷新失败时旧行留着，
-    // 而两份「读取失败」的标记都留了下来——清空就该把它们带走。
-    api.listPublishRecords.mockRejectedValue(new Error('boom'))
-    api.listArticles.mockRejectedValue(new Error('boom'))
-    await store.load(3)
-    expect(store.failed).toBe(true)
-    expect(store.pendingFailed).toBe(true)
+    expect(store.records).toHaveLength(1)
+    expect(store.pending).toHaveLength(1)
 
     store.clear()
 
     expect(store.records).toEqual([])
     expect(store.pending).toEqual([])
     expect(store.ipId).toBeNull()
+  })
+
+  /**
+   * **清空也要带走失败提示**：没人选中人设时，界面不该对着一个空列表
+   * 挂「读取失败」——那是上一轮读失败留下的。
+   *
+   * **得先弄出一次失败**：没有失败可清，那两条断言就是恒真的空话。
+   */
+  it('清空之后失败提示也清掉', async () => {
+    api.listPublishRecords.mockRejectedValue(new Error('boom'))
+    api.listArticles.mockRejectedValue(new Error('boom'))
+    const store = usePublishStore()
+    await store.load(3)
+    expect(store.failed).toBe(true)
+    expect(store.pendingFailed).toBe(true)
+
+    store.clear()
+
     expect(store.failed).toBe(false)
     expect(store.pendingFailed).toBe(false)
   })

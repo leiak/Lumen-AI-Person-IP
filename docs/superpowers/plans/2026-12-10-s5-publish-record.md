@@ -7001,29 +7001,40 @@ describe('发布 store', () => {
   /**
    * **清空**：没人选中人设时，界面上不能还留着上一个人设的记录。
    *
-   * **失败提示也要清掉**：没人选中人设时，界面不该对着一个空列表
-   * 挂「读取失败」——那是上一轮读失败留下的。
-   *
-   * **得先弄出一次失败**：没有失败可清，那两条断言就是恒真的空话。
+   * **先把两样都读进来再清**：空列表清空后还是空列表——
+   * 那条断言就恒真了，说不出任何事。
    */
   it('清空之后列表是空的', async () => {
     api.listPublishRecords.mockResolvedValue([aRecord()])
+    api.listArticles.mockResolvedValue([anArticle()])
     const store = usePublishStore()
     await store.load(3)
-
-    // **再读失败一次**：同一个人设刷新失败时旧行留着，
-    // 而两份「读取失败」的标记都留了下来——清空就该把它们带走。
-    api.listPublishRecords.mockRejectedValue(new Error('boom'))
-    api.listArticles.mockRejectedValue(new Error('boom'))
-    await store.load(3)
-    expect(store.failed).toBe(true)
-    expect(store.pendingFailed).toBe(true)
+    expect(store.records).toHaveLength(1)
+    expect(store.pending).toHaveLength(1)
 
     store.clear()
 
     expect(store.records).toEqual([])
     expect(store.pending).toEqual([])
     expect(store.ipId).toBeNull()
+  })
+
+  /**
+   * **清空也要带走失败提示**：没人选中人设时，界面不该对着一个空列表
+   * 挂「读取失败」——那是上一轮读失败留下的。
+   *
+   * **得先弄出一次失败**：没有失败可清，那两条断言就是恒真的空话。
+   */
+  it('清空之后失败提示也清掉', async () => {
+    api.listPublishRecords.mockRejectedValue(new Error('boom'))
+    api.listArticles.mockRejectedValue(new Error('boom'))
+    const store = usePublishStore()
+    await store.load(3)
+    expect(store.failed).toBe(true)
+    expect(store.pendingFailed).toBe(true)
+
+    store.clear()
+
     expect(store.failed).toBe(false)
     expect(store.pendingFailed).toBe(false)
   })
@@ -7522,8 +7533,9 @@ import type { Article, Platform } from '../types/models'
 
 ```vue
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import {
+  NAlert,
   NButton,
   NCard,
   NEmpty,
@@ -7540,7 +7552,7 @@ import { usePublishStore } from '../stores/publish'
 import { PLATFORMS } from '../api/article'
 import { ARTICLE_STATUS_LABELS, PLATFORM_LABELS } from '../types/models'
 import { toastSuccess } from '../api/client'
-import type { Article, Platform } from '../types/models'
+import type { Platform } from '../types/models'
 
 const ip = useIpStore()
 const pub = usePublishStore()
@@ -7556,8 +7568,14 @@ const ipOptions = computed(() =>
 /** 平台下拉框的选项。 */
 const platformOptions = PLATFORMS.map((p) => ({ label: PLATFORM_LABELS[p], value: p }))
 
-/** 正在回填的那篇文章（`null` = 弹窗关着）。 */
-const editing = ref<Article | null>(null)
+/**
+ * 正在回填的那篇文章（`null` = 弹窗关着）。
+ *
+ * **只要 id 与标题**：待发布清单里给的是完整的 `Article`，
+ * 发布记录那边只有 `articleId` 与 `articleTitle`——
+ * 回填表单要的就是这两样，多存整个 `Article` 只是为了省两个字段。
+ */
+const editing = ref<{ id: number; title: string } | null>(null)
 /** 正在提交回填。 */
 const submitting = ref(false)
 /**
@@ -7647,9 +7665,16 @@ const pendingEmptyDescription = computed(() => {
   return '没有待发布的文章。先在创作台把文章批准。'
 })
 
-/** 打开回填弹窗。 */
-function openBackfill(a: Article): void {
-  editing.value = a
+/**
+ * 打开回填弹窗。
+ *
+ * **「已发布」的文章也能开**：回填是**更新**——
+ * 用户把上次填错的数字改回来，靠的就是这条路
+ * （后端 `domain/publish_record.rs` 明确放行「已发布」的文章，
+ * 它的注释里写着「只认「已批准」的话，回填这个功能一辈子只能用一次」）。
+ */
+function openBackfill(a: { id: number; title: string }): void {
+  editing.value = { id: a.id, title: a.title }
   // **每次打开都重置表单**：上一次填的数字留在下一次里，
   // 用户会以为那是这次的。
   form.value = {
@@ -7703,6 +7728,11 @@ function onIpChange(value: string | number | null): void {
   // **只改「在看谁」，不动人设配置页的草稿**：
   // 这里换人设是「我要看这个人设的发布记录」，不是「我要编辑它」。
   ip.view(Number(value))
+  // **自己拉，不用 watcher**：watcher 在 `ensureSelected()` 改了
+  // `currentId` 时也会触发，那就会在挂载时白白发两次请求
+  // （store 的序号守卫会让先发的那次作废，结果不会写错，只是白费）。
+  // **这个页面上只有这里改 `currentId`**，所以不必 watch。
+  void reload()
 }
 
 /** 重新拉。 */
@@ -7723,9 +7753,6 @@ onMounted(async () => {
   await ip.ensureSelected()
   await reload()
 })
-
-// 切换人设后重新拉
-watch(currentIpId, () => void reload())
 </script>
 
 <template>
@@ -7770,6 +7797,21 @@ watch(currentIpId, () => void reload())
               </template>
             </n-card>
           </n-space>
+          <!--
+            **刷新失败要说出来**：store 在同一人设刷新失败时会**保留旧列表**，
+            所以失败提示不能只挂在空状态上——列表非空时那句「读取失败」
+            就看不见了，用户会把过期数据当成最新的。
+            **只在列表非空时挂**：列表空的时候，下面那个空状态已经说了
+            「读取失败，请点「刷新」重试」，两处都说就重复了。
+          -->
+          <n-alert
+            v-if="pub.pendingFailed && pub.pending.length > 0"
+            type="error"
+            size="small"
+            :show-icon="false"
+          >
+            待发布清单读取失败，下面这份可能不是最新的，请点「刷新」重试
+          </n-alert>
           <n-empty
             v-if="pub.pending.length === 0"
             :description="pendingEmptyDescription"
@@ -7793,6 +7835,19 @@ watch(currentIpId, () => void reload())
                 <n-space align="center">
                   <n-tag size="small">{{ platformName(r.platform) }}</n-tag>
                   <n-tag type="success" size="small">{{ ARTICLE_STATUS_LABELS[r.articleStatus] }}</n-tag>
+                  <!--
+                    **「改数」**：填错了要能改。
+                    后端 `domain/publish_record.rs` **放行**「已发布」的文章再回填
+                    （它自己的注释写着：只认「已批准」的话，
+                    回填这个功能一辈子只能用一次）。
+                    所以已发布的记录也要能再开一次回填弹窗。
+                  -->
+                  <n-button
+                    size="small"
+                    @click="openBackfill({ id: r.articleId, title: r.articleTitle })"
+                  >
+                    改数
+                  </n-button>
                 </n-space>
               </template>
               <n-space vertical size="small">
@@ -7809,6 +7864,19 @@ watch(currentIpId, () => void reload())
               </n-space>
             </n-card>
           </n-space>
+          <!--
+            **刷新失败要说出来**（与上面那条同一口径）：
+            store 在同一人设刷新失败时**保留旧列表**，
+            列表非空时那句「读取失败」就看不见了。
+          -->
+          <n-alert
+            v-if="pub.failed && pub.visibleRecords.length > 0"
+            type="error"
+            size="small"
+            :show-icon="false"
+          >
+            发布记录读取失败，下面这份可能不是最新的，请点「刷新」重试
+          </n-alert>
           <n-empty v-if="pub.visibleRecords.length === 0" :description="emptyDescription" />
         </n-card>
       </n-space>
