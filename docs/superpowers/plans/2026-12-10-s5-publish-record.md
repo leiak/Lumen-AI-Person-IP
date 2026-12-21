@@ -6583,13 +6583,21 @@ export const usePublishStore = defineStore('publish', () => {
   /** 正在拉。 */
   const loading = ref(false)
   /**
-   * **上一次读取失败**。
+   * **上一次读取「发布记录」失败**。
    *
    * **「不知道」不等于「没有」**：读失败时列表可能一条都没读到，
    * 界面若还说「还没有发布记录」，就是在断言「从来没有过发布记录」。
    * 做法与 `src/stores/task.ts` 的 `failed` 同一口径。
    */
   const failed = ref(false)
+  /**
+   * **上一次读取「待发布清单」失败**。
+   *
+   * **与 `failed` 分开**：两者是两份数据，界面要分别说。
+   * 混成一个的话，清单拉失败时界面会说「还没有发布记录」——
+   * 那是在断言「从来没有过发布记录」，而真相只是这一次没拉到。
+   */
+  const pendingFailed = ref(false)
 
   /**
    * **在途请求的序号**。
@@ -6614,8 +6622,9 @@ export const usePublishStore = defineStore('publish', () => {
    * **两个请求并发发**：它们互不依赖（一个是记录、一个是文章），
    * 串行发会让用户多等一倍时间。
    *
-   * **拉失败时保留旧列表**：清空的话，用户会以为「记录都没了」，
+   * **同一个人设刷新失败时保留旧列表**：清空的话，用户会以为「记录都没了」，
    * 而真相只是这一次刷新失败。
+   * **换人设时先清空**（见下面那段）——那是「筛选条件变了、内容还是旧的」。
    */
   async function load(id: number): Promise<void> {
     // **换人设就清空列表**：清空要**趁在请求之前**——
@@ -6627,6 +6636,7 @@ export const usePublishStore = defineStore('publish', () => {
       records.value = []
       pending.value = []
       failed.value = false
+      pendingFailed.value = false
     }
     ipId.value = id
     const seq = ++recordsSeq
@@ -6644,7 +6654,14 @@ export const usePublishStore = defineStore('publish', () => {
       } else {
         failed.value = true
       }
-      if (arts) pending.value = arts
+      if (arts) {
+        pending.value = arts
+        pendingFailed.value = false
+      } else {
+        // **不许静默跳过**：没拉到就说没拉到，
+        // 否则界面会说「没有待发布的文章」——那是断言「真的没有」。
+        pendingFailed.value = true
+      }
     } finally {
       // 只有最后一次请求结束时才把 `loading` 收掉，
       // 否则第二个请求还在飞、转圈却已经消失。
@@ -6666,11 +6683,13 @@ export const usePublishStore = defineStore('publish', () => {
     if (id != null) await load(id)
     // **待发布清单里去掉那篇**：它已经是「已发布」了。
     //
-    // **为什么放在重拉之后**：后端回填时是**一个事务**里改的状态，
+    // **为什么放在重拉之后**：后端回填是在**一个事务**里改的状态，
     // 重拉回来的那份「已批准」清单本来就不含它——
     // 所以在**重拉成功**时，这一行是冗余的。
-    // 它真正的用处是**重拉失败**那条路：`pending` 还是旧的那份，
-    // 那一篇会继续留在清单里，用户再点一次会被后端拒掉。
+    // 它真正的用处是**重拉失败**那条路：`pending` 还是旧的那份。
+    // **留着它，用户会以为回填没生效**，还可能再点一次
+    // （后端**放行**「已发布」的文章再回填——那是「改填错的数」的路，
+    //   不是「重新发一次」；再点一次会把刚填的数覆盖掉、还会刷新 `fetched_at`）。
     pending.value = pending.value.filter((a) => a.id !== input.articleId)
     return true
   }
@@ -6686,6 +6705,7 @@ export const usePublishStore = defineStore('publish', () => {
     records.value = []
     pending.value = []
     failed.value = false
+    pendingFailed.value = false
     // **让在途的列表请求作废**：它回来时会通过 `seq` 检查，
     // 把上一个人设的记录**写回这个刚清空的列表**——正是本条要防的错位。
     // （先例：`src/stores/material.ts` 的 `clearMaterials()`）
@@ -6696,7 +6716,7 @@ export const usePublishStore = defineStore('publish', () => {
   }
 
   return {
-    ipId, records, pending, loading, failed, visibleRecords,
+    ipId, records, pending, loading, failed, pendingFailed, visibleRecords,
     load, backfill, clear,
   }
 })
@@ -6920,7 +6940,7 @@ describe('发布 store', () => {
   })
 
   /**
-   * **拉失败时保留旧列表**：清空的话，用户会以为「记录都没了」，
+   * **同一个人设刷新失败时保留旧列表**：清空的话，用户会以为「记录都没了」，
    * 而真相只是这一次刷新失败。
    */
   it('拉失败时保留旧列表', async () => {
@@ -6936,7 +6956,9 @@ describe('发布 store', () => {
 
   /**
    * **回填成功后，那篇要从待发布清单里消失**——
-   * 它已经是「已发布」了，还留在清单里会让人再点一次（然后被拒）。
+   * 它已经是「已发布」了，还留在清单里会让人以为回填没生效，
+   * 还可能再点一次（后端**放行**「已发布」的文章再回填——
+   * 那是「改填错的数」的路，不是「重新发一次」）。
    */
   it('回填成功后那篇从待发布清单里消失', async () => {
     api.listArticles.mockResolvedValue([anArticle()])
@@ -7095,7 +7117,7 @@ describe('发布 store', () => {
    *
    * 后端回填是在**一个事务**里把文章标成「已发布」的，
    * 重拉成功回来的清单本来就不含它；重拉失败时 `pending` 还是旧的那份——
-   * 不滤掉它，用户再点一次会被后端拒掉。
+   * 不滤掉它，用户会以为回填没生效。
    */
   it('重拉失败时待发布清单里那篇仍被去掉', async () => {
     api.listArticles.mockResolvedValue([anArticle()])
@@ -7122,6 +7144,63 @@ describe('发布 store', () => {
 
     expect(ok).toBe(true)
     expect(store.pending.map((a) => a.id)).toEqual([])
+  })
+
+  /**
+   * **待发布清单拉失败要说出来**。
+   *
+   * **「不知道」不等于「没有」**：清单没拉到时，界面若说
+   * 「没有待发布的文章」，那是在断言「真的没有」。
+   */
+  it('待发布清单拉失败时记下 pendingFailed', async () => {
+    api.listArticles.mockRejectedValue(new Error('boom'))
+    const store = usePublishStore()
+
+    await store.load(3)
+
+    expect(store.pendingFailed).toBe(true)
+    // **与发布记录那一份分开**：记录拉成功了，不许把清单的失败也带过去。
+    expect(store.failed).toBe(false)
+  })
+
+  /**
+   * **清单读成功之后 `pendingFailed` 要清掉**。
+   */
+  it('待发布清单读成功之后 pendingFailed 清掉', async () => {
+    api.listArticles.mockRejectedValueOnce(new Error('boom'))
+    const store = usePublishStore()
+
+    await store.load(3)
+    expect(store.pendingFailed).toBe(true)
+
+    api.listArticles.mockResolvedValue([anArticle()])
+    await store.load(3)
+
+    expect(store.pendingFailed).toBe(false)
+  })
+
+  /**
+   * **换人设时，上一个人设的失败提示要清掉**：
+   * 新人设还没读，界面不该挂着旧人设的「读取失败」。
+   */
+  it('换人设时把上一个人设的失败提示清掉', async () => {
+    api.listPublishRecords.mockRejectedValue(new Error('boom'))
+    api.listArticles.mockRejectedValue(new Error('boom'))
+    const store = usePublishStore()
+
+    await store.load(3)
+    expect(store.failed).toBe(true)
+    expect(store.pendingFailed).toBe(true)
+
+    // **不 await**：`load` 在发请求**之前**就清空了失败标记，
+    // 所以要在一个微任务之后、响应回来之前断言。
+    const next = store.load(4)
+    expect(store.failed).toBe(false)
+    // **两份数据的失败提示都要清掉**：
+    // 新人设还没读，界面不该挂着旧人设的「读取失败」。
+    expect(store.pendingFailed).toBe(false)
+
+    await next
   })
 })
 ```
@@ -7531,6 +7610,19 @@ const emptyDescription = computed(() => {
   return '还没有发布记录'
 })
 
+/**
+ * 待发布清单的空状态文案。
+ *
+ * **「不知道」不等于「没有」**：清单拉失败时界面若还说
+ * 「没有待发布的文章」，那是在断言「真的没有待发布的文章」，
+ * 而真相只是这一次没拉到。
+ */
+const pendingEmptyDescription = computed(() => {
+  if (pub.loading) return '正在读取…'
+  if (pub.pendingFailed) return '读取失败，请点「刷新」重试'
+  return '没有待发布的文章。先在创作台把文章批准。'
+})
+
 /** 打开回填弹窗。 */
 function openBackfill(a: Article): void {
   editing.value = a
@@ -7655,7 +7747,7 @@ watch(currentIpId, () => void reload())
           </n-space>
           <n-empty
             v-if="pub.pending.length === 0"
-            description="没有待发布的文章。先在创作台把文章批准。"
+            :description="pendingEmptyDescription"
             size="small"
           />
         </n-card>

@@ -136,7 +136,7 @@ describe('发布 store', () => {
   })
 
   /**
-   * **拉失败时保留旧列表**：清空的话，用户会以为「记录都没了」，
+   * **同一个人设刷新失败时保留旧列表**：清空的话，用户会以为「记录都没了」，
    * 而真相只是这一次刷新失败。
    */
   it('拉失败时保留旧列表', async () => {
@@ -152,7 +152,9 @@ describe('发布 store', () => {
 
   /**
    * **回填成功后，那篇要从待发布清单里消失**——
-   * 它已经是「已发布」了，还留在清单里会让人再点一次（然后被拒）。
+   * 它已经是「已发布」了，还留在清单里会让人以为回填没生效，
+   * 还可能再点一次（后端**放行**「已发布」的文章再回填——
+   * 那是「改填错的数」的路，不是「重新发一次」）。
    */
   it('回填成功后那篇从待发布清单里消失', async () => {
     api.listArticles.mockResolvedValue([anArticle()])
@@ -311,7 +313,7 @@ describe('发布 store', () => {
    *
    * 后端回填是在**一个事务**里把文章标成「已发布」的，
    * 重拉成功回来的清单本来就不含它；重拉失败时 `pending` 还是旧的那份——
-   * 不滤掉它，用户再点一次会被后端拒掉。
+   * 不滤掉它，用户会以为回填没生效。
    */
   it('重拉失败时待发布清单里那篇仍被去掉', async () => {
     api.listArticles.mockResolvedValue([anArticle()])
@@ -338,5 +340,62 @@ describe('发布 store', () => {
 
     expect(ok).toBe(true)
     expect(store.pending.map((a) => a.id)).toEqual([])
+  })
+
+  /**
+   * **待发布清单拉失败要说出来**。
+   *
+   * **「不知道」不等于「没有」**：清单没拉到时，界面若说
+   * 「没有待发布的文章」，那是在断言「真的没有」。
+   */
+  it('待发布清单拉失败时记下 pendingFailed', async () => {
+    api.listArticles.mockRejectedValue(new Error('boom'))
+    const store = usePublishStore()
+
+    await store.load(3)
+
+    expect(store.pendingFailed).toBe(true)
+    // **与发布记录那一份分开**：记录拉成功了，不许把清单的失败也带过去。
+    expect(store.failed).toBe(false)
+  })
+
+  /**
+   * **清单读成功之后 `pendingFailed` 要清掉**。
+   */
+  it('待发布清单读成功之后 pendingFailed 清掉', async () => {
+    api.listArticles.mockRejectedValueOnce(new Error('boom'))
+    const store = usePublishStore()
+
+    await store.load(3)
+    expect(store.pendingFailed).toBe(true)
+
+    api.listArticles.mockResolvedValue([anArticle()])
+    await store.load(3)
+
+    expect(store.pendingFailed).toBe(false)
+  })
+
+  /**
+   * **换人设时，上一个人设的失败提示要清掉**：
+   * 新人设还没读，界面不该挂着旧人设的「读取失败」。
+   */
+  it('换人设时把上一个人设的失败提示清掉', async () => {
+    api.listPublishRecords.mockRejectedValue(new Error('boom'))
+    api.listArticles.mockRejectedValue(new Error('boom'))
+    const store = usePublishStore()
+
+    await store.load(3)
+    expect(store.failed).toBe(true)
+    expect(store.pendingFailed).toBe(true)
+
+    // **不 await**：`load` 在发请求**之前**就清空了失败标记，
+    // 所以要在一个微任务之后、响应回来之前断言。
+    const next = store.load(4)
+    expect(store.failed).toBe(false)
+    // **两份数据的失败提示都要清掉**：
+    // 新人设还没读，界面不该挂着旧人设的「读取失败」。
+    expect(store.pendingFailed).toBe(false)
+
+    await next
   })
 })
