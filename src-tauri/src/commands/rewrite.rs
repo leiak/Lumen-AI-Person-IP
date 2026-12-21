@@ -78,23 +78,33 @@ pub fn variant_chunk(
 
 /// 平台版本事件要带的三个值：**两个 id + 平台**。
 ///
-/// **为什么做成结构体**：这三个值以前是位置参数——
-/// `task_id` 与 `article_id` **都是 `i64`**，写反了编译器不管，
-/// 而写反的后果是「这一版被拼到**别的文章**的卡片上」，
-/// 界面**不报任何错**（那一版看起来还挺正常）。
-/// 做成**具名字段**之后，写反在语法上就**不可能**了。
+/// **为什么两个 id 要用两种类型**：它们**都是 `i64`**——
+/// 位置参数写反了编译器不管，运行期的单测也管不着
+/// （单测能验的是「出口函数收到什么就发什么」，
+/// 验不到「命令把哪个变量塞进了哪个字段」）。
+/// 写成**两个不同的类型**之后，写反在**编译期**就过不去了。
 ///
-/// **`Platform` 是 `Copy`**（`models.rs` 里的派生），所以这个结构体也能 `Copy`——
-/// 两条出口（分片、回执）要用**同一份** id，复制一份最省事。
+/// **写反的后果**：平台版本的分片事件带着**别的文章的 id** 发出去，
+/// 前端按 `article_id` 分流，这一版就**被拼到别的文章的卡片上**——
+/// 而界面**不报任何错**（那一版看起来还挺正常）。
+/// 这种 bug 只在真机上前端才看得出来。
 #[derive(Clone, Copy)]
 pub(crate) struct VariantIds {
-    /// 任务 id。
-    pub task_id: i64,
-    /// 文章 id。
-    pub article_id: i64,
+    /// 任务 id。**类型与文章 id 不同**——写不反。
+    pub task_id: TaskId,
+    /// 文章 id。**类型与任务 id 不同**——写不反。
+    pub article_id: ArticleId,
     /// 目标平台。
     pub platform: Platform,
 }
+
+/// 任务 id。**只用于 [`VariantIds`]**。
+#[derive(Clone, Copy)]
+pub(crate) struct TaskId(pub i64);
+
+/// 文章 id。**只用于 [`VariantIds`]**。
+#[derive(Clone, Copy)]
+pub(crate) struct ArticleId(pub i64);
 
 /// 构造平台改写的**分片出口**。
 ///
@@ -106,15 +116,19 @@ pub(crate) struct VariantIds {
 /// **没有护栏的时候，这个 bug 只在真机上前端才看得出来。**
 ///
 /// **id 收成 [`VariantIds`]**：位置参数写反了编译器不管（两个都是 `i64`），
-/// 收成具名结构体之后，写反在语法上就不可能了。
+/// 收成具名结构体、且两个 id **各用一种类型**之后，写反在**编译期**就过不去了。
 pub(crate) fn variant_chunk_sink(
     ids: VariantIds,
     emit: impl Fn(VariantChunk) + Send + Sync + 'static,
 ) -> ChunkSink {
     Arc::new(move |delta: &str| {
         emit(variant_chunk(
-            ids.task_id,
-            ids.article_id,
+            // **这里拆回裸 `i64`**：载荷的形状是**线上契约**
+            // （`variant_chunk` 的形参是 `i64`，`tests/stream_contract.rs`
+            // 的 fixture 钉着）。新类型只在**命令层内部**用来防写反，
+            // 到了载荷边界就必须还原成裸值。
+            ids.task_id.0,
+            ids.article_id.0,
             ids.platform,
             delta,
             false,
@@ -135,7 +149,9 @@ pub(crate) fn variant_ready_sink(
 ) -> VariantReadySink {
     Arc::new(move |ready: &VariantReady| {
         emit(
-            variant_chunk(ids.task_id, ids.article_id, ids.platform, "", true),
+            // **拆回裸 `i64`**：理由同 `variant_chunk_sink`——
+            // 载荷的形状是线上契约，新类型只管命令层内部。
+            variant_chunk(ids.task_id.0, ids.article_id.0, ids.platform, "", true),
             ready.clone(),
         );
     })
@@ -259,8 +275,17 @@ pub async fn rewrite_article<R: Runtime>(
         let sink: ProgressSink = Arc::new(move |p: Progress| {
             let _ = emit_app.emit(job::PROGRESS_EVENT, p);
         });
-        // **三个 id 收成具名结构体**：位置参数写反了编译器不管，
-        // 而写反的后果是「这一版被拼到别的文章的卡片上」（见 `VariantIds` 的注释）。
+        // **两个 id 用两种类型**：写反了编译器就报错——
+        // 位置参数写反编译器不管，而写反的后果是
+        // 「这一版被拼到别的文章的卡片上」，界面不报任何错。
+        //
+        // **在边界上就转成新类型**（不是等拼 `VariantIds` 时才转）：
+        // 转完这两个变量**各自带着自己的类型**，
+        // 后面谁想把它们对调——编译器当场就报错。
+        // （写成 `TaskId(article_id)` 那种**当场包一层**的写法不行：
+        // 包进去的仍然是裸 `i64`，编译器照样放行。）
+        let task_id = TaskId(task_id);
+        let article_id = ArticleId(article_id);
         let ids = VariantIds {
             task_id,
             article_id,
@@ -287,16 +312,16 @@ pub async fn rewrite_article<R: Runtime>(
         let body_sink = sink.clone();
         run_rewrite_guarded(
             work_pool,
-            task_id,
+            // **拆回裸 `i64`**：任务体那层的形参是 `i64`，
+            // 新类型只管「这两个 id 别写反」，不扩散到别处。
+            task_id.0,
             async move {
                 let outcome = run_rewrite_job(
                     RewriteInput {
                         pool: body_pool,
                         generator,
                         req,
-                        article_id,
-                        platform,
-                        task_id,
+                        ids,
                         snapshot,
                     },
                     body_sink,
@@ -472,12 +497,13 @@ struct RewriteInput {
     generator: Arc<dyn TextGenerator>,
     /// 提示词请求（**人设已经在外面组装进提示词了**，这里不再带人设）。
     req: LlmRequest,
-    /// 被改写的文章 id。
-    article_id: i64,
-    /// 改写成哪个平台。
-    platform: Platform,
-    /// 任务记录 id。
-    task_id: i64,
+    /// **平台版本事件的三个 id**（任务 id / 文章 id / 平台）。
+    ///
+    /// **为什么打包成一份**：分片事件与回执载荷**都按 `article_id` 分流**，
+    /// 两条通道带的 id 必须**是同一对**。分开放三个字段，
+    /// 将来改了一处忘了另一处，两条通道就对不上了——
+    /// 而界面**不报任何错**，只是卡片上什么都没有。
+    ids: VariantIds,
     /// **改写发起时那篇文章的快照**（写回前拿它比）。
     snapshot: article::ArticleSnapshot,
 }
@@ -524,11 +550,15 @@ async fn run_rewrite_job(
         pool,
         generator,
         req,
-        article_id,
-        platform,
-        task_id,
+        ids,
         snapshot,
     } = input;
+    // **从同一份 `ids` 里取裸值**：分片事件与回执载荷带的 id
+    // **必须是同一对**（前端两条通道都按 `article_id` 分流）。
+    // 载荷的形参是 `i64`（线上契约），所以到了载荷边界拆回裸值。
+    let task_id = ids.task_id.0;
+    let article_id = ids.article_id.0;
+    let platform = ids.platform;
     // 标记开始执行。**写失败只记日志、不上抛**——
     // 它**不致命**：后面的 `write_task_result` 用的 `task_run::finish`
     // 是无守卫的 UPDATE，任务停在「排队中」也会被写成终态。
@@ -808,9 +838,11 @@ mod tests {
                 pool: pool.clone(),
                 generator,
                 req: fake_request(),
-                article_id,
-                platform: Platform::Zhihu,
-                task_id,
+                ids: VariantIds {
+                    task_id: TaskId(task_id),
+                    article_id: ArticleId(article_id),
+                    platform: Platform::Zhihu,
+                },
                 snapshot,
             },
             sink,
@@ -894,9 +926,11 @@ mod tests {
                 pool: pool.clone(),
                 generator,
                 req: fake_request(),
-                article_id,
-                platform: Platform::Zhihu,
-                task_id,
+                ids: VariantIds {
+                    task_id: TaskId(task_id),
+                    article_id: ArticleId(article_id),
+                    platform: Platform::Zhihu,
+                },
                 snapshot,
             },
             sink,
@@ -934,9 +968,11 @@ mod tests {
                 pool: pool.clone(),
                 generator,
                 req: fake_request(),
-                article_id,
-                platform: Platform::Zhihu,
-                task_id,
+                ids: VariantIds {
+                    task_id: TaskId(task_id),
+                    article_id: ArticleId(article_id),
+                    platform: Platform::Zhihu,
+                },
                 snapshot,
             },
             sink,
@@ -1083,8 +1119,8 @@ mod tests {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<VariantChunk>::new()));
         let sink = variant_chunk_sink(
             VariantIds {
-                task_id: 11,
-                article_id: 7,
+                task_id: TaskId(11),
+                article_id: ArticleId(7),
                 platform: Platform::Zhihu,
             },
             {
@@ -1114,8 +1150,8 @@ mod tests {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(VariantChunk, VariantReady)>::new()));
         let sink = variant_ready_sink(
             VariantIds {
-                task_id: 11,
-                article_id: 7,
+                task_id: TaskId(11),
+                article_id: ArticleId(7),
                 platform: Platform::Zhihu,
             },
             {

@@ -5042,7 +5042,6 @@ git commit -m "docs(rewrite): 订正 snapshot_of 的调用点说法；登记两�
 - Modify: `src-tauri/src/commands/settings.rs`（接收 `api_key`）
 - Modify: `src-tauri/src/commands/article.rs`（helper 搬走；改 import）
 - Modify: `src-tauri/src/commands/rewrite.rs`（改 import；分片闭包抽成可单测的函数）
-- Create: `src-tauri/tests/variant_id_wiring.rs`（静态守卫：命令里两个 id 不许对调）
 
 **两个主题**：
 
@@ -5062,6 +5061,10 @@ git commit -m "docs(rewrite): 订正 snapshot_of 的调用点说法；登记两�
    `platform` **写错了编译器不管**（它们只是被 move 进去的三个数），
    而写错了的后果是「分片事件带着别的文章的 id」——
    前端会把这一版拼到**别的文章**的卡片上。
+
+   **这一轮的做法**（Step 3）：两个出口抽成**可单测的函数**，
+   两个 id **各用一种类型**（`TaskId` / `ArticleId`），
+   命令里在边界上就转成新类型——于是**把两个 id 对调是编译不过**。
 
 - [ ] **Step 1：搬 `api_key`**
 
@@ -5450,28 +5453,38 @@ grep -rn "create_generate_task\|finish_task\|write_task_result\|emit_terminal_pr
 
 - Modify: `src-tauri/src/commands/rewrite.rs`
 
-**(a) 把三个 id 收成具名结构体，再抽两个出口**（放在 `variant_chunk` 旁边）：
+**(a) 两个 id 各用一种类型 + 抽两个出口**（放在 `variant_chunk` 旁边）：
 
 ```rust
 /// 平台版本事件要带的三个值：**两个 id + 平台**。
 ///
-/// **为什么做成结构体**：这三个值以前是位置参数——
-/// `task_id` 与 `article_id` **都是 `i64`**，写反了编译器不管，
-/// 而写反的后果是「这一版被拼到**别的文章**的卡片上」，
-/// 界面**不报任何错**（那一版看起来还挺正常）。
-/// 做成**具名字段**之后，写反在语法上就**不可能**了。
+/// **为什么两个 id 要用两种类型**：它们**都是 `i64`**——
+/// 位置参数写反了编译器不管，运行期的单测也管不着
+/// （单测能验的是「出口函数收到什么就发什么」，
+/// 验不到「命令把哪个变量塞进了哪个字段」）。
+/// 写成**两个不同的类型**之后，写反在**编译期**就过不去了。
 ///
-/// **`Platform` 是 `Copy`**（`models.rs` 里的派生），所以这个结构体也能 `Copy`——
-/// 两条出口（分片、回执）要用**同一份** id，复制一份最省事。
+/// **写反的后果**：平台版本的分片事件带着**别的文章的 id** 发出去，
+/// 前端按 `article_id` 分流，这一版就**被拼到别的文章的卡片上**——
+/// 而界面**不报任何错**（那一版看起来还挺正常）。
+/// 这种 bug 只在真机上前端才看得出来。
 #[derive(Clone, Copy)]
 pub(crate) struct VariantIds {
-    /// 任务 id。
-    pub task_id: i64,
-    /// 文章 id。
-    pub article_id: i64,
+    /// 任务 id。**类型与文章 id 不同**——写不反。
+    pub task_id: TaskId,
+    /// 文章 id。**类型与任务 id 不同**——写不反。
+    pub article_id: ArticleId,
     /// 目标平台。
     pub platform: Platform,
 }
+
+/// 任务 id。**只用于 [`VariantIds`]**。
+#[derive(Clone, Copy)]
+pub(crate) struct TaskId(pub i64);
+
+/// 文章 id。**只用于 [`VariantIds`]**。
+#[derive(Clone, Copy)]
+pub(crate) struct ArticleId(pub i64);
 
 /// 构造平台改写的**分片出口**。
 ///
@@ -5483,15 +5496,19 @@ pub(crate) struct VariantIds {
 /// **没有护栏的时候，这个 bug 只在真机上前端才看得出来。**
 ///
 /// **id 收成 [`VariantIds`]**：位置参数写反了编译器不管（两个都是 `i64`），
-/// 收成具名结构体之后，写反在语法上就不可能了。
+/// 收成具名结构体、且两个 id **各用一种类型**之后，写反在**编译期**就过不去了。
 pub(crate) fn variant_chunk_sink(
     ids: VariantIds,
     emit: impl Fn(VariantChunk) + Send + Sync + 'static,
 ) -> ChunkSink {
     Arc::new(move |delta: &str| {
         emit(variant_chunk(
-            ids.task_id,
-            ids.article_id,
+            // **这里拆回裸 `i64`**：载荷的形状是**线上契约**
+            // （`variant_chunk` 的形参是 `i64`，`tests/stream_contract.rs`
+            // 的 fixture 钉着）。新类型只在**命令层内部**用来防写反，
+            // 到了载荷边界就必须还原成裸值。
+            ids.task_id.0,
+            ids.article_id.0,
             ids.platform,
             delta,
             false,
@@ -5512,7 +5529,9 @@ pub(crate) fn variant_ready_sink(
 ) -> VariantReadySink {
     Arc::new(move |ready: &VariantReady| {
         emit(
-            variant_chunk(ids.task_id, ids.article_id, ids.platform, "", true),
+            // **拆回裸 `i64`**：理由同 `variant_chunk_sink`——
+            // 载荷的形状是线上契约，新类型只管命令层内部。
+            variant_chunk(ids.task_id.0, ids.article_id.0, ids.platform, "", true),
             ready.clone(),
         );
     })
@@ -5520,17 +5539,28 @@ pub(crate) fn variant_ready_sink(
 ```
 
 > **`variant_chunk` / `variant_ready` 的签名不许动**：它们是**跨语言契约**
-> （`tests/stream_contract.rs` 的 fixture 钉着）。
-> **新增的 `VariantIds` 与两个 sink 都是 `pub(crate)`**——它们只是命令层的
-> 内部接线，不该是 crate 的公开 API。
-> **为什么 id 要收成具名结构体**：`task_id` 与 `article_id` **都是 `i64`**，
-> 位置参数写反了编译器不管——收成具名字段之后，写反在语法上就不可能了。
+> （`tests/stream_contract.rs` 的 fixture 钉着，载荷里那两个 id 是裸 `i64`）。
+> **新增的 `VariantIds` / `TaskId` / `ArticleId` 与两个 sink 都是 `pub(crate)`**——
+> 它们只是命令层的内部接线，不该是 crate 的公开 API。
+> **为什么两个 id 要用两种类型**：`task_id` 与 `article_id` **都是 `i64`**，
+> 位置参数写反了编译器不管、运行期的单测也管不着（单测能验的是
+> 「出口函数收到什么就发什么」，验不到「命令把哪个变量塞进了哪个字段」）。
+> 写成**两个不同的类型**之后，写反在**编译期**就过不去了。
 
 **(b) 命令里改用它**（原来那段闭包）：
 
 ```rust
-        // **三个 id 收成具名结构体**：位置参数写反了编译器不管，
-        // 而写反的后果是「这一版被拼到别的文章的卡片上」（见 `VariantIds` 的注释）。
+        // **两个 id 用两种类型**：写反了编译器就报错——
+        // 位置参数写反编译器不管，而写反的后果是
+        // 「这一版被拼到别的文章的卡片上」，界面不报任何错。
+        //
+        // **在边界上就转成新类型**（不是等拼 `VariantIds` 时才转）：
+        // 转完这两个变量**各自带着自己的类型**，
+        // 后面谁想把它们对调——编译器当场就报错。
+        // （写成 `TaskId(article_id)` 那种**当场包一层**的写法不行：
+        // 包进去的仍然是裸 `i64`，编译器照样放行。）
+        let task_id = TaskId(task_id);
+        let article_id = ArticleId(article_id);
         let ids = VariantIds {
             task_id,
             article_id,
@@ -5556,6 +5586,11 @@ pub(crate) fn variant_ready_sink(
 > **注意**：`emit_app` **已经被上面那个 `sink` 闭包 move 进去了**——
 > 再 move 一次是编译错误。这里用**现成的 `emit_app2` / `emit_app3`**
 > （`app.clone()` 克隆的是 `AppHandle`，便宜）。
+> **两个 id 要在边界上就转成新类型**（`TaskId(task_id)` / `ArticleId(article_id)`），
+> **不是等到拼 `VariantIds` 时才包一层**：当场包进去的仍然是裸 `i64`，
+> `TaskId(article_id)` 照样能编译过去，护栏等于没有。
+> 转完之后这两个变量**各自带着自己的类型**，
+> 后面谁想把它们对调，编译器当场就报错（见 Step 4 的第 4 条变异）。
 > **两条出口共用同一份 `ids`**：分片与回执**都按 `article_id` 分流**，
 > 哪一条带错了 id，那一版都会被丢掉——所以两个 sink 拿的必须是同一份。
 > **行为不许变**：终态分片仍是 `done: true` + 空 delta，回执载荷仍是原来那个。
@@ -5573,8 +5608,8 @@ pub(crate) fn variant_ready_sink(
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<VariantChunk>::new()));
         let sink = variant_chunk_sink(
             VariantIds {
-                task_id: 11,
-                article_id: 7,
+                task_id: TaskId(11),
+                article_id: ArticleId(7),
                 platform: Platform::Zhihu,
             },
             {
@@ -5606,8 +5641,8 @@ pub(crate) fn variant_ready_sink(
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(VariantChunk, VariantReady)>::new()));
         let sink = variant_ready_sink(
             VariantIds {
-                task_id: 11,
-                article_id: 7,
+                task_id: TaskId(11),
+                article_id: ArticleId(7),
                 platform: Platform::Zhihu,
             },
             {
@@ -5668,223 +5703,170 @@ pub(crate) fn variant_ready_sink(
 > `VariantChunk` 整体**不需要** `PartialEq`——上面只逐字段断言，
 > `Platform` 有 `PartialEq`（`models.rs` 里的派生）。
 
-**(d) 加一道静态守卫：命令里的两个 id 不许对调**
+**(d) `RewriteInput` 改成带一份 `ids`**
 
-- Create: `src-tauri/tests/variant_id_wiring.rs`
+- Modify: `src-tauri/src/commands/rewrite.rs`
 
-**为什么还要这一道**：上面那几条单测能验的是「**出口函数**收到什么就发什么」，
-验不到「**命令把哪个变量塞进了哪个字段**」——
-`rewrite_article` 这条命令**没法在单测里跑通**（要真文章、真模型、真 Tauri 应用；
-`tests/ipc_contract.rs` 里那次调用**在「读文章」那一步就失败了**，
-压根走不到拼 id 的地方）。于是「把 `article_id` 塞进 `task_id` 字段」这种错，
-**运行期没有任何一道单测会红**——只能靠这道扫描把调用点钉住。
+**为什么要收成一份**：分片事件与回执载荷**都按 `article_id` 分流**，
+两条通道带的 id 必须**是同一对**。原来 `RewriteInput` 单带
+`article_id` / `platform` / `task_id` 三个字段，
+与命令里拼的那份 `ids` **是两条路**——将来改了一处忘了另一处，
+两条通道的 id 就对不上，而界面**不报任何错**，只是卡片上什么都没有。
+改成带**一份** `ids` 之后，两条通道**同源**：
 
 ```rust
-//! 静态守卫：平台改写命令里那个 `VariantIds` 字面量**不能把两个 id 写反**。
-//!
-//! **为什么要有这道守卫**：`task_id` 与 `article_id` **都是 `i64`**，
-//! 写反了**编译器不管**、**运行期的单测也不管**——
-//! 单测能验的是「出口函数收到什么就发什么」，
-//! 验不到「命令把哪个变量塞进了哪个字段」。
-//!
-//! **写反的后果**：平台版本的分片事件带着**别的文章的 id** 发出去，
-//! 前端按 `article_id` 分流，这一版就**被拼到别的文章的卡片上**——
-//! 而界面**不报任何错**（那一版看起来还挺正常）。这种 bug 只在真机上前端才看得出来。
-//!
-//! **为什么只能是静态扫描**：这条命令**没法在单测里跑通**——
-//! 它要真文章、要真模型、要真 Tauri 应用；`tests/ipc_contract.rs` 里那次调用
-//! **在「读文章」那一步就失败了**，压根走不到拼 id 的地方。
-//! 于是「把 `article_id` 塞进 `task_id` 字段」这种错，
-//! **运行期没有任何一道测试会红**——只能靠这道扫描把调用点钉住。
-//!
-//! **钉的是什么**：每个 `VariantIds` 字面量里，
-//! **一个 id 字段的值不许是另一个 id 字段的名字**。
-//! （`task_id: task.id` 这种写法是允许的——它不是「另一个 id 字段」。）
-
-use std::path::Path;
-
-/// 被扫的源码文件（相对 `src-tauri`）。
-const SCANNED: &str = "src/commands/rewrite.rs";
-
-/// 两个 id 字段名。
-const ID_FIELDS: [&str; 2] = ["task_id", "article_id"];
-
-/// 命令里那两个 id **不许对调**。
-#[test]
-fn the_variant_ids_are_not_wired_to_each_other() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(SCANNED);
-    let src = std::fs::read_to_string(&path).expect("读命令层源码");
-    let production = strip_line_comments(production_code(&src));
-
-    let literals = find_variant_ids_literals(&production);
-    assert!(
-        !literals.is_empty(),
-        "{SCANNED} 的生产代码里应该有一处 `VariantIds {{ … }}` 字面量\
-         （平台改写命令拼 id 的地方）；一处都没有的话，这道守卫扫了个空——\
-         护栏形同虚设。"
-    );
-
-    for fields in &literals {
-        // **两个 id 字段都得在**：少一个就是「拼 id 的地方被改坏了」。
-        for name in ID_FIELDS {
-            assert!(
-                fields.iter().any(|(field, _)| *field == name),
-                "{SCANNED} 的 `VariantIds` 字面量里必须有 `{name}` 字段，实际字段: {fields:?}"
-            );
-        }
-        // **不许对调**：一个 id 字段的值不许是另一个 id 字段的名字。
-        for (field, value) in fields {
-            for other in ID_FIELDS {
-                if *field == other {
-                    continue;
-                }
-                assert!(
-                    *value != other,
-                    "{SCANNED} 的 `VariantIds` 字面量里，`{field}` 字段装了 `{other}` 的值——\
-                     两个 id 都是 `i64`，写反了编译器不管、运行期也不报错，\
-                     后果是「这一版被拼到别的文章的卡片上」。\
-                     字段与值要一一对应。"
-                );
-            }
-        }
-    }
-}
-
-/// 找出源码里每一处 `VariantIds { … }` 字面量，返回它们的字段。
+/// 一次平台改写要用的东西。
 ///
-/// **返回的每个字段是「字段名 → 字段值」**：
-/// 简写（`task_id,`）的值就是字段名自己（`task_id`）。
-fn find_variant_ids_literals(src: &str) -> Vec<Vec<(String, String)>> {
-    const MARK: &str = "VariantIds {";
-    let mut out = Vec::new();
-    let mut from = 0usize;
-    while let Some(rel) = src[from..].find(MARK) {
-        let at = from + rel;
-        let before = &src[..at];
-        let after = &src[at + MARK.len()..];
-        from = at + MARK.len();
-        // **跳过结构体定义本身**（`struct VariantIds {`）。
-        if before.trim_end().ends_with("struct") {
-            continue;
-        }
-        // 字段里没有花括号 → 下一个 `}` 就是这个字面量的结尾。
-        let end = after.find('}').expect("`VariantIds` 字面量应是闭合的");
-        out.push(parse_fields(&after[..end]));
-    }
-    out
-}
-
-/// 解析字面量里的字段：返回「字段名 → 字段值」。
-fn parse_fields(inner: &str) -> Vec<(String, String)> {
-    inner
-        .split(',')
-        .map(str::trim)
-        .filter(|field| !field.is_empty())
-        .map(|field| match field.split_once(':') {
-            Some((name, value)) => (name.trim().to_string(), value.trim().to_string()),
-            // 简写：`task_id,` → 名字与值都是 `task_id`。
-            None => (field.to_string(), field.to_string()),
-        })
-        .collect()
-}
-
-/// 只留**生产代码**：测试模块在文件末尾，截掉它。
-///
-/// **为什么必须排除测试模块**：测试里会造好几个 `VariantIds` 字面量
-/// （值是 `11`、`7` 这种写死的数），把它们算进来就等于**自己拦自己**。
-///
-/// **顺带验一把「测试模块确实在文件末尾」**——不是的话宁可报错，
-/// 也不要悄悄少扫（少扫等于放行它本该拦住的东西）。
-fn production_code(src: &str) -> &str {
-    const MARK: &str = "\n#[cfg(test)]\nmod tests {";
-    let Some(at) = src.find(MARK) else {
-        // 没有测试模块：整篇都是生产代码。
-        return src;
-    };
-    let top_level: Vec<&str> = src[at..]
-        .lines()
-        .filter(|line| !line.chars().next().is_some_and(|c| c.is_whitespace()))
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    assert!(
-        top_level.len() <= 3
-            && top_level
-                .iter()
-                .all(|line| line.contains("#[cfg(test)]")
-                    || line.contains("mod tests")
-                    || *line == "}")
-            && top_level.last().is_some_and(|line| *line == "}"),
-        "{SCANNED} 的测试模块必须在文件末尾（顶格只允许 `#[cfg(test)]`、`mod tests {{` 与收尾的 `}}`），\
-         否则这份扫描会漏掉测试模块之后的生产代码——扫法需要更新。实际顶格行: {top_level:?}"
-    );
-    &src[..at]
-}
-
-/// 去掉行注释（`//` 到行尾）。
-///
-/// **为什么要去掉**：注释里出现 `VariantIds {` 的话，
-/// 会被当成一处真字面量扫出来——那是**注释**，不是代码。
-fn strip_line_comments(src: &str) -> String {
-    src.lines()
-        .map(|line| match line.find("//") {
-            Some(at) => &line[..at],
-            None => line,
-        })
-        .collect::<Vec<&str>>()
-        .join("\n")
+/// **打包成结构体**：参数一多，函数签名就变成一长串位置参数——
+/// 仓库里已有同样的做法（`commands/article.rs` 的 `GenerateInput`）。
+/// 这里不打散成位置参数，是为了让**参数个数守在 clippy 的上限之内**
+/// （`too_many_arguments` 的阈值是 7）。
+struct RewriteInput {
+    /// 连接池。
+    pool: DbPool,
+    /// 文本生成器（生产是模型客户端，单测是假生成器）。
+    generator: Arc<dyn TextGenerator>,
+    /// 提示词请求（**人设已经在外面组装进提示词了**，这里不再带人设）。
+    req: LlmRequest,
+    /// **平台版本事件的三个 id**（任务 id / 文章 id / 平台）。
+    ///
+    /// **为什么打包成一份**：分片事件与回执载荷**都按 `article_id` 分流**，
+    /// 两条通道带的 id 必须**是同一对**。分开放三个字段，
+    /// 将来改了一处忘了另一处，两条通道就对不上了——
+    /// 而界面**不报任何错**，只是卡片上什么都没有。
+    ids: VariantIds,
+    /// **改写发起时那篇文章的快照**（写回前拿它比）。
+    snapshot: article::ArticleSnapshot,
 }
 ```
 
-**这道守卫钉的是「字段与值的对应关系」**：一个 id 字段的值不许是另一个 id 字段的名字。
+任务体里改成从那一份里取：
+
+```rust
+    let RewriteInput {
+        pool,
+        generator,
+        req,
+        ids,
+        snapshot,
+    } = input;
+    // **从同一份 `ids` 里取裸值**：分片事件与回执载荷带的 id
+    // **必须是同一对**（前端两条通道都按 `article_id` 分流）。
+    // 载荷的形参是 `i64`（线上契约），所以到了载荷边界拆回裸值。
+    let task_id = ids.task_id.0;
+    let article_id = ids.article_id.0;
+    let platform = ids.platform;
+```
+
+> **`RewriteInput` 从 7 个字段降到 5 个**——参数更少，
+> 将来往里加东西时也**不容易看串**。
+> 那句「参数个数守在 clippy 的上限之内」的注释**依然成立**，留着。
 
 - [ ] **Step 4：跑门禁 + 变异验证**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cd src-tauri && cargo test -j 1 --lib
 cd src-tauri && cargo test -j 1
 cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
+python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s5-publish-record.md --check
 ```
 
+**一次只跑一个 cargo**（并行会撞 `os error 1455`：页面文件太小），
+`-j 1` 写在 `--` 前面。
+
 **这一步是纯搬家 + 加护栏，行为不许变**——基线 `cargo test --lib` 是 **556** 条，
-搬之后是 **558** 条（多两条：`the_ready_sink_carries_the_command_arguments`
-与那条改名后的任务行文案用例；**搬测试不改变条数**）。
+搬之后是 **558** 条（多两条：`the_chunk_sink_carries_the_command_arguments`
+与 `the_ready_sink_carries_the_command_arguments`；
+**搬测试不改变条数**，那三条搬到 `job.rs` 的用例还是那三条）。
 若对不上，说明搬的时候**漏搬或多搬了测试**——回去数。
-（静态守卫在 `tests/variant_id_wiring.rs` 里，是**另一个测试二进制**，
-不计入 `--lib` 的条数。）
 
 **变异验证**（每条都要**红**，每条都用 `cp` 备份还原，
 **不许 `git checkout --`**，**不许删断言**）：
 
-1. 把 `variant_chunk_sink` 里的 `ids.article_id` 换成 `ids.task_id`
+1. 把 `variant_chunk_sink` 里的 `ids.article_id.0` 换成 `ids.task_id.0`
    → `the_chunk_sink_carries_the_command_arguments` 必须**红**。
    （**实测**：红——断言「文章 id 必须是命令入参那个」，left `11` / right `7`。）
 2. 把 `variant_chunk_sink` 里的 `ids.platform` 换成 `Platform::Wechat`
    → 同一条必须**红**。
    （**实测**：红——断言「平台必须是命令入参那个」，left `Wechat` / right `Zhihu`。）
-3. 把 `variant_ready_sink` 里的 `ids.article_id` 换成 `ids.task_id`
+3. 把 `variant_ready_sink` 里的 `ids.article_id.0` 换成 `ids.task_id.0`
    → `the_ready_sink_carries_the_command_arguments` 必须**红**。
    （**实测**：红——断言「文章 id 必须是命令入参那个」，left `11` / right `7`。）
-4. **「调用点写反」**：把命令里那个
-   `VariantIds { task_id, article_id, platform }` 改成
-   `VariantIds { task_id: article_id, article_id: task_id, platform }`
-   → **至少一条**测试红。
-   （**实测**：**单测全绿**——`rewrite_article` 在单测里跑不到拼 id 那一步，
-   所以这条错**运行期没有任何一道单测会红**；**静态守卫那条会红**
-   （`tests/variant_id_wiring.rs::the_variant_ids_are_not_wired_to_each_other`，
-   报「`task_id` 字段装了 `article_id` 的值」）。**这就是那道静态守卫存在的理由**。）
-5. **「搬家没搬错」**：把 `commands/article.rs` 失败路径那个调用点
+4. **「调用点写反」**：把命令里那个 `VariantIds { task_id, article_id, platform }`
+   改成 `VariantIds { task_id: TaskId(article_id), article_id: ArticleId(task_id), platform }`
+   → **编译不过**（护栏生效）。
+   （**实测**：**编译报错**，原文如下——）
+
+   ```text
+   error[E0308]: mismatched types
+      --> src\commands\rewrite.rs:290:29
+       |
+   290 |             task_id: TaskId(article_id),
+       |                      ------ ^^^^^^^^^^ expected `i64`, found `ArticleId`
+       |                      |
+       |                      arguments to this struct are incorrect
+       |
+   note: tuple struct defined here
+      --> src\commands\rewrite.rs:103:19
+       |
+   103 | pub(crate) struct TaskId(pub i64);
+       |                   ^^^^^^
+
+   error[E0308]: mismatched types
+      --> src\commands\rewrite.rs:291:35
+       |
+   291 |             article_id: ArticleId(task_id),
+       |                         --------- ^^^^^^^ expected `i64`, found `TaskId`
+       |                         |
+       |                         arguments to this struct are incorrect
+       |
+   note: tuple struct defined here
+      --> src\commands\rewrite.rs:107:19
+       |
+   107 | pub(crate) struct ArticleId(pub i64);
+       |                   ^^^^^^
+   ```
+
+   > **前提**：命令里那两个变量**必须已经在边界上转成新类型**
+   > （`let task_id = TaskId(task_id); let article_id = ArticleId(article_id);`）。
+   > 如果是「拼 `VariantIds` 时才包一层」（`task_id: TaskId(article_id)`），
+   > **这一条变异照样能编译过去**——实测过，护栏等于没有。
+5. **「回执与分片不同源」**：把命令里塞进 `RewriteInput` 的那份 `ids`
+   换成**另一个值**（`TaskId(999)`）→ 至少有一条测试红。
+   （**实测**：**没有测试红**——全套 558 条 + 各集成测试**全绿**。
+   原因：`rewrite_article` 这条命令**在单测里跑不到那一步**
+   （要真文章、真模型、真 Tauri 应用），而 `run_rewrite_job` 的三条用例
+   **自己造 `RewriteInput`**，压根不经过命令那一段。
+   **这是真缺口**：两条通道的 id 一旦真的对不上，**没有任何一道测试会红**。
+   收窄办法见 §「还差的那一步」。）
+6. **「搬家没搬错」**：把 `commands/article.rs` 失败路径那个调用点
    （`finish_task(...)`）换成**用错的 helper**（`write_task_result(...)`，
    于是终态进度不再发出）→ 必须有测试红。
    （**实测**：红——`commands::article::tests::a_failed_generation_keeps_the_reason_in_the_task_row_only`。
    说明搬完之后这处接线**仍有覆盖**，没有洞。）
 
+**还差的那一步（第 5 条那个缺口）**：让**两个 sink 由 `run_rewrite_job`
+从 `input.ids` 里自己造**，命令只交出「怎么发事件」的闭包——
+于是命令里**再也没有第二份 id** 可写，两条通道不同源这件事
+**在语法上就不可能发生**。
+代价：`run_rewrite_job` 的两个形参从「造好的 sink」变成「发事件的闭包」，
+`commands/rewrite.rs` 的 `mod tests` 里两个 helper
+（`sinks` / `chunk_recorder`）与三处调用点跟着改。
+**本轮没做**——那是改任务体签名的决定，等复审拍板。
+
 - [ ] **Step 5：提交**
 
 ```bash
-git add src-tauri/src/commands/job.rs src-tauri/src/commands/settings.rs src-tauri/src/commands/article.rs src-tauri/src/commands/rewrite.rs docs/superpowers/plans/2026-12-10-s5-publish-record.md
+git add src-tauri/src/commands/job.rs src-tauri/src/commands/settings.rs src-tauri/src/commands/article.rs src-tauri/src/commands/rewrite.rs docs/superpowers/plans/2026-12-10-s5-publish-record.md docs/superpowers/plans/2026-12-10-person-ip-content-closed-loop.md
 git commit -m "refactor(commands): 任务与密钥的公共 helper 归位；分片闭包加 id 传递护栏"
 ```
+
+> **不许 `git add -A`**——`target_review/` 不许进提交。
+> `src-tauri/tests/variant_id_wiring.rs` **这条路径不存在**（中间那轮建过、
+> 换成新类型之后又删了）——**`git add` 一个工作区里没有的路径会直接报错**
+> （`fatal: pathspec ... did not match any files`）。
+> 它的删除在**上一个提交里**就带走了，这轮不用管。
 
 ---
 
@@ -7666,7 +7648,7 @@ pnpm dev
 本切片**没有改依赖名**。处置要点改成
 「**S5 没有改依赖名**，本切片不涉及；改依赖名时必须同时改这条护栏」。
 
-**新登记六条本切片**产生的推迟项**（写进同一张表）：
+**新登记七条本切片**产生的推迟项**（写进同一张表）：
 
 | 项 | 问题 | 挂在 | 处置要点 |
 |---|---|---|---|
@@ -7676,6 +7658,7 @@ pnpm dev
 | 发布记录的数值**抓回来**的时间只有一个 | `publish_record.fetched_at` 记的是「这批数据是什么时候写进去的」，没有「平台上的数据截止到什么时候」——用户填的 `published_at` 与它**不是一个意思** | **S6**（评论导入与数据抓取） | S6 做真正去平台抓数据时，加一列「平台侧的数据截止时间」 |
 | 回填表单的**发布时间是自由文本** | 现在填的是 `2026-12-20 10:00:00` 这样的字符串，后端原样存——填错格式（`2026/12/20`）不会被拦，列表里会显示成一串怪东西 | **S6** | S6 接真实数据源时，后端改成 `DateTime` 解析 + 格式校验，填错就拒 |
 | `JOB_GENERATE` / `JOB_REWRITE` / `BUDGET_USAGE_LABEL` 三个常量的归属 | 它们管的是**任务**（job 名）与**计数桶标签**，却住在 `commands/article.rs`（前两个）与 `commands/rewrite.rs`（`JOB_REWRITE`）——按 Task 8 立的依赖方向，常量该跟 `commands/job.rs` 住在一起 | **下一个动命令层依赖方向的切片** | 本切片**只搬函数、不搬常量**：搬常量要改 `tests/generate_pipeline.rs:321`（扫 `src/commands/**` 找 `create_generate_task(` 调用点、要求参数里有 `BUDGET_USAGE_LABEL`）与 `tests/stream_contract.rs:13`（跨语言 fixture 钉着 `JOB_REWRITE`）——那两处是**契约**，动它们要连前端一起看。下个切片把三个常量搬进 `commands/job.rs` 时，一并改那两处的 import |
+| 平台版本的**两条事件通道**（中途分片 / 完成回执）带的 id 还没有「结构上不可能对不上」的保证 | Task 8 把两个 id 改成了**两种类型**（`TaskId` / `ArticleId`），所以**写反**已经是编译错误；但命令里**仍然构造了两处**：`VariantIds` 传给两个 sink，又装进 `RewriteInput` 交给任务体去拼回执载荷。前端**两条通道都按 `article_id` 分流**（`src/stores/variant.ts:221` 的 `onChunk` 丢弃对不上的分片、`:243` 的 `applyReady` 丢掉对不上的回执），两边一旦真的对不上，界面**不报任何错**，只是卡片上什么都没有。**实测**：把 `RewriteInput` 里那份 `ids` 换成 `TaskId(999)`，**全套测试仍然全绿**——没有任何一道运行期测试会红 | **下一个动平台改写任务体签名的切片** | 让**两个 sink 由 `run_rewrite_job` 从 `input.ids` 里自己造**，命令只交出「怎么发事件」的闭包——命令里就**再也没有第二份 id** 可写。代价：`run_rewrite_job` 的两个形参从「造好的 sink」变成「发事件的闭包」，`commands/rewrite.rs` 的 `mod tests` 里两个 helper（`sinks` / `chunk_recorder`）与三处调用点跟着改。**本轮没做**——那是改任务体签名的决定，不该塞进一个「纯搬家」的切片里混着改 |
 
 - [ ] **Step 7：写一份收尾报告**
 
@@ -7691,7 +7674,7 @@ pnpm dev
   `python tools/sync_plan_code.py … --check` 退出码 0。
 - **真机**：发布管理页 / 创作台 / 任务中心三处都按上面第 4 步的清单走了一遍，
   结果是（照实写，不要写「一切正常」）。
-- **推迟项**：登记处更新了 13 行「S5 已做」，新增 6 条本切片的推迟项。
+- **推迟项**：登记处更新了 13 行「S5 已做」，新增 7 条本切片的推迟项。
 - **未做的**：照实列出（例如覆盖缺口、前端没有组件测试）。
 ```
 
