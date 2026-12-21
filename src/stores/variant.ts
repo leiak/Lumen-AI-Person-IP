@@ -325,7 +325,8 @@ export const useVariantStore = defineStore('variant', () => {
   function stopListening(): void {
     // **bump 必须与 `listening = null` 成对**：作废分支不再兜底
     // （终审 P2-17 已把那行恒假的守卫删了）——
-    // 只 bump 不清缓存的话，`listening` 里会留着一个已经 resolve(false) 的 promise，
+    // 只 bump 不清缓存、且**若 bump 时那次订阅还在途**的话，
+    // `listening` 里会留着一个已经 resolve(false) 的 promise，
     // 之后每次 `ensureListening()` 都 `await` 它、恒返回 false，
     // 用户再点「改写」**什么也不发生、连报错都没有**。
     listenGeneration += 1
