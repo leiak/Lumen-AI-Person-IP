@@ -6013,12 +6013,22 @@ const LOG_SUMMARY_CHARS: usize = 200;
 
 /// 把响应体截成一段**日志摘要**。
 ///
+/// **上限含省略号本身**：摘要最多 `LOG_SUMMARY_CHARS` 个字符。
+/// 先截 `LOG_SUMMARY_CHARS - 1` 个字再补 `…`——
+/// 不然「200 字 + 省略号」是 **201** 个字，超出自己定的上限，
+/// 那条「不许超过 200 个字符」的断言就会**红**。
+///
 /// **截断要留个记号**（`…`）：不然看日志的人会以为那就是全部。
-pub fn log_summary(body: &str) -> String {
-    let mut out: String = body.chars().take(LOG_SUMMARY_CHARS).collect();
-    if body.chars().count() > LOG_SUMMARY_CHARS {
-        out.push('…');
+///
+/// **不开 `pub`**：只在 `infra/llm.rs` 内部用，
+/// 免得随手扩大 crate 的公开 API 面。
+pub(crate) fn log_summary(body: &str) -> String {
+    let total = body.chars().count();
+    if total <= LOG_SUMMARY_CHARS {
+        return body.to_string();
     }
+    let mut out: String = body.chars().take(LOG_SUMMARY_CHARS - 1).collect();
+    out.push('…');
     out
 }
 
@@ -6029,7 +6039,9 @@ pub fn log_summary(body: &str) -> String {
 /// 429 是额度、5xx 是等服务方。一句「状态码 401」把人挡在门外。
 ///
 /// **英文原文只进日志**，不进这里。
-pub fn error_message(status: u16) -> String {
+///
+/// **不开 `pub`**：只在 `infra/llm.rs` 内部用。
+pub(crate) fn error_message(status: u16) -> String {
     match status {
         400 => "模型服务拒绝了这次请求，请检查模型名与参数配置".to_string(),
         401 => "模型服务的密钥不对，请检查设置里的密钥".to_string(),
@@ -6100,20 +6112,25 @@ cd src-tauri && cargo test -j 1
 cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 ```
 
-**变异验证**（三条）：
+**变异验证**（四条）：
 
 1. 把 `error_message` 的 `401` 分支改回 `"模型服务返回状态码 401"` → `the_error_message_tells_the_user_what_to_check` 必须**红**。
-2. 把 `log_summary` 里的 `.take(LOG_SUMMARY_CHARS)` 去掉 → `the_log_summary_is_truncated` 必须**红**。
+2. 把 `log_summary` 里的 `.take(LOG_SUMMARY_CHARS - 1)` 去掉 → `the_log_summary_is_truncated` 必须**红**。
 3. 把 `error_message` 里某个中文词换成英文（比如「密钥」→「key」）→ `the_error_message_is_chinese_only` 必须**红**。
+4. 把 `log_summary` 里的 `- 1` 去掉（也就是先截满 200 字再补 `…`）→ `the_log_summary_is_truncated` **也必须红**——
+   这是「摘要 201 字、超出自己定的上限」那个坑，必须钉住。
 
 **用 `cp` 备份还原，`diff` 逐字一致，不许 `git checkout --`，不许删断言。**
 
 - [ ] **Step 4：提交**
 
 ```bash
-git add src-tauri/src/infra/llm.rs
+git add src-tauri/src/infra/llm.rs src-tauri/tests/llm_client.rs
 git commit -m "fix(llm): 模型服务报错给能照着改的中文；日志只留响应体摘要"
 ```
+
+> **两个文件都要 `add`**——`src-tauri/tests/llm_client.rs` 里那条断言
+> 也跟着改了文案，漏了它，**工作区里留着改动**、下次切分支会带出脏 diff。
 
 ---
 ## Task 10：前端 API + store + 类型（发布）+ `hasChinese` 收一处
