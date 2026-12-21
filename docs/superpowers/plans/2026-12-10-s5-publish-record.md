@@ -6598,6 +6598,14 @@ export const usePublishStore = defineStore('publish', () => {
    * 那是在断言「从来没有过发布记录」，而真相只是这一次没拉到。
    */
   const pendingFailed = ref(false)
+  /**
+   * **已经完整跑过一次读取**（成功或失败都算）。
+   *
+   * **用来区分「还没读」与「读了是空的」**：
+   * 界面在第一次请求回来之前说「还没有发布记录」，
+   * 那是在断言「从来没有过发布记录」。
+   */
+  const loaded = ref(false)
 
   /**
    * **在途请求的序号**。
@@ -6648,6 +6656,8 @@ export const usePublishStore = defineStore('publish', () => {
       ])
       // **只有最后一次请求能写列表**。
       if (seq !== recordsSeq) return
+      // **读过了**（成功或失败都算）：界面据此说「正在读取…」还是「没有」。
+      loaded.value = true
       if (recs) {
         records.value = recs
         failed.value = false
@@ -6706,6 +6716,8 @@ export const usePublishStore = defineStore('publish', () => {
     pending.value = []
     failed.value = false
     pendingFailed.value = false
+    // **「读过」也要复位**：清空之后界面回到「还没读」的状态。
+    loaded.value = false
     // **让在途的列表请求作废**：它回来时会通过 `seq` 检查，
     // 把上一个人设的记录**写回这个刚清空的列表**——正是本条要防的错位。
     // （先例：`src/stores/material.ts` 的 `clearMaterials()`）
@@ -6716,7 +6728,7 @@ export const usePublishStore = defineStore('publish', () => {
   }
 
   return {
-    ipId, records, pending, loading, failed, pendingFailed, visibleRecords,
+    ipId, records, pending, loading, failed, pendingFailed, loaded, visibleRecords,
     load, backfill, clear,
   }
 })
@@ -7228,6 +7240,70 @@ describe('发布 store', () => {
 
     await next
   })
+
+  /**
+   * **读之前 `loaded` 是 `false`**。
+   *
+   * **「不知道」不等于「没有」**：界面在第一次请求回来之前说
+   * 「还没有发布记录」，那是在断言「从来没有过发布记录」。
+   * 这个标记就是用来分开那两种情况的。
+   */
+  it('读之前 loaded 是 false', () => {
+    const store = usePublishStore()
+
+    expect(store.loaded).toBe(false)
+  })
+
+  /**
+   * **读成功之后 `loaded` 是 `true`**：这时界面可以说「还没有发布记录」了——
+   * 它确实读完了，读回来的是空的。
+   */
+  it('读成功之后 loaded 是 true', async () => {
+    api.listPublishRecords.mockResolvedValue([])
+    api.listArticles.mockResolvedValue([])
+    const store = usePublishStore()
+
+    await store.load(3)
+
+    expect(store.loaded).toBe(true)
+  })
+
+  /**
+   * **读失败之后 `loaded` 也是 `true`**。
+   *
+   * **失败也算「读过了」**：不置的话，界面会永远说「正在读取…」——
+   * 而那一轮早就结束了，只是失败了。
+   * 失败时界面该说的是「读取失败，请点「刷新」重试」（`failed` 那一套）。
+   */
+  it('读失败之后 loaded 也是 true', async () => {
+    api.listPublishRecords.mockRejectedValue(new Error('boom'))
+    api.listArticles.mockRejectedValue(new Error('boom'))
+    const store = usePublishStore()
+
+    await store.load(3)
+
+    expect(store.loaded).toBe(true)
+    expect(store.failed).toBe(true)
+  })
+
+  /**
+   * **`clear()` 之后 `loaded` 回到 `false`**。
+   *
+   * 清空 = 「没人选中人设」，这时界面回到「还没读」的状态：
+   * 说「还没有发布记录」是在断言「从来没有过」——
+   * 而真相只是这一次没读。
+   */
+  it('清空之后 loaded 回到 false', async () => {
+    api.listPublishRecords.mockResolvedValue([aRecord()])
+    api.listArticles.mockResolvedValue([anArticle()])
+    const store = usePublishStore()
+    await store.load(3)
+    expect(store.loaded).toBe(true)
+
+    store.clear()
+
+    expect(store.loaded).toBe(false)
+  })
 })
 ```
 
@@ -7263,6 +7339,12 @@ git commit -m "feat(publish): 前端的发布 API、store 与类型；hasChinese
 - Modify: `src/pages/Tasks.vue`
 - Modify: `src/stores/task.ts`
 - Modify: `src/stores/article.ts`（加 `approveCurrent`）
+- Modify: `src/stores/publish.ts`（加 `loaded`）
+- Modify: `src/stores/ip.ts`（加 `failed`）
+- Modify: `src/types/models.ts`（加 `articleStatusTagType`）
+- Modify: `src/stores/__tests__/task.test.ts`
+- Modify: `src/stores/__tests__/publish.test.ts`
+- Modify: `src/stores/__tests__/ip.test.ts`
 
 **三个主题**：
 
@@ -7328,8 +7410,9 @@ function statusTagType(status: string): 'default' | 'info' | 'success' | 'warnin
  * 轮询间隔（毫秒）。
  *
  * **5 秒**：任务跑几分钟，5 秒跟得上；又不至于把数据库问爆。
- * **不用更短**：界面上的进度条本来就是流式推的（`task://progress`），
- * 秒级刷新看不到更多。
+ * **不用更短**：任务的进度是**事件推**的（`task://progress`，
+ * 在素材库与创作台消费），本页拿到的只是**终态记录**——
+ * 轮询更快也看不到更多进度。
  */
 const POLL_MS = 5000
 
@@ -7337,45 +7420,73 @@ const POLL_MS = 5000
 let timer: ReturnType<typeof setTimeout> | null = null
 
 /**
- * 排下一次轮询。
+ * 页面已卸载。
  *
- * **用 `setTimeout` 不用 `setInterval`**：`setInterval` 在请求还没回来时
- * 就会再排一次，界面慢一点就会**请求叠请求**。
- * `setTimeout` 是「这次结束了再排下一次」。
+ * **卸载可能发生在一次请求飞着的当口**：那次回来之后不能再排下一次——
+ * 排了也没人清（`onBeforeUnmount` 已经跑过了）。
  */
+let stopped = false
+
+/**
+ * 轮一轮。
+ *
+ * **等这次结束再排下一次**：排下一次的动作放在 `await` 之后，
+ * 所以慢的时候不会**请求叠请求**（`setInterval` 就会叠）。
+ */
+async function tick(): Promise<void> {
+  // **页面不可见时不拉**：切到别的页面还继续问数据库是白费。
+  if (document.visibilityState === 'visible') {
+    await tasks.loadTasks()
+  }
+  // **卸载可能发生在上面那次 await 期间**：那时排下的定时器没人清 → 泄漏。
+  if (!stopped) scheduleNext()
+}
+
+/** 排下一次轮询。 */
 function scheduleNext(): void {
   timer = setTimeout(() => {
     timer = null
-    // **页面不可见时不拉**：切到别的页面还继续问数据库是白费。
-    if (document.visibilityState === 'visible') {
-      void tasks.loadTasks()
-    }
-    scheduleNext()
+    void tick()
   }, POLL_MS)
 }
 
 onMounted(() => {
-  void tasks.loadTasks()
-  scheduleNext()
-})
-
-/**
- * 组件卸载时停掉轮询。
- *
- * **为什么必须在页面里做**：store 里的 `onScopeDispose` 只在
- * `store.$dispose()` 时才触发，而本应用的 pinia 从不被 dispose
- * （`main.ts` 只 `app.use(createPinia())`）——所以组件卸载走不到那条注册。
- * 不停掉的话，路由切走后定时器还在跑，一直拉到进程结束。
- */
-onBeforeUnmount(() => {
-  if (timer) {
-    clearTimeout(timer)
-    timer = null
-  }
+  stopped = false
+  // **第一次拉也走 `tick()`**：它「等这次结束再排下一次」，
+  // 于是从一开始就没有叠请求的可能。
+  void tick()
 })
 ```
 
 **import 跟着改**：`import { computed, onBeforeUnmount, onMounted } from 'vue'`
+
+**(c) 列表非空时刷新失败，要说出来**
+
+`tasks.failed` 只被用在 `emptyDescription`（**仅当列表为空时才渲染**）。
+列表非空、刷新失败时 store 保留旧列表，页面什么都不说——
+用户把 30 秒前的旧列表当成现在的。
+**这一页每 5 秒轮询一次**，旧数据从「偶发」变成「常态」。
+
+在 `<n-space vertical size="small">` 那个列表**外面**、`<n-empty>` 前面加：
+
+```html
+    <!--
+      **刷新失败要说出来**：store 在刷新失败时**保留旧列表**，
+      所以失败提示不能只挂在空状态上——列表非空时那句「读取失败」
+      就看不见了，用户会把过期数据当成现在的。
+      **轮询每 5 秒来一次**，失败一次完全不可见就更糟。
+    -->
+    <n-alert
+      v-if="tasks.failed && tasks.visibleTasks.length > 0"
+      type="error"
+      size="small"
+      :show-icon="false"
+    >
+      任务列表读取失败，下面这份可能不是最新的，请点「刷新」重试
+    </n-alert>
+```
+
+**`naive-ui` 的 import 加上 `NAlert`**（按字母序放在 `NButton` 前面）。
 
 - [ ] **Step 3：`src/stores/article.ts`：加 `approveCurrent`**
 
@@ -7476,7 +7587,9 @@ import { hasChinese, toastError, toastInfo, toastSuccess, withToast } from '../a
             </n-button>
 ```
 
-**(b) 加一个状态标签颜色的函数与 import**（在 `<script setup>` 里）：
+**(b) 状态标签颜色的函数放到 `src/types/models.ts`（两个页面共用一份）**
+
+- Modify: `src/types/models.ts`
 
 ```ts
 /**
@@ -7484,8 +7597,13 @@ import { hasChinese, toastError, toastInfo, toastSuccess, withToast } from '../a
  *
  * **「已发布」用 `success`**（绿）——那是最该被看见的状态；
  * 「已批准」用 `info`（蓝）——可以发了但还没发。
+ *
+ * **两个页面共用这一份**：创作台与发布管理页各写一份的话，
+ * 迟早有一份先漂——那时「已归档」在一边是黄色、在另一边是绿色。
  */
-function articleStatusTagType(status: Article['status']): 'default' | 'info' | 'success' | 'warning' {
+export function articleStatusTagType(
+  status: ArticleStatus,
+): 'default' | 'info' | 'success' | 'warning' {
   if (status === 'published') return 'success'
   if (status === 'approved') return 'info'
   if (status === 'archived') return 'warning'
@@ -7493,18 +7611,22 @@ function articleStatusTagType(status: Article['status']): 'default' | 'info' | '
 }
 ```
 
-**import 跟着改**（**这个文件已经 import 过 `types/models` 了——
+**为什么放这里**：那个文件已经有 `PLATFORM_LABELS`、`ARTICLE_STATUS_LABELS`
+这类**显示映射**——颜色映射跟它们是一类东西。
+
+**`src/pages/Studio.vue` 的 import 跟着改**（**这个文件已经 import 过 `types/models` 了——
 合并进原来那两行，别再开一行同模块的 import**）：
 
 ```ts
-import { ARTICLE_STATUS_LABELS, PLATFORM_LABELS } from '../types/models'
-import type { Article, Platform } from '../types/models'
+import { ARTICLE_STATUS_LABELS, articleStatusTagType, PLATFORM_LABELS } from '../types/models'
+import type { Platform } from '../types/models'
 ```
 
 - 原来那行 `import { PLATFORM_LABELS } from '../types/models'`
-  → 改成 `import { ARTICLE_STATUS_LABELS, PLATFORM_LABELS } from '../types/models'`；
-- 原来那行 `import type { Platform } from '../types/models'`
-  → 改成 `import type { Article, Platform } from '../types/models'`。
+  → 改成上面那行；
+- 原来那行 `import type { Platform } from '../types/models'` **保持不变**——
+  `Article` 这个类型**用不上了**（函数搬走之后没人再拿它标注形参），
+  留着会被 `noUnusedLocals` 拦下。
 
 **(c) 在「正文」卡片的头部加「批准」按钮**
 
@@ -7553,9 +7675,9 @@ import {
 import { useIpStore } from '../stores/ip'
 import { usePublishStore } from '../stores/publish'
 import { PLATFORMS } from '../api/article'
-import { ARTICLE_STATUS_LABELS, PLATFORM_LABELS } from '../types/models'
+import { ARTICLE_STATUS_LABELS, articleStatusTagType, PLATFORM_LABELS } from '../types/models'
 import { toastSuccess } from '../api/client'
-import type { Platform } from '../types/models'
+import type { Platform, PublishRecordRow } from '../types/models'
 
 const ip = useIpStore()
 const pub = usePublishStore()
@@ -7574,11 +7696,12 @@ const platformOptions = PLATFORMS.map((p) => ({ label: PLATFORM_LABELS[p], value
 /**
  * 正在回填的那篇文章（`null` = 弹窗关着）。
  *
- * **只要 id 与标题**：待发布清单里给的是完整的 `Article`，
+ * **`existing` 非 null = 「改数」模式**：改的是**已有那条**记录。
+ * 其余字段只要 id 与标题：待发布清单里给的是完整的 `Article`，
  * 发布记录那边只有 `articleId` 与 `articleTitle`——
  * 回填表单要的就是这两样，多存整个 `Article` 只是为了省两个字段。
  */
-const editing = ref<{ id: number; title: string } | null>(null)
+const editing = ref<{ id: number; title: string; existing: PublishRecordRow | null } | null>(null)
 /** 正在提交回填。 */
 const submitting = ref(false)
 /**
@@ -7626,6 +7749,15 @@ function closeBackfill(): void {
 }
 
 /**
+ * 人设列表**已经读过一次**（成功或失败都算）。
+ *
+ * **用来区分「还没读」与「读了是空的」**：
+ * 挂载后第一次渲染时人设列表还没到，
+ * 那时界面若说「还没有人设」，那是在断言「真的一个人设都没有」。
+ */
+const ipsLoaded = ref(false)
+
+/**
  * 空状态的文案。
  *
  * **没人设的时候不能还在教用户「去批准」**——没有人设就没有文章，
@@ -7635,6 +7767,8 @@ function closeBackfill(): void {
  * 是在断言「从来没有过发布记录」。
  */
 const emptyDescription = computed(() => {
+  if (!ipsLoaded.value) return '正在读取人设列表…'
+  if (ip.failed) return '读取人设列表失败，请点「刷新」重试'
   if (ipOptions.value.length === 0) {
     return '还没有人设。先到「人设配置」建一个，才能回填发布数据。'
   }
@@ -7643,6 +7777,8 @@ const emptyDescription = computed(() => {
   }
   if (pub.loading) return '正在读取发布记录…'
   if (pub.failed) return '读取失败，请点「刷新」重试'
+  // **还没读完**：这时说「还没有发布记录」是在断言「从来没有过」。
+  if (!pub.loaded) return '正在读取发布记录…'
   return '还没有发布记录'
 })
 
@@ -7657,6 +7793,8 @@ const emptyDescription = computed(() => {
  * 而批准文章是人设页与创作台的事。
  */
 const pendingEmptyDescription = computed(() => {
+  if (!ipsLoaded.value) return '正在读取人设列表…'
+  if (ip.failed) return '读取人设列表失败，请点「刷新」重试'
   if (ipOptions.value.length === 0) {
     return '还没有人设。先到「人设配置」建一个，才能回填发布数据。'
   }
@@ -7665,30 +7803,54 @@ const pendingEmptyDescription = computed(() => {
   }
   if (pub.loading) return '正在读取…'
   if (pub.pendingFailed) return '读取失败，请点「刷新」重试'
+  if (!pub.loaded) return '正在读取…'
   return '没有待发布的文章。先在创作台把文章批准。'
 })
 
 /**
  * 打开回填弹窗。
  *
+ * **两种模式**：
+ * - **新建回填**（待发布清单来的）：平台让用户选，数值留空。
+ * - **改数**（发布记录来的，`existing` 有值）：平台**预填**那条记录的，
+ *   数值**预填**那条记录的值。
+ *
+ * **为什么改数要预填平台**：后端的唯一键是 `(article_id, platform)`，
+ * 平台对不上就是**插一条新记录**，原来那条一个字都不动——
+ * 用户以为改了数，其实多了一条假数据。
+ *
+ * **为什么数值也要预填**：后端「没填的数值按 0 存」，
+ * 留空提交会把点赞/收藏/转发/涨粉**静默清零**。
+ *
  * **「已发布」的文章也能开**：回填是**更新**——
  * 用户把上次填错的数字改回来，靠的就是这条路
  * （后端 `domain/publish_record.rs` 明确放行「已发布」的文章，
  * 它的注释里写着「只认「已批准」的话，回填这个功能一辈子只能用一次」）。
  */
-function openBackfill(a: { id: number; title: string }): void {
-  editing.value = { id: a.id, title: a.title }
-  // **每次打开都重置表单**：上一次填的数字留在下一次里，
-  // 用户会以为那是这次的。
-  form.value = {
-    platform: 'wechat',
-    url: '',
-    publishedAt: '',
-    views: null,
-    likes: null,
-    saves: null,
-    shares: null,
-    fans: null,
+function openBackfill(a: { id: number; title: string }, existing?: PublishRecordRow): void {
+  editing.value = { id: a.id, title: a.title, existing: existing ?? null }
+  if (existing) {
+    form.value = {
+      platform: existing.platform,
+      url: existing.url ?? '',
+      publishedAt: existing.publishedAt ?? '',
+      views: existing.views,
+      likes: existing.likes,
+      saves: existing.saves,
+      shares: existing.shares,
+      fans: existing.fans,
+    }
+  } else {
+    form.value = {
+      platform: 'wechat',
+      url: '',
+      publishedAt: '',
+      views: null,
+      likes: null,
+      saves: null,
+      shares: null,
+      fans: null,
+    }
   }
 }
 
@@ -7734,7 +7896,7 @@ function onIpChange(value: string | number | null): void {
   // **自己拉，不用 watcher**：watcher 在 `ensureSelected()` 改了
   // `currentId` 时也会触发，那就会在挂载时白白发两次请求
   // （store 的序号守卫会让先发的那次作废，结果不会写错，只是白费）。
-  // **这个页面上只有这里改 `currentId`**，所以不必 watch。
+  // **挂载之后只有这里改 `currentId`**，所以不必 watch。
   void reload()
 }
 
@@ -7749,8 +7911,22 @@ async function reload(): Promise<void> {
   await pub.load(currentIpId.value)
 }
 
+/**
+ * 刷新：人设列表与发布数据都重拉。
+ *
+ * **人设列表也要重拉**：人设列表读失败时，空状态说的是
+ * 「读取人设列表失败，请点「刷新」重试」——
+ * 那这个「刷新」就必须真的能刷到它。
+ */
+async function refreshAll(): Promise<void> {
+  await ip.loadIps()
+  ipsLoaded.value = true
+  await reload()
+}
+
 onMounted(async () => {
   await ip.loadIps()
+  ipsLoaded.value = true
   // **不要无条件选默认人设**：`ips[0]` 是最早建的那个。
   // `ensureSelected()` 只在「一个都没选」或「选中的已不存在」时才挑默认项。
   await ip.ensureSelected()
@@ -7771,7 +7947,7 @@ onMounted(async () => {
             style="width: 200px"
             @update:value="onIpChange"
           />
-          <n-button size="small" :loading="pub.loading" @click="reload()">刷新</n-button>
+          <n-button size="small" :loading="pub.loading" @click="refreshAll()">刷新</n-button>
         </n-space>
       </template>
 
@@ -7837,7 +8013,7 @@ onMounted(async () => {
               <template #header-extra>
                 <n-space align="center">
                   <n-tag size="small">{{ platformName(r.platform) }}</n-tag>
-                  <n-tag type="success" size="small">{{ ARTICLE_STATUS_LABELS[r.articleStatus] }}</n-tag>
+                  <n-tag :type="articleStatusTagType(r.articleStatus)" size="small">{{ ARTICLE_STATUS_LABELS[r.articleStatus] }}</n-tag>
                   <!--
                     **「改数」**：填错了要能改。
                     后端 `domain/publish_record.rs` **放行**「已发布」的文章再回填
@@ -7847,7 +8023,7 @@ onMounted(async () => {
                   -->
                   <n-button
                     size="small"
-                    @click="openBackfill({ id: r.articleId, title: r.articleTitle })"
+                    @click="openBackfill({ id: r.articleId, title: r.articleTitle }, r)"
                   >
                     改数
                   </n-button>
@@ -7898,6 +8074,16 @@ onMounted(async () => {
       @update:show="onModalShow"
     >
       <n-space vertical size="small">
+        <!--
+          **改数模式要说清两件事**：
+          平台是那条记录的标识（后端唯一键是 `(article_id, platform)`），
+          换平台就是**另起一条**；
+          以及「数值留空按 0 记」——后端就是这么存的。
+        -->
+        <n-alert v-if="editing?.existing" type="info" size="small" :show-icon="false">
+          改的是这一条记录。平台是它的标识，换成别的平台就是另起一条。
+        </n-alert>
+        <n-text depth="3" style="font-size: 12px">数值没填的按 0 记。</n-text>
         <n-select
           :value="form.platform"
           :options="platformOptions"
@@ -7927,14 +8113,197 @@ onMounted(async () => {
 </template>
 ```
 
-- [ ] **Step 6：跑门禁**
+- [ ] **Step 6：两个 store 的失败标记（「不知道」不等于「没有」）**
+
+**为什么有这一步**：页面首帧时 `ip.ips` 还没拉回来、`pub.loading` 还是 `false`
+（`load()` 还没被调用）——于是第一次打开这个页面，界面**先显示**
+「还没有人设」（明明有人设，只是还没读到）或「还没有发布记录」
+（**一次请求都还没发**）。那是拿「不知道」说成「没有」。
+
+**(a) `src/stores/publish.ts`：加 `loaded`**
+
+- Modify: `src/stores/publish.ts`
+
+```ts
+  /**
+   * **已经完整跑过一次读取**（成功或失败都算）。
+   *
+   * **用来区分「还没读」与「读了是空的」**：
+   * 界面在第一次请求回来之前说「还没有发布记录」，
+   * 那是在断言「从来没有过发布记录」。
+   */
+  const loaded = ref(false)
+```
+
+- 在 `load()` 的**序号守卫之后**（`if (seq !== recordsSeq) return` 的下一行）置位：
+
+```ts
+      // **只有最后一次请求能写列表**。
+      if (seq !== recordsSeq) return
+      // **读过了**（成功或失败都算）：界面据此说「正在读取…」还是「没有」。
+      loaded.value = true
+```
+
+- 在 `clear()` 里一并复位：
+
+```ts
+    // **「读过」也要复位**：清空之后界面回到「还没读」的状态。
+    loaded.value = false
+```
+
+- return 里加上 `loaded`。
+
+**(b) `src/stores/ip.ts`：加 `failed`**
+
+- Modify: `src/stores/ip.ts`
+
+```ts
+  /**
+   * **上一次读取人设列表失败**。
+   *
+   * **「不知道」不等于「没有」**：读失败时列表可能一条都没读到，
+   * 界面若还说「还没有人设」，那是在断言「从来没有过人设」。
+   * 做法与 `src/stores/task.ts` 的 `failed` 同一口径。
+   */
+  const failed = ref(false)
+```
+
+`loadIps()` 改成：
+
+```ts
+  /** 拉取人设列表。 */
+  async function loadIps(): Promise<void> {
+    const list = await withToast(listIps(), '读取人设列表')
+    if (list) {
+      ips.value = list
+      failed.value = false
+    } else {
+      failed.value = true
+    }
+  }
+```
+
+return 里加上 `failed`。
+
+**(c) 两条新用例**
+
+- Modify: `src/stores/__tests__/publish.test.ts`
+
+```ts
+  /**
+   * **读之前 `loaded` 是 `false`**。
+   *
+   * **「不知道」不等于「没有」**：界面在第一次请求回来之前说
+   * 「还没有发布记录」，那是在断言「从来没有过发布记录」。
+   * 这个标记就是用来分开那两种情况的。
+   */
+  it('读之前 loaded 是 false', () => {
+    const store = usePublishStore()
+
+    expect(store.loaded).toBe(false)
+  })
+
+  /**
+   * **读成功之后 `loaded` 是 `true`**：这时界面可以说「还没有发布记录」了——
+   * 它确实读完了，读回来的是空的。
+   */
+  it('读成功之后 loaded 是 true', async () => {
+    api.listPublishRecords.mockResolvedValue([])
+    api.listArticles.mockResolvedValue([])
+    const store = usePublishStore()
+
+    await store.load(3)
+
+    expect(store.loaded).toBe(true)
+  })
+
+  /**
+   * **读失败之后 `loaded` 也是 `true`**。
+   *
+   * **失败也算「读过了」**：不置的话，界面会永远说「正在读取…」——
+   * 而那一轮早就结束了，只是失败了。
+   * 失败时界面该说的是「读取失败，请点「刷新」重试」（`failed` 那一套）。
+   */
+  it('读失败之后 loaded 也是 true', async () => {
+    api.listPublishRecords.mockRejectedValue(new Error('boom'))
+    api.listArticles.mockRejectedValue(new Error('boom'))
+    const store = usePublishStore()
+
+    await store.load(3)
+
+    expect(store.loaded).toBe(true)
+    expect(store.failed).toBe(true)
+  })
+
+  /**
+   * **`clear()` 之后 `loaded` 回到 `false`**。
+   *
+   * 清空 = 「没人选中人设」，这时界面回到「还没读」的状态：
+   * 说「还没有发布记录」是在断言「从来没有过」——
+   * 而真相只是这一次没读。
+   */
+  it('清空之后 loaded 回到 false', async () => {
+    api.listPublishRecords.mockResolvedValue([aRecord()])
+    api.listArticles.mockResolvedValue([anArticle()])
+    const store = usePublishStore()
+    await store.load(3)
+    expect(store.loaded).toBe(true)
+
+    store.clear()
+
+    expect(store.loaded).toBe(false)
+  })
+```
+
+- Modify: `src/stores/__tests__/ip.test.ts`
+
+```ts
+  /**
+   * **读人设列表失败要单独记一笔**：`failed` 为真。
+   *
+   * **「不知道」不等于「没有」**：读失败时列表可能一条都没读到，
+   * 界面若还说「还没有人设」，那是在断言「从来没有过人设」。
+   * 做法与 `src/stores/task.ts` 的 `failed` 同一口径。
+   */
+  it('读人设列表失败时 failed 是 true', async () => {
+    listMock.mockRejectedValue(new Error('boom'))
+    const store = useIpStore()
+
+    await store.loadIps()
+
+    expect(store.failed).toBe(true)
+    expect(store.ips).toEqual([])
+  })
+
+  /**
+   * **读成功之后 `failed` 要清掉**：上一次失败不代表现在还失败。
+   */
+  it('读成功之后 failed 清掉', async () => {
+    listMock.mockRejectedValue(new Error('boom'))
+    const store = useIpStore()
+    await store.loadIps()
+    expect(store.failed).toBe(true)
+
+    listMock.mockResolvedValue([{ id: 1, name: '甲' }])
+    await store.loadIps()
+
+    expect(store.failed).toBe(false)
+    expect(store.ips).toHaveLength(1)
+  })
+```
+
+> **`ip.test.ts` 的 mock 要与真的 `withToast` 同语义**：失败时返回 `null`，
+> 而不是让整个 promise 直接 reject——不然「读失败」那条路根本走不到，
+> `failed` 无从测起。
+
+- [ ] **Step 7：跑门禁**
 
 ```bash
 pnpm exec vue-tsc --noEmit
 pnpm test
 ```
 
-- [ ] **Step 7：变异验证**
+- [ ] **Step 8：变异验证**
 
 **前端这一层没有 Rust 那种「改坏生产代码」的活靶子**，
 但仍有三条可验的：
@@ -7948,6 +8317,13 @@ pnpm test
    `statusLabel('cancelled')` 会退回机器名 `'cancelled'`，
    **在 `src/stores/__tests__/task.test.ts` 里加一条断言**（见下），
    改坏后那条必须**红**。
+3. 把 `src/stores/publish.ts` 的 `loaded.value = true` 删掉 →
+   Step 6(c) 那几条 `loaded` 的用例必须**红**。
+4. 把 `src/stores/ip.ts` 的 `failed.value = true` 删掉 →
+   Step 6(c) 那两条 `failed` 的用例必须**红**。
+
+> **每次变异都用 `cp` 备份还原**（**不许 `git checkout --`**，
+> 工作区可能有未提交的其他改动）；**不许删断言**让测试变绿。
 
 **加那条断言**（`src/stores/__tests__/task.test.ts` 的 `describe` 里）：
 
@@ -7966,10 +8342,10 @@ pnpm test
   })
 ```
 
-- [ ] **Step 8：提交**
+- [ ] **Step 9：提交**
 
 ```bash
-git add src/pages/Publish.vue src/pages/Studio.vue src/pages/Tasks.vue src/stores/task.ts src/stores/article.ts src/stores/__tests__/task.test.ts
+git add src/pages/Publish.vue src/pages/Studio.vue src/pages/Tasks.vue src/stores/task.ts src/stores/article.ts src/stores/publish.ts src/stores/ip.ts src/types/models.ts src/stores/__tests__/task.test.ts src/stores/__tests__/publish.test.ts src/stores/__tests__/ip.test.ts
 git commit -m "feat(publish): 发布管理页做成真的；创作台加批准按钮；任务中心每 5 秒轮询且区分已取消"
 ```
 
