@@ -502,11 +502,11 @@ export const useArticleStore = defineStore('article', () => {
         // 下一次进页面重订阅时会重新报失败。
         if (gen !== listenGeneration) {
           for (const u of unsubs) u()
-          // **这行恒为 false，是纵深检查**：作废分支只可能在 `stopListening()`
+          // **这里不需要清 `listening`**：作废分支只可能在 `stopListening()`
           // 之后到达（`listenGeneration` 只在那里 bump），而 `stopListening()`
-          // 末尾已经把 `listening` 清成 null 了。
-          // 万一将来别处 bump 了 `listenGeneration` 却没清缓存，这行能兜住。
-          if (listening === mine) listening = null
+          // 末尾已经把 `listening` 清成 null 了——
+          // 此刻 `listening` 里装的是**后来那次**的 promise，不是自己那个。
+          // 那行 `listening === mine` 恒为 false，是**恒假的死代码**（终审 P2-17）。
           return false
         }
         // **任一个订阅失败 → 把已经装上的那几个退掉**：

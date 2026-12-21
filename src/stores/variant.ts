@@ -383,7 +383,9 @@ export const useVariantStore = defineStore('variant', () => {
         // **先判「作废」**：退订发生在订阅 resolve 之前 → 这次订阅作废。
         if (gen !== listenGeneration) {
           for (const u of unsubs) u()
-          if (listening === mine) listening = null
+          // **这里不需要清 `listening`**：与 `stores/article.ts` 同一道理——
+          // 此刻 `listening` 里装的是**后来那次**的 promise，
+          // 那行 `listening === mine` 恒为 false（终审 P2-17）。
           return false
         }
         // **任一个订阅失败 → 把已经装上的那几个退掉**：
