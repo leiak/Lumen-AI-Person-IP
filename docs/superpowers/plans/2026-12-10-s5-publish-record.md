@@ -6911,7 +6911,7 @@ describe('发布 store', () => {
   /**
    * **待发布清单只收「已批准」的文章**。
    *
-   * 状态机的第三步（回填）只接受「已批准」的文章——
+   * **回填接受「已批准」或「已发布」的文章**（后端 `domain/publish_record.rs`）——
    * 清单里混进草稿，用户点回填只会被后端拒掉。
    */
   it('待发布清单只拉已批准的文章', async () => {
@@ -6998,17 +6998,34 @@ describe('发布 store', () => {
     expect(ok).toBe(false)
   })
 
-  /** **清空**：没人选中人设时，界面上不能还留着上一个人设的记录。 */
+  /**
+   * **清空**：没人选中人设时，界面上不能还留着上一个人设的记录。
+   *
+   * **失败提示也要清掉**：没人选中人设时，界面不该对着一个空列表
+   * 挂「读取失败」——那是上一轮读失败留下的。
+   *
+   * **得先弄出一次失败**：没有失败可清，那两条断言就是恒真的空话。
+   */
   it('清空之后列表是空的', async () => {
     api.listPublishRecords.mockResolvedValue([aRecord()])
     const store = usePublishStore()
     await store.load(3)
+
+    // **再读失败一次**：同一个人设刷新失败时旧行留着，
+    // 而两份「读取失败」的标记都留了下来——清空就该把它们带走。
+    api.listPublishRecords.mockRejectedValue(new Error('boom'))
+    api.listArticles.mockRejectedValue(new Error('boom'))
+    await store.load(3)
+    expect(store.failed).toBe(true)
+    expect(store.pendingFailed).toBe(true)
 
     store.clear()
 
     expect(store.records).toEqual([])
     expect(store.pending).toEqual([])
     expect(store.ipId).toBeNull()
+    expect(store.failed).toBe(false)
+    expect(store.pendingFailed).toBe(false)
   })
 
   /**
@@ -7192,12 +7209,10 @@ describe('发布 store', () => {
     expect(store.failed).toBe(true)
     expect(store.pendingFailed).toBe(true)
 
-    // **不 await**：`load` 在发请求**之前**就清空了失败标记，
-    // 所以要在一个微任务之后、响应回来之前断言。
+    // **不 await**：`load` 的函数体在第一个 `await` 之前**同步**执行，
+    // 清空标记发生在发请求之前，所以这里直接断言（不用等微任务）。
     const next = store.load(4)
     expect(store.failed).toBe(false)
-    // **两份数据的失败提示都要清掉**：
-    // 新人设还没读，界面不该挂着旧人设的「读取失败」。
     expect(store.pendingFailed).toBe(false)
 
     await next
@@ -7616,8 +7631,17 @@ const emptyDescription = computed(() => {
  * **「不知道」不等于「没有」**：清单拉失败时界面若还说
  * 「没有待发布的文章」，那是在断言「真的没有待发布的文章」，
  * 而真相只是这一次没拉到。
+ *
+ * **没人设的时候不能还在教用户「去批准」**——没有人设就没有文章，
+ * 而批准文章是人设页与创作台的事。
  */
 const pendingEmptyDescription = computed(() => {
+  if (ipOptions.value.length === 0) {
+    return '还没有人设。先到「人设配置」建一个，才能回填发布数据。'
+  }
+  if (currentIpId.value == null) {
+    return '先在上方选择人设，才能查看待发布清单。'
+  }
   if (pub.loading) return '正在读取…'
   if (pub.pendingFailed) return '读取失败，请点「刷新」重试'
   return '没有待发布的文章。先在创作台把文章批准。'
@@ -7724,7 +7748,8 @@ watch(currentIpId, () => void reload())
       <n-space vertical size="medium">
         <!--
           **待发布清单**：状态是「已批准」的文章。
-          它们是**能回填**的那些——后端只接受「已批准」的文章，
+          它们是**能回填**的那些——后端接受「已批准」或「已发布」的文章
+          （回填是更新，同一篇可以再回填改数），
           草稿回填会被拒（状态机一步只走一格）。
         -->
         <n-card title="待发布" size="small">

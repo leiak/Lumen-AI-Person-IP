@@ -107,7 +107,7 @@ describe('发布 store', () => {
   /**
    * **待发布清单只收「已批准」的文章**。
    *
-   * 状态机的第三步（回填）只接受「已批准」的文章——
+   * **回填接受「已批准」或「已发布」的文章**（后端 `domain/publish_record.rs`）——
    * 清单里混进草稿，用户点回填只会被后端拒掉。
    */
   it('待发布清单只拉已批准的文章', async () => {
@@ -194,17 +194,34 @@ describe('发布 store', () => {
     expect(ok).toBe(false)
   })
 
-  /** **清空**：没人选中人设时，界面上不能还留着上一个人设的记录。 */
+  /**
+   * **清空**：没人选中人设时，界面上不能还留着上一个人设的记录。
+   *
+   * **失败提示也要清掉**：没人选中人设时，界面不该对着一个空列表
+   * 挂「读取失败」——那是上一轮读失败留下的。
+   *
+   * **得先弄出一次失败**：没有失败可清，那两条断言就是恒真的空话。
+   */
   it('清空之后列表是空的', async () => {
     api.listPublishRecords.mockResolvedValue([aRecord()])
     const store = usePublishStore()
     await store.load(3)
+
+    // **再读失败一次**：同一个人设刷新失败时旧行留着，
+    // 而两份「读取失败」的标记都留了下来——清空就该把它们带走。
+    api.listPublishRecords.mockRejectedValue(new Error('boom'))
+    api.listArticles.mockRejectedValue(new Error('boom'))
+    await store.load(3)
+    expect(store.failed).toBe(true)
+    expect(store.pendingFailed).toBe(true)
 
     store.clear()
 
     expect(store.records).toEqual([])
     expect(store.pending).toEqual([])
     expect(store.ipId).toBeNull()
+    expect(store.failed).toBe(false)
+    expect(store.pendingFailed).toBe(false)
   })
 
   /**
@@ -388,12 +405,10 @@ describe('发布 store', () => {
     expect(store.failed).toBe(true)
     expect(store.pendingFailed).toBe(true)
 
-    // **不 await**：`load` 在发请求**之前**就清空了失败标记，
-    // 所以要在一个微任务之后、响应回来之前断言。
+    // **不 await**：`load` 的函数体在第一个 `await` 之前**同步**执行，
+    // 清空标记发生在发请求之前，所以这里直接断言（不用等微任务）。
     const next = store.load(4)
     expect(store.failed).toBe(false)
-    // **两份数据的失败提示都要清掉**：
-    // 新人设还没读，界面不该挂着旧人设的「读取失败」。
     expect(store.pendingFailed).toBe(false)
 
     await next
