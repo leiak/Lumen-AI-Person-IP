@@ -15,8 +15,22 @@ vi.mock('../../api/ip', () => ({
   getIpProfile: getMock,
 }))
 
+/**
+ * 必须 mock 掉 `api/client`：它在模块顶层 import 了 naive-ui 的
+ * `createDiscreteApi`，而本机 vitest 是 `environment: 'node'`（没有 DOM）。
+ *
+ * **语义要跟真的 `withToast` 一致**：失败时返回 `null`。
+ * （早先这里写的是 `async (p) => p`——失败时整个 promise 直接 reject，
+ * 于是「读失败」那条路根本走不到，`failed` 无从测起。）
+ */
 vi.mock('../../api/client', () => ({
-  withToast: async (p: Promise<unknown>) => p,
+  withToast: async (p: Promise<unknown>) => {
+    try {
+      return await p
+    } catch {
+      return null
+    }
+  },
 }))
 
 import { useIpStore } from '../ip'
@@ -295,5 +309,38 @@ describe('ip store', () => {
     expect(store.draft.name, '新建中的草稿不能被 view 动掉').toBe('新名字')
     expect(store.isDraftingNew, '「新建中」的标记不能被 view 清掉').toBe(true)
     expect(store.currentId, 'view 只改「在看谁」').toBe(1)
+  })
+
+  /**
+   * **读人设列表失败要单独记一笔**：`failed` 为真。
+   *
+   * **「不知道」不等于「没有」**：读失败时列表可能一条都没读到，
+   * 界面若还说「还没有人设」，那是在断言「从来没有过人设」。
+   * 做法与 `src/stores/task.ts` 的 `failed` 同一口径。
+   */
+  it('读人设列表失败时 failed 是 true', async () => {
+    listMock.mockRejectedValue(new Error('boom'))
+    const store = useIpStore()
+
+    await store.loadIps()
+
+    expect(store.failed).toBe(true)
+    expect(store.ips).toEqual([])
+  })
+
+  /**
+   * **读成功之后 `failed` 要清掉**：上一次失败不代表现在还失败。
+   */
+  it('读成功之后 failed 清掉', async () => {
+    listMock.mockRejectedValue(new Error('boom'))
+    const store = useIpStore()
+    await store.loadIps()
+    expect(store.failed).toBe(true)
+
+    listMock.mockResolvedValue([{ id: 1, name: '甲' }])
+    await store.loadIps()
+
+    expect(store.failed).toBe(false)
+    expect(store.ips).toHaveLength(1)
   })
 })

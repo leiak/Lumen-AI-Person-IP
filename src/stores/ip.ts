@@ -48,6 +48,14 @@ const OPTIONAL_FIELDS = new Set([
 export const useIpStore = defineStore('ip', () => {
   /** 已保存的人设列表 */
   const ips = ref<IpProfile[]>([])
+  /**
+   * **上一次读取人设列表失败**。
+   *
+   * **「不知道」不等于「没有」**：读失败时列表可能一条都没读到，
+   * 界面若还说「还没有人设」，那是在断言「从来没有过人设」。
+   * 做法与 `src/stores/task.ts` 的 `failed` 同一口径。
+   */
+  const failed = ref(false)
   /** 表单当前草稿（可能未保存） */
   const draft = ref<IpProfile>(emptyProfile())
   /** 当前选中的人设 id */
@@ -80,7 +88,12 @@ export const useIpStore = defineStore('ip', () => {
   /** 拉取人设列表。 */
   async function loadIps(): Promise<void> {
     const list = await withToast(listIps(), '读取人设列表')
-    if (list) ips.value = list
+    if (list) {
+      ips.value = list
+      failed.value = false
+    } else {
+      failed.value = true
+    }
   }
 
   /**
@@ -230,7 +243,7 @@ export const useIpStore = defineStore('ip', () => {
   }
 
   return {
-    ips, draft, currentId, preview, isDraftingNew,
+    ips, draft, currentId, preview, isDraftingNew, failed,
     loadIps, select, view, ensureSelected, createNew, save,
     schedulePreview, refreshPreview, cancelPreview,
     fieldValue, setField,

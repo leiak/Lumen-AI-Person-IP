@@ -6,8 +6,8 @@ import { useIpStore } from '../stores/ip'
 import { useMaterialStore } from '../stores/material'
 import { useVariantStore } from '../stores/variant'
 import { PLATFORMS } from '../api/article'
-import { ARTICLE_STATUS_LABELS, PLATFORM_LABELS } from '../types/models'
-import type { Article, Platform } from '../types/models'
+import { ARTICLE_STATUS_LABELS, articleStatusTagType, PLATFORM_LABELS } from '../types/models'
+import type { Platform } from '../types/models'
 import { toastError } from '../api/client'
 
 const ip = useIpStore()
@@ -139,19 +139,6 @@ const qcTag = computed<{ type: 'error' | 'warning' | 'success'; text: string }>(
   if (qcRows.value.some((r) => r.state === 'warn')) return { type: 'warning', text: '需确认' }
   return { type: 'success', text: '通过' }
 })
-
-/**
- * 文章状态标签的颜色。
- *
- * **「已发布」用 `success`**（绿）——那是最该被看见的状态；
- * 「已批准」用 `info`（蓝）——可以发了但还没发。
- */
-function articleStatusTagType(status: Article['status']): 'default' | 'info' | 'success' | 'warning' {
-  if (status === 'published') return 'success'
-  if (status === 'approved') return 'info'
-  if (status === 'archived') return 'warning'
-  return 'default'
-}
 
 /** 当前选中的平台。 */
 const activePlatform = ref<Platform>('wechat')

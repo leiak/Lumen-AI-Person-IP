@@ -121,6 +121,24 @@ export const ARTICLE_STATUS_LABELS: Record<ArticleStatus, string> = {
   archived: '已归档',
 }
 
+/**
+ * 文章状态标签的颜色。
+ *
+ * **「已发布」用 `success`**（绿）——那是最该被看见的状态；
+ * 「已批准」用 `info`（蓝）——可以发了但还没发。
+ *
+ * **两个页面共用这一份**：创作台与发布管理页各写一份的话，
+ * 迟早有一份先漂——那时「已归档」在一边是黄色、在另一边是绿色。
+ */
+export function articleStatusTagType(
+  status: ArticleStatus,
+): 'default' | 'info' | 'success' | 'warning' {
+  if (status === 'published') return 'success'
+  if (status === 'approved') return 'info'
+  if (status === 'archived') return 'warning'
+  return 'default'
+}
+
 export interface PublishRecord {
   id: number
   articleId: number

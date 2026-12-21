@@ -16,9 +16,9 @@ import {
 import { useIpStore } from '../stores/ip'
 import { usePublishStore } from '../stores/publish'
 import { PLATFORMS } from '../api/article'
-import { ARTICLE_STATUS_LABELS, PLATFORM_LABELS } from '../types/models'
+import { ARTICLE_STATUS_LABELS, articleStatusTagType, PLATFORM_LABELS } from '../types/models'
 import { toastSuccess } from '../api/client'
-import type { Platform } from '../types/models'
+import type { Platform, PublishRecordRow } from '../types/models'
 
 const ip = useIpStore()
 const pub = usePublishStore()
@@ -37,11 +37,12 @@ const platformOptions = PLATFORMS.map((p) => ({ label: PLATFORM_LABELS[p], value
 /**
  * 正在回填的那篇文章（`null` = 弹窗关着）。
  *
- * **只要 id 与标题**：待发布清单里给的是完整的 `Article`，
+ * **`existing` 非 null = 「改数」模式**：改的是**已有那条**记录。
+ * 其余字段只要 id 与标题：待发布清单里给的是完整的 `Article`，
  * 发布记录那边只有 `articleId` 与 `articleTitle`——
  * 回填表单要的就是这两样，多存整个 `Article` 只是为了省两个字段。
  */
-const editing = ref<{ id: number; title: string } | null>(null)
+const editing = ref<{ id: number; title: string; existing: PublishRecordRow | null } | null>(null)
 /** 正在提交回填。 */
 const submitting = ref(false)
 /**
@@ -89,6 +90,15 @@ function closeBackfill(): void {
 }
 
 /**
+ * 人设列表**已经读过一次**（成功或失败都算）。
+ *
+ * **用来区分「还没读」与「读了是空的」**：
+ * 挂载后第一次渲染时人设列表还没到，
+ * 那时界面若说「还没有人设」，那是在断言「真的一个人设都没有」。
+ */
+const ipsLoaded = ref(false)
+
+/**
  * 空状态的文案。
  *
  * **没人设的时候不能还在教用户「去批准」**——没有人设就没有文章，
@@ -98,6 +108,8 @@ function closeBackfill(): void {
  * 是在断言「从来没有过发布记录」。
  */
 const emptyDescription = computed(() => {
+  if (!ipsLoaded.value) return '正在读取人设列表…'
+  if (ip.failed) return '读取人设列表失败，请点「刷新」重试'
   if (ipOptions.value.length === 0) {
     return '还没有人设。先到「人设配置」建一个，才能回填发布数据。'
   }
@@ -106,6 +118,8 @@ const emptyDescription = computed(() => {
   }
   if (pub.loading) return '正在读取发布记录…'
   if (pub.failed) return '读取失败，请点「刷新」重试'
+  // **还没读完**：这时说「还没有发布记录」是在断言「从来没有过」。
+  if (!pub.loaded) return '正在读取发布记录…'
   return '还没有发布记录'
 })
 
@@ -120,6 +134,8 @@ const emptyDescription = computed(() => {
  * 而批准文章是人设页与创作台的事。
  */
 const pendingEmptyDescription = computed(() => {
+  if (!ipsLoaded.value) return '正在读取人设列表…'
+  if (ip.failed) return '读取人设列表失败，请点「刷新」重试'
   if (ipOptions.value.length === 0) {
     return '还没有人设。先到「人设配置」建一个，才能回填发布数据。'
   }
@@ -128,30 +144,54 @@ const pendingEmptyDescription = computed(() => {
   }
   if (pub.loading) return '正在读取…'
   if (pub.pendingFailed) return '读取失败，请点「刷新」重试'
+  if (!pub.loaded) return '正在读取…'
   return '没有待发布的文章。先在创作台把文章批准。'
 })
 
 /**
  * 打开回填弹窗。
  *
+ * **两种模式**：
+ * - **新建回填**（待发布清单来的）：平台让用户选，数值留空。
+ * - **改数**（发布记录来的，`existing` 有值）：平台**预填**那条记录的，
+ *   数值**预填**那条记录的值。
+ *
+ * **为什么改数要预填平台**：后端的唯一键是 `(article_id, platform)`，
+ * 平台对不上就是**插一条新记录**，原来那条一个字都不动——
+ * 用户以为改了数，其实多了一条假数据。
+ *
+ * **为什么数值也要预填**：后端「没填的数值按 0 存」，
+ * 留空提交会把点赞/收藏/转发/涨粉**静默清零**。
+ *
  * **「已发布」的文章也能开**：回填是**更新**——
  * 用户把上次填错的数字改回来，靠的就是这条路
  * （后端 `domain/publish_record.rs` 明确放行「已发布」的文章，
  * 它的注释里写着「只认「已批准」的话，回填这个功能一辈子只能用一次」）。
  */
-function openBackfill(a: { id: number; title: string }): void {
-  editing.value = { id: a.id, title: a.title }
-  // **每次打开都重置表单**：上一次填的数字留在下一次里，
-  // 用户会以为那是这次的。
-  form.value = {
-    platform: 'wechat',
-    url: '',
-    publishedAt: '',
-    views: null,
-    likes: null,
-    saves: null,
-    shares: null,
-    fans: null,
+function openBackfill(a: { id: number; title: string }, existing?: PublishRecordRow): void {
+  editing.value = { id: a.id, title: a.title, existing: existing ?? null }
+  if (existing) {
+    form.value = {
+      platform: existing.platform,
+      url: existing.url ?? '',
+      publishedAt: existing.publishedAt ?? '',
+      views: existing.views,
+      likes: existing.likes,
+      saves: existing.saves,
+      shares: existing.shares,
+      fans: existing.fans,
+    }
+  } else {
+    form.value = {
+      platform: 'wechat',
+      url: '',
+      publishedAt: '',
+      views: null,
+      likes: null,
+      saves: null,
+      shares: null,
+      fans: null,
+    }
   }
 }
 
@@ -197,7 +237,7 @@ function onIpChange(value: string | number | null): void {
   // **自己拉，不用 watcher**：watcher 在 `ensureSelected()` 改了
   // `currentId` 时也会触发，那就会在挂载时白白发两次请求
   // （store 的序号守卫会让先发的那次作废，结果不会写错，只是白费）。
-  // **这个页面上只有这里改 `currentId`**，所以不必 watch。
+  // **挂载之后只有这里改 `currentId`**，所以不必 watch。
   void reload()
 }
 
@@ -212,8 +252,22 @@ async function reload(): Promise<void> {
   await pub.load(currentIpId.value)
 }
 
+/**
+ * 刷新：人设列表与发布数据都重拉。
+ *
+ * **人设列表也要重拉**：人设列表读失败时，空状态说的是
+ * 「读取人设列表失败，请点「刷新」重试」——
+ * 那这个「刷新」就必须真的能刷到它。
+ */
+async function refreshAll(): Promise<void> {
+  await ip.loadIps()
+  ipsLoaded.value = true
+  await reload()
+}
+
 onMounted(async () => {
   await ip.loadIps()
+  ipsLoaded.value = true
   // **不要无条件选默认人设**：`ips[0]` 是最早建的那个。
   // `ensureSelected()` 只在「一个都没选」或「选中的已不存在」时才挑默认项。
   await ip.ensureSelected()
@@ -234,7 +288,7 @@ onMounted(async () => {
             style="width: 200px"
             @update:value="onIpChange"
           />
-          <n-button size="small" :loading="pub.loading" @click="reload()">刷新</n-button>
+          <n-button size="small" :loading="pub.loading" @click="refreshAll()">刷新</n-button>
         </n-space>
       </template>
 
@@ -300,7 +354,7 @@ onMounted(async () => {
               <template #header-extra>
                 <n-space align="center">
                   <n-tag size="small">{{ platformName(r.platform) }}</n-tag>
-                  <n-tag type="success" size="small">{{ ARTICLE_STATUS_LABELS[r.articleStatus] }}</n-tag>
+                  <n-tag :type="articleStatusTagType(r.articleStatus)" size="small">{{ ARTICLE_STATUS_LABELS[r.articleStatus] }}</n-tag>
                   <!--
                     **「改数」**：填错了要能改。
                     后端 `domain/publish_record.rs` **放行**「已发布」的文章再回填
@@ -310,7 +364,7 @@ onMounted(async () => {
                   -->
                   <n-button
                     size="small"
-                    @click="openBackfill({ id: r.articleId, title: r.articleTitle })"
+                    @click="openBackfill({ id: r.articleId, title: r.articleTitle }, r)"
                   >
                     改数
                   </n-button>
@@ -361,6 +415,16 @@ onMounted(async () => {
       @update:show="onModalShow"
     >
       <n-space vertical size="small">
+        <!--
+          **改数模式要说清两件事**：
+          平台是那条记录的标识（后端唯一键是 `(article_id, platform)`），
+          换平台就是**另起一条**；
+          以及「数值留空按 0 记」——后端就是这么存的。
+        -->
+        <n-alert v-if="editing?.existing" type="info" size="small" :show-icon="false">
+          改的是这一条记录。平台是它的标识，换成别的平台就是另起一条。
+        </n-alert>
+        <n-text depth="3" style="font-size: 12px">数值没填的按 0 记。</n-text>
         <n-select
           :value="form.platform"
           :options="platformOptions"

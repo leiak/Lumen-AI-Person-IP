@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted } from 'vue'
-import { NButton, NCard, NEmpty, NSpace, NSwitch, NTag, NText } from 'naive-ui'
+import { NAlert, NButton, NCard, NEmpty, NSpace, NSwitch, NTag, NText } from 'naive-ui'
 import { useTaskStore } from '../stores/task'
 
 const tasks = useTaskStore()
@@ -46,8 +46,9 @@ const emptyDescription = computed(() => {
  * 轮询间隔（毫秒）。
  *
  * **5 秒**：任务跑几分钟，5 秒跟得上；又不至于把数据库问爆。
- * **不用更短**：界面上的进度条本来就是流式推的（`task://progress`），
- * 秒级刷新看不到更多。
+ * **不用更短**：任务的进度是**事件推**的（`task://progress`，
+ * 在素材库与创作台消费），本页拿到的只是**终态记录**——
+ * 轮询更快也看不到更多进度。
  */
 const POLL_MS = 5000
 
@@ -55,37 +56,54 @@ const POLL_MS = 5000
 let timer: ReturnType<typeof setTimeout> | null = null
 
 /**
- * 排下一次轮询。
+ * 页面已卸载。
  *
- * **用 `setTimeout` 不用 `setInterval`**：`setInterval` 在请求还没回来时
- * 就会再排一次，界面慢一点就会**请求叠请求**。
- * `setTimeout` 是「这次结束了再排下一次」。
+ * **卸载可能发生在一次请求飞着的当口**：那次回来之后不能再排下一次——
+ * 排了也没人清（`onBeforeUnmount` 已经跑过了）。
  */
+let stopped = false
+
+/**
+ * 轮一轮。
+ *
+ * **等这次结束再排下一次**：排下一次的动作放在 `await` 之后，
+ * 所以慢的时候不会**请求叠请求**（`setInterval` 就会叠）。
+ */
+async function tick(): Promise<void> {
+  // **页面不可见时不拉**：切到别的页面还继续问数据库是白费。
+  if (document.visibilityState === 'visible') {
+    await tasks.loadTasks()
+  }
+  // **卸载可能发生在上面那次 await 期间**：那时排下的定时器没人清 → 泄漏。
+  if (!stopped) scheduleNext()
+}
+
+/** 排下一次轮询。 */
 function scheduleNext(): void {
   timer = setTimeout(() => {
     timer = null
-    // **页面不可见时不拉**：切到别的页面还继续问数据库是白费。
-    if (document.visibilityState === 'visible') {
-      void tasks.loadTasks()
-    }
-    scheduleNext()
+    void tick()
   }, POLL_MS)
 }
 
 onMounted(() => {
-  void tasks.loadTasks()
-  scheduleNext()
+  stopped = false
+  // **第一次拉也走 `tick()`**：它「等这次结束再排下一次」，
+  // 于是从一开始就没有叠请求的可能。
+  void tick()
 })
 
 /**
  * 组件卸载时停掉轮询。
  *
- * **为什么必须在页面里做**：store 里的 `onScopeDispose` 只在
- * `store.$dispose()` 时才触发，而本应用的 pinia 从不被 dispose
+ * **为什么必须在页面里做**：本 store 没有 `onScopeDispose` 可挂——
+ * 就算挂了，它也只在 `store.$dispose()` 时才触发，
+ * 而本应用的 pinia 从不被 dispose
  * （`main.ts` 只 `app.use(createPinia())`）——所以组件卸载走不到那条注册。
  * 不停掉的话，路由切走后定时器还在跑，一直拉到进程结束。
  */
 onBeforeUnmount(() => {
+  stopped = true
   if (timer) {
     clearTimeout(timer)
     timer = null
@@ -126,6 +144,20 @@ onBeforeUnmount(() => {
         </n-space>
       </n-card>
     </n-space>
+    <!--
+      **刷新失败要说出来**：store 在刷新失败时**保留旧列表**，
+      所以失败提示不能只挂在空状态上——列表非空时那句「读取失败」
+      就看不见了，用户会把过期数据当成现在的。
+      **轮询每 5 秒来一次**，失败一次完全不可见就更糟。
+    -->
+    <n-alert
+      v-if="tasks.failed && tasks.visibleTasks.length > 0"
+      type="error"
+      size="small"
+      :show-icon="false"
+    >
+      任务列表读取失败，下面这份可能不是最新的，请点「刷新」重试
+    </n-alert>
     <!--
       **空状态放在 `n-space` 外面**：让它独占一整行。
 

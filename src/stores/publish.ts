@@ -30,6 +30,14 @@ export const usePublishStore = defineStore('publish', () => {
    * 那是在断言「从来没有过发布记录」，而真相只是这一次没拉到。
    */
   const pendingFailed = ref(false)
+  /**
+   * **已经完整跑过一次读取**（成功或失败都算）。
+   *
+   * **用来区分「还没读」与「读了是空的」**：
+   * 界面在第一次请求回来之前说「还没有发布记录」，
+   * 那是在断言「从来没有过发布记录」。
+   */
+  const loaded = ref(false)
 
   /**
    * **在途请求的序号**。
@@ -80,6 +88,8 @@ export const usePublishStore = defineStore('publish', () => {
       ])
       // **只有最后一次请求能写列表**。
       if (seq !== recordsSeq) return
+      // **读过了**（成功或失败都算）：界面据此说「正在读取…」还是「没有」。
+      loaded.value = true
       if (recs) {
         records.value = recs
         failed.value = false
@@ -138,6 +148,8 @@ export const usePublishStore = defineStore('publish', () => {
     pending.value = []
     failed.value = false
     pendingFailed.value = false
+    // **「读过」也要复位**：清空之后界面回到「还没读」的状态。
+    loaded.value = false
     // **让在途的列表请求作废**：它回来时会通过 `seq` 检查，
     // 把上一个人设的记录**写回这个刚清空的列表**——正是本条要防的错位。
     // （先例：`src/stores/material.ts` 的 `clearMaterials()`）
@@ -148,7 +160,7 @@ export const usePublishStore = defineStore('publish', () => {
   }
 
   return {
-    ipId, records, pending, loading, failed, pendingFailed, visibleRecords,
+    ipId, records, pending, loading, failed, pendingFailed, loaded, visibleRecords,
     load, backfill, clear,
   }
 })

@@ -424,4 +424,68 @@ describe('发布 store', () => {
 
     await next
   })
+
+  /**
+   * **读之前 `loaded` 是 `false`**。
+   *
+   * **「不知道」不等于「没有」**：界面在第一次请求回来之前说
+   * 「还没有发布记录」，那是在断言「从来没有过发布记录」。
+   * 这个标记就是用来分开那两种情况的。
+   */
+  it('读之前 loaded 是 false', () => {
+    const store = usePublishStore()
+
+    expect(store.loaded).toBe(false)
+  })
+
+  /**
+   * **读成功之后 `loaded` 是 `true`**：这时界面可以说「还没有发布记录」了——
+   * 它确实读完了，读回来的是空的。
+   */
+  it('读成功之后 loaded 是 true', async () => {
+    api.listPublishRecords.mockResolvedValue([])
+    api.listArticles.mockResolvedValue([])
+    const store = usePublishStore()
+
+    await store.load(3)
+
+    expect(store.loaded).toBe(true)
+  })
+
+  /**
+   * **读失败之后 `loaded` 也是 `true`**。
+   *
+   * **失败也算「读过了」**：不置的话，界面会永远说「正在读取…」——
+   * 而那一轮早就结束了，只是失败了。
+   * 失败时界面该说的是「读取失败，请点「刷新」重试」（`failed` 那一套）。
+   */
+  it('读失败之后 loaded 也是 true', async () => {
+    api.listPublishRecords.mockRejectedValue(new Error('boom'))
+    api.listArticles.mockRejectedValue(new Error('boom'))
+    const store = usePublishStore()
+
+    await store.load(3)
+
+    expect(store.loaded).toBe(true)
+    expect(store.failed).toBe(true)
+  })
+
+  /**
+   * **`clear()` 之后 `loaded` 回到 `false`**。
+   *
+   * 清空 = 「没人选中人设」，这时界面回到「还没读」的状态：
+   * 说「还没有发布记录」是在断言「从来没有过」——
+   * 而真相只是这一次没读。
+   */
+  it('清空之后 loaded 回到 false', async () => {
+    api.listPublishRecords.mockResolvedValue([aRecord()])
+    api.listArticles.mockResolvedValue([anArticle()])
+    const store = usePublishStore()
+    await store.load(3)
+    expect(store.loaded).toBe(true)
+
+    store.clear()
+
+    expect(store.loaded).toBe(false)
+  })
 })
