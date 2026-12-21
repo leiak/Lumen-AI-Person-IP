@@ -11,7 +11,7 @@ import {
 } from '../api/article'
 import { PROGRESS_EVENT } from '../api/material'
 import { onEvent } from '../api/events'
-import { toastError, toastInfo, toastSuccess, withToast } from '../api/client'
+import { hasChinese, toastError, toastInfo, toastSuccess, withToast } from '../api/client'
 import type {
   Platform,
   PlatformVariant,
@@ -43,16 +43,6 @@ const REWRITE_FAILED = '平台改写失败，详情见任务中心'
  * → **不许**说「详情见任务中心」。
  */
 const TASK_RESULT_NOT_SAVED = '任务结果未能写入数据库'
-
-/**
- * 错误文案里有没有中文。
- *
- * **与 `api/client.ts` 的 `withToast` 同一口径**：英文原文只进控制台，
- * 界面上要么显示后端给的中文原因，要么给一句兜底的中文。
- */
-function hasChinese(s: string): boolean {
-  return /[一-龥]/.test(s)
-}
 
 /**
  * 把终态进度里的文案变成创作台上的错误文案。

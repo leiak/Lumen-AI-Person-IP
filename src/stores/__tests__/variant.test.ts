@@ -83,6 +83,7 @@ vi.mock('../../api/client', () => ({
   toastError: toast,
   toastInfo: info,
   toastSuccess: ok,
+  hasChinese: (s: string) => /[一-龥]/.test(s),
 }))
 
 import { useVariantStore } from '../variant'

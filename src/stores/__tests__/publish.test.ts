@@ -1,0 +1,207 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+
+/**
+ * **必须用 `vi.hoisted`**：`vi.mock` 的工厂函数会被 vitest 提升到文件顶部，
+ * 而 `import` 语句又比模块体先执行。若把 `vi.fn()` 写在普通 `const` 里，
+ * 工厂在模块体执行**之前**就跑到了 → 变量还在 TDZ。
+ */
+const { api } = vi.hoisted(() => ({
+  api: {
+    listPublishRecords: vi.fn(),
+    upsertPublishRecord: vi.fn(),
+    listArticles: vi.fn(),
+  },
+}))
+
+vi.mock('../../api/publish', () => ({
+  listPublishRecords: api.listPublishRecords,
+  upsertPublishRecord: api.upsertPublishRecord,
+}))
+
+vi.mock('../../api/article', () => ({
+  listArticles: api.listArticles,
+}))
+
+/**
+ * 必须 mock 掉 `api/client`：它在模块顶层 import 了 naive-ui 的
+ * `createDiscreteApi`，而本机 vitest 是 `environment: 'node'`（没有 DOM）。
+ *
+ * **语义要跟真的 `withToast` 一致**：失败时返回 `null`。
+ */
+vi.mock('../../api/client', () => ({
+  withToast: async (p: Promise<unknown>) => {
+    try {
+      return await p
+    } catch {
+      return null
+    }
+  },
+  toastError: vi.fn(),
+}))
+
+import { usePublishStore } from '../publish'
+import type { Article, PublishRecordRow } from '../../types/models'
+
+/** 一条够用的发布记录。 */
+function aRecord(over: Partial<PublishRecordRow> = {}): PublishRecordRow {
+  return {
+    id: 1,
+    articleId: 7,
+    articleTitle: '标题',
+    articleStatus: 'published',
+    platform: 'wechat',
+    url: 'https://example.com/a',
+    publishedAt: '2026-12-20 10:00:00',
+    views: 10,
+    likes: 1,
+    saves: 2,
+    shares: 3,
+    fans: 4,
+    fetchedAt: '2026-12-20 10:00:01',
+    createdAt: '2026-12-20 10:00:00',
+    ...over,
+  }
+}
+
+/** 一篇够用的文章。 */
+function anArticle(over: Partial<Article> = {}): Article {
+  return {
+    id: 7,
+    ipId: 3,
+    materialId: null,
+    promptId: null,
+    title: '标题',
+    contentMd: '正文',
+    variants: null,
+    status: 'approved',
+    qualityNote: null,
+    contentWords: 2,
+    simScore: null,
+    createdAt: null,
+    updatedAt: null,
+    ...over,
+  }
+}
+
+describe('发布 store', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.mocked(api.listPublishRecords).mockReset()
+    vi.mocked(api.upsertPublishRecord).mockReset()
+    vi.mocked(api.listArticles).mockReset()
+    api.listPublishRecords.mockResolvedValue([])
+    api.listArticles.mockResolvedValue([])
+  })
+
+  it('拉到的记录原样进列表', async () => {
+    api.listPublishRecords.mockResolvedValue([aRecord(), aRecord({ id: 2 })])
+    const store = usePublishStore()
+
+    await store.load(3)
+
+    expect(store.records).toHaveLength(2)
+    expect(store.records[0]?.articleTitle).toBe('标题')
+  })
+
+  /**
+   * **待发布清单只收「已批准」的文章**。
+   *
+   * 状态机的第三步（回填）只接受「已批准」的文章——
+   * 清单里混进草稿，用户点回填只会被后端拒掉。
+   */
+  it('待发布清单只拉已批准的文章', async () => {
+    api.listArticles.mockResolvedValue([anArticle()])
+    const store = usePublishStore()
+
+    await store.load(3)
+
+    expect(api.listArticles).toHaveBeenCalledWith(3, 'approved')
+    expect(store.pending).toHaveLength(1)
+  })
+
+  /**
+   * **读失败要单独记一笔**：`failed` 为真。
+   *
+   * **「不知道」不等于「没有」**：界面靠它说「读取失败」，
+   * 而不是「还没有发布记录」。
+   */
+  it('读失败时记下 failed', async () => {
+    api.listPublishRecords.mockRejectedValue(new Error('boom'))
+    const store = usePublishStore()
+
+    await store.load(3)
+
+    expect(store.failed).toBe(true)
+  })
+
+  /**
+   * **拉失败时保留旧列表**：清空的话，用户会以为「记录都没了」，
+   * 而真相只是这一次刷新失败。
+   */
+  it('拉失败时保留旧列表', async () => {
+    api.listPublishRecords.mockResolvedValue([aRecord()])
+    const store = usePublishStore()
+    await store.load(3)
+
+    api.listPublishRecords.mockRejectedValue(new Error('boom'))
+    await store.load(3)
+
+    expect(store.records).toHaveLength(1)
+  })
+
+  /**
+   * **回填成功后，那篇要从待发布清单里消失**——
+   * 它已经是「已发布」了，还留在清单里会让人再点一次（然后被拒）。
+   */
+  it('回填成功后那篇从待发布清单里消失', async () => {
+    api.listArticles.mockResolvedValue([anArticle()])
+    api.upsertPublishRecord.mockResolvedValue({
+      id: 1,
+      articleId: 7,
+      platform: 'wechat',
+      url: null,
+      publishedAt: null,
+      views: 0,
+      likes: 0,
+      saves: 0,
+      shares: 0,
+      fans: 0,
+      fetchedAt: null,
+      createdAt: null,
+    })
+    const store = usePublishStore()
+    await store.load(3)
+
+    const ok = await store.backfill({ articleId: 7, platform: 'wechat' })
+
+    expect(ok).toBe(true)
+    expect(store.pending.map((a) => a.id)).toEqual([])
+  })
+
+  /**
+   * **回填失败时不能说成功**：返回 `false`，
+   * 界面据此决定弹不弹「已回填」那句提示。
+   */
+  it('回填失败时返回 false', async () => {
+    api.upsertPublishRecord.mockRejectedValue(new Error('boom'))
+    const store = usePublishStore()
+
+    const ok = await store.backfill({ articleId: 7, platform: 'wechat' })
+
+    expect(ok).toBe(false)
+  })
+
+  /** **清空**：没人选中人设时，界面上不能还留着上一个人设的记录。 */
+  it('清空之后列表是空的', async () => {
+    api.listPublishRecords.mockResolvedValue([aRecord()])
+    const store = usePublishStore()
+    await store.load(3)
+
+    store.clear()
+
+    expect(store.records).toEqual([])
+    expect(store.pending).toEqual([])
+    expect(store.ipId).toBeNull()
+  })
+})

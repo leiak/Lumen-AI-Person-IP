@@ -21,7 +21,7 @@ import {
  */
 import { PROGRESS_EVENT } from '../api/material'
 import { onEvent } from '../api/events'
-import { toastError, toastInfo, withToast } from '../api/client'
+import { hasChinese, toastError, toastInfo, withToast } from '../api/client'
 import type { Article, ArticleReady, Progress, QualityReport, StreamChunk } from '../types/models'
 
 /**
@@ -76,16 +76,6 @@ const TASK_RESULT_NOT_SAVED = '任务结果未能写入数据库'
  * （后端给的中文原文一律原样保留，见 `failureText` 的说明）。
  */
 const SAVE_FAILED_UNKNOWN = '保存草稿失败: 未知原因'
-
-/**
- * 错误文案里有没有中文。
- *
- * **与 `api/client.ts` 的 `withToast` 同一口径**：英文原文只进控制台，
- * 界面上要么显示后端给的中文原因，要么给一句兜底的中文。
- */
-function hasChinese(s: string): boolean {
-  return /[一-龥]/.test(s)
-}
 
 /**
  * 把终态进度里的文案变成创作台的错误文案。

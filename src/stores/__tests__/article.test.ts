@@ -98,6 +98,9 @@ vi.mock('../../api/client', () => ({
   },
   toastError: toast,
   toastInfo: info,
+  // **`hasChinese` 必须有**：store 从这里取它了，
+  // mock 掉整个模块时少导出的名字是 `undefined`，一调用就抛。
+  hasChinese: (s: string) => /[一-龥]/.test(s),
 }))
 
 import { useArticleStore } from '../article'

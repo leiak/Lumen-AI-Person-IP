@@ -101,10 +101,86 @@ export interface Article {
   updatedAt: string | null
 }
 
+/**
+ * 文章状态。
+ *
+ * **取值来自后端 `domain::article` 的四个常量**（`draft` / `approved` /
+ * `published` / `archived`），与 `001_init.sql` 的 CHECK 一致。
+ */
+export type ArticleStatus = Article['status']
+
+/**
+ * 文章状态的中文名。
+ *
+ * **库里存的是英文机器值，界面上要给人看**——两边对不上时用户会以为程序坏了。
+ */
+export const ARTICLE_STATUS_LABELS: Record<ArticleStatus, string> = {
+  draft: '草稿',
+  approved: '已批准',
+  published: '已发布',
+  archived: '已归档',
+}
+
 export interface PublishRecord {
   id: number
   articleId: number
   /** 用具名的 `Platform`，不要在这里再写一份内联 union。 */
+  platform: Platform
+  url: string | null
+  publishedAt: string | null
+  views: number
+  likes: number
+  saves: number
+  shares: number
+  fans: number
+  fetchedAt: string | null
+  createdAt: string | null
+}
+
+/**
+ * 回填发布数据时**发给后端**的输入形状。
+ *
+ * **与 `PublishRecord` 的区别**：`PublishRecord` 是「现在是什么样」——
+ * 每个字段都有值，还带着服务端填的时间戳。这个是「要填什么」——
+ * **数值字段不传 = 0**（后端侧是 `#[serde(default)]`）。
+ *
+ * **为什么缺数值等于 0 而不是「保留旧值」**：回填的是
+ * 「这个平台**截至此刻**的累计数据」——用户把阅读数改小了就是改小了。
+ */
+export interface PublishRecordInput {
+  /** 要回填哪一篇文章。 */
+  articleId: number
+  /** 平台。 */
+  platform: Platform
+  /** 平台上的文章链接。 */
+  url?: string | null
+  /** 平台上的发布时间。 */
+  publishedAt?: string | null
+  /** 阅读数。 */
+  views?: number
+  /** 点赞数。 */
+  likes?: number
+  /** 收藏数。 */
+  saves?: number
+  /** 转发数。 */
+  shares?: number
+  /** 涨粉数。 */
+  fans?: number
+}
+
+/**
+ * 发布记录**连着文章**（发布页要显示「是哪一篇」）。
+ *
+ * **与 `PublishRecord` 的区别**：那一列只有 `article_id`——
+ * 光有 id 没人认得出是哪篇。
+ */
+export interface PublishRecordRow {
+  id: number
+  articleId: number
+  /** 文章标题。 */
+  articleTitle: string
+  /** 文章当前状态。 */
+  articleStatus: ArticleStatus
   platform: Platform
   url: string | null
   publishedAt: string | null
@@ -153,7 +229,13 @@ export interface PromptVersion {
 export interface TaskRun {
   id: number
   job: string
-  status: 'queued' | 'running' | 'success' | 'failed'
+  /**
+   * 任务状态。
+   *
+   * **`cancelled` 是后端加的**（终审 P1-9）：用户主动取消的任务
+   * **不是失败**——它在任务中心显示成红色「失败」是误导。
+   */
+  status: 'queued' | 'running' | 'success' | 'failed' | 'cancelled'
   message: string | null
   attempt: number
   startedAt: string | null

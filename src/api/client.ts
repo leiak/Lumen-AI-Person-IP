@@ -27,8 +27,13 @@ function messageApi(): MessageApi {
  *
  * 后端 `domain/**` 与 `commands/**` 给用户的都是中文，
  * Tauri 框架自己产生的错误（参数键不对、命令找不到）是英文。
+ *
+ * **导出**：这一份是**全前端唯一**的一份。
+ * 早先 `src/stores/article.ts` 与 `src/stores/variant.ts` 各抄了一份
+ * （终审 P2-20）——抄三份就会有一份先漂移，
+ * 而漂移的那份会让「英文原文弹给用户」这条护栏**静默失效**。
  */
-function hasChinese(s: string): boolean {
+export function hasChinese(s: string): boolean {
   return /[一-龥]/.test(s)
 }
 
