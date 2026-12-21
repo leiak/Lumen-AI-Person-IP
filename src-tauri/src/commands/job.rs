@@ -1,8 +1,8 @@
 //! 任务状态机：**采集与生成共用**。
 //!
-//! **任务收尾的公共 helper 也住在这里**（`create_generate_task` /
-//! `finish_task` / `write_task_result` / `emit_terminal_progress`，
-//! 外加私有的 `write_task_result_with`）——
+//! **任务相关的公共 helper 也住在这里**：建任务的 `create_generate_task`，
+//! 收尾的 `finish_task` / `write_task_result` / `emit_terminal_progress`，
+//! 外加私有的 `write_task_result_with`——
 //! 它们管的是**任务**，跟文章没关系；原先住在 `commands/article.rs`，
 //! 于是「平台改写」得去「文章」模块借任务管理的函数。
 //!
@@ -725,9 +725,15 @@ mod tests {
             &sink,
         )
         .await;
-        // **取最后一条**：终态进度是最后发出的那一条。
+        // **按 `done` 找那条终态进度**：不是「最后一条」——
+        // 「最后一条」是**假定**终态进度发在最后，将来多发一条就会静默断言错那条。
         let all = seen.lock().expect("锁").clone();
-        let progress_text = &all.last().expect("应该发过一条终态进度").msg;
+        let terminal = all.iter().find(|p| p.done).expect("应该发过一条终态进度");
+        let progress_text = &terminal.msg;
+        assert!(
+            !progress_text.contains("400"),
+            "进度文案不该嵌错误详情（原因只进任务行），实际: {progress_text}"
+        );
         assert!(
             !progress_text.contains(": "),
             "这条进度文案里不该有半角分句冒号（没有要分句的内容），实际: {progress_text}"

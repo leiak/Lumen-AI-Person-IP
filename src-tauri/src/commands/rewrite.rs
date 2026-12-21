@@ -76,6 +76,26 @@ pub fn variant_chunk(
     }
 }
 
+/// 平台版本事件要带的三个值：**两个 id + 平台**。
+///
+/// **为什么做成结构体**：这三个值以前是位置参数——
+/// `task_id` 与 `article_id` **都是 `i64`**，写反了编译器不管，
+/// 而写反的后果是「这一版被拼到**别的文章**的卡片上」，
+/// 界面**不报任何错**（那一版看起来还挺正常）。
+/// 做成**具名字段**之后，写反在语法上就**不可能**了。
+///
+/// **`Platform` 是 `Copy`**（`models.rs` 里的派生），所以这个结构体也能 `Copy`——
+/// 两条出口（分片、回执）要用**同一份** id，复制一份最省事。
+#[derive(Clone, Copy)]
+pub(crate) struct VariantIds {
+    /// 任务 id。
+    pub task_id: i64,
+    /// 文章 id。
+    pub article_id: i64,
+    /// 目标平台。
+    pub platform: Platform,
+}
+
 /// 构造平台改写的**分片出口**。
 ///
 /// **抽成函数是为了能单测**：闭包捕获的 `task_id` / `article_id` / `platform`
@@ -84,14 +104,40 @@ pub fn variant_chunk(
 /// 前端会把这一版拼到**别的文章**的卡片上（那一版看起来还挺正常）。
 ///
 /// **没有护栏的时候，这个 bug 只在真机上前端才看得出来。**
-pub fn variant_chunk_sink(
-    task_id: i64,
-    article_id: i64,
-    platform: Platform,
+///
+/// **id 收成 [`VariantIds`]**：位置参数写反了编译器不管（两个都是 `i64`），
+/// 收成具名结构体之后，写反在语法上就不可能了。
+pub(crate) fn variant_chunk_sink(
+    ids: VariantIds,
     emit: impl Fn(VariantChunk) + Send + Sync + 'static,
 ) -> ChunkSink {
     Arc::new(move |delta: &str| {
-        emit(variant_chunk(task_id, article_id, platform, delta, false));
+        emit(variant_chunk(
+            ids.task_id,
+            ids.article_id,
+            ids.platform,
+            delta,
+            false,
+        ));
+    })
+}
+
+/// 构造平台改写的**回执出口**（连同那条终态分片）。
+///
+/// **为什么要抽**：跟 [`variant_chunk_sink`] 同一个理由——
+/// 三个值手写进闭包，写错了编译器不管。
+///
+/// **终态分片与回执一起发**：前端两条通道**都按 `article_id` 分流**——
+/// 哪一条带错了 id，那一版都会被丢掉。
+pub(crate) fn variant_ready_sink(
+    ids: VariantIds,
+    emit: impl Fn(VariantChunk, VariantReady) + Send + Sync + 'static,
+) -> VariantReadySink {
+    Arc::new(move |ready: &VariantReady| {
+        emit(
+            variant_chunk(ids.task_id, ids.article_id, ids.platform, "", true),
+            ready.clone(),
+        );
     })
 }
 
@@ -213,21 +259,27 @@ pub async fn rewrite_article<R: Runtime>(
         let sink: ProgressSink = Arc::new(move |p: Progress| {
             let _ = emit_app.emit(job::PROGRESS_EVENT, p);
         });
-        // **分片出口抽成了函数**：闭包捕获的三个 id 写错了编译器不管，
+        // **三个 id 收成具名结构体**：位置参数写反了编译器不管，
+        // 而写反的后果是「这一版被拼到别的文章的卡片上」（见 `VariantIds` 的注释）。
+        let ids = VariantIds {
+            task_id,
+            article_id,
+            platform,
+        };
+        // **分片出口抽成了函数**：闭包捕获的 id 写错了编译器不管，
         // 抽出来才能单测（见 `variant_chunk_sink` 的注释）。
-        let chunk_sink: ChunkSink = variant_chunk_sink(task_id, article_id, platform, {
+        let chunk_sink: ChunkSink = variant_chunk_sink(ids, {
             let emit_app2 = app.clone();
             move |chunk: VariantChunk| {
                 let _ = emit_app2.emit(VARIANT_EVENT, chunk);
             }
         });
-        let emit_app3 = app.clone();
-        let ready_sink: VariantReadySink = Arc::new(move |ready: &VariantReady| {
-            let _ = emit_app3.emit(
-                VARIANT_EVENT,
-                variant_chunk(task_id, article_id, platform, "", true),
-            );
-            let _ = emit_app3.emit(VARIANT_READY_EVENT, ready.clone());
+        let ready_sink: VariantReadySink = variant_ready_sink(ids, {
+            let emit_app3 = app.clone();
+            move |chunk: VariantChunk, ready: VariantReady| {
+                let _ = emit_app3.emit(VARIANT_EVENT, chunk);
+                let _ = emit_app3.emit(VARIANT_READY_EVENT, ready);
+            }
         });
         // 同一个出口克隆一份给守卫用（`ProgressSink` 是 `Arc`，克隆的是指针）。
         let panic_sink = sink.clone();
@@ -1029,10 +1081,17 @@ mod tests {
     #[test]
     fn the_chunk_sink_carries_the_command_arguments() {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<VariantChunk>::new()));
-        let sink = variant_chunk_sink(11, 7, Platform::Zhihu, {
-            let seen = seen.clone();
-            move |c: VariantChunk| seen.lock().expect("锁").push(c)
-        });
+        let sink = variant_chunk_sink(
+            VariantIds {
+                task_id: 11,
+                article_id: 7,
+                platform: Platform::Zhihu,
+            },
+            {
+                let seen = seen.clone();
+                move |c: VariantChunk| seen.lock().expect("锁").push(c)
+            },
+        );
 
         sink("片段");
 
@@ -1043,6 +1102,47 @@ mod tests {
         assert_eq!(chunks[0].platform, Platform::Zhihu, "平台必须是命令入参那个");
         assert_eq!(chunks[0].delta, "片段");
         assert!(!chunks[0].done, "中间的分片不是最后一片");
+    }
+
+    /// **回执出口里的 id 必须也是命令入参那三个**。
+    ///
+    /// **为什么要这条**：前端**两条通道都按 `article_id` 分流**
+    /// ——中途分片对不上就丢弃，回执对不上就把这一版丢掉。
+    /// id 写错了，界面**不报任何错**，只是卡片上什么都没有。
+    #[test]
+    fn the_ready_sink_carries_the_command_arguments() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(VariantChunk, VariantReady)>::new()));
+        let sink = variant_ready_sink(
+            VariantIds {
+                task_id: 11,
+                article_id: 7,
+                platform: Platform::Zhihu,
+            },
+            {
+                let seen = seen.clone();
+                move |c: VariantChunk, r: VariantReady| seen.lock().expect("锁").push((c, r))
+            },
+        );
+
+        let v = PlatformVariant {
+            platform: Platform::Zhihu,
+            title: "标题".into(),
+            content_md: "正文".into(),
+            word_count: 2,
+            created_at: "2026-12-14 10:00:00".into(),
+        };
+        sink(&variant_ready(11, 7, Platform::Zhihu, v));
+
+        let all = seen.lock().expect("锁").clone();
+        assert_eq!(all.len(), 1, "应该只有一次回执: {all:?}");
+        let (chunk, ready) = &all[0];
+        assert_eq!(chunk.task_id, 11, "task id 必须是命令入参那个");
+        assert_eq!(chunk.article_id, 7, "文章 id 必须是命令入参那个");
+        assert_eq!(chunk.platform, Platform::Zhihu, "平台必须是命令入参那个");
+        assert!(chunk.done, "这条是终态分片");
+        assert_eq!(ready.task_id, 11, "回执的 task id 必须是命令入参那个");
+        assert_eq!(ready.article_id, 7, "回执的文章 id 必须是命令入参那个");
+        assert_eq!(ready.platform, Platform::Zhihu, "回执的平台必须是命令入参那个");
     }
 
     #[test]
@@ -1083,6 +1183,9 @@ mod tests {
         };
         let r = variant_ready(12, 7, Platform::Zhihu, v.clone());
         assert_eq!(r.variant, v);
+        assert_eq!(r.task_id, 12, "task id 必须如实带上");
+        assert_eq!(r.article_id, 7, "文章 id 必须如实带上");
+        assert_eq!(r.platform, Platform::Zhihu, "平台必须如实带上");
         let obj = serde_json::to_value(&r).expect("应能序列化");
         assert_eq!(obj.get("platform").unwrap(), "zhihu");
         assert_eq!(
