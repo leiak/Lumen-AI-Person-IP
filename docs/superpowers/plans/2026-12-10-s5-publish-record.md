@@ -6035,6 +6035,10 @@ git commit -m "refactor(commands): 任务与密钥的公共 helper 归位；分�
     /// **关键词要互斥**：每条文案各带一个**只有它自己**有的词——
     /// 不然把 404 的文案换成 403 的，断言照样绿，
     /// 「按状态码分流」就成了一句空话。
+    ///
+    /// **改文案前先看这里**：关键词是**为断言独占**而挑的。
+    /// 给某条文案加上别人的关键词，测试会红，
+    /// 而报错信息指向的是「混进去的那条」——容易改错地方。
     #[test]
     fn the_error_message_tells_the_user_what_to_check() {
         /// 每条文案一个**独占**的关键词。
@@ -6135,7 +6139,7 @@ git commit -m "refactor(commands): 任务与密钥的公共 helper 归位；分�
             summary.chars().count()
         );
         assert!(summary.contains("…"), "截断要留个记号: {summary}");
-    }
+    
 ```
 
 - [ ] **Step 2：写实现**
@@ -6158,8 +6162,8 @@ const LOG_SUMMARY_CHARS: usize = 200;
 ///
 /// **上限含省略号本身**：摘要最多 `LOG_SUMMARY_CHARS` 个字符。
 /// 先截 `LOG_SUMMARY_CHARS - 1` 个字再补 `…`——
-/// 不然「200 字 + 省略号」是 **201** 个字，超出自己定的上限，
-/// 那条「不许超过 200 个字符」的断言就会**红**。
+/// 不然「截满 + 省略号」会**多出一个**字，超出自己定的上限，
+/// 那条按 `LOG_SUMMARY_CHARS` 卡上限的断言就会**红**。
 ///
 /// **截断要留个记号**（`…`）：不然看日志的人会以为那就是全部。
 ///
@@ -6181,10 +6185,11 @@ fn log_summary(body: &str) -> String {
 /// 用户要改的东西完全不同——401 是密钥、404 是模型名或地址、
 /// 429 是额度、5xx 是服务方自己的事。一句「状态码 401」把人挡在门外。
 ///
-/// **402 单列**：国内 OpenAI 兼容网关（one-api、DeepSeek、智谱这些）
-/// 在**余额不足**时普遍返回 402——它**不是** 5xx。
+/// **402 单列**：one-api/new-api、DeepSeek 这类网关在**余额不足**时
+/// 返回 402——它**不是** 5xx；也有网关用 429 报同一件事，
+/// 所以 402 与 429 都要单列。
 /// 落进兜底分支的话，用户会被引去改模型名和接口地址，
-/// 而真实原因是**服务端的账务**——照着改到天荒地老也改不对。
+/// 而真实原因是**服务方的账务**——照着改到天荒地老也改不对。
 ///
 /// **英文原文只进日志**，不进这里。
 ///
@@ -6198,8 +6203,8 @@ fn error_message(status: u16) -> String {
         404 => "模型服务找不到这个模型或地址，请检查模型名与接口地址".to_string(),
         408 => "模型服务等得太久，请稍后再试".to_string(),
         413 => "提交给模型服务的内容太长了，请减少内容后重试".to_string(),
-        422 => "模型服务认为参数不合法，请检查模型名与请求内容".to_string(),
-        429 => "模型服务的调用额度用完了，请稍后再试或调整额度设置".to_string(),
+        422 => "模型服务认为参数不合法，请检查请求参数".to_string(),
+        429 => "模型服务的调用额度用完了，请稍后再试，或到模型服务方查看额度".to_string(),
         500..=599 => "模型服务出了故障，请稍后再试".to_string(),
         _ => "模型服务返回了意外的结果，请检查模型名与接口地址".to_string(),
     }
@@ -6221,7 +6226,7 @@ fn error_message(status: u16) -> String {
             // 读的时候还是整段读进来的。
             let detail = resp.text().await.unwrap_or_default();
             let summary = log_summary(&detail);
-            // **两个字段不是一个口径**：`body` 是**摘要**（最多 200 字），
+            // **两个字段不是一个口径**：`body` 是**摘要**（最多 `LOG_SUMMARY_CHARS` 个字），
             // `body_chars` 是**截之前**原响应体的字数（可能几十万）——
             // 看日志的人别把 `body_chars` 当成 `body` 的长度。
             tracing::warn!(
@@ -6264,7 +6269,7 @@ cd src-tauri && cargo test -j 1
 cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 ```
 
-**变异验证**（九条）：
+**变异验证**（十一条）：
 
 1. `error_message` 的 `401` 分支改回 `"模型服务返回状态码 401"` → `the_error_message_tells_the_user_what_to_check` 必须**红**。
 2. 把 404 分支的文案换成 403 的（`"模型服务拒绝了这次访问，请检查密钥的权限"`）→ `the_error_message_tells_the_user_what_to_check` 必须**红**（独占关键词守着）。
@@ -6275,6 +6280,8 @@ cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
 7. 把 `log_summary` 里的 `total <= LOG_SUMMARY_CHARS` 改成 `total < LOG_SUMMARY_CHARS` → `the_log_summary_is_truncated` 必须**红**（正好 200 字那条分支）。
 8. 把 `log_summary` 改成按**字节**截（`String::from_utf8_lossy(&body.as_bytes()[..LOG_SUMMARY_CHARS - 1])`）→ `the_log_summary_is_truncated` 必须**红**（按字算不是按字节算）。
 9. 把 5xx 的文案改成 `"模型服务出了故障"`（去掉「请稍后再试」）→ `src-tauri/tests/llm_client.rs` 里那条集成测试必须**红**。
+10. 把 422 分支的文案换成 400 分支的（`"模型服务拒绝了这次请求，请检查模型名与参数配置"`）→ `the_error_message_tells_the_user_what_to_check` 必须**红**（422 少了独占词「参数不合法」）。
+11. 把 429 分支的文案换成 402 分支的（`"模型服务的余额不足，请到模型服务方充值后重试"`）→ `the_error_message_tells_the_user_what_to_check` 必须**红**（429 少了独占词「额度」，且混进了「余额」）。
 
 **用 `cp` 备份还原，`diff` 逐字一致，不许 `git checkout --`，不许删断言。**
 
