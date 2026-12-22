@@ -3,6 +3,7 @@ pub mod banned;
 pub mod classify;
 pub mod collector;
 pub mod comment;
+pub mod comment_parse;
 pub mod ending;
 pub mod fingerprint;
 pub mod generate;
