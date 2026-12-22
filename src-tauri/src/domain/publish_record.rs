@@ -294,6 +294,22 @@ fn get_by_id(conn: &rusqlite::Connection, id: i64) -> Result<PublishRecord, Stri
     Ok(row)
 }
 
+/// 这条发布记录在不在库里。
+///
+/// **为什么需要它**：评论挂在发布记录上（`comment.record_id` 有外键）——
+/// 记录不存在时插评论会被数据库拒掉，但那句报错说的是「外键约束」，
+/// 用户看不懂。先查一次，给一句能照着改的话。
+pub fn exists(conn: &DbConn, id: i64) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare("SELECT 1 FROM publish_record WHERE id = ?1")
+        .map_err(|e| format!("准备发布记录查询失败: {}", brief_db_error(&e)))?;
+    match stmt.query_row(params![id], |r| r.get::<_, i64>(0)) {
+        Ok(_) => Ok(true),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+        Err(e) => Err(format!("查询发布记录失败: {}", brief_db_error(&e))),
+    }
+}
+
 /// 一行 → 一条发布记录。
 fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PublishRecord> {
     Ok(PublishRecord {
