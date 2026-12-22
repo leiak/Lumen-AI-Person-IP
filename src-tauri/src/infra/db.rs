@@ -346,6 +346,17 @@ mod tests {
             .expect("读取列名")
     }
 
+    /// 读 `publish_record` 表的列名（按物理顺序）。
+    fn publish_record_columns(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(publish_record)")
+            .expect("准备 PRAGMA");
+        stmt.query_map([], |r| r.get::<_, String>(1))
+            .expect("执行 PRAGMA")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("读取列名")
+    }
+
     /// 从 `publish_record` 的建表 SQL 里解析出 `platform` 的 CHECK 允许值。
     ///
     /// **只认 `platform IN ('a','b',...)` 这一种形状**：SQL 的 CHECK 表达式
@@ -1071,6 +1082,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("创建临时目录");
         let path = dir.path().join("ip.db");
 
+        // **老文章 id**：升级后要靠它读回那条老发布记录
+        // （造数在下面的块里，读在块外面，所以先声明）。
+        let old_article_id;
+
         // 造一个「只应用了 001」的 v1 库，并塞进一条真实数据
         {
             let raw = rusqlite::Connection::open(&path).expect("打开数据库");
@@ -1086,6 +1101,24 @@ mod tests {
             )
             .expect("插人设");
             let ip_id = raw.last_insert_rowid();
+            // **一条老的发布记录**：v1 里 `publish_record` **还没有**
+            // `data_cutoff_at` 那一列——升级时它会被加上，
+            // 而老行必须**读出来是 NULL**（用户从没填过截止时间）。
+            //
+            // **为什么必须造它**：上面那几条新迁移测试跑的都是**空库**，
+            // 「老行升级后多出一列」这条路径**一次都没被测过**。
+            raw.execute(
+                "INSERT INTO article (ip_id, title, content_md) VALUES (?1, '老文章', '正文')",
+                rusqlite::params![ip_id],
+            )
+            .expect("插老文章");
+            old_article_id = raw.last_insert_rowid();
+            raw.execute(
+                "INSERT INTO publish_record (article_id, platform, url)
+                 VALUES (?1, 'wechat', 'https://example.com/old')",
+                rusqlite::params![old_article_id],
+            )
+            .expect("插老发布记录");
             raw.execute(
                 "INSERT INTO material (ip_id, source, title, fingerprint, hot_score, used_count)
                  VALUES (?1, 'rss', '老素材', 'fp-old', 12.5, 3)",
@@ -1196,6 +1229,29 @@ mod tests {
         assert!(
             published_at.is_none(),
             "老素材没有原文发布时间，应为 NULL，实际: {published_at:?}"
+        );
+
+        // **老发布记录升级后要「多出一列」，且那一列是 NULL**。
+        //
+        // **只看列名存在是不够的**：迁移若把新列写成
+        // `ADD COLUMN data_cutoff_at TEXT NOT NULL DEFAULT 'x'`，
+        // 老行会被**灌进一个凭空的值**（用户从没填过的截止时间），
+        // 而「列存在」那条断言照样绿。所以要真去读那条老行。
+        let pr_cols = publish_record_columns(&conn);
+        assert!(
+            pr_cols.iter().any(|c| c == "data_cutoff_at"),
+            "升级后 publish_record 表应有 data_cutoff_at 列，实际列: {pr_cols:?}"
+        );
+        let old_cutoff: Option<String> = conn
+            .query_row(
+                "SELECT data_cutoff_at FROM publish_record WHERE article_id = ?1",
+                rusqlite::params![old_article_id],
+                |r| r.get(0),
+            )
+            .expect("读老发布记录的截止时间");
+        assert!(
+            old_cutoff.is_none(),
+            "老发布记录没有填过截止时间，应为 NULL（不能是空串或别的凭空值），实际: {old_cutoff:?}"
         );
 
         // **老任务也必须原样搬过去**（004 是本仓库**第一个会搬数据的迁移**）。
@@ -2582,14 +2638,7 @@ mod tests {
     fn the_data_cutoff_column_is_added_by_the_migration() {
         let (_dir, pool) = temp_db();
         let conn = conn(&pool).expect("取连接");
-        let mut stmt = conn
-            .prepare("PRAGMA table_info(publish_record)")
-            .expect("准备 PRAGMA");
-        let cols: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(1))
-            .expect("执行 PRAGMA")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("读取列名");
+        let cols = publish_record_columns(&conn);
         assert!(
             cols.iter().any(|c| c == "data_cutoff_at"),
             "升级后 publish_record 表应有 data_cutoff_at 列，实际列: {cols:?}"

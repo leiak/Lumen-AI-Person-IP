@@ -44,6 +44,12 @@ fn effective_limit(limit: Option<i64>) -> i64 {
 /// **没填的数值覆盖成 0**（不是「不填就保留旧值」）：
 /// 回填的是「这个平台截至此刻的累计数据」——用户把阅读数改小了就是改小了。
 ///
+/// **`data_cutoff_at` 与那些数值是同一个口径**：这次不填截止时间，
+/// 老值会被**覆盖成空**（NULL），不是「不填就保留旧值」。
+/// **为什么**：这次没填截止时间，就是「这次没拿到那个截止点」——
+/// 留着上次的值等于把两次回填的数据混成一条，
+/// 而这一列记的正是「这批数字统计到什么时候」，混了就答不出问题了。
+///
 /// **「已批准」与「已发布」的文章都能回填**：状态机是
 /// `draft → approved → published`，「已发布」由**这个动作**触发——
 /// 而它前面的「已批准」是用户说「可以发」的那一步。跳过它，
@@ -108,6 +114,10 @@ pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord
     //
     // **`data_cutoff_at` 冲突时也要更新**：它是「这次填的截止时间」——
     // 用户发现上次填错了，改一下就该生效。
+    //
+    // **不填就覆盖成空（NULL）**，与那些数值同一个口径（回填是覆盖，不是保留）：
+    // 这次没填截止时间就是「这次没拿到那个截止点」，
+    // 留着上次的值等于把两次回填的数据混成一条。
     tx.execute(
         "INSERT INTO publish_record
            (article_id, platform, url, published_at, data_cutoff_at, views, likes, saves, shares, fans, fetched_at)
@@ -529,5 +539,97 @@ mod tests {
         // **正常的数字要照常解析**：否则 `null_as_zero` 改成永远返回 0，
         // 这条用例照样绿，而所有从 JSON 来的计数都会变成 0。
         assert_eq!(input.saves, 7, "正常的数字要照原样解析: {input:?}");
+    }
+
+    /// **三个可空文本列不许写错列**。
+    ///
+    /// **为什么要这条**：`url` / `published_at` / `data_cutoff_at`
+    /// **都是 `Option<String>`**，类型一模一样——把 `params!` 里的三个值
+    /// **换个位置**，**编译照样通过、现有测试照样全绿**，
+    /// 而库里每一行的「链接」「发布时间」「数据截至」全落在了**别的列**。
+    ///
+    /// **所以要真去读回来**，逐列断言值落在对的列上。
+    #[test]
+    fn the_optional_text_columns_are_not_swapped() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let article_id = test_support::insert_article_with_status(
+            &c,
+            ip_id,
+            "标题",
+            "正文",
+            article::STATUS_APPROVED,
+        )
+        .expect("插已批准的文章");
+        let mut inp = input(article_id, "wechat", 10);
+        inp.url = Some("https://example.com/url".to_string());
+        inp.published_at = Some("2026-12-20 10:00:00".to_string());
+        inp.data_cutoff_at = Some("2026-12-19 23:59:59".to_string());
+        upsert(&pool, &inp).expect("回填");
+        let rows = list(&c, ip_id, None).expect("列发布记录");
+        assert_eq!(rows.len(), 1, "应该只有一条: {rows:?}");
+        assert_eq!(
+            rows[0].url.as_deref(),
+            Some("https://example.com/url"),
+            "url 写错列了: {rows:?}"
+        );
+        assert_eq!(
+            rows[0].published_at.as_deref(),
+            Some("2026-12-20 10:00:00"),
+            "发布时间写错列了: {rows:?}"
+        );
+        assert_eq!(
+            rows[0].data_cutoff_at.as_deref(),
+            Some("2026-12-19 23:59:59"),
+            "截止时间没存进去或写错列了: {rows:?}"
+        );
+    }
+
+    /// **这次不填截止时间，老的值要被抹成空（NULL）**。
+    ///
+    /// **为什么要钉这条**：回填的口径是**覆盖，不是保留**——
+    /// 那些数值「没填就是 0」，这一列「没填就是空」，是同一个口径。
+    /// 这次没填截止时间就是「这次没拿到那个截止点」，
+    /// 留着上次的值等于把两次回填的数据混成一条。
+    ///
+    /// **钉住「不是保留」**：若哪天有人改成
+    /// `COALESCE(excluded.data_cutoff_at, publish_record.data_cutoff_at)`，
+    /// 界面上的截止时间会一直停在上一次——
+    /// 用户看到的是「这批数字统计到哪天」被**默默地写成了另一个时间**，
+    /// 而那件事根本没发生。
+    #[test]
+    fn a_backfill_without_a_cutoff_clears_the_previous_one() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let article_id = test_support::insert_article_with_status(
+            &c,
+            ip_id,
+            "标题",
+            "正文",
+            article::STATUS_APPROVED,
+        )
+        .expect("插已批准的文章");
+
+        let mut first = input(article_id, "wechat", 10);
+        first.data_cutoff_at = Some("2026-12-19 23:59:59".to_string());
+        upsert(&pool, &first).expect("第一次回填");
+        let rows = list(&c, ip_id, None).expect("列发布记录");
+        assert_eq!(
+            rows[0].data_cutoff_at.as_deref(),
+            Some("2026-12-19 23:59:59"),
+            "第一次回填的截止时间要存进去: {rows:?}"
+        );
+
+        // 第二次**不填**截止时间：老值必须被抹成空。
+        let second = input(article_id, "wechat", 20);
+        upsert(&pool, &second).expect("第二次回填");
+        let rows = list(&c, ip_id, None).expect("再列发布记录");
+        assert_eq!(rows.len(), 1, "回填是更新，不该多出一行: {rows:?}");
+        assert!(
+            rows[0].data_cutoff_at.is_none(),
+            "这次没填截止时间，老值就该被抹成空（不是保留），实际: {rows:?}"
+        );
     }
 }
