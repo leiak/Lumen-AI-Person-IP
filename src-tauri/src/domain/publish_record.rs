@@ -17,6 +17,7 @@
 use crate::domain::article;
 use crate::infra::db::{brief_db_error, DbConn, DbPool};
 use crate::models::{Platform, PublishRecord, PublishRecordInput, PublishRecordRow};
+use chrono::{NaiveDate, NaiveDateTime};
 use rusqlite::params;
 
 const COLUMNS: &str = "id, article_id, platform, url, published_at, data_cutoff_at, \
@@ -31,6 +32,45 @@ pub const MAX_LIMIT: i64 = 1000;
 /// 把传入的 limit 夹到 `[1, MAX_LIMIT]`；`None` 用默认条数。
 fn effective_limit(limit: Option<i64>) -> i64 {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
+}
+
+/// 时间字段能接受的写法。
+///
+/// **接受三种**：`2026-12-20 10:00:00`、`2026-12-20 10:00`、`2026-12-20`。
+/// **只给日期**时按当天 00:00:00 记。
+const DATETIME_FORMATS: [&str; 3] = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"];
+
+/// 归一化一个时间字段。
+///
+/// **为什么后端要做这件事**：发布时间是用户手填的自由文本，
+/// 填成 `2026/12/20` 不会被拦——坏值一路存进库，
+/// 将来做「按时间排序」「按时间段统计」时才发现数据是脏的。
+/// **填错就拒**，并给一个能照着改的示例。
+///
+/// **归一化成什么**：`YYYY-MM-DD HH:MM:SS`。
+/// 库里存的是同一种格式，字符串序才是时间序（`ORDER BY published_at` 才排得对）。
+///
+/// **空串当没填**：前端表单没填时发的是空串或 `null`。
+fn normalize_datetime(field: &str, value: &str) -> Result<Option<String>, String> {
+    let v = value.trim();
+    if v.is_empty() {
+        return Ok(None);
+    }
+    for fmt in DATETIME_FORMATS {
+        // **只有日期没有时间**时补 00:00:00——
+        // 否则同一天的两条记录排序会打架，而用户以为它们是同一时刻。
+        let parsed = if fmt == "%Y-%m-%d" {
+            NaiveDate::parse_from_str(v, fmt)
+                .ok()
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+        } else {
+            NaiveDateTime::parse_from_str(v, fmt).ok()
+        };
+        if let Some(dt) = parsed {
+            return Ok(Some(dt.format("%Y-%m-%d %H:%M:%S").to_string()));
+        }
+    }
+    Err(format!("{field}格式不对: 请按 2026-12-20 10:00:00 这样填"))
 }
 
 /// 回填发布数据，**并把文章标成已发布**。
@@ -82,6 +122,14 @@ pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord
     if input.article_id <= 0 {
         return Err("回填发布数据失败: 文章 id 不对".to_string());
     }
+
+    // **时间字段在这里归一化**：手填的自由文本可能写成 `2026/12/20`。
+    // 归一化成一个格式之后，库里的时间列才是可排序、可比较的。
+    let published_at = normalize_datetime("发布时间", input.published_at.as_deref().unwrap_or(""))
+        .map_err(|msg| format!("回填发布数据失败: {msg}"))?;
+    let data_cutoff_at =
+        normalize_datetime("数据截至时间", input.data_cutoff_at.as_deref().unwrap_or(""))
+            .map_err(|msg| format!("回填发布数据失败: {msg}"))?;
 
     let mut c = crate::infra::db::conn(pool).map_err(|msg| format!("回填发布数据失败: {msg}"))?;
     let tx = c
@@ -136,8 +184,8 @@ pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord
             input.article_id,
             platform.as_str(),
             input.url,
-            input.published_at,
-            input.data_cutoff_at,
+            published_at,
+            data_cutoff_at,
             input.views,
             input.likes,
             input.saves,
@@ -566,7 +614,25 @@ mod tests {
         inp.url = Some("https://example.com/url".to_string());
         inp.published_at = Some("2026-12-20 10:00:00".to_string());
         inp.data_cutoff_at = Some("2026-12-19 23:59:59".to_string());
-        upsert(&pool, &inp).expect("回填");
+        let rec = upsert(&pool, &inp).expect("回填");
+        // **返回值也逐列断言**：返回值走的是 `row_to_record` 这条读路径，
+        // 与 `list` 走的 `row_to_row` **不是同一条**——
+        // 这里写错列，列表那边照样全绿，而**给前端的那条记录是错的**。
+        assert_eq!(
+            rec.url.as_deref(),
+            Some("https://example.com/url"),
+            "url 写错列了: {rec:?}"
+        );
+        assert_eq!(
+            rec.published_at.as_deref(),
+            Some("2026-12-20 10:00:00"),
+            "发布时间写错列了: {rec:?}"
+        );
+        assert_eq!(
+            rec.data_cutoff_at.as_deref(),
+            Some("2026-12-19 23:59:59"),
+            "截止时间没存进去或写错列了: {rec:?}"
+        );
         let rows = list(&c, ip_id, None).expect("列发布记录");
         assert_eq!(rows.len(), 1, "应该只有一条: {rows:?}");
         assert_eq!(
@@ -630,6 +696,124 @@ mod tests {
         assert!(
             rows[0].data_cutoff_at.is_none(),
             "这次没填截止时间，老值就该被抹成空（不是保留），实际: {rows:?}"
+        );
+    }
+
+    /// **填错格式的时间要被拒**——不许把坏值存进库。
+    ///
+    /// **为什么这条重要**：发布时间是手填的自由文本。
+    /// `2026/12/20` 这种写法看着像日期，但字符串排序排在 `2026-12-20` **后面**
+    /// （`/` 的码位比 `-` 大）——放它进库，「按时间排序」立刻排错，
+    /// 而错得很**安静**：列表看上去还是有顺序的，只是顺序不对。
+    #[test]
+    fn a_wrongly_formatted_published_at_is_refused() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let article_id = test_support::insert_article_with_status(
+            &c,
+            ip_id,
+            "标题",
+            "正文",
+            article::STATUS_APPROVED,
+        )
+        .expect("插一篇已批准的");
+
+        let mut bad = input(article_id, "wechat", 1);
+        bad.published_at = Some("2026/12/20".to_string());
+        let err = upsert(&pool, &bad).expect_err("填错格式应被拒");
+        assert!(
+            err.contains("发布时间格式不对"),
+            "错误文案要说清是哪个字段坏了，实际: {err}"
+        );
+        assert!(
+            !err.contains("："),
+            "错误文案不该用全角冒号，实际: {err}"
+        );
+
+        // **库里不许有这一条**。
+        let rows = list(&c, ip_id, None).expect("列发布记录");
+        assert!(rows.is_empty(), "填错的时间不该落库，实际: {rows:?}");
+    }
+
+    /// **数据截至时间填错也要被拒**——它是另一个字段，各拒各的。
+    #[test]
+    fn a_wrongly_formatted_data_cutoff_is_refused() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let article_id = test_support::insert_article_with_status(
+            &c,
+            ip_id,
+            "标题",
+            "正文",
+            article::STATUS_APPROVED,
+        )
+        .expect("插一篇已批准的");
+
+        let mut bad = input(article_id, "wechat", 1);
+        bad.data_cutoff_at = Some("昨天下午".to_string());
+        let err = upsert(&pool, &bad).expect_err("填错格式应被拒");
+        assert!(
+            err.contains("数据截至时间格式不对"),
+            "错误文案要说清是哪个字段坏了，实际: {err}"
+        );
+    }
+
+    /// **三种写法都要收，归一化成同一个格式**。
+    #[test]
+    fn the_three_accepted_formats_are_normalized_to_one() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let article_id = test_support::insert_article_with_status(
+            &c,
+            ip_id,
+            "标题",
+            "正文",
+            article::STATUS_APPROVED,
+        )
+        .expect("插一篇已批准的");
+
+        for (raw, want) in [
+            ("2026-12-20 10:00:00", "2026-12-20 10:00:00"),
+            ("2026-12-20 10:00", "2026-12-20 10:00:00"),
+            ("2026-12-20", "2026-12-20 00:00:00"),
+            ("  2026-12-20 10:00:00  ", "2026-12-20 10:00:00"),
+        ] {
+            let mut one = input(article_id, "wechat", 1);
+            one.published_at = Some(raw.to_string());
+            let rec = upsert(&pool, &one).expect("回填");
+            assert_eq!(
+                rec.published_at.as_deref(),
+                Some(want),
+                "「{raw}」应归一化成「{want}」"
+            );
+        }
+    }
+
+    /// **数据截至时间也要归一化**。
+    #[test]
+    fn the_data_cutoff_is_normalized_too() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let article_id = test_support::insert_article_with_status(
+            &c,
+            ip_id,
+            "标题",
+            "正文",
+            article::STATUS_APPROVED,
+        )
+        .expect("插一篇已批准的");
+
+        let mut one = input(article_id, "wechat", 1);
+        one.data_cutoff_at = Some("2026-12-20".to_string());
+        let rec = upsert(&pool, &one).expect("回填");
+        assert_eq!(
+            rec.data_cutoff_at.as_deref(),
+            Some("2026-12-20 00:00:00"),
+            "只给日期时要补 00:00:00"
         );
     }
 }
