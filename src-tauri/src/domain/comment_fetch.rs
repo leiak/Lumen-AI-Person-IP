@@ -7,9 +7,14 @@
 //! **抓来的评论必须有平台侧 id**：取不到 id 的**不按平台来源入库**
 //! （`domain::comment::insert_external` 的规矩）——它们在这里就计入「跳过」。
 //!
-//! **同一个平台侧 id 只留一条**：一次抽取里 id 重复的，后一条不入库——
+//! **同一个平台侧 id 只留一条**：一次抽取里 id 重复的，**后一条不入库**——
 //! 入库是按 `external_id` 覆盖更新的（`ON CONFLICT ... DO UPDATE SET content`），
-//! 重复的 id 会让**前一条的正文静默丢失**（界面上看不出任何异常）。
+//! 两条都入库的话**后一条会把前一条的正文顶掉**（界面上看不出任何异常），
+//! 所以只留第一条——**丢的是重复那条（后一条）的正文**。
+//!
+//! **容器不是评论**：兜底借 id 时，若一个元素的**多个直接子元素各自带 id**，
+//! 它就是装着好几条评论的容器——借其中一个 id 会得到「id 属于别人、
+//! 正文是两段话粘起来的」错误评论。这种元素**不借 id**，计入「跳过」。
 //!
 //! **选择器是可选的**：用户不填就依次试内置的那几个常见评论区选择器，
 //! 第一个能**抽出评论**的选择器就是它；填了就只按用户给的那个抽。
@@ -52,6 +57,12 @@ const CONTENT_SELECTORS: [&str; 5] = [
 /// **不含 `id`**：HTML 的 `id` 是**文档级锚点 id**（`comments`、`ad-slot`……），
 /// 跟「平台侧评论 id」无关。拿它当平台侧 id 会凭空造出用户根本没看到的评论，
 /// 同一个 id 出现在多个元素上时还会互相覆盖。
+///
+/// **代价（别顺手把 `id` 加回来）**：`id="comment-123"` 那种站点
+/// （WordPress、不少论坛都这样）会**一条评论都抽不出来**——
+/// 而且**用户自己填选择器也救不了**：选择器只决定「哪些元素算评论」，
+/// 不决定「id 从哪来」，id 的来源是这张表定的。
+/// 这种站点在本切片里就是抽不出来（错误文案里会说明原因）。
 const ID_ATTRS: [&str; 3] = ["data-comment-id", "data-id", "data-cid"];
 
 /// 抽到的一条评论。
@@ -68,13 +79,45 @@ pub struct ExtractedComment {
 pub struct Extraction {
     /// 抽到的评论（**每条都有平台侧 id**）。
     pub comments: Vec<ExtractedComment>,
-    /// **没能入库**的条数——**取不到平台侧 id** 的，
-    /// **以及平台侧 id 与前面重复**的。
+    /// **没能入库**的条数——**取不到平台侧 id** 的、
+    /// **平台侧 id 与前面重复**的，以及**装着好几条评论的容器元素**。
     ///
     /// **正文为空的壳元素不计入**：那些根本不是评论。
     pub skipped: usize,
     /// 实际用的是哪个选择器。
     pub matched: String,
+}
+
+/// 一次扫描的结果。
+///
+/// **为什么单独报「匹配到几个元素」**：「一个元素都没匹配到」与
+/// 「匹配到了、但它们都没有平台侧 id」是**两回事**——
+/// 前者是选择器不对，后者是站点不提供平台侧 id，
+/// **给用户的建议完全不同**（后者换选择器**没用**：id 从哪来由
+/// `ID_ATTRS` 决定，不随选择器变）。
+struct Scan {
+    /// 抽到的评论（每条都有平台侧 id）。
+    comments: Vec<ExtractedComment>,
+    /// **没能入库**的条数——**取不到平台侧 id** 的、
+    /// **平台侧 id 与前面重复**的，以及**容器元素**。
+    skipped: usize,
+    /// **容器元素**的条数：它的多个直接子元素各自带 id，
+    /// 它自己不是一条评论（详见 `pick_external_id`）。
+    containers: usize,
+    /// **选择器匹配到的元素数**（含正文为空的那些壳）。
+    matched_elements: usize,
+    /// **匹配到的、里有文字的元素数**——也就是「像评论」的条数。
+    candidates: usize,
+}
+
+impl Scan {
+    /// **没能入库、又不是容器**的条数——就是「没有平台侧 id」的那些。
+    ///
+    /// **只在「一条评论都没抽出来」时用得上**：那时不可能有重复 id
+    /// （重复要有第一条打底），所以这个数就是「没有平台侧 id 的条数」。
+    fn without_id(&self) -> usize {
+        self.skipped - self.containers
+    }
 }
 
 /// 从 HTML 里抽评论。
@@ -93,37 +136,138 @@ pub fn extract_comments(html: &str, selector: Option<&str>) -> Result<Extraction
                 tracing::warn!(error = %e, selector = sel, "选择器解析失败");
                 format!("选择器写错了: {sel}")
             })?;
-            let (comments, skipped) = collect(&doc, &s, &content_sels);
-            // **用户给的选择器一条都没选中**：要说清是**他那个选择器**的问题——
-            // 用户填选择器正是「内置选择器不灵」的时候，这时更需要一句能照着改的话。
-            // （不填选择器时同样「没找到」是 `Err`，这里也得是 `Err`——
-            // 同一客观事实不能两种结论。）
-            if comments.is_empty() {
-                return Err(
-                    "你给的选择器在这个页面上没选出评论，换个选择器或换个地址再试".to_string(),
-                );
+            let scan = collect(&doc, &s, &content_sels);
+            // **一条评论都没抽出来**：要说清是**哪一种**没抽出来——
+            // 「没选到元素」与「选到了、但它们没有平台侧 id」
+            // 给用户的建议完全不同（不填选择器时同样「没找到」是 `Err`，
+            // 这里也得是 `Err`——同一客观事实不能两种结论）。
+            if scan.comments.is_empty() {
+                return Err(user_selector_error(sel, &scan));
             }
             Ok(Extraction {
-                comments,
-                skipped,
+                comments: scan.comments,
+                skipped: scan.skipped,
                 matched: sel.to_string(),
             })
         }
         None => {
+            // **8 个内置选择器挨个试**：记下「最接近」的那一次
+            // （候选评论最多的那次），报错时告诉用户这个站点到底有没有评论元素。
+            let mut best: Option<Scan> = None;
             for sel in DEFAULT_SELECTORS {
                 let Ok(s) = Selector::parse(sel) else { continue };
-                let (comments, skipped) = collect(&doc, &s, &content_sels);
-                if !comments.is_empty() {
+                let scan = collect(&doc, &s, &content_sels);
+                if !scan.comments.is_empty() {
                     return Ok(Extraction {
-                        comments,
-                        skipped,
+                        comments: scan.comments,
+                        skipped: scan.skipped,
                         matched: sel.to_string(),
                     });
                 }
+                let closer = match &best {
+                    None => true,
+                    Some(b) => {
+                        scan.candidates > b.candidates
+                            || (scan.candidates == b.candidates
+                                && scan.matched_elements > b.matched_elements)
+                    }
+                };
+                if closer {
+                    best = Some(scan);
+                }
             }
-            Err("这个页面里没找到评论列表，换个地址或自己填选择器再试".to_string())
+            Err(builtin_error(best.as_ref()))
         }
     }
+}
+
+/// 错误文案里说的「平台侧 id 都藏在哪些属性里」。
+const ID_ATTRS_HINT: &str = "`data-comment-id` / `data-id` / `data-cid`";
+
+/// 用户给的选择器一条评论都没抽出来时的话。
+///
+/// **几种情形分开说**：
+/// - **一个元素都没选到** → 是**选择器**不对，把选择器本身回显出来，
+///   用户能直接看出自己填错了什么。
+/// - **选到的全是没文字的空壳** → 它们根本不是评论，这时候该**换选择器**。
+/// - **选到了像评论的元素、但它们没有平台侧 id** → 说清真正的原因。
+///   这时**不能建议「换个选择器」**：id 从哪来由 `ID_ATTRS` 决定，
+///   不随选择器变——那句话会让用户白换十次。
+///
+/// **条数说的是「选择器选到了几个元素」**（`matched_elements`），
+/// 不是「像评论的有几个」（`candidates`）——两者不等时，
+/// 前者才是用户换没换选择器时真正能对上的数。
+fn user_selector_error(sel: &str, scan: &Scan) -> String {
+    if scan.matched_elements == 0 {
+        // **选择器一个元素都没选到**：把选择器回显出来。
+        return format!("你给的选择器 `{sel}` 在这个页面上没选到任何元素，换个选择器再试");
+    }
+    if scan.candidates == 0 {
+        // **选到的全是空壳**（有元素、没文字）：它们不是评论——
+        // 说成「没选到元素」是假的（元素确实选到了），
+        // 说成「没有平台侧 id」也不一定对（空壳可能带着 id）。
+        return format!(
+            "你给的选择器 `{sel}` 在这个页面上选到了 {} 个元素，但它们都是没有评论内容的空壳，\
+             不算评论，换个选择器再试",
+            scan.matched_elements,
+        );
+    }
+    if scan.containers > 0 {
+        // **容器**：它的多个直接子元素各自带 id，它自己不是一条评论。
+        return format!(
+            "你给的选择器 `{sel}` 在这个页面上选到了 {} 个元素，但它们不是一条条评论：\
+             {} 个是装着好几条评论的容器，{} 条没有平台侧 id\
+             （这个站点的评论 id 不在 {ID_ATTRS_HINT} 里），跳过 {} 条，\
+             把选择器指到每条评论上再试",
+            scan.matched_elements,
+            scan.containers,
+            scan.without_id(),
+            scan.skipped,
+        );
+    }
+    // **像评论的元素一个都没有平台侧 id**：说清原因、说清条数。
+    format!(
+        "你给的选择器 `{sel}` 在这个页面上选到了 {} 个元素，\
+         其中 {} 个像评论的元素都没有平台侧 id\
+         （这个站点的评论 id 不在 {ID_ATTRS_HINT} 里），跳过 {} 条，换个地址再试",
+        scan.matched_elements,
+        scan.candidates,
+        scan.skipped,
+    )
+}
+
+/// 内置选择器全都试过、一条评论都没抽出来时的话。
+///
+/// **与用户给选择器那句要分开**：不填选择器时是「这个页面里没找到评论列表」，
+/// 填了则是「你给的选择器没选到元素」——用户得知道自己错在哪。
+fn builtin_error(best: Option<&Scan>) -> String {
+    let Some(scan) = best else {
+        // **一个像评论的元素都没找到**：那就是「这个页面没评论列表」。
+        return "这个页面里没找到评论列表，换个地址或自己填选择器再试".to_string();
+    };
+    if scan.candidates == 0 {
+        // **只匹配到了空壳**（有元素、没文字）：同样当「没找到评论列表」。
+        return "这个页面里没找到评论列表，换个地址或自己填选择器再试".to_string();
+    }
+    if scan.containers > 0 {
+        return format!(
+            "找到 {} 个元素，但它们不是一条条评论：{} 个是装着好几条评论的容器，\
+             {} 条没有平台侧 id（这个站点的评论 id 不在 {ID_ATTRS_HINT} 里），跳过 {} 条，\
+             换个地址或自己填选择器再试",
+            scan.matched_elements,
+            scan.containers,
+            scan.without_id(),
+            scan.skipped,
+        );
+    }
+    format!(
+        "找到 {} 个元素，其中 {} 个像评论的元素都没有平台侧 id\
+         （这个站点的评论 id 不在 {ID_ATTRS_HINT} 里），跳过 {} 条，\
+         换个地址或自己填选择器再试",
+        scan.matched_elements,
+        scan.candidates,
+        scan.skipped,
+    )
 }
 
 /// 抓一个公开评论页并抽出评论。
@@ -142,31 +286,33 @@ pub async fn fetch(url: &str, selector: Option<&str>) -> Result<Extraction, Stri
 }
 
 /// 按一个选择器把元素扫一遍。
-///
-/// 返回 `(抽到的评论, 没能入库的条数)`。
-fn collect(
-    doc: &Html,
-    selector: &Selector,
-    content_sels: &[Selector],
-) -> (Vec<ExtractedComment>, usize) {
+fn collect(doc: &Html, selector: &Selector, content_sels: &[Selector]) -> Scan {
     let mut comments = Vec::new();
     let mut skipped = 0usize;
+    let mut containers = 0usize;
+    let mut matched_elements = 0usize;
+    let mut candidates = 0usize;
     // **同一个平台侧 id 只留第一条**。
     //
     // 入库是按 `external_id` 覆盖更新的（`insert_external` 是
     // `ON CONFLICT(record_id, external_id) DO UPDATE SET content`）——
-    // 一次抽取里出现两个同 id 的元素时，后一条会把前一条的正文**顶掉**，
+    // 两条都入库的话，后一条会把前一条的正文**顶掉**，
     // 用户看到的是「评论不见了」，界面上没有任何异常提示。
+    // 所以这里**只留第一条**：重复的那条（后一条）**不入库**，
+    // **丢的是它自己的正文**（嵌套回复那种情形里就是子回复的正文没了，
+    // 详见 `pick_external_id`）。
     let mut seen: HashSet<String> = HashSet::new();
     for el in doc.select(selector) {
+        matched_elements += 1;
         let content = pick_content(&el, content_sels);
         if content.is_empty() {
             // **空正文不算评论**：页面上有些元素只是壳。
             // **不计入 `skipped`**——它不是「没能入库的评论」，是根本不是评论的元素。
             continue;
         }
+        candidates += 1;
         match pick_external_id(&el) {
-            Some(id) => {
+            IdLookup::Found(id) => {
                 if !seen.insert(id.clone()) {
                     // **id 与前面重复**：只留第一条，这条不入库、计入 `skipped`。
                     skipped += 1;
@@ -177,12 +323,24 @@ fn collect(
                     content,
                 });
             }
+            // **容器**：它不是一条评论（详见 `pick_external_id`），
+            // 不借它的 id、也不入库，计入 `skipped`。
+            IdLookup::Container => {
+                skipped += 1;
+                containers += 1;
+            }
             // **取不到平台侧 id 的不入库**——它会落进「同内容只留一条」
             // 的手动分支，等于退回「同文案不同用户互相覆盖」的老问题。
-            None => skipped += 1,
+            IdLookup::Missing => skipped += 1,
         }
     }
-    (comments, skipped)
+    Scan {
+        comments,
+        skipped,
+        containers,
+        matched_elements,
+        candidates,
+    }
 }
 
 /// 取一条评论的正文。
@@ -192,7 +350,10 @@ fn collect(
 ///
 /// **兜底是「自身 + 所有后代」的无分隔拼接**：没有 `.content` 那样的子元素时，
 /// 正文里会粘上时间、点赞数（`<span class="time">` 的文字会紧跟在正文后面）。
-/// 这是已知取舍——按直接子节点分别取文字再拼要重写整条抽取链，本轮不做。
+/// 这是已知取舍——**本轮不做**；即便做了「按直接子节点分别取文字再拼」那一版，
+/// 时间戳**仍然在正文里**（只是从「粘成一块」变成「空格隔」），
+/// 要真正去掉得再加一张**噪声元素黑名单**
+/// （`.time` / `.date` / `.like` / `.reply-count` 那一类）。
 fn pick_content(el: &scraper::ElementRef<'_>, content_sels: &[Selector]) -> String {
     for sel in content_sels {
         for child in el.select(sel) {
@@ -205,6 +366,17 @@ fn pick_content(el: &scraper::ElementRef<'_>, content_sels: &[Selector]) -> Stri
     collapse_spaces(&el.text().collect::<String>())
 }
 
+/// 找一条评论的平台侧 id 的结果。
+enum IdLookup {
+    /// 找到了一个平台侧 id。
+    Found(String),
+    /// **这个元素是个容器**：它的多个直接子元素各自带 id，
+    /// 它自己不是一条评论。
+    Container,
+    /// 压根没有平台侧 id。
+    Missing,
+}
+
 /// 取一条评论的平台侧 id。
 ///
 /// **先看元素自己的属性**（`data-comment-id` 那一类），
@@ -212,28 +384,50 @@ fn pick_content(el: &scraper::ElementRef<'_>, content_sels: &[Selector]) -> Stri
 ///
 /// **兜底只看直接子元素**（`el.child_elements()`，不看孙子）：
 /// 评论经常是**嵌套**的（父评论里挂着回复）——父元素自己没有 id 时，
-/// 按「所有后代」找会抓到**子回复的 id**，父评论与那条回复于是拿到同一个 id，
-/// 入库时互相覆盖，**父评论的正文静默丢失**。
-fn pick_external_id(el: &scraper::ElementRef<'_>) -> Option<String> {
+/// 按「所有后代」找会抓到**子回复的 id**，父评论于是**占用了子回复的 id**，
+/// 去重时**子回复被判成重复**——**丢的是子回复的正文**，
+/// 而父评论的正文被存到了**子回复的 id** 名下。
+///
+/// **多个直接子元素都带 id → 这是容器，不是一条评论**：
+/// 借它**第一个**子元素的 id，会得到「id 属于别人、正文是两段话粘起来的」
+/// 一条错误评论（正文是 `el.text()` 的无分隔拼接）。
+/// 这种元素**不借 id**，计入「跳过」。
+fn pick_external_id(el: &scraper::ElementRef<'_>) -> IdLookup {
     for attr in ID_ATTRS {
         if let Some(v) = el.attr(attr) {
             let v = v.trim();
             if !v.is_empty() {
-                return Some(v.to_string());
+                return IdLookup::Found(v.to_string());
             }
         }
     }
+    // **兜底**：看直接子元素。
+    let mut borrowed: Option<String> = None;
+    let mut children_with_id = 0usize;
     for child in el.child_elements() {
+        let mut child_id: Option<&str> = None;
         for attr in ID_ATTRS {
             if let Some(v) = child.attr(attr) {
                 let v = v.trim();
                 if !v.is_empty() {
-                    return Some(v.to_string());
+                    child_id = Some(v);
+                    break;
                 }
             }
         }
+        if let Some(v) = child_id {
+            children_with_id += 1;
+            if children_with_id > 1 {
+                // **好几个直接子元素都带 id**：这是容器，不是一条评论。
+                return IdLookup::Container;
+            }
+            borrowed = Some(v.to_string());
+        }
     }
-    None
+    match borrowed {
+        Some(v) => IdLookup::Found(v),
+        None => IdLookup::Missing,
+    }
 }
 
 /// 把连续的空白压成一个空格，并去掉首尾空白。
@@ -356,8 +550,8 @@ mod tests {
     ///
     /// **为什么这条重要**：父评论自己没有平台侧 id 时，
     /// 若按「所有后代」找 id，就会抓到**子回复的 id**——
-    /// 父评论与那条回复拿到同一个 id，入库时互相覆盖，
-    /// **父评论的正文静默丢失**（界面上看不出任何异常）。
+    /// 父评论于是**占用了子回复的 id**，去重时**子回复被判成重复**：
+    /// **丢的是子回复的正文**，而父评论的正文被存到了**子回复的 id** 名下。
     ///
     /// **正确做法**：兜底只看**直接子元素**。
     #[test]
@@ -409,6 +603,33 @@ mod tests {
         assert_eq!(extraction.skipped, 1, "重复的那条要计入跳过");
     }
 
+    /// **容器不借 id**：几个直接子元素各自带 id 的元素不是一条评论。
+    ///
+    /// **为什么这条重要**：借它**第一个**子元素的 id，会得到一条
+    /// 「id 属于别人、正文是两段话粘起来的」错误评论——
+    /// 入库后那条评论的内容是错的，还顶着别人的 id。
+    ///
+    /// **正确做法**：这种元素**不借 id**，计入「跳过」。
+    #[test]
+    fn a_container_of_comments_does_not_lend_its_id() {
+        let page = "<ul class=\"comments\">\
+            <li class=\"comment-item\" data-comment-id=\"c1\">真评论</li>\
+            <li class=\"comment-item\">\
+              <p class=\"content\" data-comment-id=\"c2\">第一条</p>\
+              <p class=\"content\" data-comment-id=\"c3\">第二条</p>\
+            </li>\
+            </ul>";
+        let extraction = extract_comments(page, Some(".comment-item")).expect("抽取应成功");
+        assert_eq!(
+            extraction.comments.len(),
+            1,
+            "容器不该被当成一条评论，实际: {:?}",
+            extraction.comments
+        );
+        assert_eq!(extraction.comments[0].external_id, "c1");
+        assert_eq!(extraction.skipped, 1, "容器要计入跳过");
+    }
+
     /// **正文取自正文那个子元素**，不是整个元素。
     ///
     /// **为什么这条重要**：评论块里往往还有时间、点赞数，
@@ -440,13 +661,32 @@ mod tests {
         assert!(err.contains("没找到评论列表"), "实际: {err}");
     }
 
+    /// **页面里有像评论的元素、但它们没有平台侧 id**：也要说清原因与条数。
+    ///
+    /// **为什么不填选择器时也得说**：用户和上面那条（用户给的选择器）
+    /// 拿到一模一样的错误时，会以为是自己的选择器不对——
+    /// 其实问题在**站点不提供平台侧 id**，换选择器没用。
+    #[test]
+    fn a_page_whose_comments_have_no_platform_id_says_so() {
+        let page = "<ul class=\"comment-list\"><li class=\"comment-item\">写得好</li></ul>";
+        let err = extract_comments(page, None).expect_err("没有平台侧 id 的评论要被拒");
+        assert!(
+            err.contains("没有平台侧 id"),
+            "文案要说清是没有平台侧 id，实际: {err}"
+        );
+        assert!(
+            !err.contains("你给的选择器"),
+            "不填选择器时不该说成是用户选择器的问题，实际: {err}"
+        );
+    }
+
     /// **用户给的选择器一条都没选中，要说清是「他那个选择器」的问题**。
     ///
     /// **为什么这条重要**：用户填选择器正是「内置选择器不灵」的时候，
     /// 这时更需要一句能照着改的话——返回「成功但 0 条」只会让人干瞪眼。
     ///
     /// **与「不填选择器」那句文案要区分开**：不填时是「这个页面里没找到评论列表」，
-    /// 填了则是「你给的选择器没选出评论」。
+    /// 填了则是「你给的选择器没选到任何元素」。
     #[test]
     fn a_user_selector_that_matches_nothing_is_refused() {
         let err = extract_comments(
@@ -460,6 +700,95 @@ mod tests {
         );
     }
 
+    /// **用户给的选择器选到了元素、但它们没有平台侧 id**：要说清真正的原因。
+    ///
+    /// **为什么这条重要**：这两种情形给的建议完全不同——
+    /// 「没选到元素」才该让用户**换个选择器**；而「选到了、却没有 id」时
+    /// 换选择器**没用**（id 从哪来由 `ID_ATTRS` 决定，不随选择器变），
+    /// 让用户去换选择器等于让他白换十次。
+    #[test]
+    fn a_user_selector_that_matched_elements_without_ids_says_so() {
+        let page = "<div class=\"comment-item\">写得好</div>";
+        let err = extract_comments(page, Some(".comment-item"))
+            .expect_err("没有平台侧 id 的评论要被拒");
+        assert!(
+            err.contains("没有平台侧 id"),
+            "文案要说清是没有平台侧 id，实际: {err}"
+        );
+        assert!(
+            err.contains("1 个元素"),
+            "文案要带上选到的元素数，实际: {err}"
+        );
+        assert!(
+            !err.contains("换个选择器"),
+            "这种情况换选择器没用，不该这么建议，实际: {err}"
+        );
+    }
+
+    /// **用户给的选择器选到的全是没文字的空壳**：要说清「不是没选到，是没有评论」。
+    ///
+    /// **为什么这条重要**：空壳元素**确实被选到了**——
+    /// 说成「没选到任何元素」是假的（用户会以为自己填错了，其实填对了，
+    /// 只是选到了些没渲染出来的壳）；说成「没有平台侧 id」也不一定对
+    /// （空壳可能带着 id）。这一条说的是**唯一**说得住的话：它们没有评论内容。
+    #[test]
+    fn a_user_selector_that_matched_empty_shells_says_they_are_not_comments() {
+        let page = "<div class=\"comment-item\"></div>";
+        let err = extract_comments(page, Some(".comment-item"))
+            .expect_err("只有空壳时要被拒");
+        assert!(
+            err.contains("空壳"),
+            "文案要说清选到的是没内容的空壳，实际: {err}"
+        );
+        assert!(
+            !err.contains("没选到任何元素"),
+            "元素确实选到了，不能说成没选到，实际: {err}"
+        );
+    }
+
+    /// **失败文案要带上「选到了几个元素」和「跳过几条」**。
+    ///
+    /// **为什么这条重要**：用户拿着这条文案回去看页面，才知道
+    /// 自己的选择器**到底选到了多少东西**、**有多少条没能入库**——
+    /// 没有条数，文案就只是一句「失败了」。
+    ///
+    /// **例子里的第一个元素是空壳**：所以「选到的元素数」比
+    /// 「像评论的元素数」多一个——文案里说的必须是**选到的**那个数。
+    #[test]
+    fn the_error_tells_how_many_elements_were_matched_and_how_many_were_skipped() {
+        let page = "<div class=\"comment-item\"></div>\
+            <div class=\"comment-item\">写得好</div>";
+        let err = extract_comments(page, Some(".comment-item"))
+            .expect_err("没有平台侧 id 的评论要被拒");
+        assert!(
+            err.contains("2 个元素"),
+            "文案要带上选择器选到的元素数，实际: {err}"
+        );
+        assert!(
+            err.contains("跳过 1 条"),
+            "文案要带上跳过的条数，实际: {err}"
+        );
+    }
+
+    /// **不填选择器时，失败文案也要带上条数**。
+    ///
+    /// **为什么这条重要**：不填选择器与填了选择器是**两种不同的问题**，
+    /// 但用户都要看到「这个页面上到底有多少条评论没能入库」——
+    /// 没有条数，他只知道「抓失败」，不知道该换地址还是该填选择器。
+    #[test]
+    fn the_builtin_error_tells_how_many_elements_were_found() {
+        let page = "<ul class=\"comment-list\"><li class=\"comment-item\">写得好</li></ul>";
+        let err = extract_comments(page, None).expect_err("没有平台侧 id 的评论要被拒");
+        assert!(
+            err.contains("1 个元素"),
+            "文案要带上找到的元素数，实际: {err}"
+        );
+        assert!(
+            err.contains("跳过 1 条"),
+            "文案要带上跳过的条数，实际: {err}"
+        );
+    }
+
     /// **坏选择器要说清楚**。
     #[test]
     fn a_broken_selector_is_refused() {
@@ -469,9 +798,10 @@ mod tests {
 
     /// **能抓到页面并抽出评论**（真起一个假 HTTP 服务）。
     ///
-    /// **前后各清一次 robots 缓存**：缓存按 origin 存，
-    /// 而本用例绑的是 `127.0.0.1`——端口被系统复用时，
-    /// 缓存里那条**别的用例的规则**会替我们做判定，结果不可预期。
+    /// **前后各清一次 robots 缓存**：缓存按 **origin（协议 + 主机 + 端口）** 存，
+    /// 别的用例绑的是**别的端口** → key 不同，**端口复用本身不构成问题**。
+    /// 真正要防的是**同一个 origin**（端口恰好被复用）里已经躺着
+    /// **别的用例的 robots 规则**——它会替我们做判定，结果不可预期。
     /// 清掉缓存后就与别的用例无关了。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_page_is_fetched_and_the_comments_are_pulled_out() {
@@ -650,11 +980,17 @@ mod tests {
                             break;
                         }
                         // **请求没来齐**（客户端提前失败、或压根没发第二个请求）：
-                        // 静默超过 3 秒就收摊——否则 `server.handle.join()`
+                        // 静默超过 10 秒就收摊——否则 `server.handle.join()`
                         // 会一直等到 15 秒的 deadline，用例白等。
                         //
-                        // **3 秒足够宽裕**：限速调到 10ms，两个请求之间只隔 10ms。
-                        if count < expect && last_hit.elapsed() > Duration::from_secs(3) {
+                        // **这 10 秒约束的是「第一个请求多久必须到」**：
+                        // `last_hit` 是**线程启动时**初始化的，所以从假服务线程
+                        // 起来就开始计时——机器一忙，从 `start_fake_server` 到
+                        // 第一个请求到达完全可能超过 3 秒，服务端就会提前退出
+                        // （count=0），客户端拿到「连接被拒」，
+                        // 变成一条**与生产代码无关的假红**。
+                        // 10 秒仍远低于 15 秒的 deadline。
+                        if count < expect && last_hit.elapsed() > Duration::from_secs(10) {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(5));
