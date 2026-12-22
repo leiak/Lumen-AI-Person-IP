@@ -952,4 +952,28 @@ mod tests {
             "数据截至时间要是 NULL: {rows:?}"
         );
     }
+
+    /// **存在性要分得出「有」与「没有」**。
+    ///
+    /// **为什么要这条**：`exists()` 是给评论那层用的——
+    /// 评论挂在发布记录上，记录不在时插评论会被外键拒掉，
+    /// 而那句报错用户看不懂。查一次、给一句人话，是这条 API 的全部用处。
+    #[test]
+    fn an_existing_publish_record_is_found() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = test_support::insert_ip_profile(&c).expect("插人设");
+        let article_id = test_support::insert_article(&c, ip_id, "标题", "正文").expect("插文章");
+        let record_id =
+            test_support::insert_publish_record(&c, article_id, "wechat").expect("插发布记录");
+
+        assert!(
+            exists(&c, record_id).expect("查存在"),
+            "刚插进去的发布记录该被认出来"
+        );
+        assert!(
+            !exists(&c, record_id + 1000).expect("查存在"),
+            "不存在的发布记录该被认出来"
+        );
+    }
 }
