@@ -19,8 +19,8 @@ use crate::infra::db::{brief_db_error, DbConn, DbPool};
 use crate::models::{Platform, PublishRecord, PublishRecordInput, PublishRecordRow};
 use rusqlite::params;
 
-const COLUMNS: &str = "id, article_id, platform, url, published_at, views, likes, saves, \
-                       shares, fans, fetched_at, created_at";
+const COLUMNS: &str = "id, article_id, platform, url, published_at, data_cutoff_at, \
+                       views, likes, saves, shares, fans, fetched_at, created_at";
 
 /// 列表默认条数。
 pub const DEFAULT_LIMIT: i64 = 100;
@@ -105,13 +105,17 @@ pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord
     // 覆盖成回填时间就丢了「这条记录是什么时候开始有的」。
     //
     // **`fetched_at` 每次都更新**：它是「这批数据是什么时候抓回来的」。
+    //
+    // **`data_cutoff_at` 冲突时也要更新**：它是「这次填的截止时间」——
+    // 用户发现上次填错了，改一下就该生效。
     tx.execute(
         "INSERT INTO publish_record
-           (article_id, platform, url, published_at, views, likes, saves, shares, fans, fetched_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now','localtime'))
+           (article_id, platform, url, published_at, data_cutoff_at, views, likes, saves, shares, fans, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now','localtime'))
          ON CONFLICT(article_id, platform) DO UPDATE SET
            url = excluded.url,
            published_at = excluded.published_at,
+           data_cutoff_at = excluded.data_cutoff_at,
            views = excluded.views,
            likes = excluded.likes,
            saves = excluded.saves,
@@ -123,6 +127,7 @@ pub fn upsert(pool: &DbPool, input: &PublishRecordInput) -> Result<PublishRecord
             platform.as_str(),
             input.url,
             input.published_at,
+            input.data_cutoff_at,
             input.views,
             input.likes,
             input.saves,
@@ -169,7 +174,8 @@ pub fn list(
 ) -> Result<Vec<PublishRecordRow>, String> {
     let limit = effective_limit(limit);
     let sql = "SELECT r.id, r.article_id, a.title, a.status, r.platform, r.url, r.published_at,
-                      r.views, r.likes, r.saves, r.shares, r.fans, r.fetched_at, r.created_at
+                      r.data_cutoff_at, r.views, r.likes, r.saves, r.shares, r.fans,
+                      r.fetched_at, r.created_at
                FROM publish_record r
                JOIN article a ON a.id = r.article_id
                WHERE a.ip_id = ?1
@@ -211,6 +217,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PublishRecord> {
         platform: row.get("platform")?,
         url: row.get("url")?,
         published_at: row.get("published_at")?,
+        data_cutoff_at: row.get("data_cutoff_at")?,
         views: row.get("views")?,
         likes: row.get("likes")?,
         saves: row.get("saves")?,
@@ -231,6 +238,7 @@ fn row_to_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PublishRecordRow> {
         platform: row.get("platform")?,
         url: row.get("url")?,
         published_at: row.get("published_at")?,
+        data_cutoff_at: row.get("data_cutoff_at")?,
         views: row.get("views")?,
         likes: row.get("likes")?,
         saves: row.get("saves")?,
@@ -275,6 +283,7 @@ mod tests {
             platform: platform.to_string(),
             url: Some("https://example.com/a".to_string()),
             published_at: Some("2026-12-20 10:00:00".to_string()),
+            data_cutoff_at: None,
             views,
             likes: 1,
             saves: 2,

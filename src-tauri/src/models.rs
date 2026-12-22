@@ -451,6 +451,12 @@ pub struct PublishRecord {
     pub platform: String,
     pub url: Option<String>,
     pub published_at: Option<String>,
+    /// 平台侧的数据截止时间（平台上的累计数字统计到什么时候）。
+    ///
+    /// **与 `fetched_at` 是两件事**：`fetched_at` 是「这批数据什么时候写进我们库里的」，
+    /// 这一列是「平台上这批数据统计到什么时候」——
+    /// 平台上的数字是**一段时间内的累计值**，那个截止点只有用户知道。
+    pub data_cutoff_at: Option<String>,
     pub views: i64,
     pub likes: i64,
     pub saves: i64,
@@ -475,6 +481,7 @@ impl Default for PublishRecord {
             platform: "wechat".to_string(),
             url: None,
             published_at: None,
+            data_cutoff_at: None,
             views: 0,
             likes: 0,
             saves: 0,
@@ -528,6 +535,8 @@ pub struct PublishRecordInput {
     pub url: Option<String>,
     /// 平台上的发布时间。
     pub published_at: Option<String>,
+    /// 平台侧的数据截止时间。
+    pub data_cutoff_at: Option<String>,
     /// 阅读数。
     #[serde(default, deserialize_with = "null_as_zero")]
     pub views: i64,
@@ -562,6 +571,8 @@ pub struct PublishRecordRow {
     pub platform: String,
     pub url: Option<String>,
     pub published_at: Option<String>,
+    /// 平台侧的数据截止时间。
+    pub data_cutoff_at: Option<String>,
     pub views: i64,
     pub likes: i64,
     pub saves: i64,

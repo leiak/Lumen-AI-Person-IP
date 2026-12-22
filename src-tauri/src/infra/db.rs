@@ -14,6 +14,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (2, include_str!("../../migrations/002_material_published_at.sql")),
     (3, include_str!("../../migrations/003_qc_options.sql")),
     (4, include_str!("../../migrations/004_task_cancelled.sql")),
+    (5, include_str!("../../migrations/005_publish_record_data_cutoff.sql")),
 ];
 
 /// `schema_version` 建表语句。
@@ -2564,6 +2565,34 @@ mod tests {
             cols,
             vec!["started_at".to_string()],
             "索引覆盖的列应只有 started_at，实际: {cols:?}"
+        );
+    }
+
+    /// **迁移 005 之后 `publish_record` 必须有 `data_cutoff_at` 列**。
+    ///
+    /// **为什么要这条**：新列是「平台侧的数据截止时间」——
+    /// 它与 `fetched_at`（这批数据什么时候写进我们库里）是**两件事**。
+    /// 列没加上，回填写进去的值会报「no such column」，
+    /// 而界面上只显示一句「回填发布数据失败: 数据库操作失败」，用户看不懂。
+    ///
+    /// **不靠 `every_migration_file_is_registered` 兜底**：那条守的是
+    /// 「文件有没有注册」，守不住「注册的那条迁移到底加没加那一列」——
+    /// 迁移文件里写错了列名，它照样绿。
+    #[test]
+    fn the_data_cutoff_column_is_added_by_the_migration() {
+        let (_dir, pool) = temp_db();
+        let conn = conn(&pool).expect("取连接");
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(publish_record)")
+            .expect("准备 PRAGMA");
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("执行 PRAGMA")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("读取列名");
+        assert!(
+            cols.iter().any(|c| c == "data_cutoff_at"),
+            "升级后 publish_record 表应有 data_cutoff_at 列，实际列: {cols:?}"
         );
     }
 }
