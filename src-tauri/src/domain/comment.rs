@@ -102,6 +102,13 @@ pub fn ensure_record(conn: &DbConn, record_id: i64) -> Result<(), String> {
 /// **写入与回读在同一个事务里**：回读落空（并发删掉了发布记录）时，
 /// 报「读不回来」的同时库里**并没有**那条评论——
 /// 两步各自提交的话，报错与实际状态就对不上了。
+///
+/// **本函数自带事务，调用方不要在外层再开事务**：
+/// SQLite 不许在事务里再开事务（会报「不能在事务里开事务」）。
+///
+/// **每条评论一次 fsync 不是这次改动带来的回退**：
+/// 改动前那句 `conn.execute` 本身就是一次隐式事务 = 一次 fsync，
+/// 前后 fsync 次数完全一样——这次只是把「写 + 回读」变成了原子的。
 pub fn insert_manual(conn: &DbConn, record_id: i64, content: &str) -> Result<i64, String> {
     let text = content.trim();
     if text.is_empty() {
@@ -143,6 +150,13 @@ pub fn insert_manual(conn: &DbConn, record_id: i64, content: &str) -> Result<i64
 ///
 /// **写入与回读在同一个事务里**：理由与 [`insert_manual`] 一样——
 /// 回读落空时，报错与库里的实际状态要一致。
+///
+/// **本函数自带事务，调用方不要在外层再开事务**：
+/// SQLite 不许在事务里再开事务（会报「不能在事务里开事务」）。
+///
+/// **每条评论一次 fsync 不是这次改动带来的回退**：
+/// 改动前那句 `conn.execute` 本身就是一次隐式事务 = 一次 fsync，
+/// 前后 fsync 次数完全一样——这次只是把「写 + 回读」变成了原子的。
 pub fn insert_external(
     conn: &DbConn,
     record_id: i64,
@@ -270,10 +284,20 @@ pub fn count_untagged(conn: &DbConn, record_id: i64) -> Result<i64, String> {
 /// 此时**一条都还没写**。
 /// 校验过了才开事务写：**要么整批写进去，要么一条不写**。
 ///
+/// **本函数自带事务，调用方不要在外层再开事务**：
+/// SQLite 不许在事务里再开事务（会报「不能在事务里开事务」）。
+///
 /// **一条评论一次 UPDATE**：三个标签用
 /// `CASE WHEN ?n IS NULL THEN 列 ELSE ?n END` 合成一句——
-/// 分成三句 UPDATE 的话，「写进去的条数」就没法算了
+/// 分成三句 UPDATE 的话，「命中条数」就没法算了
 /// （三句 UPDATE 的影响行数是标签数，不是评论数）。
+///
+/// **逐条调用 [`insert_manual`] / [`insert_external`] 时每条一次 fsync**，
+/// **那不是本模块引入的性能回退**：改动前那句 `conn.execute`
+/// 本身就是一次隐式事务 = 一次 fsync，前后 fsync 次数完全一样——
+/// 那次改动只是把「写 + 回读」变成了原子的。
+/// 要一次导入几十条评论时，**省 fsync 的办法是让本函数整批写**
+/// （一批一个事务），而不是在调用方外面再套一把事务。
 pub fn apply_tags(conn: &DbConn, assignments: &[TagAssignment]) -> Result<usize, String> {
     // **第一趟：只校验，一个字都不写。**
     //
