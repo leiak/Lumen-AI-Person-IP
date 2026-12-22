@@ -870,8 +870,18 @@ mod tests {
     }
 
     /// 过期条目会从缓存里被清掉，不是一直赖着。
-    #[test]
-    fn cache_drops_expired_entries() {
+    ///
+    /// **拿 `GLOBAL_LOCK`**：缓存是**全局**的，别的用例会往里写、
+    /// 也会 `clear_cache()`——不拿锁的话，这里「缓存里正好只有我那条」
+    /// 的前提随时可能被别人打破（别的用例一写，条数就变了）。
+    /// `GLOBAL_LOCK` 是 `tokio::sync::Mutex`，所以这条得是 `#[tokio::test]`。
+    ///
+    /// **断言改成按 key 查**（`contains_key(origin)`）而不是断言整个缓存的条数：
+    /// 就算还有别的 key 在缓存里，我这条**过期条目被清掉了**这件事
+    /// 照样成立——按 key 查才是在断言真正想断言的那件事。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cache_drops_expired_entries() {
+        let _guard = GLOBAL_LOCK.lock().await;
         clear_cache();
         // 塞一条两小时前的条目（TTL 是一小时）。
         let origin = "http://expired.example";
@@ -882,13 +892,21 @@ mod tests {
                 Instant::now() - Duration::from_secs(7200),
             ),
         );
-        assert_eq!(cache().read().unwrap_or_else(|e| e.into_inner()).len(), 1);
+        assert!(
+            cache()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(origin),
+            "刚塞进去的条目应在缓存里"
+        );
 
         // 读一次（未命中）→ 过期条目应被清掉。
         assert!(cache_get(origin).is_none());
-        assert_eq!(
-            cache().read().unwrap_or_else(|e| e.into_inner()).len(),
-            0,
+        assert!(
+            !cache()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(origin),
             "过期条目应从缓存里清掉"
         );
         clear_cache();
