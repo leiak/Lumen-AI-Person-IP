@@ -601,11 +601,18 @@ onMounted(async () => {
       <n-space vertical size="small">
         <n-space align="center">
           <n-button size="small" :loading="cm.loading" @click="reloadComments">刷新</n-button>
+          <!--
+            **打标按钮的禁用条件里有 `cm.busy`**：一次打标**只吃一次当日额度**，
+            而「在途时再点一次」会**再吃一次**。
+            `n-button` 在 `loading` 时不派发 click，但那是**第三方内部**的实现；
+            `busy` 变成 true 到 Vue 下一次渲染之间还有窗口，
+            那一下真的能把第二次请求发出去——所以这道门**自己也要写**。
+          -->
           <n-button
             size="small"
             type="primary"
             :loading="cm.busy"
-            :disabled="!cm.loaded || cm.failed || (cm.untaggedExact && cm.untaggedCount === 0)"
+            :disabled="cm.busy || !cm.loaded || cm.failed || (cm.untaggedExact && cm.untaggedCount === 0)"
             @click="submitTag"
           >
             {{ untaggedLabel }}
@@ -634,7 +641,19 @@ onMounted(async () => {
         <n-input v-model:value="fetchUrl" size="small" placeholder="公开评论页地址" />
         <n-input v-model:value="fetchSelector" size="small" placeholder="CSS 选择器（留空就用内置的那几个）" />
         <n-space justify="end">
-          <n-button size="small" :loading="cm.busy" @click="submitFetch">抓取</n-button>
+          <!--
+            **地址没填就把按钮灰掉**：与「导入」同一口径。
+            不灰的话点了**什么都不发生**（`submitFetch` 里 `url === ''` 直接返回），
+            用户既看不到报错也看不到提示，只觉得「这按钮坏了」。
+          -->
+          <n-button
+            size="small"
+            :loading="cm.busy"
+            :disabled="fetchUrl.trim() === ''"
+            @click="submitFetch"
+          >
+            抓取
+          </n-button>
         </n-space>
 
         <!--

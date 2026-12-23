@@ -292,6 +292,10 @@ describe('评论 store', () => {
     // **两次**：打开一次 + 打标成功后重拉一次。
     expect(api.listComments).toHaveBeenCalledTimes(2)
     expect(store.lastResult).toContain('打标 3 条')
+    // **结果文案里的「还剩」要标口径**：那个数是**后端的全库口径**，
+    // 按钮上的「还剩」是**本页口径**——评论超过一页时两个数不相等。
+    // 不标口径，屏幕上会同时挂着两个说法不同的「还剩 N 条」。
+    expect(store.lastResult).toContain('全库')
   })
 
   /**

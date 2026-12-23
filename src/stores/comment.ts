@@ -227,7 +227,11 @@ export const useCommentStore = defineStore('comment', () => {
       // **门挡住时返回 `false`**：后端那步其实成功了，但界面上什么都没变
       // （没重拉、没文案）→ 对界面而言「这次操作没生效」。
       if (recordId.value !== id) return false
-      lastResult.value = `打标 ${r.written} 条（还剩 ${r.remaining} 条没打标）`
+      // **「还剩」这两个字要标口径**：这个数是**后端的全库口径**
+      // （`count_untagged` 统计这条记录的**全部**评论），
+      // 而按钮上的「还剩 N 条」是**本页**口径——评论超过一页时两个数**不相等**。
+      // 不标口径，屏幕上会同时挂着两个说法不同的「还剩 N 条」。
+      lastResult.value = `打标 ${r.written} 条（还剩 ${r.remaining} 条没打标，全库）`
       await load(id)
       return true
     } finally {
