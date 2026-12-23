@@ -312,7 +312,8 @@ fn comments_of_a_missing_publish_record_are_refused() {
 /// **没有待打标的评论时，不该去调模型**。
 ///
 /// **为什么这条重要**：打标是要花钱的（要走模型）。
-/// 「没有评论」时也发一次请求，等于用户什么都没干就烧一次模型调用。
+/// **要是**代码在「没有评论」时也去发一次请求，等于用户什么都没干
+/// 就烧一次模型调用。
 ///
 /// **怎么验「没调模型」**：把轻量模型的地址指向一个**连不上的本地端口**
 /// （`127.0.0.1:1`）。要是真的发了请求，整个命令会**失败**——
@@ -333,7 +334,10 @@ fn tagging_a_record_without_comments_does_not_call_the_model() {
     let state = app.state::<AppState>();
     let mut settings = state.settings().expect("读设置");
     settings.llm_light.base_url = "http://127.0.0.1:1/v1".to_string();
-    state.save_settings(settings).expect("保存设置");
+    let saved = state.save_settings(settings).expect("保存设置");
+    // **死地址要真的生效**：将来 `normalize` 若开始改写 `base_url`，
+    // 这条测试会**静默失去死地址**——下面那个变异就红不了了。
+    assert_eq!(saved.llm_light.base_url, "http://127.0.0.1:1/v1");
 
     let out = invoke(&app, "tag_comments", json!({ "recordId": record_id }))
         .expect("没有待打标的评论时不该去连模型，也不该因此报错");
@@ -367,7 +371,7 @@ fn comments_of_a_missing_publish_record_cannot_be_listed() {
 ///
 /// **取舍**：额度是**先**计上的（`mark_task_running` 在查记录之前），
 /// 所以这一次调用**照样占一次额度**——但报出来的是
-/// 「这条发布记录没了」，不是一句网络错误。
+/// 「这条发布记录没了」，而不是一句含糊的失败。
 #[test]
 fn tagging_a_missing_publish_record_is_refused() {
     let dir = tempfile::tempdir().expect("创建临时目录");
@@ -378,6 +382,43 @@ fn tagging_a_missing_publish_record_is_refused() {
     assert!(
         err.to_string().contains("发布记录不存在"),
         "错误文案要说清是发布记录没了，实际: {err}"
+    );
+}
+
+/// **给不存在的发布记录打标，额度照样被计上**。
+///
+/// **取舍**：闸门在查记录**之前**（`mark_task_running` 先写 `started_at`），
+/// 所以这一次调用**占掉一次额度**——而它**一个模型请求都没发**
+/// （记录没了，压根走不到取批次那一步）。
+///
+/// **为什么要钉住**：这条取舍写在 `commands/comment.rs` 的文档里，
+/// 但**没有测试守着**——哪天有人把 `mark_task_running` 挪到打标之后，
+/// 「失败的调用不计额度」就悄悄变了，而界面上的额度数字会骗人。
+///
+/// 把额度设成 1 次：第一次（打一条不存在的记录）占掉额度，
+/// 第二次就该被闸门拦住。
+#[test]
+fn tagging_a_missing_publish_record_still_counts_towards_the_daily_limit() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let (app, _record_id) = mock_app(dir.path());
+
+    let state = app.state::<AppState>();
+    let mut settings = state.settings().expect("读设置");
+    settings.max_calls_per_day = 1;
+    settings.llm_light.base_url = "http://127.0.0.1:1/v1".to_string();
+    let saved = state.save_settings(settings).expect("保存设置");
+    assert_eq!(saved.llm_light.base_url, "http://127.0.0.1:1/v1");
+
+    // **第一次**：记录不存在 → 报错，但额度已经计上了。
+    invoke(&app, "tag_comments", json!({ "recordId": 9999 }))
+        .expect_err("不存在的发布记录应被拒");
+
+    // **第二次**：额度用完了 → 被闸门拦住。
+    let err = invoke(&app, "tag_comments", json!({ "recordId": 9999 }))
+        .expect_err("超限应被拦住");
+    assert!(
+        err.to_string().contains("今日模型调用次数已达上限"),
+        "额度要算进每日的模型调用上限，实际: {err}"
     );
 }
 
@@ -410,7 +451,8 @@ fn tagging_counts_towards_the_daily_model_call_limit() {
     let mut settings = state.settings().expect("读设置");
     settings.max_calls_per_day = 1;
     settings.llm_light.base_url = "http://127.0.0.1:1/v1".to_string();
-    state.save_settings(settings).expect("保存设置");
+    let saved = state.save_settings(settings).expect("保存设置");
+    assert_eq!(saved.llm_light.base_url, "http://127.0.0.1:1/v1");
 
     // **第一次**：放行。
     invoke(&app, "tag_comments", json!({ "recordId": record_id }))
