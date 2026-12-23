@@ -112,14 +112,11 @@ pub fn store_api_key(settings: &Settings, api_key: &str) -> Result<(), String> {
 }
 
 /// 有没有配密钥。**只回有没有**。
+///
+/// **走 `api_key_for`**：读密钥的规则（服务名用常量、条目名取、空白算没有）
+/// **只写这一处**——两处各写一遍，早晚会分叉。
 pub fn api_key_present(settings: &Settings) -> bool {
-    match keyring::get_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user) {
-        Ok(k) => !k.trim().is_empty(),
-        Err(e) => {
-            tracing::warn!(error = %e, "读取模型密钥失败，按「没配」处理");
-            false
-        }
-    }
+    api_key_for(&settings.llm).is_some()
 }
 
 /// 删掉密钥。**没有这条记录也算成功**。
@@ -211,6 +208,36 @@ mod tests {
         keyring::set_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user, "   ")
             .expect("写入空白密钥");
         assert!(!api_key_present(&settings), "空白密钥不该算「已配置」");
+
+        let _ = clear_api_key(&settings);
+    }
+
+    /// **读取那侧**也要把「空白 == 没有」。
+    ///
+    /// `a_blank_secret_in_the_keyring_counts_as_absent` 守的是「有没有配」；
+    /// **取密钥**（`api_key_for` 与它的薄封装 `api_key`）也得把空白当没有——
+    /// 不然界面上说「没配密钥」，发出去的请求却带着一个空白串。
+    ///
+    /// **少了它，把 `api_key_for` 里的 `!k.trim().is_empty()` 换成 `true` 也能全绿**：
+    /// 钥匙串里没有条目时走的是 `Err` 分支，`Ok` 分支的空白值从来没被触达过。
+    #[test]
+    fn a_blank_secret_counts_as_absent_when_reading_the_key() {
+        let _guard = crate::infra::keyring::lock_for_test();
+        let settings = test_settings("test-api-key-blank-read");
+        let _ = clear_api_key(&settings);
+        // **绕开 `store_api_key`**：它本来就拒收空白密钥。
+        // 这里要造的是「钥匙串里已经躺着空白值」这个状态。
+        keyring::set_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user, "   ")
+            .expect("写入空白密钥");
+
+        assert!(
+            api_key_for(&settings.llm).is_none(),
+            "取密钥时空白值不该算有密钥"
+        );
+        assert!(
+            api_key(&settings).is_none(),
+            "薄封装取密钥时空白值也算没有"
+        );
 
         let _ = clear_api_key(&settings);
     }

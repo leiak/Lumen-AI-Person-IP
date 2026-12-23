@@ -75,9 +75,23 @@ pub async fn fetch_public_comments(
     selector: Option<String>,
 ) -> Result<CommentFetchResult, String> {
     let pool = state.db().clone();
+
+    // **先校验发布记录**：记录不在就别去访问那个页面——
+    // 白白发一次网络请求（还要按合规约束等请求间隔），最后整条丢掉。
+    tauri::async_runtime::spawn_blocking({
+        let pool = pool.clone();
+        move || {
+            let c = crate::infra::db::conn(&pool)?;
+            comment::ensure_record(&c, record_id)
+        }
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("校验发布记录", &e))??;
+
     let extraction = comment_fetch::fetch(&url, selector.as_deref()).await?;
     tauri::async_runtime::spawn_blocking(move || {
         let c = crate::infra::db::conn(&pool)?;
+        // **这里再查一次**：校验与抓取之间那条记录可能被删了。
         comment::ensure_record(&c, record_id)?;
         let before = comment::count(&c, record_id)?;
         for one in &extraction.comments {
@@ -106,6 +120,9 @@ pub async fn list_comments(
     let pool = state.db().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let c = crate::infra::db::conn(&pool)?;
+        // **记录不在就说清楚**：回一个空数组的话，
+        // 前端分不清「这条记录还没有评论」与「这条记录已经没了」。
+        comment::ensure_record(&c, record_id)?;
         comment::list(&c, record_id, limit)
     })
     .await
@@ -119,8 +136,12 @@ pub async fn list_comments(
 ///
 /// **算进每日的模型调用上限**：与整篇生成、平台改写共用同一个计数桶。
 ///
-/// **取舍**：闸门**先于**取批次——**没有待打标的评论时点「打标」也会占一次额度**。
-/// 界面靠「还剩 0 条时按钮变灰」来避免用户踩到这个；
+/// **取舍**：闸门**先于**取批次——**额度从 `mark_task_running` 那一刻起就计了**，
+/// 所以下面三种情况**一样占一次额度**：
+/// - **没有待打标的评论**（压根没发请求）；
+/// - **发布记录不存在**（查记录在取批次之后）；
+/// - **模型连不上**（请求发出去了，但没拿到结果）。
+/// 界面靠「还剩 0 条时按钮变灰」来避免用户踩到第一种；
 /// 验收步骤「点两次打标、第二次报今日模型调用次数已达上限」也依赖这个顺序。
 #[tauri::command]
 pub async fn tag_comments(
@@ -149,19 +170,25 @@ pub async fn tag_comments(
     // **写失败只记日志、不上抛**：它不致命——
     // 后面的 `write_task_result` 用的 `task_run::finish` 是无守卫的 UPDATE，
     // 任务停在「排队中」也会被写成终态。
+    // **但额度会白送一次**：写失败意味着 `started_at` 没写上，
+    // 闸门数的是 `started_at`，这次调用就**不计入今天的额度**。
     if let Err(e) = mark_task_running(pool.clone(), task.id).await {
         tracing::error!(error = %e, "标记打标任务开始执行失败");
     }
 
     match tag_one_batch(&pool, &settings, record_id).await {
         Ok(out) => {
-            write_task_result(&pool, task.id, task_run::STATUS_SUCCESS, "打标完成").await;
+            if !write_task_result(&pool, task.id, task_run::STATUS_SUCCESS, "打标完成").await {
+                tracing::error!(task_id = task.id, "打标任务的成功状态没写进任务表");
+            }
             Ok(out)
         }
         Err(e) => {
             // **失败也要收尾**：任务行停在「排队中」的话，
             // 任务中心里会一直挂着一个跑不起来的任务。
-            write_task_result(&pool, task.id, task_run::STATUS_FAILED, &e).await;
+            if !write_task_result(&pool, task.id, task_run::STATUS_FAILED, &e).await {
+                tracing::error!(task_id = task.id, "打标任务的失败状态没写进任务表");
+            }
             Err(e)
         }
     }
