@@ -23,19 +23,36 @@
 //! 否则像 `<span class="content">正文</span><a data-id="like-9">赞</a>`
 //! 这样的评论块会把 `like-9` 借走，评论被存到**别人的 id** 名下。
 //!
+//! **正文候选一个都没有文字时也不借 id**：元素**有**正文那类直接子元素、
+//! 但它们**全是空的**（没文字）时，正文取自**元素自身及其后代的文字**，
+//! 而那些空元素身上的 id 与这条评论**无关**——**一律不借**，
+//! 这条评论**计入跳过**。
+//!
 //! **正文不在直接子元素里就不借 id**：正文取自**更深一层**的后代时，
 //! 那个后代可能是**嵌套回复**里的东西——借它的 id 等于拿别人的 id 当自己的，
 //! 宁可跳过这条评论。
+//! **外层包裹元素身上的 id 同样不借**：正文在更深一层时，
+//! **直接子元素**（那个包裹用的 div 自己）身上的 id **也不借**——
+//! 它可能是**这一块**（容器、或同一块里的另一条评论）的 id，
+//! 不是这条评论的 id。
 //!
 //! **还剩两个口子（本切片不做，写出来免得后来的人以为已经堵严了）**：
 //! - **借 id 可能借到「不是评论」的元素**：元素**没有正文直接子元素**、
-//!   正文取自**它自己的文字**时，兜底仍会借直接子元素里唯一那个带 id 的——
+//!   正文取自**元素自身及其后代的文字**时，兜底仍会借直接子元素里唯一那个带 id 的——
 //!   它可能是「赞」那类控件的 id。
 //!   这时评论被存到**别人的 id** 名下（正文对、id 错）；若两条评论借到同一个 id，
 //!   后一条会被当成重复**静默丢掉正文**（第一轮修掉的那类缺陷）。
-//! - **容器判定会误伤**：一条真实评论若自己没 id、却有 **≥2 个带 id 的直接子元素**
-//!   （例如「正文 + 一个带 id 的头像占位」），会被判成容器 → **整条丢掉**
-//!   （召回损失，不是造假，但正文没了）。
+//! - **容器判定会误伤**：**正文那类**直接子元素（`.content` / `.text` /
+//!   `.comment-content` / `.comment-text` / `.body`）里带 id 的**多于一个**，
+//!   或者**压根没有正文那类直接子元素**、而**任意**直接子元素里带 id 的**多于一个**，
+//!   这种元素会被判成容器 → **整条丢掉**（召回损失，不是造假，但正文没了）。
+//!   **能真触发的例子**：`<p class="content" data-cid="c1">正文</p>`
+//!   加 `<span class="text" data-cid="c2">2026-12-20</span>`
+//!   ——两个都命中正文选择器、都带 id → 判容器 → 整条丢掉；
+//!   或者压根没有正文那类子元素、两个直接子元素各带一个 id。
+//!   **反过来**：头像、时间那些元素**不命中**正文选择器，
+//!   **不参与**这个判定——「正文 id + 头像 id + 时间 id」**不是**容器，
+//!   那条评论**照样抽得出来**。
 //!
 //! **选择器是可选的**：用户不填就依次试内置的那几个常见评论区选择器，
 //! 第一个能**抽出评论**的选择器就是它；填了就只按用户给的那个抽。
@@ -366,13 +383,20 @@ fn builtin_error(best: &Scan) -> String {
     )
 }
 
+/// robots 判定「这个路径不许抓」时的用户可见文案。
+///
+/// **单独拎成常量**：这是本模块产出的**用户可见错误文案**之一，
+/// 护栏测试（`the_error_messages_do_not_use_the_full_width_colon`）
+/// 要**真的守到它**——文案写死在这里，测试拿到的就是**线上那一句**。
+const ROBOTS_BLOCKED_MESSAGE: &str = "这个地址被站点的 robots 规则挡住了，换个地址再试";
+
 /// 抓一个公开评论页并抽出评论。
 ///
 /// **先查 robots**：被禁的路径**根本不请求**（连页面都不打开）。
 pub async fn fetch(url: &str, selector: Option<&str>) -> Result<Extraction, String> {
     let allowed = robots::check(url).await?;
     if !allowed {
-        return Err("这个地址被站点的 robots 规则挡住了，换个地址再试".to_string());
+        return Err(ROBOTS_BLOCKED_MESSAGE.to_string());
     }
     let resp = http::get(url).await?;
     if resp.status >= 400 {
@@ -508,7 +532,7 @@ fn content_candidates<'a>(
 /// **返回的那个元素是「id 从哪借」的唯一依据**（见 `pick_external_id`）：
 /// 正文与 id **必须同源**，否则会出现「第一条的正文被存到第二条的 id 名下」。
 ///
-/// **`None` = 正文取自元素自己的文字**（没有任何候选有文字）。
+/// **`None` = 正文取自元素自身及其后代的文字**（没有任何候选有文字）。
 fn pick_content<'a>(
     el: &scraper::ElementRef<'a>,
     candidates: &[ContentCandidate<'a>],
@@ -519,7 +543,7 @@ fn pick_content<'a>(
             return (text, Some(c.el));
         }
     }
-    // **没有候选有文字**：正文取自元素自己的文字。
+    // **没有候选有文字**：正文取自元素自身及其后代的文字。
     (
         collapse_spaces(&el.text().collect::<String>()),
         None,
@@ -602,7 +626,7 @@ fn pick_external_id<'a>(
                 None => IdLookup::Missing,
             }
         }
-        // **没有正文元素**（正文取自元素自己的文字）：退回「直接子元素里唯一的那个 id」。
+        // **没有正文元素**（正文取自元素自身及其后代的文字）：退回「直接子元素里唯一的那个 id」。
         //
         // **但正文直接子元素还在、只是它们都没文字**：正文不是从它们那儿来的，
         // 它们的 id 与这条评论无关——不借。
@@ -1274,6 +1298,34 @@ mod tests {
         );
     }
 
+    /// **正文候选一个都没有文字时，也不借它们的 id**。
+    ///
+    /// **为什么这条重要**：正文那类直接子元素**存在、但全是空的**时，
+    /// 正文取自**元素自身及其后代的文字**——那些**空元素**身上的 id
+    /// 与这条评论**没关系**（它可能只是个占位）。
+    /// 旧口径会借走那个空元素的 id，这条评论于是**顶着那个 id 入库**，
+    /// 正文却是拼接出来的——像是一条根本没人写过的评论。
+    ///
+    /// **这条守住的是 `pick_external_id` 的 `None` 分支里那句 guard**：
+    /// 删掉它（退回「借直接子元素里唯一那个带 id 的」），本用例立刻红。
+    #[test]
+    fn an_empty_content_element_does_not_lend_its_id() {
+        let page = "<div class=\"comment-item\">\
+            <p class=\"content\" data-cid=\"c1\"></p>\
+            <span>正文</span>\
+            </div>";
+        let err = extract_comments(page, Some(".comment-item"))
+            .expect_err("借不到自己的 id 就该跳过");
+        assert!(
+            !err.contains("c1"),
+            "空的正文元素身上的 id 不是评论的 id，不该被借走，实际: {err}"
+        );
+        assert!(
+            err.contains("跳过 1 条"),
+            "借不到 id 的那条要计入跳过，实际: {err}"
+        );
+    }
+
     /// **坏选择器要说清楚**。
     #[test]
     fn a_broken_selector_is_refused() {
@@ -1288,41 +1340,49 @@ mod tests {
     /// 与 `domain/qc.rs` 都有护栏在守这条，本模块也得守。
     ///
     /// **覆盖本模块能产出的每一条用户可见错误文案**：
-    /// 坏选择器、抓取失败，以及**用户路径与内置路径的每一条分支**。
+    /// 坏选择器、抓取失败、robots 挡住，以及**用户路径与内置路径的每一条分支**。
     #[test]
     fn the_error_messages_do_not_use_the_full_width_colon() {
-        let mut messages: Vec<String> = Vec::new();
+        // **用户给选择器的四条分支**。
+        let user_messages = vec![
+            user_selector_error(".x", &scan_stub(0, 0, 0, 0, ".x")),
+            user_selector_error(".x", &scan_stub(2, 0, 0, 0, ".x")),
+            user_selector_error(".x", &scan_stub(2, 2, 1, 1, ".x")),
+            user_selector_error(".x", &scan_stub(2, 2, 0, 2, ".x")),
+        ];
+        // **内置选择器的四条分支**。
+        let builtin_messages = vec![
+            builtin_error(&scan_stub(0, 0, 0, 0, ".comment-item")),
+            builtin_error(&scan_stub(3, 0, 0, 0, ".comment")),
+            builtin_error(&scan_stub(2, 2, 1, 1, ".comment-item")),
+            builtin_error(&scan_stub(2, 2, 0, 2, ".comment-item")),
+        ];
 
+        // **两条「容器」文案确实被覆盖到了**（别让护栏守了个寂寞）：
+        // 两条路径的**第三条**分支都是「容器」。
+        assert!(
+            user_messages[2].contains("容器"),
+            "用户路径的容器文案要真的走到，实际: {}",
+            user_messages[2]
+        );
+        assert!(
+            builtin_messages[2].contains("容器"),
+            "内置路径的容器文案要真的走到，实际: {}",
+            builtin_messages[2]
+        );
+
+        let mut messages: Vec<String> = Vec::new();
         // **坏选择器**。
         messages.push(
             extract_comments("<p>x</p>", Some("###")).expect_err("坏选择器要被拒"),
         );
         // **抓取失败（状态码）**。
         messages.push(format!("抓取失败: {}", status_message(404)));
-
-        // **用户给选择器的四条分支**。
-        messages.push(user_selector_error(".x", &scan_stub(0, 0, 0, 0, ".x")));
-        messages.push(user_selector_error(".x", &scan_stub(2, 0, 0, 0, ".x")));
-        messages.push(user_selector_error(".x", &scan_stub(2, 2, 1, 1, ".x")));
-        messages.push(user_selector_error(".x", &scan_stub(2, 2, 0, 2, ".x")));
-
-        // **内置选择器的四条分支**。
-        messages.push(builtin_error(&scan_stub(0, 0, 0, 0, ".comment-item")));
-        messages.push(builtin_error(&scan_stub(3, 0, 0, 0, ".comment")));
-        messages.push(builtin_error(&scan_stub(2, 2, 1, 1, ".comment-item")));
-        messages.push(builtin_error(&scan_stub(2, 2, 0, 2, ".comment-item")));
-
-        // **两条「容器」文案确实被覆盖到了**（别让护栏守了个寂寞）。
-        assert!(
-            messages[4].contains("容器"),
-            "用户路径的容器文案要真的走到，实际: {}",
-            messages[4]
-        );
-        assert!(
-            messages[8].contains("容器"),
-            "内置路径的容器文案要真的走到，实际: {}",
-            messages[8]
-        );
+        // **robots 挡住**（`fetch` 里那一句——文案写死在
+        // `ROBOTS_BLOCKED_MESSAGE` 那个常量上，这里拿到的就是线上那一句）。
+        messages.push(ROBOTS_BLOCKED_MESSAGE.to_string());
+        messages.extend(user_messages);
+        messages.extend(builtin_messages);
 
         for msg in &messages {
             assert!(!msg.contains('：'), "错误文案不该用全角冒号，实际: {msg}");
