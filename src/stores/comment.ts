@@ -4,6 +4,13 @@ import { fetchPublicComments, importComments, listComments, tagComments } from '
 import { withToast } from '../api/client'
 import type { Comment } from '../types/models'
 
+/**
+ * 一次读多少条评论。
+ *
+ * **与后端 `domain::comment::DEFAULT_LIMIT` 一致**。
+ */
+const COMMENT_LIMIT = 200
+
 export const useCommentStore = defineStore('comment', () => {
   /** 当前打开的那条发布记录 id（`null` = 弹窗关着）。 */
   const recordId = ref<number | null>(null)
@@ -37,13 +44,16 @@ export const useCommentStore = defineStore('comment', () => {
    * 连点两次「刷新」时，旧的那次响应后到会把**上一条记录**的评论写进来——
    * 界面看上去完全正常，只是内容错了。只有最后一次请求能写列表。
    */
-  let seq = 0
+  let commentsSeq = 0
 
   /**
    * **还没打标的条数**。
    *
    * **口径与后端一致**：三组标签里缺一组的就算没打标
    * （后端 `domain::comment::count_untagged` 是同一个口径）。
+   *
+   * **只数已加载的这一页**：后端的 `count_untagged` 数的是全量，
+   * 评论超过一页时两者可能对不上。
    */
   const untaggedCount = computed(
     () => comments.value.filter((c) => !c.sentiment || !c.intent || !c.topic).length,
@@ -56,13 +66,26 @@ export const useCommentStore = defineStore('comment', () => {
    * 而真相只是这一次没读到。
    */
   async function load(id: number): Promise<void> {
+    // **换记录就清空列表**：清空要**趁在请求之前**——
+    // 请求失败时列表不会更新，旧行会一直赖着（那正是要防的错位）。
+    // （先例：`src/stores/publish.ts` 的 `load`）
+    // **同一条记录重复加载不清**：那是刷新失败要保留旧列表的那种情况。
+    //
+    // **`lastResult` 不清**：写操作是**先写 `lastResult`、再 `await load(id)`**，
+    // 首次操作时 `recordId` 还是 `null` → 会走这一段 → 清了它，
+    // 刚写的结果文案当场就被抹掉。
+    if (recordId.value !== id) {
+      comments.value = []
+      failed.value = false
+      loaded.value = false
+    }
     recordId.value = id
-    const my = ++seq
+    const seq = ++commentsSeq
     loading.value = true
     try {
-      const rows = await withToast(listComments(id, 200), '读取评论')
+      const rows = await withToast(listComments(id, COMMENT_LIMIT), '读取评论')
       // **只有最后一次请求能写列表**。
-      if (my !== seq) return
+      if (seq !== commentsSeq) return
       // **读过了**（成功或失败都算）：界面据此说「正在读取…」还是「没有」。
       loaded.value = true
       if (rows) {
@@ -72,7 +95,7 @@ export const useCommentStore = defineStore('comment', () => {
         failed.value = true
       }
     } finally {
-      if (my === seq) loading.value = false
+      if (seq === commentsSeq) loading.value = false
     }
   }
 
@@ -134,7 +157,11 @@ export const useCommentStore = defineStore('comment', () => {
     }
   }
 
-  /** 关掉弹窗：清空一切。 */
+  /**
+   * 关掉弹窗：清空界面上的东西。
+   *
+   * **`busy` 不清**：在途的写还没结束，清了会让用户再点一次。
+   */
   function close(): void {
     recordId.value = null
     comments.value = []
@@ -143,7 +170,7 @@ export const useCommentStore = defineStore('comment', () => {
     lastResult.value = null
     // **让在途的读取作废**：它回来时会通过 `seq` 检查，
     // 把上一条记录的评论写回这个刚清空的列表——正是本条要防的错位。
-    seq += 1
+    commentsSeq += 1
     // 序号作废后，在途请求的 `finally` 不会再把 `loading` 收掉
     // → 转圈永远不停。所以这里要自己收掉。
     loading.value = false

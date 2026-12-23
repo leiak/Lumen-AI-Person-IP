@@ -148,6 +148,45 @@ describe('评论 store', () => {
   })
 
   /**
+   * **换记录时清空旧列表**。
+   *
+   * 清空要**趁在请求之前**：请求失败时列表不会被写入，
+   * 旧行会一直赖着——那正是要防的错位
+   * （上一条记录的评论挂在这一条的标题下）。
+   *
+   * **上一条的失败标记也不能带过来**：换记录后界面还在读，
+   * 若还拿着上一条的「读取失败」，界面就会说错话。
+   */
+  it('换记录时清空旧列表', async () => {
+    api.listComments.mockResolvedValue([aComment()])
+    const store = useCommentStore()
+    await store.load(7)
+    expect(store.comments).toHaveLength(1)
+
+    // **同一条记录读失败**：失败标记留在 store 里，
+    // 旧列表还在（刷新失败要保留旧列表）。
+    api.listComments.mockRejectedValue(new Error('boom'))
+    await store.load(7)
+    expect(store.failed).toBe(true)
+    expect(store.comments).toHaveLength(1)
+
+    // **换到另一条记录**：请求还在飞，状态已经是新记录的了。
+    let resolveSecond: (rows: Comment[]) => void = () => {}
+    api.listComments.mockImplementationOnce(
+      () =>
+        new Promise<Comment[]>((res) => {
+          resolveSecond = res
+        }),
+    )
+    const p = store.load(8)
+    expect(store.comments).toHaveLength(0)
+    expect(store.failed).toBe(false)
+    expect(store.loaded).toBe(false)
+    resolveSecond([])
+    await p
+  })
+
+  /**
    * **导入成功后要重拉列表**：条数是后端写的，前端不该自己拼。
    */
   it('导入成功后重拉列表', async () => {
@@ -191,13 +230,35 @@ describe('评论 store', () => {
       skipped: 2,
       selector: '.comment',
     })
+    api.listComments.mockResolvedValue([aComment()])
     const store = useCommentStore()
 
     const ok = await store.fetchPage(7, 'https://example.com/a', null)
 
     expect(ok).toBe(true)
     expect(api.fetchPublicComments).toHaveBeenCalledWith(7, 'https://example.com/a', null)
+    expect(api.listComments).toHaveBeenCalledTimes(1)
+    expect(api.listComments).toHaveBeenCalledWith(7, 200)
+    expect(store.comments).toHaveLength(1)
     expect(store.lastResult).toContain('跳过 2 条')
+  })
+
+  /**
+   * **抓取失败返回 false**，而且**不重拉**。
+   *
+   * 失败时若去 `await load(id)`，界面会把「上一次的内容」
+   * 当成「这次的结果」显示一遍——那是在断言「抓到了」，
+   * 而真相是这一次没抓到。
+   */
+  it('抓取失败时返回 false 且不重拉', async () => {
+    api.fetchPublicComments.mockRejectedValue(new Error('boom'))
+    const store = useCommentStore()
+
+    const ok = await store.fetchPage(7, 'https://example.com/a', null)
+
+    expect(ok).toBe(false)
+    expect(api.listComments).not.toHaveBeenCalled()
+    expect(store.busy).toBe(false)
   })
 
   /**
@@ -255,10 +316,21 @@ describe('评论 store', () => {
     const store = useCommentStore()
     await store.load(7)
 
+    // **做一次成功的操作**：`lastResult` 才有东西可清。
+    await store.importText(7, '写得好')
+    expect(store.lastResult).not.toBeNull()
+
+    // **同一条记录读失败**：失败标记留在 store 里。
+    api.listComments.mockRejectedValue(new Error('boom'))
+    await store.load(7)
+    expect(store.failed).toBe(true)
+
     store.close()
 
     expect(store.comments).toHaveLength(0)
     expect(store.recordId).toBeNull()
     expect(store.loaded).toBe(false)
+    expect(store.failed).toBe(false)
+    expect(store.lastResult).toBeNull()
   })
 })
