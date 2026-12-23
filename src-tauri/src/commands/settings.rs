@@ -218,8 +218,11 @@ mod tests {
     /// **取密钥**（`api_key_for` 与它的薄封装 `api_key`）也得把空白当没有——
     /// 不然界面上说「没配密钥」，发出去的请求却带着一个空白串。
     ///
-    /// **少了它，把 `api_key_for` 里的 `!k.trim().is_empty()` 换成 `true` 也能全绿**：
-    /// 钥匙串里没有条目时走的是 `Err` 分支，`Ok` 分支的空白值从来没被触达过。
+    /// **它独立钉住「取密钥」这条路径**：隔壁那条守的是「有没有配」，
+    /// 而它现在是**委托**给 `api_key_for` 的——那个变异会让两条**一起**红。
+    /// 但**委托本身没有测试守着**（把 `api_key_present` 改回自己实现，没有测试会红），
+    /// 所以这条要独立钉住 `api_key_for` 与薄封装 `api_key`：
+    /// 哪天委托被拆掉，这条仍然拦得住。
     #[test]
     fn a_blank_secret_counts_as_absent_when_reading_the_key() {
         let _guard = crate::infra::keyring::lock_for_test();
