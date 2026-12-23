@@ -251,6 +251,7 @@ describe('评论 store', () => {
     expect(api.fetchPublicComments).toHaveBeenCalledWith(7, 'https://example.com/a', null)
     // **两次**：打开一次 + 抓取成功后重拉一次。
     expect(api.listComments).toHaveBeenCalledTimes(2)
+    // **200 = 后端 `domain::comment::DEFAULT_LIMIT`**；改这里要同步后端。
     expect(api.listComments).toHaveBeenCalledWith(7, 200)
     expect(store.comments).toHaveLength(1)
     expect(store.lastResult).toContain('跳过 2 条')
@@ -389,6 +390,40 @@ describe('评论 store', () => {
     expect(store.lastResult).toBeNull()  // 旧记录的结果不许挂到新记录下
     expect(store.recordId).toBe(8)       // 目标不许被抢走
     expect(api.listComments).toHaveBeenCalledTimes(2)  // 打开 7 一次、切到 8 一次；没有第三次
+  })
+
+  /**
+   * **一个写操作结束时，不许把另一个的转圈关掉**。
+   *
+   * `busy` 是三个写操作共用的：A 的写还在飞时 B 的写也起了，
+   * A 先结束就把 `busy` 关了 → B 的按钮提前解除转圈 →
+   * 用户能再点一次「打标」→ **多吃一次当日模型调用额度**。
+   */
+  it('一个写操作结束时，不许把另一个的转圈关掉', async () => {
+    api.listComments.mockResolvedValue([aComment()])
+    const store = useCommentStore()
+    await store.load(7)
+
+    let resolveA: (r: unknown) => void = () => {}
+    let resolveB: (r: unknown) => void = () => {}
+    api.tagComments
+      .mockImplementationOnce(() => new Promise((res) => { resolveA = res }))
+      .mockImplementationOnce(() => new Promise((res) => { resolveB = res }))
+
+    const a = store.tag(7)      // A 的写在途 → busy = true
+    await store.load(8)          // 用户切到 B
+    const b = store.tag(8)       // B 的写也在途
+    expect(store.busy).toBe(true)
+
+    resolveA({ tagged: 1, written: 1, remaining: 0 })
+    await a
+    // **A 结束了，B 还在飞** → 仍要转圈
+    expect(store.busy).toBe(true)
+
+    resolveB({ tagged: 1, written: 1, remaining: 0 })
+    await b
+    // **两个都结束了** → 才解除转圈
+    expect(store.busy).toBe(false)
   })
 
   /**

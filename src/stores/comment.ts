@@ -34,10 +34,22 @@ export const useCommentStore = defineStore('comment', () => {
    * 那是在断言「从来没有过评论」。
    */
   const loaded = ref(false)
-  /** 正在导入 / 抓取 / 打标。 */
+  /**
+   * **正在导入 / 抓取 / 打标**。
+   *
+   * **由 `busyCount` 推出**：它不是布尔开关——
+   * 两个写并发时，先结束的那个**不许**把另一个的转圈关掉。
+   */
   const busy = ref(false)
   /** 上一次操作的结果（成功才写；失败由 `withToast` 弹一句原因）。 */
   const lastResult = ref<string | null>(null)
+  /**
+   * **在途的写操作数**（**不是布尔**）。
+   *
+   * 两个写并发时，先结束的那个**不许**把另一个的转圈关掉——
+   * 关早了用户能再点一次「打标」→ 多吃一次当日模型调用额度。
+   */
+  let busyCount = 0
   /**
    * **在途请求的序号**。
    *
@@ -65,8 +77,9 @@ export const useCommentStore = defineStore('comment', () => {
    * **读失败时保留旧列表**：清空的话，用户会以为「评论都没了」，
    * 而真相只是这一次没读到。
    *
-   * **`recordId` 只在这里设**：写操作（导入 / 抓取 / 打标）都拿它
-   * 当「用户此刻还在看的那条记录」来比对——迟到的写操作不许把它抢走。
+   * **`recordId` 只由 `load` 设成某条记录**（`close()` 把它置回 `null`）——
+   * 写操作（导入 / 抓取 / 打标）都拿它当「用户此刻还在看的那条记录」来比对，
+   * 迟到的写操作不许把它抢走。
    */
   async function load(id: number): Promise<void> {
     // **换记录就清空列表**：清空要**趁在请求之前**——
@@ -111,6 +124,7 @@ export const useCommentStore = defineStore('comment', () => {
    * （用户已经不看这条记录了）——两种都不该让界面改动作。
    */
   async function importText(id: number, text: string): Promise<boolean> {
+    busyCount += 1
     busy.value = true
     try {
       const r = await withToast(importComments(id, text), '导入评论')
@@ -131,7 +145,8 @@ export const useCommentStore = defineStore('comment', () => {
       await load(id)
       return true
     } finally {
-      busy.value = false
+      busyCount -= 1
+      busy.value = busyCount > 0
     }
   }
 
@@ -145,6 +160,7 @@ export const useCommentStore = defineStore('comment', () => {
    * （用户已经不看这条记录了）——两种都不该让界面改动作。
    */
   async function fetchPage(id: number, url: string, selector?: string | null): Promise<boolean> {
+    busyCount += 1
     busy.value = true
     try {
       const r = await withToast(fetchPublicComments(id, url, selector ?? null), '抓取评论')
@@ -167,7 +183,8 @@ export const useCommentStore = defineStore('comment', () => {
       await load(id)
       return true
     } finally {
-      busy.value = false
+      busyCount -= 1
+      busy.value = busyCount > 0
     }
   }
 
@@ -181,6 +198,7 @@ export const useCommentStore = defineStore('comment', () => {
    * （用户已经不看这条记录了）——两种都不该让界面改动作。
    */
   async function tag(id: number): Promise<boolean> {
+    busyCount += 1
     busy.value = true
     try {
       const r = await withToast(tagComments(id), '打标')
@@ -201,7 +219,8 @@ export const useCommentStore = defineStore('comment', () => {
       await load(id)
       return true
     } finally {
-      busy.value = false
+      busyCount -= 1
+      busy.value = busyCount > 0
     }
   }
 
