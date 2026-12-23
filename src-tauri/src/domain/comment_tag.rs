@@ -76,6 +76,11 @@ pub fn extract_json_array(raw: &str) -> Option<String> {
 }
 
 /// 去掉 ``` 围栏。
+///
+/// **连语言名与首尾空白一起剥掉**：```json\n[...]\n``` → `[...]`。
+///
+/// **只有一个 ``` 时原样返回整段**——模型只吐半个围栏是很常见的输出，
+/// 那时**不能去切**（`first == last` 时切出来的区间起止颠倒，**会 panic**）。
 fn strip_fence(text: &str) -> &str {
     let trimmed = text.trim();
     let Some(first) = trimmed.find("```") else {
@@ -374,6 +379,9 @@ mod tests {
     }
 
     /// **英文大小写不敏感**——模型回 `Positive` 也是「正面」。
+    ///
+    /// **顺带把两个新同义写法钉住**：「正面情绪」「负面评价」——
+    /// 它们是上一轮才加进生产代码的，**不加断言就没人守着**。
     #[tokio::test]
     async fn the_english_sentiment_is_matched_case_insensitively() {
         let generator = FakeGenerator::ok(
@@ -384,6 +392,23 @@ mod tests {
             .expect("打标应成功");
         assert_eq!(out.len(), 1, "实际: {:?}", out);
         assert_eq!(out[0].sentiment.as_deref(), Some("positive"));
+
+        let generator = FakeGenerator::ok(
+            r#"[{"id": 7, "sentiment": "正面情绪", "intent": "无", "topic": "干货"},
+                {"id": 8, "sentiment": "负面评价", "intent": "无", "topic": "干货"}]"#,
+        );
+        let out = tag(
+            &generator,
+            &[comment(7, "写得好"), comment(8, "写得差")],
+            "m",
+            0.2,
+            2048,
+        )
+        .await
+        .expect("打标应成功");
+        assert_eq!(out.len(), 2, "实际: {:?}", out);
+        assert_eq!(out[0].sentiment.as_deref(), Some("positive"));
+        assert_eq!(out[1].sentiment.as_deref(), Some("negative"));
     }
 
     /// **围栏之前出现方括号时也要抠得出数组**——
@@ -405,6 +430,10 @@ mod tests {
 
     /// **围栏里的语言名（```json）要一起剥掉**——
     /// 剥完剩下的才是纯 JSON。
+    ///
+    /// **顺带把两个边界钉住**：
+    /// - **只有一个 ``` **（模型只吐半个围栏）→ **原样返回整段**，**不许 panic**；
+    /// - **围栏内容里没有换行**（```[1,2]```）→ 也照样剥成 `[1,2]`。
     #[test]
     fn the_language_name_in_the_fence_is_stripped() {
         assert_eq!(
@@ -415,6 +444,13 @@ mod tests {
             strip_fence("```JSON\n[{\"id\": 7}]\n```"),
             "[{\"id\": 7}]"
         );
+        // **只有半个围栏**——原样返回，不切（切了会 panic）。
+        assert_eq!(
+            strip_fence("```json\n[{\"id\": 7}]"),
+            "```json\n[{\"id\": 7}]"
+        );
+        // **围栏内容里没有换行**。
+        assert_eq!(strip_fence("```[1,2]```"), "[1,2]");
     }
 
     /// **JSON 前后有闲话也要读得出来**。
@@ -499,6 +535,13 @@ mod tests {
     /// **为什么这条重要**：两条取文本的路径（返回值 / 回调攒的）
     /// 先前**内容永远相同**——把它们对调、或把其中一条整段删掉，
     /// **都不会有一条测试红**。
+    ///
+    /// **这条覆盖三个子情形**：
+    /// ① **返回值是空的** → 用回调攒的那份；
+    /// ② **返回值与回调给的是两份不同的文本** → 以**返回值**为准
+    /// （返回值才是整段文本；回调攒的那份只是兜底）；
+    /// ③ **返回值只有空白字符**（`"   "`）→ 那也当「没有返回值」，
+    /// 用回调攒的那份（**空白不是内容**）。
     #[tokio::test]
     async fn the_chunks_are_used_when_the_generator_returns_nothing() {
         let generator = FakeGenerator::chunk_only(
@@ -521,6 +564,21 @@ mod tests {
         let out = tag(&generator, &[comment(7, "写得好")], "m", 0.2, 2048)
             .await
             .expect("返回值与回调不一样时也要能打标");
+        assert_eq!(out.len(), 1, "实际: {:?}", out);
+        assert_eq!(out[0].sentiment.as_deref(), Some("positive"));
+
+        // **返回值只有空白字符**——那也当「没有返回值」，用回调攒的那份。
+        let generator = FakeGenerator {
+            chunks: vec![
+                r#"[{"id": 7, "sentiment": "正面", "intent": "无", "topic": "干货"}]"#.to_string(),
+            ],
+            full: "   ".to_string(),
+            fail: None,
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let out = tag(&generator, &[comment(7, "写得好")], "m", 0.2, 2048)
+            .await
+            .expect("返回值只有空白时也要用回调攒的那份");
         assert_eq!(out.len(), 1, "实际: {:?}", out);
         assert_eq!(out[0].sentiment.as_deref(), Some("positive"));
     }
