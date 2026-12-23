@@ -272,8 +272,9 @@ fn an_import_of_an_empty_text_is_refused() {
 
 /// **发布记录不存在时要拒**。
 ///
-/// 评论挂在发布记录上；记录没了还往里写，插进去的是**孤儿评论**——
-/// 界面上永远看不见，用户还以为导进去了。
+/// 评论挂在发布记录上。少了这一步，数据库的**外键约束**也会把写入挡下来，
+/// 但报出来的是一句「引用的数据不存在或已被删除」——
+/// 用户看不懂「是哪条发布记录没了」。
 #[test]
 fn comments_of_a_missing_publish_record_are_refused() {
     let dir = tempfile::tempdir().expect("创建临时目录");
