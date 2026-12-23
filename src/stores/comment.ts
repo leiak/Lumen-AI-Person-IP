@@ -37,7 +37,7 @@ export const useCommentStore = defineStore('comment', () => {
   /**
    * **正在导入 / 抓取 / 打标**。
    *
-   * **由 `busyCount` 推出**：它不是布尔开关——
+   * **由 `busyCount` 推出**：`busy` 是布尔，但**开关是 `busyCount`**——
    * 两个写并发时，先结束的那个**不许**把另一个的转圈关掉。
    */
   const busy = ref(false)
@@ -125,7 +125,7 @@ export const useCommentStore = defineStore('comment', () => {
    */
   async function importText(id: number, text: string): Promise<boolean> {
     busyCount += 1
-    busy.value = true
+    busy.value = busyCount > 0
     try {
       const r = await withToast(importComments(id, text), '导入评论')
       if (!r) return false
@@ -161,7 +161,7 @@ export const useCommentStore = defineStore('comment', () => {
    */
   async function fetchPage(id: number, url: string, selector?: string | null): Promise<boolean> {
     busyCount += 1
-    busy.value = true
+    busy.value = busyCount > 0
     try {
       const r = await withToast(fetchPublicComments(id, url, selector ?? null), '抓取评论')
       if (!r) return false
@@ -199,7 +199,7 @@ export const useCommentStore = defineStore('comment', () => {
    */
   async function tag(id: number): Promise<boolean> {
     busyCount += 1
-    busy.value = true
+    busy.value = busyCount > 0
     try {
       const r = await withToast(tagComments(id), '打标')
       if (!r) return false
@@ -228,6 +228,8 @@ export const useCommentStore = defineStore('comment', () => {
    * 关掉弹窗：清空界面上的东西。
    *
    * **`busy` 不清**：在途的写还没结束，清了会让用户再点一次。
+   * **`busyCount` 更不能清零**：在途的写结束时还会 `-= 1`——
+   * 计数会变成负数，下一次写的转圈就提前关掉了（那正是计数器要防的错）。
    */
   function close(): void {
     recordId.value = null
