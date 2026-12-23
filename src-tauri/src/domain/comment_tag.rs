@@ -117,6 +117,9 @@ struct RawTag {
 /// **只认在这一批里的 id**：模型把 id 写错（比如把 12 写成 1）时，
 /// 那个 id 可能属于**另一条发布记录**的评论——
 /// 写回去就是给别人的评论贴错标签。
+///
+/// **全被丢掉时返回空列表（不是错误）**——调用方要靠**写入条数**
+/// 告诉用户「这一批一条都没打上」，而不是把它当成失败。
 pub fn parse_assignments(json: &str, valid_ids: &[i64]) -> Result<Vec<TagAssignment>, String> {
     let value: serde_json::Value =
         serde_json::from_str(json).map_err(|_| "模型返回的内容不是合法的 JSON".to_string())?;
@@ -144,6 +147,8 @@ pub fn parse_assignments(json: &str, valid_ids: &[i64]) -> Result<Vec<TagAssignm
 
 /// 情感倾向：模型给中文（也有直接给英文的），映射成库里的取值。
 ///
+/// **英文大小写不敏感**——模型回 `Positive` 与回 `positive` 是一个意思。
+///
 /// **映射不到就落成「没定」**——那一列保持原样，
 /// 不用坏值去撞数据库的 CHECK 约束。
 fn map_sentiment(value: Option<&str>) -> Option<String> {
@@ -151,9 +156,12 @@ fn map_sentiment(value: Option<&str>) -> Option<String> {
     if v.is_empty() {
         return None;
     }
-    let mapped = match v {
-        "正面" | "积极" | "正向" | "好评" | "positive" => "positive",
-        "负面" | "消极" | "负向" | "差评" | "negative" => "negative",
+    // **英文大小写不敏感**：模型回 `Positive` 与 `positive` 是一个意思。
+    // **中文不受影响**——`to_ascii_lowercase` 只动 ASCII 字母。
+    let lower = v.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "正面" | "积极" | "正向" | "好评" | "正面情绪" | "positive" => "positive",
+        "负面" | "消极" | "负向" | "差评" | "负面评价" | "negative" => "negative",
         "中性" | "中立" | "neutral" => "neutral",
         "提问" | "疑问" | "question" => "question",
         _ => return None,
@@ -261,16 +269,35 @@ mod tests {
     }
 
     /// 假生成器：回一段固定的文本，并记下被调了几次。
+    ///
+    /// **分块回调与返回值分成两个字段**——真模型的返回值就是整段文本，
+    /// 而**有些生成器只往回调里写、返回值是空的**；
+    /// 两条路径都要能走通，所以这里能造出「**只有块**」与「**块和返回值不一样**」的生成器。
     struct FakeGenerator {
+        /// 分块回调里给的文本（每块回调一次）。
+        chunks: Vec<String>,
+        /// 返回值里给的文本（整段）。
         full: String,
         fail: Option<String>,
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl FakeGenerator {
+        /// **块与返回值都给同一份文本**——真模型就是这样的。
         fn ok(text: &str) -> Self {
             Self {
+                chunks: vec![text.to_string()],
                 full: text.to_string(),
+                fail: None,
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        /// **只往回调里写、返回值是空的**。
+        fn chunk_only(text: &str) -> Self {
+            Self {
+                chunks: vec![text.to_string()],
+                full: String::new(),
                 fail: None,
                 calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
@@ -278,6 +305,7 @@ mod tests {
 
         fn failing(msg: &str) -> Self {
             Self {
+                chunks: Vec::new(),
                 full: String::new(),
                 fail: Some(msg.to_string()),
                 calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -297,7 +325,9 @@ mod tests {
                 if let Some(msg) = &self.fail {
                     return Err(msg.clone());
                 }
-                on_chunk(&self.full);
+                for chunk in &self.chunks {
+                    on_chunk(chunk);
+                }
                 Ok(self.full.clone())
             })
         }
@@ -341,6 +371,50 @@ mod tests {
             .expect("打标应成功");
         assert_eq!(out.len(), 1, "实际: {:?}", out);
         assert_eq!(out[0].sentiment.as_deref(), Some("positive"));
+    }
+
+    /// **英文大小写不敏感**——模型回 `Positive` 也是「正面」。
+    #[tokio::test]
+    async fn the_english_sentiment_is_matched_case_insensitively() {
+        let generator = FakeGenerator::ok(
+            r#"[{"id": 7, "sentiment": "Positive", "intent": "无", "topic": "干货"}]"#,
+        );
+        let out = tag(&generator, &[comment(7, "写得好")], "m", 0.2, 2048)
+            .await
+            .expect("打标应成功");
+        assert_eq!(out.len(), 1, "实际: {:?}", out);
+        assert_eq!(out[0].sentiment.as_deref(), Some("positive"));
+    }
+
+    /// **围栏之前出现方括号时也要抠得出数组**——
+    /// 模型正文里常写「说明：[见下]」这种带方括号的说明。
+    ///
+    /// **为什么这条重要**：先前**先剥围栏**那一步没有测试覆盖，
+    /// 把它去掉也照样绿——而区间会被带偏，整批打标直接失败。
+    #[tokio::test]
+    async fn the_json_is_found_even_when_a_bracket_comes_before_the_fence() {
+        let generator = FakeGenerator::ok(
+            "说明：[见下]\n```json\n[{\"id\": 7, \"sentiment\": \"正面\", \"intent\": \"无\", \"topic\": \"干货\"}]\n```",
+        );
+        let out = tag(&generator, &[comment(7, "写得好")], "m", 0.2, 2048)
+            .await
+            .expect("围栏前面有方括号时也要抠得出数组");
+        assert_eq!(out.len(), 1, "实际: {:?}", out);
+        assert_eq!(out[0].sentiment.as_deref(), Some("positive"));
+    }
+
+    /// **围栏里的语言名（```json）要一起剥掉**——
+    /// 剥完剩下的才是纯 JSON。
+    #[test]
+    fn the_language_name_in_the_fence_is_stripped() {
+        assert_eq!(
+            strip_fence("```json\n[{\"id\": 7}]\n```"),
+            "[{\"id\": 7}]"
+        );
+        assert_eq!(
+            strip_fence("```JSON\n[{\"id\": 7}]\n```"),
+            "[{\"id\": 7}]"
+        );
     }
 
     /// **JSON 前后有闲话也要读得出来**。
@@ -390,6 +464,65 @@ mod tests {
             out[0].sentiment
         );
         assert_eq!(out[0].intent.as_deref(), Some("求更新"));
+    }
+
+    /// **不合法的意图与话题类型也落成「没定」**——
+    /// 三组标签的兜底是**一视同仁**的：合法的照写，坏的那几列原样保留。
+    ///
+    /// **为什么这条重要**：先前**只有情感倾向的兜底**被钉住，
+    /// 意图与话题类型的兜底**从没被走到**——把它们改成原样返回也照样绿。
+    #[tokio::test]
+    async fn an_illegal_intent_and_topic_leave_those_columns_alone() {
+        let generator = FakeGenerator::ok(
+            r#"[{"id": 7, "sentiment": "正面", "intent": "吐槽", "topic": "闲聊"}]"#,
+        );
+        let out = tag(&generator, &[comment(7, "写得好")], "m", 0.2, 2048)
+            .await
+            .expect("打标应成功");
+        assert_eq!(out.len(), 1, "实际: {:?}", out);
+        assert_eq!(out[0].sentiment.as_deref(), Some("positive"));
+        assert!(
+            out[0].intent.is_none(),
+            "不合法的用户意图要落成「没定」，实际: {:?}",
+            out[0].intent
+        );
+        assert!(
+            out[0].topic.is_none(),
+            "不合法的话题类型要落成「没定」，实际: {:?}",
+            out[0].topic
+        );
+    }
+
+    /// **生成器只往回调里写、返回值是空的**——
+    /// 这时要用**回调里攒的那份**文本。
+    ///
+    /// **为什么这条重要**：两条取文本的路径（返回值 / 回调攒的）
+    /// 先前**内容永远相同**——把它们对调、或把其中一条整段删掉，
+    /// **都不会有一条测试红**。
+    #[tokio::test]
+    async fn the_chunks_are_used_when_the_generator_returns_nothing() {
+        let generator = FakeGenerator::chunk_only(
+            r#"[{"id": 7, "sentiment": "正面", "intent": "无", "topic": "干货"}]"#,
+        );
+        let out = tag(&generator, &[comment(7, "写得好")], "m", 0.2, 2048)
+            .await
+            .expect("只有回调有内容时也要能打标");
+        assert_eq!(out.len(), 1, "实际: {:?}", out);
+        assert_eq!(out[0].sentiment.as_deref(), Some("positive"));
+
+        // **回调与返回值给的是两份不同的文本**——这时以**返回值**为准
+        // （返回值才是整段文本；回调攒的那份只是兜底）。
+        let generator = FakeGenerator {
+            chunks: vec!["[]".to_string()],
+            full: r#"[{"id": 7, "sentiment": "正面", "intent": "无", "topic": "干货"}]"#.to_string(),
+            fail: None,
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let out = tag(&generator, &[comment(7, "写得好")], "m", 0.2, 2048)
+            .await
+            .expect("返回值与回调不一样时也要能打标");
+        assert_eq!(out.len(), 1, "实际: {:?}", out);
+        assert_eq!(out[0].sentiment.as_deref(), Some("positive"));
     }
 
     /// **模型报错要原样传上去**。
