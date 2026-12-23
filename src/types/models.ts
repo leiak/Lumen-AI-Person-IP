@@ -146,6 +146,8 @@ export interface PublishRecord {
   platform: Platform
   url: string | null
   publishedAt: string | null
+  /** 平台上的数据截至时间（用户回填时填）。 */
+  dataCutoffAt: string | null
   views: number
   likes: number
   saves: number
@@ -174,6 +176,14 @@ export interface PublishRecordInput {
   url?: string | null
   /** 平台上的发布时间。 */
   publishedAt?: string | null
+  /**
+   * 平台上的数据截至时间。
+   *
+   * **与 `publishedAt` 分开**：发布时间是「这篇什么时候发的」，
+   * 数据截至时间是「平台上的数字统计到什么时候」——
+   * 后者常常比发布时间晚得多（那篇还在涨）。
+   */
+  dataCutoffAt?: string | null
   /** 阅读数。 */
   views?: number
   /** 点赞数。 */
@@ -202,6 +212,8 @@ export interface PublishRecordRow {
   platform: Platform
   url: string | null
   publishedAt: string | null
+  /** 平台上的数据截至时间。 */
+  dataCutoffAt: string | null
   views: number
   likes: number
   saves: number
@@ -221,6 +233,71 @@ export interface Comment {
   intent: '求更新' | '质疑' | '纠错' | '催更' | '无' | null
   topic: '选题' | '深度' | '观点' | '干货' | '标题' | null
   createdAt: string | null
+}
+
+/**
+ * 导入评论的结果。
+ *
+ * **`imported` 是「新写进库」的条数**，不是「处理了几条」——
+ * 重复的评论合并进已有那条，不算新增。
+ */
+export interface CommentImportResult {
+  /** 文本里拆出多少条评论。 */
+  parsed: number
+  /** 新写进库的条数。 */
+  imported: number
+  /** 此前就有（重复）的条数。 */
+  duplicated: number
+}
+
+/** 抓评论的结果。 */
+export interface CommentFetchResult {
+  /** 页面上抽到的条数。 */
+  fetched: number
+  /** 新写进库的条数。 */
+  imported: number
+  /** 取不到平台侧 id、没入库的条数。 */
+  skipped: number
+  /** 实际用的是哪个选择器。 */
+  selector: string
+}
+
+/** 打标的结果。 */
+export interface CommentTagResult {
+  /** 送去问模型的条数。 */
+  tagged: number
+  /** 标签写回库里的条数。 */
+  written: number
+  /** 这一批之后还剩多少条没打标。 */
+  remaining: number
+}
+
+/**
+ * 情感倾向的中文名。
+ *
+ * **库里存的是英文机器值**（`positive` / `neutral` / `negative` / `question`），
+ * 界面上要给人看。
+ */
+export const SENTIMENT_LABELS: Record<NonNullable<Comment['sentiment']>, string> = {
+  positive: '正面',
+  neutral: '中性',
+  negative: '负面',
+  question: '提问',
+}
+
+/**
+ * 情感倾向标签的颜色。
+ *
+ * **负面用 `error`（红）**——那是用户最想一眼看见的；
+ * **提问用 `info`（蓝）**——那是「有话要说」而不是「说好话」。
+ */
+export function sentimentTagType(
+  sentiment: NonNullable<Comment['sentiment']>,
+): 'default' | 'info' | 'success' | 'warning' | 'error' {
+  if (sentiment === 'positive') return 'success'
+  if (sentiment === 'negative') return 'error'
+  if (sentiment === 'question') return 'info'
+  return 'default'
 }
 
 export interface FeedbackDigest {

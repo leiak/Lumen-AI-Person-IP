@@ -53,6 +53,7 @@ function aRecord(over: Partial<PublishRecordRow> = {}): PublishRecordRow {
     platform: 'wechat',
     url: 'https://example.com/a',
     publishedAt: '2026-12-20 10:00:00',
+    dataCutoffAt: null,
     views: 10,
     likes: 1,
     saves: 2,
