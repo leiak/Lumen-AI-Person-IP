@@ -79,7 +79,7 @@ pub fn extract_json_array(raw: &str) -> Option<String> {
 ///
 /// **连语言名与首尾空白一起剥掉**：```json\n[...]\n``` → `[...]`。
 ///
-/// **只有一个 ``` 时原样返回整段**——模型只吐半个围栏是很常见的输出，
+/// **只有一个 ``` 时，去掉首尾空白后整段返回**——模型只吐半个围栏是很常见的输出，
 /// 那时**不能去切**（`first == last` 时切出来的区间起止颠倒，**会 panic**）。
 fn strip_fence(text: &str) -> &str {
     let trimmed = text.trim();
@@ -382,6 +382,9 @@ mod tests {
     ///
     /// **顺带把两个新同义写法钉住**：「正面情绪」「负面评价」——
     /// 它们是上一轮才加进生产代码的，**不加断言就没人守着**。
+    ///
+    /// **「 正面情绪 」还带着首尾空格**——模型回带空格的取值很常见，
+    /// 映射器里的 `trim()` 就是干这个的，**去掉它这条断言就该红**。
     #[tokio::test]
     async fn the_english_sentiment_is_matched_case_insensitively() {
         let generator = FakeGenerator::ok(
@@ -394,7 +397,7 @@ mod tests {
         assert_eq!(out[0].sentiment.as_deref(), Some("positive"));
 
         let generator = FakeGenerator::ok(
-            r#"[{"id": 7, "sentiment": "正面情绪", "intent": "无", "topic": "干货"},
+            r#"[{"id": 7, "sentiment": " 正面情绪 ", "intent": "无", "topic": "干货"},
                 {"id": 8, "sentiment": "负面评价", "intent": "无", "topic": "干货"}]"#,
         );
         let out = tag(
@@ -451,9 +454,15 @@ mod tests {
         );
         // **围栏内容里没有换行**。
         assert_eq!(strip_fence("```[1,2]```"), "[1,2]");
+        // **没有围栏**——**去掉首尾空白后整段返回**（`text.trim()` 那一层）。
+        assert_eq!(strip_fence("   没有围栏   "), "没有围栏");
     }
 
     /// **JSON 前后有闲话也要读得出来**。
+    ///
+    /// **顺带钉住 `extract_json_array` 的「`]` 早于 `[`」那个守卫**：
+    /// 文本里 `]` 在前、`[` 在后时，**抠不出数组**（返回 `None`）——
+    /// 那道守卫防的是**切片起止颠倒 → panic**。
     #[tokio::test]
     async fn the_text_around_the_json_is_ignored() {
         let generator = FakeGenerator::ok(
@@ -464,6 +473,9 @@ mod tests {
             .expect("打标应成功");
         assert_eq!(out.len(), 1, "实际: {:?}", out);
         assert_eq!(out[0].sentiment.as_deref(), Some("neutral"));
+
+        // **`] ` 早于 `[`**——抠不出数组，**返回 None**（不许 panic）。
+        assert_eq!(extract_json_array("]x["), None);
     }
 
     /// **不在这一批里的 id 要丢掉**。
