@@ -503,7 +503,7 @@ fn pick_external_id(el: &scraper::ElementRef<'_>, content_sels: &[Selector]) -> 
     // 借了就把评论存到了别人的 id 名下（模块文档里写明了）。
     let mut borrowed: Option<String> = None;
     let mut children_with_id = 0usize;
-    for child in el.descendent_elements() {
+    for child in el.child_elements() {
         if let Some(v) = child_id(&child) {
             children_with_id += 1;
             if children_with_id > 1 {
