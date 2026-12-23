@@ -25,6 +25,10 @@ use tauri::webview::InvokeRequest;
 use tauri::{Manager, WebviewWindowBuilder};
 
 /// 造一个带真实 SQLite 的 mock 应用，返回**发布记录 id**。
+///
+/// **总是造一条发布记录**：多数用例都要它。
+/// 「记录不存在」那几条**用不上**它，但多造一条不影响断言——
+/// 它们传的是 `9999`（一个库里没有的 id），造出来那条碰不到。
 fn mock_app(dir: &Path) -> (tauri::App<MockRuntime>, i64) {
     let pool = db::open(&dir.join("comment.db")).expect("打开数据库");
     let store = SettingsStore::new(dir.join("settings.json"));
@@ -73,6 +77,12 @@ fn invoke(app: &tauri::App<MockRuntime>, cmd: &str, body: Value) -> Result<Value
 }
 
 /// 错误文案里有没有「missing required key」。
+///
+/// **故意只认子串、不认是哪个键**：框架的原文是
+/// `command {命令名} missing required key {键名}`，
+/// 键名那一段由宏的 `to_lower_camel_case` 生成——
+/// 认键名会把这儿绑到框架的实现细节上。
+/// 同款写法在 `tests/publish_commands.rs` 里。
 fn is_missing_key(err: &Value) -> bool {
     err.to_string().contains("missing required key")
 }
@@ -127,8 +137,13 @@ fn camel_case_keys_are_accepted() {
 
 /// **snake_case 的键必须被拒**——四个命令都要钉住。
 ///
-/// camelCase 通过还不够：万一宏的转换坏了、或者哪次重构把形参改名了，
+/// camelCase 通过还不够：万一宏的 `argument_case` 坏了，
 /// snake_case 也可能被收下（那前端与后端就各说各话了）。
+///
+/// **地址用 `127.0.0.1:1`（连不上的本地端口）**：这条测试
+/// **一个网络请求都不该发**（参数反序列化阶段就拒了）。
+/// 万一这道护栏失效，它会**立刻**失败，而不是去访问一个真网站、
+/// 拖到 20 秒超时。
 #[test]
 fn snake_case_keys_are_rejected() {
     let dir = tempfile::tempdir().expect("创建临时目录");
@@ -141,7 +156,7 @@ fn snake_case_keys_are_rejected() {
         ),
         (
             "fetch_public_comments",
-            json!({ "record_id": record_id, "url": "https://example.com/a" }),
+            json!({ "record_id": record_id, "url": "http://127.0.0.1:1/never" }),
         ),
         ("list_comments", json!({ "record_id": record_id, "limit": 10 })),
         ("tag_comments", json!({ "record_id": record_id })),
@@ -157,7 +172,8 @@ fn snake_case_keys_are_rejected() {
 /// **抓取命令必须收 `url`**。
 ///
 /// 少了它，前端漏发地址时命令会**默默抓一个空地址**——
-/// 而报错得等到网络层才出来，用户看到的是一句莫名其妙的话。
+/// 而报错得等到**地址解析层**才出来（空地址报「地址格式不正确」），
+/// 用户看到的是一句莫名其妙的话。
 #[test]
 fn the_fetch_command_needs_a_url() {
     let dir = tempfile::tempdir().expect("创建临时目录");
@@ -178,7 +194,8 @@ fn the_fetch_command_needs_a_url() {
 /// **发布记录不存在时，不该先发起网络请求**。
 ///
 /// 顺序反了（先抓后校验）的话，用户输错 id 也会真的去访问那个站点——
-/// 而且报出来的是一句网络错误，不是「这条发布记录没了」。
+/// 抓回来才发现是别人的页面，白跑一趟（**这个地址连不上时**，
+/// 报出来的还是一句网络错误，不是「这条发布记录没了」）。
 ///
 /// **不碰真网络**：地址给 `127.0.0.1:1`（本地端口 1），
 /// 连不上立刻被拒；顺序若反了，报错文案就不是「发布记录不存在」。
@@ -295,17 +312,73 @@ fn comments_of_a_missing_publish_record_are_refused() {
 /// **没有待打标的评论时，不该去调模型**。
 ///
 /// **为什么这条重要**：打标是要花钱的（要走模型）。
-/// 「没有评论」时也发一次请求，等于用户什么都没干就烧掉一次配额。
+/// 「没有评论」时也发一次请求，等于用户什么都没干就烧一次模型调用。
+///
+/// **怎么验「没调模型」**：把轻量模型的地址指向一个**连不上的本地端口**
+/// （`127.0.0.1:1`）。要是真的发了请求，整个命令会**失败**——
+/// 现在它成功返回，说明**一个请求都没发出去**。
+///
+/// **额度还是计了**：闸门在取批次**之前**（见 `commands/comment.rs`
+/// 里那个「取舍」说明）——但**请求没发出去**，所以没有烧钱。
+///
+/// **「不调模型」这个保证来自 domain 层**：`domain::comment_tag::tag`
+/// 自己对空批次短路（那边另有一条测试 `an_empty_batch_asks_nothing` 守着）；
+/// 命令层那个提前返回省掉的是**构造 HTTP 客户端与读钥匙串**这两步。
 #[test]
 fn tagging_a_record_without_comments_does_not_call_the_model() {
     let dir = tempfile::tempdir().expect("创建临时目录");
     let (app, record_id) = mock_app(dir.path());
 
+    // **把轻量模型的地址指向一个连不上的本地端口**。
+    let state = app.state::<AppState>();
+    let mut settings = state.settings().expect("读设置");
+    settings.llm_light.base_url = "http://127.0.0.1:1/v1".to_string();
+    state.save_settings(settings).expect("保存设置");
+
     let out = invoke(&app, "tag_comments", json!({ "recordId": record_id }))
-        .expect("tag_comments 应成功");
+        .expect("没有待打标的评论时不该去连模型，也不该因此报错");
     assert_eq!(num(&out, "tagged"), 0, "没有评论就没得打标: {out:?}");
     assert_eq!(num(&out, "written"), 0, "没写任何标签: {out:?}");
     assert_eq!(num(&out, "remaining"), 0, "也没有剩下的: {out:?}");
+}
+
+/// **列不存在的发布记录的评论，也要拒**。
+///
+/// 回一个**空数组**的话，前端分不清「这条记录还没有评论」
+/// 与「这条记录已经没了」——后者是彻底的数据错误，
+/// 前端会拿一个空列表把它当成「正常，这里没有评论」。
+///
+/// 这条**关掉了 Task 7 登记的那处缺口**
+/// （「把 `list_comments` 的 `ensure_record` 删掉 → 没有测试会红」）。
+#[test]
+fn comments_of_a_missing_publish_record_cannot_be_listed() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let (app, _record_id) = mock_app(dir.path());
+
+    let err = invoke(&app, "list_comments", json!({ "recordId": 9999, "limit": 50 }))
+        .expect_err("不存在的发布记录应被拒");
+    assert!(
+        err.to_string().contains("发布记录不存在"),
+        "错误文案要说清是发布记录没了，实际: {err}"
+    );
+}
+
+/// **给不存在的发布记录打标，也要拒**。
+///
+/// **取舍**：额度是**先**计上的（`mark_task_running` 在查记录之前），
+/// 所以这一次调用**照样占一次额度**——但报出来的是
+/// 「这条发布记录没了」，不是一句网络错误。
+#[test]
+fn tagging_a_missing_publish_record_is_refused() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let (app, _record_id) = mock_app(dir.path());
+
+    let err = invoke(&app, "tag_comments", json!({ "recordId": 9999 }))
+        .expect_err("不存在的发布记录应被拒");
+    assert!(
+        err.to_string().contains("发布记录不存在"),
+        "错误文案要说清是发布记录没了，实际: {err}"
+    );
 }
 
 /// **打标要算进每日的模型调用上限**。
@@ -318,15 +391,25 @@ fn tagging_a_record_without_comments_does_not_call_the_model() {
 /// `task_run.started_at` 不为空的行，而那一列是 `mark_task_running` 写的。
 /// 少了那一步，任务停在「排队中」，**这次调用就不计数**——
 /// 于是第二次调用照样放行，下面那条断言就会红。
+///
+/// **前提：两次调用在同一个日历日**。闸门数的是
+/// `started_at >= date('now','localtime')` 的行——测试正好跨过午夜的话，
+/// 计数会归零，第二次调用不会被拦（**这条会假红**）。
+/// 窗口只有几毫秒，但仓库对日历边界很在意，所以写明。
 #[test]
 fn tagging_counts_towards_the_daily_model_call_limit() {
     let dir = tempfile::tempdir().expect("创建临时目录");
     let (app, record_id) = mock_app(dir.path());
 
     // **把额度调到 1 次**。
+    // **顺带把轻量模型的地址指向一个连不上的本地端口**：
+    // 这条测试**一个网络请求都不该发**（压根没有待打标的评论）。
+    // 地址钉死，测试就不依赖「那个模型服务在不在」——
+    // 万一哪天真去连了，也是**立刻**失败，不会拖到超时。
     let state = app.state::<AppState>();
     let mut settings = state.settings().expect("读设置");
     settings.max_calls_per_day = 1;
+    settings.llm_light.base_url = "http://127.0.0.1:1/v1".to_string();
     state.save_settings(settings).expect("保存设置");
 
     // **第一次**：放行。
