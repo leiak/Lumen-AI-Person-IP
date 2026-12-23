@@ -61,6 +61,38 @@ describe('api/comment 命令契约', () => {
   })
 
   /**
+   * **可选参数的非 null 值必须原样传给后端**。
+   *
+   * 上面那条只钉了「不传」的那一档（`selector: null`）。
+   * 把 `selector: selector ?? null` 改成写死的 `selector: null`，
+   * 「用户自己填的 CSS 选择器」这条路就被悄悄掐掉了，
+   * 而上面那条**照样全绿**。
+   */
+  it('可选参数的非 null 值必须原样传给后端', async () => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue([] as never)
+
+    await fetchPublicComments(7, 'https://example.com/a', '.comment-list')
+
+    expect(vi.mocked(invoke).mock.calls[0]?.[1]).toEqual({
+      recordId: 7,
+      url: 'https://example.com/a',
+      selector: '.comment-list',
+    })
+  })
+
+  it('不传 limit 时退化成 null 而不是 undefined', async () => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValue([] as never)
+
+    await listComments(7)
+
+    // **`limit: undefined` 会被 JSON.stringify 丢掉整个键**，
+    // 断言里必须写 `null` 才钉得住这一档。
+    expect(vi.mocked(invoke).mock.calls[0]?.[1]).toEqual({ recordId: 7, limit: null })
+  })
+
+  /**
    * **返回值原样透传**：封装不许吞掉后端的结果，
    * 也不许把它换成别的东西。
    */

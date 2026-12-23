@@ -236,6 +236,14 @@ export interface Comment {
 }
 
 /**
+ * 情感倾向。
+ *
+ * **取值来自 `comment.sentiment` 的 CHECK 约束**
+ * （`001_init.sql:122`），与 `ArticleStatus` 一个路数。
+ */
+export type Sentiment = NonNullable<Comment['sentiment']>
+
+/**
  * 导入评论的结果。
  *
  * **`imported` 是「新写进库」的条数**，不是「处理了几条」——
@@ -256,7 +264,10 @@ export interface CommentFetchResult {
   fetched: number
   /** 新写进库的条数。 */
   imported: number
-  /** 取不到平台侧 id、没入库的条数。 */
+  /**
+   * 没能入库的条数——取不到平台侧 id 的、
+   * 平台侧 id 与前面重复的，以及装着好几条评论的容器元素。
+   */
   skipped: number
   /** 实际用的是哪个选择器。 */
   selector: string
@@ -278,7 +289,7 @@ export interface CommentTagResult {
  * **库里存的是英文机器值**（`positive` / `neutral` / `negative` / `question`），
  * 界面上要给人看。
  */
-export const SENTIMENT_LABELS: Record<NonNullable<Comment['sentiment']>, string> = {
+export const SENTIMENT_LABELS: Record<Sentiment, string> = {
   positive: '正面',
   neutral: '中性',
   negative: '负面',
@@ -292,8 +303,8 @@ export const SENTIMENT_LABELS: Record<NonNullable<Comment['sentiment']>, string>
  * **提问用 `info`（蓝）**——那是「有话要说」而不是「说好话」。
  */
 export function sentimentTagType(
-  sentiment: NonNullable<Comment['sentiment']>,
-): 'default' | 'info' | 'success' | 'warning' | 'error' {
+  sentiment: Sentiment,
+): 'default' | 'info' | 'success' | 'error' {
   if (sentiment === 'positive') return 'success'
   if (sentiment === 'negative') return 'error'
   if (sentiment === 'question') return 'info'
