@@ -1540,8 +1540,8 @@ mod tests {
     /// 局部重写同样是一次真实的上百秒模型请求——不问闸门的话，
     /// 用户可以无限次点「重写这一段」，而闸门一次都不拦。
     ///
-    /// **文案里说的是「生成与重写」**：两条路径共用 `generate_article`
-    /// 这一个计数桶，用户看到的额度就是那一个。
+    /// **文案里说的是「模型调用」**：两条路径共用 `generate_article`
+    /// 这一个计数桶（评论打标也在里头），用户看到的额度就是那一个。
     #[tokio::test]
     async fn a_section_rewrite_also_asks_the_daily_budget() {
         let (_dir, pool) = temp_pool();
