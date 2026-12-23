@@ -5,6 +5,7 @@ pub mod collector;
 pub mod comment;
 pub mod comment_fetch;
 pub mod comment_parse;
+pub mod comment_tag;
 pub mod ending;
 pub mod fingerprint;
 pub mod generate;
