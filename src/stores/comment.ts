@@ -72,6 +72,18 @@ export const useCommentStore = defineStore('comment', () => {
   )
 
   /**
+   * **「还剩几条」这个数准不准**。
+   *
+   * **只数了已加载的这一页**（`COMMENT_LIMIT` 条）。本页没装满 ⇒
+   * 这一页就是全部 ⇒ 数是准的；装满了 ⇒ 后面可能还有 ⇒ 数只是本页的。
+   *
+   * **为什么页面需要这个**：评论超过一页时，
+   * 「还剩 0 条」不等于「没有要打标的」——那会让按钮**永久灰死**，
+   * 后面那批评论永远打不上标。
+   */
+  const untaggedExact = computed(() => comments.value.length < COMMENT_LIMIT)
+
+  /**
    * 读某条发布记录下的评论。
    *
    * **读失败时保留旧列表**：清空的话，用户会以为「评论都没了」，
@@ -246,7 +258,7 @@ export const useCommentStore = defineStore('comment', () => {
   }
 
   return {
-    recordId, comments, loading, failed, loaded, busy, lastResult, untaggedCount,
+    recordId, comments, loading, failed, loaded, busy, lastResult, untaggedCount, untaggedExact,
     load, importText, fetchPage, tag, close,
   }
 })

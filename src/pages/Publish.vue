@@ -10,6 +10,7 @@ import {
   NModal,
   NSelect,
   NSpace,
+  NScrollbar,
   NTag,
   NText,
 } from 'naive-ui'
@@ -268,8 +269,23 @@ const fetchSelector = ref('')
  */
 const commentEmptyDescription = computed(() => {
   if (!cm.loaded) return '正在读取…'
+  // **刷新在飞时先说「正在读取…」**：拿上一轮的结论说现在的话是在说假话。
+  if (cm.loading) return '正在读取…'
   if (cm.failed) return '读取失败，请点「刷新」重试'
   return '还没有评论'
+})
+
+/**
+ * 打标按钮上的文案。
+ *
+ * **没读过 / 读失败时不能写「还剩 0 条」**——
+ * 那是把「不知道」说成「0」。
+ */
+const untaggedLabel = computed(() => {
+  if (!cm.loaded) return '打标（正在读取…）'
+  if (cm.failed) return '打标（条数未知）'
+  if (!cm.untaggedExact) return `打标（还剩 ${cm.untaggedCount} 条，仅本页）`
+  return `打标（还剩 ${cm.untaggedCount} 条）`
 })
 
 /** 打开评论弹窗。 */
@@ -310,10 +326,12 @@ async function submitImport(): Promise<void> {
   const r = commentTarget.value
   if (!r) return
   const text = pasteText.value.trim()
-  // **空文本不发给后端**：后端会拒，而界面上说清「没粘东西」更快。
+  // **空文本不发给后端**：按钮灰着就是「还没粘东西」——
+  // 点了也是白点，后端还会拒。
   if (text === '') return
   const ok = await cm.importText(r.id, text)
-  // **成功才清空输入框**：失败时内容还在，用户改完能直接再试。
+  // **成功才清空输入框**：失败时内容还在（弹窗还开着时），
+  // 用户改完能直接再试。
   if (ok) pasteText.value = ''
 }
 
@@ -540,7 +558,7 @@ onMounted(async () => {
         <n-alert v-if="editing?.existing" type="info" size="small" :show-icon="false">
           改的是这一条记录。平台是它的标识，换成别的平台就是另起一条。
         </n-alert>
-        <n-text depth="3" style="font-size: 12px">数值没填的按 0 记。</n-text>
+        <n-text depth="3" style="font-size: 12px">数值没填的按 0 记；数据截至留空会抹成空。</n-text>
         <n-select
           :value="form.platform"
           :options="platformOptions"
@@ -587,10 +605,10 @@ onMounted(async () => {
             size="small"
             type="primary"
             :loading="cm.busy"
-            :disabled="cm.untaggedCount === 0"
+            :disabled="!cm.loaded || cm.failed || (cm.untaggedExact && cm.untaggedCount === 0)"
             @click="submitTag"
           >
-            打标（还剩 {{ cm.untaggedCount }} 条）
+            {{ untaggedLabel }}
           </n-button>
         </n-space>
 
@@ -606,7 +624,7 @@ onMounted(async () => {
           placeholder="把评论粘在这里，一行一条"
         />
         <n-space justify="end">
-          <n-button size="small" :loading="cm.busy" @click="submitImport">导入</n-button>
+          <n-button size="small" :loading="cm.busy" :disabled="pasteText.trim() === ''" @click="submitImport">导入</n-button>
         </n-space>
 
         <!--
@@ -631,20 +649,28 @@ onMounted(async () => {
           {{ cm.lastResult }}
         </n-text>
 
-        <n-space vertical size="small">
-          <n-card v-for="c in cm.comments" :key="c.id" size="small">
-            <n-space vertical size="small">
-              <n-text>{{ c.content }}</n-text>
-              <n-space size="small">
-                <n-tag v-if="c.sentiment" size="small" :type="sentimentTagType(c.sentiment)">
-                  {{ SENTIMENT_LABELS[c.sentiment] }}
-                </n-tag>
-                <n-tag v-if="c.intent" size="small">{{ c.intent }}</n-tag>
-                <n-tag v-if="c.topic" size="small">{{ c.topic }}</n-tag>
+        <!--
+          **列表限高**：弹窗的 body 是 `overflow: visible`，而 `blockScroll` 默认
+          **锁住页面滚动**——不套滚动条的话，200 条评论会把弹窗撑到远超视口，
+          顶部的按钮和底部的列表都够不着。
+          **空状态留在滚动条外面**：列表为空时里面没东西，不需要滚。
+        -->
+        <n-scrollbar style="max-height: 360px">
+          <n-space vertical size="small">
+            <n-card v-for="c in cm.comments" :key="c.id" size="small">
+              <n-space vertical size="small">
+                <n-text>{{ c.content }}</n-text>
+                <n-space size="small">
+                  <n-tag v-if="c.sentiment" size="small" :type="sentimentTagType(c.sentiment)">
+                    {{ SENTIMENT_LABELS[c.sentiment] }}
+                  </n-tag>
+                  <n-tag v-if="c.intent" size="small">{{ c.intent }}</n-tag>
+                  <n-tag v-if="c.topic" size="small">{{ c.topic }}</n-tag>
+                </n-space>
               </n-space>
-            </n-space>
-          </n-card>
-        </n-space>
+            </n-card>
+          </n-space>
+        </n-scrollbar>
         <n-empty v-if="cm.comments.length === 0" :description="commentEmptyDescription" size="small" />
       </n-space>
     </n-modal>

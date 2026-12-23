@@ -443,6 +443,31 @@ describe('评论 store', () => {
   })
 
   /**
+   * **「还剩几条」这个数准不准**。
+   *
+   * **只数了已加载的这一页**（200 条）：本页没装满 ⇒ 这一页就是全部 ⇒
+   * 数是准的；装满了 ⇒ 后面可能还有 ⇒ 数只是本页的。
+   *
+   * **宁可保守**：正好 200 条可能是全部，也可能是被截断——
+   * 不准的时候界面**不许**把打标按钮灰死（后面那批就永远打不上标）。
+   */
+  it('装满一页时，「还剩几条」这个数不准', async () => {
+    const store = useCommentStore()
+
+    // **没装满**：这一页就是全部 ⇒ 数是准的。
+    api.listComments.mockResolvedValue([aComment({ id: 1 })])
+    await store.load(7)
+    expect(store.untaggedExact).toBe(true)
+
+    // **装满**：后面可能还有 ⇒ 数只是本页的。
+    api.listComments.mockResolvedValue(
+      Array.from({ length: 200 }, (_, i) => aComment({ id: i + 1 })),
+    )
+    await store.load(7)
+    expect(store.untaggedExact).toBe(false)
+  })
+
+  /**
    * **关掉时清空**：不然下次打开会先闪出上一个人设的评论。
    */
   it('关掉时清空列表', async () => {
