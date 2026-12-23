@@ -83,6 +83,7 @@ describe('评论 store', () => {
 
     expect(store.comments).toHaveLength(2)
     expect(store.comments[0]?.content).toBe('写得好')
+    // **200 = 后端 `domain::comment::DEFAULT_LIMIT`**；改这里要同步后端。
     expect(api.listComments).toHaveBeenCalledWith(7, 200)
   })
 
@@ -171,19 +172,25 @@ describe('评论 store', () => {
     expect(store.comments).toHaveLength(1)
 
     // **换到另一条记录**：请求还在飞，状态已经是新记录的了。
-    let resolveSecond: (rows: Comment[]) => void = () => {}
+    let rejectSecond: (e: unknown) => void = () => {}
     api.listComments.mockImplementationOnce(
       () =>
-        new Promise<Comment[]>((res) => {
-          resolveSecond = res
+        new Promise<Comment[]>((_res, rej) => {
+          rejectSecond = rej
         }),
     )
     const p = store.load(8)
+    // **清空要趁在请求之前**：响应还没回来，列表就已经是空的了
     expect(store.comments).toHaveLength(0)
     expect(store.failed).toBe(false)
     expect(store.loaded).toBe(false)
-    resolveSecond([])
+
+    // **新记录读失败**：旧行不许赖着（那正是要防的错位）
+    rejectSecond(new Error('boom'))
     await p
+    expect(store.comments).toHaveLength(0)
+    expect(store.failed).toBe(true)
+    expect(store.loaded).toBe(true)
   })
 
   /**
@@ -192,12 +199,15 @@ describe('评论 store', () => {
   it('导入成功后重拉列表', async () => {
     api.listComments.mockResolvedValue([aComment()])
     const store = useCommentStore()
+    // **真实流程**：写操作只从弹窗发起 ⇒ 打开弹窗时先 `load(7)`。
+    await store.load(7)
 
     const ok = await store.importText(7, '写得好')
 
     expect(ok).toBe(true)
     expect(api.importComments).toHaveBeenCalledWith(7, '写得好')
-    expect(api.listComments).toHaveBeenCalledTimes(1)
+    // **两次**：打开一次 + 导入成功后重拉一次。
+    expect(api.listComments).toHaveBeenCalledTimes(2)
     expect(store.comments).toHaveLength(1)
     expect(store.lastResult).toContain('1')
   })
@@ -232,12 +242,15 @@ describe('评论 store', () => {
     })
     api.listComments.mockResolvedValue([aComment()])
     const store = useCommentStore()
+    // **真实流程**：写操作只从弹窗发起 ⇒ 打开弹窗时先 `load(7)`。
+    await store.load(7)
 
     const ok = await store.fetchPage(7, 'https://example.com/a', null)
 
     expect(ok).toBe(true)
     expect(api.fetchPublicComments).toHaveBeenCalledWith(7, 'https://example.com/a', null)
-    expect(api.listComments).toHaveBeenCalledTimes(1)
+    // **两次**：打开一次 + 抓取成功后重拉一次。
+    expect(api.listComments).toHaveBeenCalledTimes(2)
     expect(api.listComments).toHaveBeenCalledWith(7, 200)
     expect(store.comments).toHaveLength(1)
     expect(store.lastResult).toContain('跳过 2 条')
@@ -268,12 +281,15 @@ describe('评论 store', () => {
   it('打标成功后重拉列表', async () => {
     api.tagComments.mockResolvedValue({ tagged: 3, written: 3, remaining: 0 })
     const store = useCommentStore()
+    // **真实流程**：写操作只从弹窗发起 ⇒ 打开弹窗时先 `load(7)`。
+    await store.load(7)
 
     const ok = await store.tag(7)
 
     expect(ok).toBe(true)
     expect(api.tagComments).toHaveBeenCalledWith(7)
-    expect(api.listComments).toHaveBeenCalledTimes(1)
+    // **两次**：打开一次 + 打标成功后重拉一次。
+    expect(api.listComments).toHaveBeenCalledTimes(2)
     expect(store.lastResult).toContain('打标 3 条')
   })
 
@@ -290,6 +306,89 @@ describe('评论 store', () => {
 
     expect(ok).toBe(false)
     expect(store.busy).toBe(false)
+  })
+
+  /**
+   * **过期的写操作不报结果也不重拉**。
+   *
+   * 打标要等模型几秒，用户等不及关掉弹窗去看另一条记录——
+   * 迟到的写操作若把**别的记录**的评论摆到当前标题下，
+   * 界面看上去完全正常，只是内容错了。
+   *
+   * **三个写操作各守一道门**：只写一条的话，
+   * 去掉另外两个的门不会被任何测试抓到。
+   */
+  it('过期的导入不报结果也不重拉', async () => {
+    api.listComments.mockResolvedValue([aComment()])
+    const store = useCommentStore()
+    await store.load(7)          // 正在看 7
+
+    let resolveImport: (r: unknown) => void = () => {}
+    api.importComments.mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveImport = res
+        }),
+    )
+    const p = store.importText(7, '写得好')
+
+    // **用户切到别的记录**
+    await store.load(8)
+
+    resolveImport({ parsed: 1, imported: 1, duplicated: 0 })
+    const ok = await p
+
+    expect(ok).toBe(false)               // 结果已经过时 → 对界面等于没生效
+    expect(store.lastResult).toBeNull()  // 旧记录的结果不许挂到新记录下
+    expect(store.recordId).toBe(8)       // 目标不许被抢走
+    expect(api.listComments).toHaveBeenCalledTimes(2)  // 打开 7 一次、切到 8 一次；没有第三次
+  })
+
+  it('过期的抓取不报结果也不重拉', async () => {
+    api.listComments.mockResolvedValue([aComment()])
+    const store = useCommentStore()
+    await store.load(7)          // 正在看 7
+
+    let resolveFetch: (r: unknown) => void = () => {}
+    api.fetchPublicComments.mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveFetch = res
+        }),
+    )
+    const p = store.fetchPage(7, 'https://example.com/a', null)
+
+    // **用户切到别的记录**
+    await store.load(8)
+
+    resolveFetch({ fetched: 1, imported: 1, skipped: 0, selector: '.comment' })
+    const ok = await p
+
+    expect(ok).toBe(false)               // 结果已经过时 → 对界面等于没生效
+    expect(store.lastResult).toBeNull()  // 旧记录的结果不许挂到新记录下
+    expect(store.recordId).toBe(8)       // 目标不许被抢走
+    expect(api.listComments).toHaveBeenCalledTimes(2)  // 打开 7 一次、切到 8 一次；没有第三次
+  })
+
+  it('过期的打标不报结果也不重拉', async () => {
+    api.listComments.mockResolvedValue([aComment()])
+    const store = useCommentStore()
+    await store.load(7)          // 正在看 7
+
+    let resolveTag: (r: unknown) => void = () => {}
+    api.tagComments.mockImplementationOnce(() => new Promise((res) => { resolveTag = res }))
+    const p = store.tag(7)
+
+    // **用户切到别的记录**
+    await store.load(8)
+
+    resolveTag({ tagged: 1, written: 1, remaining: 0 })
+    const ok = await p
+
+    expect(ok).toBe(false)               // 结果已经过时 → 对界面等于没生效
+    expect(store.lastResult).toBeNull()  // 旧记录的结果不许挂到新记录下
+    expect(store.recordId).toBe(8)       // 目标不许被抢走
+    expect(api.listComments).toHaveBeenCalledTimes(2)  // 打开 7 一次、切到 8 一次；没有第三次
   })
 
   /**

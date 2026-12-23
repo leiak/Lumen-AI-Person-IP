@@ -64,6 +64,9 @@ export const useCommentStore = defineStore('comment', () => {
    *
    * **读失败时保留旧列表**：清空的话，用户会以为「评论都没了」，
    * 而真相只是这一次没读到。
+   *
+   * **`recordId` 只在这里设**：写操作（导入 / 抓取 / 打标）都拿它
+   * 当「用户此刻还在看的那条记录」来比对——迟到的写操作不许把它抢走。
    */
   async function load(id: number): Promise<void> {
     // **换记录就清空列表**：清空要**趁在请求之前**——
@@ -103,12 +106,27 @@ export const useCommentStore = defineStore('comment', () => {
    * 导入粘贴的评论文本。
    *
    * **成功后要重拉列表**：条数与标签都是后端写的，前端不该自己拼。
+   *
+   * **返回 `false` 有两种含义**：操作失败，或**结果已经过时**
+   * （用户已经不看这条记录了）——两种都不该让界面改动作。
    */
   async function importText(id: number, text: string): Promise<boolean> {
     busy.value = true
     try {
       const r = await withToast(importComments(id, text), '导入评论')
       if (!r) return false
+      // **只给「用户此刻还在看的那条记录」报结果并重拉**：
+      // 迟到的写操作若把**别的记录**的评论摆到当前标题下，
+      // 界面看上去完全正常，只是内容错了。
+      //
+      // **门要卡在写 `lastResult` 之前**：结果文案同样属于某一条记录，
+      // 挂在别的记录下也是错的。
+      //
+      // **门卡在发请求之后**：请求发出去了才知道结果过时。
+      //
+      // **门挡住时返回 `false`**：后端那步其实成功了，但界面上什么都没变
+      // （没重拉、没文案）→ 对界面而言「这次操作没生效」。
+      if (recordId.value !== id) return false
       lastResult.value = `导入 ${r.imported} 条（重复 ${r.duplicated} 条）`
       await load(id)
       return true
@@ -122,12 +140,27 @@ export const useCommentStore = defineStore('comment', () => {
    *
    * **跳过条数要说出来**：取不到平台侧 id 的评论**没入库**——
    * 用户若以为「抽到的都存下了」，就会漏掉那几条。
+   *
+   * **返回 `false` 有两种含义**：操作失败，或**结果已经过时**
+   * （用户已经不看这条记录了）——两种都不该让界面改动作。
    */
   async function fetchPage(id: number, url: string, selector?: string | null): Promise<boolean> {
     busy.value = true
     try {
       const r = await withToast(fetchPublicComments(id, url, selector ?? null), '抓取评论')
       if (!r) return false
+      // **只给「用户此刻还在看的那条记录」报结果并重拉**：
+      // 迟到的写操作若把**别的记录**的评论摆到当前标题下，
+      // 界面看上去完全正常，只是内容错了。
+      //
+      // **门要卡在写 `lastResult` 之前**：结果文案同样属于某一条记录，
+      // 挂在别的记录下也是错的。
+      //
+      // **门卡在发请求之后**：请求发出去了才知道结果过时。
+      //
+      // **门挡住时返回 `false`**：后端那步其实成功了，但界面上什么都没变
+      // （没重拉、没文案）→ 对界面而言「这次操作没生效」。
+      if (recordId.value !== id) return false
       // **把实际用的选择器说出来**：内置的那几个命中时，
       // 用户就知道「不用自己填选择器也行」——否则他会一直猜。
       lastResult.value = `抓取 ${r.fetched} 条（用 ${r.selector}），新增 ${r.imported} 条，跳过 ${r.skipped} 条`
@@ -143,12 +176,27 @@ export const useCommentStore = defineStore('comment', () => {
    *
    * **失败（含超限）返回 false**：界面据此说「没打上」，
    * 而不是一个假的「打标完成」。
+   *
+   * **返回 `false` 有两种含义**：操作失败，或**结果已经过时**
+   * （用户已经不看这条记录了）——两种都不该让界面改动作。
    */
   async function tag(id: number): Promise<boolean> {
     busy.value = true
     try {
       const r = await withToast(tagComments(id), '打标')
       if (!r) return false
+      // **只给「用户此刻还在看的那条记录」报结果并重拉**：
+      // 迟到的写操作若把**别的记录**的评论摆到当前标题下，
+      // 界面看上去完全正常，只是内容错了。
+      //
+      // **门要卡在写 `lastResult` 之前**：结果文案同样属于某一条记录，
+      // 挂在别的记录下也是错的。
+      //
+      // **门卡在发请求之后**：请求发出去了才知道结果过时。
+      //
+      // **门挡住时返回 `false`**：后端那步其实成功了，但界面上什么都没变
+      // （没重拉、没文案）→ 对界面而言「这次操作没生效」。
+      if (recordId.value !== id) return false
       lastResult.value = `打标 ${r.written} 条（还剩 ${r.remaining} 条没打标）`
       await load(id)
       return true
