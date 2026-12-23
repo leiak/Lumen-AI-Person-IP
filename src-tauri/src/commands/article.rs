@@ -24,13 +24,13 @@ use crate::state::AppState;
 /// 成本闸门数的是「今天发出去几次模型请求」，两种都得算。
 pub const JOB_GENERATE: &str = "generate_article";
 
-/// 每日额度超限时文案里的**用途名**。
+/// 闸门文案里的**用途名**。
 ///
-/// **两条路径必须用同一个名字**：整篇生成与局部重写共用
-/// `job = generate_article` 这**一个计数桶**，
-/// 文案却说「重写」的话，用户会以为重写另有 200 次额度、今天只用了 1 次——
-/// 而实际上他刚刚被拦下的正是那个共用的桶。
-pub const BUDGET_USAGE_LABEL: &str = "生成与重写";
+/// **为什么是「模型调用」**：这个计数桶里装的是**所有**发出去的模型请求——
+/// 整篇生成、平台改写、评论打标都往里算。
+/// 名字写成「生成与重写」的话，用户明明在打标、看到的却是
+/// 「今日生成与重写次数已达上限」，会以为打标另有额度。
+pub const BUDGET_USAGE_LABEL: &str = "模型调用";
 
 /// 流式正文事件名。前端靠它边生成边显示。
 pub const STREAM_EVENT: &str = "task://stream";
@@ -1505,7 +1505,7 @@ mod tests {
             .await
             .expect_err("额度用尽时应该被拦住");
         assert!(
-            err.contains("今日生成与重写次数已达上限"),
+            err.contains("今日模型调用次数已达上限"),
             "错误文案应说清是今日次数超限，实际: {err}"
         );
 
@@ -1554,7 +1554,7 @@ mod tests {
             .await
             .expect_err("额度用尽时重写也应该被拦住");
         assert!(
-            err.contains("今日生成与重写次数已达上限"),
+            err.contains("今日模型调用次数已达上限"),
             "错误文案应说清是今日次数超限，实际: {err}"
         );
         let after = task_run::list(&c, Some(100)).expect("列任务").len();

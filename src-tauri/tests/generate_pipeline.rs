@@ -321,7 +321,7 @@ fn the_daily_budget_stops_the_next_generation_with_a_clear_message() {
     let err = task_run::ensure_daily_budget(&c, "generate_article", 1, article::BUDGET_USAGE_LABEL)
         .expect_err("超限应被拦住");
     assert!(
-        err.contains("今日生成与重写次数已达上限"),
+        err.contains("今日模型调用次数已达上限"),
         "错误文案应说清是今日次数超限，实际: {err}"
     );
     assert!(err.contains("1 次"), "错误文案应带上限值，实际: {err}");

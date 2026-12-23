@@ -602,6 +602,45 @@ pub struct Comment {
     pub created_at: Option<String>,
 }
 
+/// 导入评论的结果。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentImportResult {
+    /// 文本里拆出多少条评论。
+    pub parsed: usize,
+    /// **新写进库**的条数（重复的合并进已有那条，不算新写）。
+    pub imported: usize,
+    /// 文本里**此前就有**的条数（重复的）。
+    pub duplicated: usize,
+}
+
+/// 抓评论的结果。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentFetchResult {
+    /// 页面上抽到的条数。
+    pub fetched: usize,
+    /// **新写进库**的条数。
+    pub imported: usize,
+    /// **没能入库**的条数——**取不到平台侧 id** 的、
+    /// **平台侧 id 与前面重复**的，以及**装着好几条评论的容器元素**。
+    pub skipped: usize,
+    /// 实际用的是哪个选择器。
+    pub selector: String,
+}
+
+/// 打标的结果。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentTagResult {
+    /// 送去问模型的条数。
+    pub tagged: usize,
+    /// 标签写回库里的条数。
+    pub written: usize,
+    /// 这一批之后**还剩多少条没打标**。
+    pub remaining: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedbackDigest {

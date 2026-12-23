@@ -1,4 +1,4 @@
-use crate::infra::config::{Settings, DEFAULT_KEYRING_SERVICE};
+use crate::infra::config::{LlmConfig, Settings, DEFAULT_KEYRING_SERVICE};
 use crate::infra::keyring;
 use crate::state::AppState;
 
@@ -127,16 +127,14 @@ pub fn clear_api_key(settings: &Settings) -> Result<(), String> {
     keyring::delete_secret_if_exists(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user)
 }
 
-/// 取模型密钥。**取不到不算错**——本地模型往往不需要密钥。
+/// 取某个模型配置的密钥。**取不到不算错**——本地模型往往不需要密钥。
 ///
-/// **服务名用 Rust 侧的常量**，不用 `settings.llm.keyring_service`：
-/// 那个字段前端可写，照它取就等于允许 webview 把密钥写进任意凭据条目。
-/// 前端只能配**条目名**（`keyring_user`）。
-///
-/// **`pub(crate)`**：平台改写（`commands/rewrite.rs`）也要调模型，
-/// 取密钥的方式必须**只有这一处**——两处各写一遍，早晚会分叉。
-pub(crate) fn api_key(settings: &Settings) -> Option<String> {
-    match keyring::get_secret(DEFAULT_KEYRING_SERVICE, &settings.llm.keyring_user) {
+/// **服务名用 Rust 侧的常量** `DEFAULT_KEYRING_SERVICE`，
+/// 不用 `cfg.keyring_service`：那个字段前端可写，
+/// 照它取就等于允许 webview 把密钥写进任意凭据条目。
+/// 前端能配的只有**条目名**（`keyring_user`）。
+pub(crate) fn api_key_for(cfg: &LlmConfig) -> Option<String> {
+    match keyring::get_secret(DEFAULT_KEYRING_SERVICE, &cfg.keyring_user) {
         Ok(k) if !k.trim().is_empty() => Some(k),
         Ok(_) => None,
         Err(e) => {
@@ -144,6 +142,14 @@ pub(crate) fn api_key(settings: &Settings) -> Option<String> {
             None
         }
     }
+}
+
+/// 取模型密钥（**主模型那一条**）。
+///
+/// **薄封装**：主模型与轻量模型的取法必须**只有这一处**——
+/// 两处各写一遍，早晚会分叉。
+pub(crate) fn api_key(settings: &Settings) -> Option<String> {
+    api_key_for(&settings.llm)
 }
 
 #[cfg(test)]
@@ -240,6 +246,41 @@ mod tests {
         // 前端指定的那个服务名下**不该有**这条记录。
         let under_evil = keyring::get_secret("evil-service", &settings.llm.keyring_user);
         assert!(under_evil.is_err(), "前端指定的服务名必须被无视");
+
+        let _ = clear_api_key(&settings);
+    }
+
+    /// **取密钥要按「条目名」取**，不是按前端可写的「服务名」取。
+    ///
+    /// **`the_keyring_service_name_is_not_user_configurable` 守的是写入那侧**——
+    /// 这一条守的是**读取那侧**：密钥确实落在**条目名**下，
+    /// `api_key_for` 与它的薄封装 `api_key` 拿回来的也正是它。
+    #[test]
+    fn the_api_key_is_read_from_the_entry_name_not_the_service_field() {
+        let _guard = crate::infra::keyring::lock_for_test();
+        let mut settings = test_settings("test-api-key-entry-name");
+        // 前端把服务名改成了别的。
+        settings.llm.keyring_service = "evil-service".to_string();
+        let _ = clear_api_key(&settings);
+        store_api_key(&settings, "sk-test-entry-name").expect("写入密钥");
+
+        let got = api_key_for(&settings.llm);
+        assert_eq!(
+            got.as_deref(),
+            Some("sk-test-entry-name"),
+            "取密钥要按条目名取，实际: {got:?}"
+        );
+        // 薄封装取的是同一个东西。
+        assert_eq!(
+            api_key(&settings).as_deref(),
+            Some("sk-test-entry-name"),
+            "薄封装取密钥也要按条目名取"
+        );
+        // 前端指定的那个「服务名」下**不该有**这条记录。
+        assert!(
+            keyring::get_secret("evil-service", &settings.llm.keyring_user).is_err(),
+            "前端指定的服务名必须被无视"
+        );
 
         let _ = clear_api_key(&settings);
     }
