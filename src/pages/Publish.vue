@@ -15,13 +15,21 @@ import {
 } from 'naive-ui'
 import { useIpStore } from '../stores/ip'
 import { usePublishStore } from '../stores/publish'
+import { useCommentStore } from '../stores/comment'
 import { PLATFORMS } from '../api/article'
-import { ARTICLE_STATUS_LABELS, articleStatusTagType, PLATFORM_LABELS } from '../types/models'
+import {
+  ARTICLE_STATUS_LABELS,
+  articleStatusTagType,
+  PLATFORM_LABELS,
+  SENTIMENT_LABELS,
+  sentimentTagType,
+} from '../types/models'
 import { toastSuccess } from '../api/client'
 import type { Platform, PublishRecordRow } from '../types/models'
 
 const ip = useIpStore()
 const pub = usePublishStore()
+const cm = useCommentStore()
 
 /** 当前人设 id。 */
 const currentIpId = computed(() => ip.currentId)
@@ -58,6 +66,17 @@ const form = ref({
   platform: 'wechat' as Platform,
   url: '',
   publishedAt: '',
+  /**
+   * 平台上的数据截至时间。
+   *
+   * **与 `publishedAt` 分开**：发布时间是「这篇什么时候发的」，
+   * 数据截至时间是「平台上的数字统计到什么时候」——
+   * 后者常常比发布时间晚得多（那篇还在涨）。
+   *
+   * **后端会校验格式**（填错要被拒），所以这里不自己拦——
+   * 拦两份的话，两份的口径迟早分叉。
+   */
+  dataCutoffAt: '',
   views: null as number | null,
   likes: null as number | null,
   saves: null as number | null,
@@ -175,6 +194,7 @@ function openBackfill(a: { id: number; title: string }, existing?: PublishRecord
       platform: existing.platform,
       url: existing.url ?? '',
       publishedAt: existing.publishedAt ?? '',
+      dataCutoffAt: existing.dataCutoffAt ?? '',
       views: existing.views,
       likes: existing.likes,
       saves: existing.saves,
@@ -186,6 +206,7 @@ function openBackfill(a: { id: number; title: string }, existing?: PublishRecord
       platform: 'wechat',
       url: '',
       publishedAt: '',
+      dataCutoffAt: '',
       views: null,
       likes: null,
       saves: null,
@@ -206,6 +227,8 @@ async function submit(): Promise<void> {
       platform: form.value.platform,
       url: form.value.url.trim() === '' ? null : form.value.url.trim(),
       publishedAt: form.value.publishedAt.trim() === '' ? null : form.value.publishedAt.trim(),
+      dataCutoffAt:
+        form.value.dataCutoffAt.trim() === '' ? null : form.value.dataCutoffAt.trim(),
       views: form.value.views ?? 0,
       likes: form.value.likes ?? 0,
       saves: form.value.saves ?? 0,
@@ -221,6 +244,94 @@ async function submit(): Promise<void> {
   } finally {
     submitting.value = false
   }
+}
+
+/**
+ * 正在看评论的那条发布记录（`null` = 弹窗关着）。
+ *
+ * **记的是整条记录**（不是只记 id）：弹窗标题要显示
+ * 「这是哪一篇的评论」。
+ */
+const commentTarget = ref<PublishRecordRow | null>(null)
+/** 粘贴评论的文本。 */
+const pasteText = ref('')
+/** 抓取用的地址。 */
+const fetchUrl = ref('')
+/** 抓取用的 CSS 选择器（**留空 = 用内置的那几个**）。 */
+const fetchSelector = ref('')
+
+/**
+ * 评论空状态的文案。
+ *
+ * **「不知道」不等于「没有」**：读失败时界面若还说「还没有评论」，
+ * 那是在断言「从来没有过评论」。
+ */
+const commentEmptyDescription = computed(() => {
+  if (!cm.loaded) return '正在读取…'
+  if (cm.failed) return '读取失败，请点「刷新」重试'
+  return '还没有评论'
+})
+
+/** 打开评论弹窗。 */
+function openComments(r: PublishRecordRow): void {
+  commentTarget.value = r
+  void cm.load(r.id)
+}
+
+/** 关掉评论弹窗：连同输入框里的东西一起清掉。 */
+function closeComments(): void {
+  commentTarget.value = null
+  cm.close()
+  pasteText.value = ''
+  fetchUrl.value = ''
+  fetchSelector.value = ''
+}
+
+/**
+ * 弹窗的开关回调。
+ *
+ * **只在关的时候才收**：naive-ui 的 `n-modal` 平时只发 `false`，
+ * 但**万一发了 `true`**，无守卫的 `closeComments` 会把刚打开的弹窗**立刻关掉**——
+ * 用户看着是「点开就闪退」。同一个文件里另一个弹窗（`onModalShow`）就是这么写的。
+ */
+function onCommentShow(show: boolean): void {
+  if (!show) closeComments()
+}
+
+/** 刷新评论。 */
+function reloadComments(): void {
+  const r = commentTarget.value
+  if (!r) return
+  void cm.load(r.id)
+}
+
+/** 导入粘贴的评论。 */
+async function submitImport(): Promise<void> {
+  const r = commentTarget.value
+  if (!r) return
+  const text = pasteText.value.trim()
+  // **空文本不发给后端**：后端会拒，而界面上说清「没粘东西」更快。
+  if (text === '') return
+  const ok = await cm.importText(r.id, text)
+  // **成功才清空输入框**：失败时内容还在，用户改完能直接再试。
+  if (ok) pasteText.value = ''
+}
+
+/** 抓取公开评论页。 */
+async function submitFetch(): Promise<void> {
+  const r = commentTarget.value
+  if (!r) return
+  const url = fetchUrl.value.trim()
+  if (url === '') return
+  const selector = fetchSelector.value.trim()
+  await cm.fetchPage(r.id, url, selector === '' ? null : selector)
+}
+
+/** 给还没打标的评论批量打标。 */
+async function submitTag(): Promise<void> {
+  const r = commentTarget.value
+  if (!r) return
+  await cm.tag(r.id)
 }
 
 /** 平台的中文名。 */
@@ -368,11 +479,16 @@ onMounted(async () => {
                   >
                     改数
                   </n-button>
+                  <!--
+                    **评论**：每条发布记录各有一份评论。
+                    弹窗而不是内嵌——内嵌会把「发布记录」这条主线撑开。
+                  -->
+                  <n-button size="small" @click="openComments(r)">评论</n-button>
                 </n-space>
               </template>
               <n-space vertical size="small">
                 <n-text depth="3" style="font-size: 12px">
-                  发布 {{ r.publishedAt ?? '—' }}　抓回 {{ r.fetchedAt ?? '—' }}
+                  发布 {{ r.publishedAt ?? '—' }}　数据截至 {{ r.dataCutoffAt ?? '—' }}　抓回 {{ r.fetchedAt ?? '—' }}
                 </n-text>
                 <n-text style="font-size: 12px">
                   阅读 {{ r.views }}　点赞 {{ r.likes }}　收藏 {{ r.saves }}
@@ -433,6 +549,7 @@ onMounted(async () => {
         />
         <n-input v-model:value="form.url" placeholder="平台上的文章链接" size="small" />
         <n-input v-model:value="form.publishedAt" placeholder="发布时间，如 2026-12-20 10:00:00" size="small" />
+        <n-input v-model:value="form.dataCutoffAt" placeholder="数据截至，如 2026-12-20 10:00:00（平台上的数字统计到什么时候）" size="small" />
         <n-space>
           <n-input-number v-model:value="form.views" placeholder="阅读" size="small" :min="0" />
           <n-input-number v-model:value="form.likes" placeholder="点赞" size="small" :min="0" />
@@ -448,6 +565,87 @@ onMounted(async () => {
             回填
           </n-button>
         </n-space>
+      </n-space>
+    </n-modal>
+
+    <!--
+      **评论弹窗**。
+      **弹窗而不是内嵌**：评论是**每条发布记录各有一份**，
+      内嵌到卡片里会把「发布记录」这条主线撑开。
+    -->
+    <n-modal
+      :show="commentTarget !== null"
+      preset="card"
+      :title="commentTarget ? `评论：${commentTarget.articleTitle}` : '评论'"
+      style="width: 640px"
+      @update:show="onCommentShow"
+    >
+      <n-space vertical size="small">
+        <n-space align="center">
+          <n-button size="small" :loading="cm.loading" @click="reloadComments">刷新</n-button>
+          <n-button
+            size="small"
+            type="primary"
+            :loading="cm.busy"
+            :disabled="cm.untaggedCount === 0"
+            @click="submitTag"
+          >
+            打标（还剩 {{ cm.untaggedCount }} 条）
+          </n-button>
+        </n-space>
+
+        <!--
+          **粘贴导入**：一行一条。
+          后端会把重复的评论合并进已有那条，所以重复粘贴不会灌出一堆重复。
+        -->
+        <n-input
+          v-model:value="pasteText"
+          type="textarea"
+          :rows="3"
+          size="small"
+          placeholder="把评论粘在这里，一行一条"
+        />
+        <n-space justify="end">
+          <n-button size="small" :loading="cm.busy" @click="submitImport">导入</n-button>
+        </n-space>
+
+        <!--
+          **抓取**：抓一个公开评论页。
+          **选择器留空就用内置的那几个**——常见评论区结构多半能命中。
+        -->
+        <n-input v-model:value="fetchUrl" size="small" placeholder="公开评论页地址" />
+        <n-input v-model:value="fetchSelector" size="small" placeholder="CSS 选择器（留空就用内置的那几个）" />
+        <n-space justify="end">
+          <n-button size="small" :loading="cm.busy" @click="submitFetch">抓取</n-button>
+        </n-space>
+
+        <!--
+          **读取失败要说出来**：store 在读失败时**保留旧列表**，
+          只挂空状态的话，列表非空时那句「读取失败」就看不见了。
+        -->
+        <n-alert v-if="cm.failed" type="error" size="small" :show-icon="false">
+          读取评论失败，下面这份可能不是最新的，请点「刷新」重试
+        </n-alert>
+
+        <n-text v-if="cm.lastResult" depth="3" style="font-size: 12px">
+          {{ cm.lastResult }}
+        </n-text>
+
+        <n-space vertical size="small">
+          <n-card v-for="c in cm.comments" :key="c.id" size="small">
+            <n-space vertical size="small">
+              <n-text>{{ c.content }}</n-text>
+              <n-space size="small">
+                <n-tag v-if="c.sentiment" size="small" :type="sentimentTagType(c.sentiment)">
+                  {{ SENTIMENT_LABELS[c.sentiment] }}
+                </n-tag>
+                <n-tag v-if="c.intent" size="small">{{ c.intent }}</n-tag>
+                <n-tag v-if="c.topic" size="small">{{ c.topic }}</n-tag>
+              </n-space>
+            </n-space>
+          </n-card>
+        </n-space>
+        <n-empty v-if="cm.comments.length === 0" :description="commentEmptyDescription" size="small" />
       </n-space>
     </n-modal>
   </n-space>
