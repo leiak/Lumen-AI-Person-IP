@@ -14,6 +14,7 @@ pub mod llm_json;
 pub mod material;
 pub mod platform;
 pub mod prompt;
+pub mod prompt_version;
 pub mod publish_record;
 pub mod qc;
 pub mod rewrite;

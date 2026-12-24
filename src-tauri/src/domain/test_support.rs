@@ -510,6 +510,25 @@ pub fn insert_comment(
     Ok(conn.last_insert_rowid())
 }
 
+// ---------- 提示词版本 ----------
+
+/// 改一个提示词版本的参数（**造「参数坏了的版本」用**）。
+///
+/// **为什么单独一个函数**：`create` 走的是「先解析再插」，
+/// 插进去的参数一定是好的——要造一条**坏行**，只能绕过它直接改。
+pub fn set_prompt_version_spec(
+    conn: &rusqlite::Connection,
+    id: i64,
+    spec: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE prompt_version SET spec = ?1 WHERE id = ?2",
+        params![spec, id],
+    )
+    .map_err(|e| fail(&e, "改测试提示词版本参数失败"))?;
+    Ok(())
+}
+
 // ---------- 事务与连接 ----------
 
 /// 开一把 IMMEDIATE 事务（造「另一条连接正持着写锁」的场景）。
