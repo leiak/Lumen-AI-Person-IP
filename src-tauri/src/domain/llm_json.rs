@@ -14,9 +14,13 @@
 ///
 /// **连语言名与首尾空白一起剥掉**：```json\n[...]\n``` → `[...]`。
 ///
-/// **只有一个 ``` 时，去掉首尾空白后整段返回**——模型只吐半个围栏是很常见的输出，
-/// 那时**不能去切**（`first == last` 时切出来的区间起止颠倒，**会 panic**）。
-pub fn strip_fence(text: &str) -> &str {
+/// **只有一个 ``` 时（模型只吐半个围栏），或者两个围栏标记彼此重叠时
+/// （连续四个以上反引号），去掉首尾空白后整段返回**——
+/// 那时**不能去切**（切出来的区间起止颠倒，**会 panic**）。
+///
+/// **第一行不像语言名时保留它**：```[1, 2,\n3]``` 的第一行是内容的一部分，
+/// 丢它等于**静默产出半截 JSON**。
+fn strip_fence(text: &str) -> &str {
     let trimmed = text.trim();
     let Some(first) = trimmed.find("```") else {
         return trimmed;
@@ -24,7 +28,9 @@ pub fn strip_fence(text: &str) -> &str {
     let Some(last) = trimmed.rfind("```") else {
         return trimmed;
     };
-    if last <= first {
+    // **围栏标记重叠时整段返回**：第一个与最后一个 ``` 只隔 1~2 字节时
+    // （例如连续四个反引号），`first + 3` 会越过 `last` → 切片 panic。
+    if last < first + 3 {
         return trimmed;
     }
     let inner = &trimmed[first + 3..last];
@@ -34,9 +40,29 @@ pub fn strip_fence(text: &str) -> &str {
     // 会把内容那一行也当成语言名丢掉，抠出来是空串。
     let inner = inner.trim_start_matches([' ', '\t']);
     match inner.find('\n') {
-        Some(i) => inner[i + 1..].trim(),
+        Some(i) => {
+            let (head, rest) = inner.split_at(i);
+            let head = head.trim();
+            if head.is_empty() || looks_like_a_language_name(head) {
+                rest.trim()
+            } else {
+                // **第一行不是语言名**——它是内容的一部分，不许丢。
+                inner.trim()
+            }
+        }
         None => inner.trim(),
     }
+}
+
+/// 第一行**像不像**一个围栏语言名（`json` / `JSON` / `c++`）。
+///
+/// **判据**：全是 ASCII 字母数字或 `+ - _ .`。
+/// 中文、JSON 的括号与引号都**不算**——那些是**内容**，不是语言名。
+fn looks_like_a_language_name(head: &str) -> bool {
+    !head.is_empty()
+        && head
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '_' | '.'))
 }
 
 /// 抠出 JSON **数组**的文本（第一个 `[` 到最后一个 `]`）。
@@ -44,8 +70,8 @@ pub fn strip_fence(text: &str) -> &str {
 /// **模型常在 JSON 外面套一层 ``` 围栏**，还爱加一句「好的，这是结果：」。
 /// 所以这里先去掉围栏，再取**第一个 `[` 到最后一个 `]`** 之间那一段。
 ///
-/// **已知边界**：模型正文里若在 JSON 之前先写了带方括号的说明，
-/// 区间会从那个 `[` 起算，抠出来的东西不是合法 JSON。
+/// **已知边界**：模型正文里若在 JSON **之前或之后**写了带方括号的闲话
+/// （例如「详见 [注]」），区间会被那个括号带偏，抠出来的东西不是合法 JSON。
 /// **本任务不改这条规则**（总览计划书里已登记为推迟项）。
 pub fn extract_json_array(raw: &str) -> Option<String> {
     let text = strip_fence(raw);
@@ -60,6 +86,9 @@ pub fn extract_json_array(raw: &str) -> Option<String> {
 /// 抠出 JSON **对象**的文本（第一个 `{` 到最后一个 `}`）。
 ///
 /// 与 [`extract_json_array`] 同一套思路，区别只在括号种类。
+///
+/// **已知边界**：同 [`extract_json_array`]——JSON **前后**的闲话里
+/// 带了花括号，区间会被带偏（`rfind` 取的是最后一个 `}`）。
 pub fn extract_json_object(raw: &str) -> Option<String> {
     let text = strip_fence(raw);
     let start = text.find('{')?;
@@ -77,12 +106,20 @@ mod tests {
     #[test]
     fn the_fence_and_the_language_name_are_stripped() {
         assert_eq!(strip_fence("```json\n[1]\n```"), "[1]");
+        assert_eq!(strip_fence("```JSON\n[1]\n```"), "[1]");
+    }
+
+    /// **不带语言名的围栏也要留住内容**——
+    /// 老版本那版会把内容那一行当成语言名丢掉，抠出来是空串。
+    #[test]
+    fn a_fence_without_a_language_name_keeps_its_content() {
         assert_eq!(strip_fence("```\n[1]\n```"), "[1]");
     }
 
     #[test]
-    fn a_text_without_a_fence_is_returned_as_is() {
+    fn a_text_without_a_fence_is_returned_after_trimming() {
         assert_eq!(strip_fence("  [1]  "), "[1]");
+        assert_eq!(strip_fence("   没有围栏   "), "没有围栏");
     }
 
     #[test]
@@ -91,15 +128,48 @@ mod tests {
         assert_eq!(strip_fence("```json\n[1]"), "```json\n[1]");
     }
 
+    /// **围栏标记重叠时也不能切**——
+    /// 连续四个以上反引号时，`first + 3` 会越过 `last` → 切片 panic。
+    #[test]
+    fn overlapping_fences_are_not_cut() {
+        assert_eq!(strip_fence("````"), "````");
+        assert_eq!(strip_fence("`````"), "`````");
+    }
+
+    /// **第一行不是语言名时不许丢**——
+    /// 丢了等于**静默产出半截 JSON**（`[1, 2,\n3]` 会变成 `3]`）。
+    #[test]
+    fn a_first_line_that_is_not_a_language_name_is_kept() {
+        assert_eq!(strip_fence("```[1, 2,\n3]```"), "[1, 2,\n3]");
+    }
+
+    /// **围栏内容里没有换行**时也照样剥干净。
+    #[test]
+    fn a_fence_whose_content_has_no_newline_is_stripped() {
+        assert_eq!(strip_fence("```[1,2]```"), "[1,2]");
+    }
+
     #[test]
     fn the_json_array_is_extracted() {
         let raw = "好的，这是结果：\n```json\n[{\"id\": 1}]\n```";
         assert_eq!(extract_json_array(raw).as_deref(), Some("[{\"id\": 1}]"));
     }
 
+    /// **空数组也是合法答案**——模型回「没有标签」时给的就是 `[]`。
+    #[test]
+    fn an_empty_json_array_is_extracted() {
+        assert_eq!(extract_json_array("[]").as_deref(), Some("[]"));
+    }
+
     #[test]
     fn a_text_without_an_array_extracts_nothing() {
         assert!(extract_json_array("模型只说了一句话").is_none());
+    }
+
+    /// **`]` 早于 `[`**——抠不出数组，返回 `None`（不许 panic）。
+    #[test]
+    fn an_array_whose_brackets_are_reversed_extracts_nothing() {
+        assert_eq!(extract_json_array("]x["), None);
     }
 
     #[test]
@@ -111,9 +181,21 @@ mod tests {
         );
     }
 
+    /// **空对象也是合法答案**。
+    #[test]
+    fn an_empty_json_object_is_extracted() {
+        assert_eq!(extract_json_object("{}").as_deref(), Some("{}"));
+    }
+
     #[test]
     fn a_text_without_an_object_extracts_nothing() {
         assert!(extract_json_object("模型只说了一句话").is_none());
+    }
+
+    /// **`}` 早于 `{`**——抠不出对象，返回 `None`（不许 panic）。
+    #[test]
+    fn an_object_whose_braces_are_reversed_extracts_nothing() {
+        assert_eq!(extract_json_object("}x{"), None);
     }
 
     /// **嵌套的对象要抠全**——

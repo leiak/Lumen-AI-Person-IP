@@ -2,7 +2,7 @@
 //!
 //! **模型客户端只有流式一种形态**（`infra/llm.rs` 的 `TextGenerator`），
 //! 没有「让模型直接吐 JSON」的开关——所以这里拿到的是**一整段文本**，
-//! **自己从里面抠出 JSON 数组**。
+//! **自己从里面抠出 JSON 数组**（抠 JSON 的公共件在 `domain::llm_json` 里）。
 //!
 //! **标签值映射**：情感倾向在库里是英文（`positive` / `neutral` / …），
 //! 提示词里给的是中文（模型照中文标签给更准），回来要**映射**成英文；
@@ -19,11 +19,6 @@ use crate::domain::comment::TagAssignment;
 use crate::domain::llm_json::extract_json_array;
 use crate::infra::llm::{ChunkSink, LlmRequest, TextGenerator};
 use crate::models::Comment;
-
-/// **剥围栏的公共件在 `domain::llm_json` 里**——
-/// 这里只在测试里直接用它，生产代码走 `extract_json_array`。
-#[cfg(test)]
-use crate::domain::llm_json::strip_fence;
 
 /// 一次打多少条。
 ///
@@ -403,25 +398,26 @@ mod tests {
     /// **顺带把两个边界钉住**：
     /// - **只有一个 ``` **（模型只吐半个围栏）→ **原样返回整段**，**不许 panic**；
     /// - **围栏内容里没有换行**（```[1,2]```）→ 也照样剥成 `[1,2]`。
+    ///
+    /// **剥围栏的公共件在 `domain::llm_json` 里**，它自己的用例也在那儿；
+    /// 这里走本模块用得上的 `extract_json_array` 看结果。
     #[test]
     fn the_language_name_in_the_fence_is_stripped() {
         assert_eq!(
-            strip_fence("```json\n[{\"id\": 7}]\n```"),
-            "[{\"id\": 7}]"
+            extract_json_array("```json\n[{\"id\": 7}]\n```").as_deref(),
+            Some("[{\"id\": 7}]")
         );
         assert_eq!(
-            strip_fence("```JSON\n[{\"id\": 7}]\n```"),
-            "[{\"id\": 7}]"
+            extract_json_array("```JSON\n[{\"id\": 7}]\n```").as_deref(),
+            Some("[{\"id\": 7}]")
         );
         // **只有半个围栏**——原样返回，不切（切了会 panic）。
         assert_eq!(
-            strip_fence("```json\n[{\"id\": 7}]"),
-            "```json\n[{\"id\": 7}]"
+            extract_json_array("```json\n[{\"id\": 7}]").as_deref(),
+            Some("[{\"id\": 7}]")
         );
         // **围栏内容里没有换行**。
-        assert_eq!(strip_fence("```[1,2]```"), "[1,2]");
-        // **没有围栏**——**去掉首尾空白后整段返回**（`text.trim()` 那一层）。
-        assert_eq!(strip_fence("   没有围栏   "), "没有围栏");
+        assert_eq!(extract_json_array("```[1,2]```").as_deref(), Some("[1,2]"));
     }
 
     /// **JSON 前后有闲话也要读得出来**。
