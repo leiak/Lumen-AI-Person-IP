@@ -921,7 +921,7 @@ cd src-tauri && cargo test -j 1 prompt_version
 | 2 | `a_spec_with_parameters_parses_into_them` | 删掉 `PromptSpec` 上的 `#[serde(rename_all = "camelCase")]` |
 | 3 | `a_spec_that_is_not_valid_json_is_refused` | `parse_spec` 里的 `serde_json::from_str::<PromptSpec>(trimmed)` → `Ok(PromptSpec::default())`（**静默退回默认**） |
 | 4 | `a_spec_with_a_misspelled_key_is_refused` | 删掉 `PromptSpec` 上的 `deny_unknown_fields` |
-| 5 | `a_spec_with_one_field_leaves_the_other_empty` | 删掉 `structure` 字段上的 `#[serde(default)]` |
+| 5 | `a_spec_with_one_field_leaves_the_other_empty` | 把 `structure` 字段的 `#[serde(default)]` 换成 `#[serde(deserialize_with = "require_structure")]`（并加一个 `require_structure` helper，让**缺字段变成必填**） |
 | 6 | `a_new_version_is_not_active_by_default` | `create` 里的 `format!("v{}", count + 1)` → `format!("v{}", count)` |
 | 7 | `a_version_with_neither_body_nor_spec_is_refused` | 删掉 `create` 里 `if body.is_empty() && parsed.is_empty() { return Err(...) }` 整块 |
 | 8 | `activating_a_version_deactivates_the_other_one` | 删掉 `activate` 里第一条 `UPDATE ... SET is_active = 0 WHERE ip_id = ?1` |
@@ -929,6 +929,13 @@ cd src-tauri && cargo test -j 1 prompt_version
 | 10 | `a_version_with_a_broken_spec_cannot_be_activated` | 删掉 `activate` 里的 `parse_spec(v.spec.as_deref())?;` |
 
 **第 3、4 条为什么必须都在**：两条都指向 `parse_spec` 的同一处，但它们钉的是**两件不同的事**——第 3 条钉「不是合法 JSON 要报错」，第 4 条钉「键名拼错要报错」。只改一处（例如只把 `from_str` 换成默认值）只能抓住其中一条。
+
+**第 5 条为什么不能写成「删掉 `#[serde(default)]`」**：**serde 本来就把 `Option<T>` 字段当可缺失**——
+字段没写时，serde 直接给 `None`，**那个标注是多余的**。
+所以「删掉它」是个**空变异**：改完测试照样全绿，等于什么都没验。
+（这不代表 `#[serde(default)]` 有害——它留着是保险，但**它扛不住任何变异**。）
+要让「缺字段 = 报错」真的生效，只能让字段**不再是可缺失的**：
+换成 `#[serde(deserialize_with = "...")]`，缺字段就会报错。
 
 **第 9 条为什么那样设计**：只断言「另一个人设的版本没生效」是**抓不住 bug** 的（它本来就没生效过）。所以那条用例是**先让甲生效、再启用乙**，然后断言**甲仍然生效**——去掉人设过滤的变异才会被抓住。
 
