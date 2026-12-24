@@ -396,11 +396,15 @@ mod tests {
     /// 剥完剩下的才是纯 JSON。
     ///
     /// **顺带把两个边界钉住**：
-    /// - **只有一个 ``` **（模型只吐半个围栏）→ **原样返回整段**，**不许 panic**；
-    /// - **围栏内容里没有换行**（```[1,2]```）→ 也照样剥成 `[1,2]`。
+    /// - **只有一个 ``` **（模型只吐半个围栏）→ **照样抠得出数组**（围栏不切）；
+    /// - **围栏内容里没有换行**（```[1,2]```）→ 也照样抠出 `[1,2]`。
     ///
     /// **剥围栏的公共件在 `domain::llm_json` 里**，它自己的用例也在那儿；
     /// 这里走本模块用得上的 `extract_json_array` 看结果。
+    ///
+    /// **「半个围栏不许 panic」那条由 `domain::llm_json` 的
+    /// `a_half_fence_is_not_cut` 与 `overlapping_fences_are_not_cut` 钉着**——
+    /// 那两条直接调 `strip_fence`，钉的是「剥围栏」本身，不是「抠数组」。
     #[test]
     fn the_language_name_in_the_fence_is_stripped() {
         assert_eq!(
@@ -411,7 +415,7 @@ mod tests {
             extract_json_array("```JSON\n[{\"id\": 7}]\n```").as_deref(),
             Some("[{\"id\": 7}]")
         );
-        // **只有半个围栏**——原样返回，不切（切了会 panic）。
+        // **只有半个围栏**——照样抠得出数组（围栏不切，切了会 panic）。
         assert_eq!(
             extract_json_array("```json\n[{\"id\": 7}]").as_deref(),
             Some("[{\"id\": 7}]")

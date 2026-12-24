@@ -36,8 +36,8 @@ fn strip_fence(text: &str) -> &str {
     let inner = &trimmed[first + 3..last];
     // 围栏后面可能跟着语言名（```json / ```JSON）。
     // **只去空格与制表符，换行不去**：换行是「语言名那一行」与「内容第一行」的分界，
-    // 一起去掉就分不出来了——```\n[1]``` 这种**没有语言名**的围栏
-    // 会把内容那一行也当成语言名丢掉，抠出来是空串。
+    // 一起去掉就分不出来了——```\n[1]``` 这种**没有语言名**的围栏，
+    // 内容那一行**不是**语言名，要靠下面那道判据保住，不能靠「吃掉换行」来区分。
     let inner = inner.trim_start_matches([' ', '\t']);
     match inner.find('\n') {
         Some(i) => {
@@ -58,6 +58,10 @@ fn strip_fence(text: &str) -> &str {
 ///
 /// **判据**：全是 ASCII 字母数字或 `+ - _ .`。
 /// 中文、JSON 的括号与引号都**不算**——那些是**内容**，不是语言名。
+///
+/// **判据不必完美**：像 `c#`、`text/x-python` 这种判不出来，
+/// 后果只是**多留一行文字**——语言名里不会有方括号，
+/// 区间端点不受影响，抠出来的 JSON 照样是对的。
 fn looks_like_a_language_name(head: &str) -> bool {
     !head.is_empty()
         && head
@@ -72,6 +76,7 @@ fn looks_like_a_language_name(head: &str) -> bool {
 ///
 /// **已知边界**：模型正文里若在 JSON **之前或之后**写了带方括号的闲话
 /// （例如「详见 [注]」），区间会被那个括号带偏，抠出来的东西不是合法 JSON。
+/// **围栏里的闲话同样算正文**——第一行只有「像语言名」时才会被剥掉。
 /// **本任务不改这条规则**（总览计划书里已登记为推迟项）。
 pub fn extract_json_array(raw: &str) -> Option<String> {
     let text = strip_fence(raw);
@@ -141,6 +146,14 @@ mod tests {
     #[test]
     fn a_first_line_that_is_not_a_language_name_is_kept() {
         assert_eq!(strip_fence("```[1, 2,\n3]```"), "[1, 2,\n3]");
+    }
+
+    /// **第一行是 `{` 时也是内容，不许丢**——
+    /// 那是对象的第一行（`{` 不在语言名的判据里）。
+    /// 丢了会把对象截成 `"a":1}`——**那不是合法 JSON**。
+    #[test]
+    fn a_fence_whose_content_starts_with_a_brace_keeps_its_content() {
+        assert_eq!(strip_fence("```{\n\"a\":1}\n```"), "{\n\"a\":1}");
     }
 
     /// **围栏内容里没有换行**时也照样剥干净。
