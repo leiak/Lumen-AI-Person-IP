@@ -1,0 +1,4496 @@
+# S7 复盘摘要 + 提示词版本 + 切换 Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 让系统能**自我迭代**：跑一次复盘，把周期内的发布数据与评论标签交给轻量模型，产出一份「下一轮该怎么写」的反馈指令；把这份指令存成**提示词版本**，人工确认后启用；随时**切回旧版本**。验收：**反馈指令实际改变下一批文章写法，可回滚**。
+
+**Architecture:** 沿用四层单向依赖（渲染层 → 命令层 → 领域层 → 基础层）。领域层新增三个模块：`domain/llm_json.rs`（从模型输出里抠 JSON 的公共件）、`domain/prompt_version.rs`（版本 CRUD + spec 解析 + 激活）、`domain/feedback.rs`（周期统计 + 复盘提示词 + 解析 + 落库）；命令层新增 `commands/prompt.rs`（3 个命令）与 `commands/feedback.rs`（2 个命令）。**表结构不动**——`001_init.sql` 里已经有 `prompt_version` / `feedback_digest` 两张表，`article.prompt_id` 那一列也已经在。
+
+**Tech Stack:** Rust 2024（rusqlite 0.43 + r2d2 0.8、reqwest 0.13、chrono 0.4、serde_json）+ Tauri 2.13；Vue 3.5 + TS 6 + Naive UI 2.45 + Pinia 4 + vitest 5.1（`environment: 'node'`，**不写组件测试**）。**本切片不新增任何依赖**（`chrono` / `serde_json` 已在 `Cargo.toml` 里）。
+
+---
+
+## 一、本切片已定的决策（不要再讨论，也不要改）
+
+| 决策 | 结论 |
+|---|---|
+| 表结构 | **不动**。`001_init.sql:37-46` 已有 `prompt_version`（`version` / `body` / `spec` / `is_active`），`:133-144` 已有 `feedback_digest`（`period` / `summary` / `directives` / `top_topics` / `bad_topics`），`article.prompt_id`（`:84`）也已有。**不写迁移** |
+| 复盘的**周期**口径 | **一段日期区间**，写成 `YYYY-MM-DD~YYYY-MM-DD`（例：`2026-12-18~2026-12-24`）。界面给「最近 7 天」「最近 30 天」两个快捷值，用户也能手改。**不是 ISO 周**——周号对用户没有直观的含义，而区间能一眼看懂「复盘的是哪几天」 |
+| 周期里算哪些记录 | 按 `publish_record.published_at` 的**日期部分**落在区间内（`substr(published_at,1,10) BETWEEN 起 AND 止`）。**用日期部分而不是整串比较**：整串比较时 `2026-12-24 10:00:00 > '2026-12-24'`，**区间最后一天会被整段漏掉** |
+| 老库里格式不对的发布时间 | **管不了**。`2026/12/20` 这种老格式的 `substr` 出来还是 `2026/12/20`，比不过 `2026-12-20` → **静默落选**。这是总览计划书里已登记的推迟项「老库里已有的自由文本发布时间没清洗」，**本切片不做**（那是一次独立的存量清洗） |
+| 复盘的**输入** | **Rust 侧先算好统计**，模型只做**解读**——模型不负责算数（它会把 3 篇说成「很多篇」）。统计口径：发布条数、总阅读/点赞/收藏/转发/涨粉、评论条数、评论三组标签的分布、阅读最高的三篇 |
+| 复盘用哪个模型 | **轻量模型**（`settings.llm_light`）。复盘是归纳任务，用主模型是浪费 |
+| 复盘算不算进每日的模型调用上限 | **算**。与整篇生成、平台改写、评论打标**共用同一个计数桶**（`generate_article`）——不然用户点几次「生成复盘」就把当天的额度用光了 |
+| **额度什么时候扣** | **发模型请求之前**才扣。与评论打标**不一样**：打标是「先扣额度、再看有没有待打标的评论」（见 `commands/comment.rs` 的注释），而复盘的「这个周期没有发布记录」是**查库就能知道**的——**不查模型就别扣额度**。所以复盘的顺序是「解析周期 → 查统计 → 没数据就报错（不扣额度）→ 扣额度 → 调模型」 |
+| 复盘的**输出** | 一条 `feedback_digest`：`summary`（整体情况）、`directives`（给下一轮写作的自然语言指令）、`top_topics`（表现好的话题）、`bad_topics`（表现差的话题）。`top_topics` / `bad_topics` 在 Rust 模型里是 `Option<Vec<String>>`，**库里存 JSON 数组文本**（列是 TEXT） |
+| 同一个周期重跑 | **覆盖**（`ON CONFLICT(ip_id, period) DO UPDATE`）。唯一索引 `idx_digest_ip_period` 是 `(ip_id, period)` |
+| 覆盖时 `created_at` | **不动**。它是「这行第一次建的时间」，不是「最后一次复盘的时间」。`feedback_digest` **没有 `updated_at` 列**，加一列要写迁移 006——**本切片不做**，登记成推迟项 |
+| 提示词版本的 **`spec`** 是什么 | **JSON 文本**，形如 `{"wordRange": "1200-2000 字", "structure": "标题 + 3-5 个小节 + 结尾互动段"}`。**由前端用两个输入框拼出来**（`JSON.stringify`），用户**不写 JSON** |
+| `spec` 解析失败 | **报错，不许静默退回默认值**。`domain/prompt.rs` 的注释早就写明了这个担心（「用户改了提示词版本却看不到任何变化，且没有任何测试会红」）——所以解析失败时**创建与启用都要拒绝**，并把原因记进 `tracing` |
+| `spec` 里**没写的字段** | 用默认值（`DEFAULT_WORD_RANGE` / `DEFAULT_STRUCTURE`）。**字段没写 ≠ 写错了**：前者是明示的默认，后者是错误，必须分开 |
+| `spec` 里**写错的键名** | **报错**（`deny_unknown_fields`）。`wordrange` 这种拼错若被放过，用户改了参数却什么都没发生——与「解析失败」同一类错误 |
+| 版本的 **`body`** | 自然语言指令（人话），接进提示词的 `[历史]` 段。**空 body 允许**（那种版本只改参数）——但 body 与 spec 都空时**拒绝创建** |
+| 版本的**名字** | 自动生成 `v1` / `v2`……（该人设下已有版本数 + 1）。界面上另显示创建时间，排序按 id |
+| **同时只有一个生效版本** | 激活时在一个**事务**里先把该人设的所有版本置 0、再把目标置 1。不靠应用层自觉 |
+| 版本能不能删 | **不能**（本切片不实现删除）。要删得先想清楚「删掉正在用的版本会怎样」——登记成推迟项 |
+| 提示词**怎么接生效版本** | `[约束]` 段的**字数区间**与**结构**由生效版本的 `spec` 覆盖；`[历史]` 段在「上一周期反馈指令」**下面多一行**「生效版本指令：{body}」。**四段不变**——S1 的人设页预览是四段，不能因为 S7 变成五段 |
+| `[历史]` 段的**两行**分别是什么 | 第一行「上一周期反馈指令」= **最近一条复盘**的 `directives`（**自动**更新，复盘一跑下一批就变）；第二行「生效版本指令」= **生效版本**的 `body`（**手动**切换，可回滚）。**两行都是真的**：复盘给的是「这一周期的观察」，版本给的是「当前生效的写法」 |
+| 生成时用哪一版 | `generate_article` 的入参多一个 `prompt_id`（可选）。**不传就用该人设的生效版本**；传了就用那一版（校验它属于该人设）。用哪一版**记进 `article.prompt_id`** |
+| 生成路径要不要改签名 | **不改** `build_draft` / `store_generated` 的签名（那两个有 8 处测试在调）。改成在命令层拿到 `draft` 之后**直接写 `draft.prompt_id`**，再插库 |
+| `preview_prompt` 怎么办 | 命令**多收一个 `version` 参数**（整个 `PromptVersion` 对象），`domain::prompt::build` 仍然是**纯函数**（不碰数据库）。前端把生效版本传进去——人设页的预览因此能显示「生效版本指令」那一行 |
+| 前端放在哪 | **设置页**（设计文档 §7.1 明写「`/settings`：……**提示词版本管理与切换**」）。复盘摘要也放设置页——它与版本是一件事的两半（复盘产出指令，版本承载指令） |
+| 设置页怎么知道是哪个人设 | 用 `src/stores/ip.ts` 的 `currentId`（全局「当前选中的人设」）。挂载时 `await ip.loadIps()` + `await ip.ensureSelected()`，与素材库页、发布管理页**同一口径** |
+| 前端组件测试 | **不写**（全局约定：vitest 是 `environment: 'node'`，jsdom 在本机装不上）。界面**只能靠真机点** |
+
+---
+
+## 二、本切片要消掉的既有技术债（总览计划书推迟项登记里挂在 S7 名下的）
+
+总览计划书「推迟项登记（别忘）」里**没有**挂在 S7 名下的条目——S7 本身是总览计划书里 S7 那一行要交付的内容。
+
+**但有三个「下一个动……」的推迟项正好落在本切片的地盘上，本切片顺手做掉两条**（做完要在总览计划书里把「挂在」那一列改掉）：
+
+| 债 | 挂在 | 处置 | 任务 |
+|---|---|---|---|
+| 「只去首尾换行」这条规则**写了两遍**，将来会悄悄漂（`domain/rewrite.rs` 的 `trim_blank_edges` 与 `domain/generate.rs` 的 `split_title_content` 里那句） | 下一个动改写/生成路径的切片 | **本切片不做**：那是改写路径，与 S7 无关。登记项保持原样 | — |
+| 选区改写路径上还有**同类**的 trim 在吃行尾空格 | 下一个动选区改写的切片 | **本切片不做**：同上 | — |
+| `JOB_GENERATE` / `JOB_REWRITE` / `BUDGET_USAGE_LABEL` 三个常量的归属（住在 `commands/article.rs` 与 `commands/rewrite.rs`，按 Task 8 立的依赖方向该住 `commands/job.rs`） | 下一个动命令层依赖方向的切片 | **本切片不做**：搬常量要改 `tests/generate_pipeline.rs` 与 `tests/stream_contract.rs` 两处**契约**，与 S7 无关 | — |
+
+**本切片新登记的推迟项**登记在 **Task 10 Step 5** 的推迟项表里。
+
+---
+
+## 三、全局约定（本切片所有任务都遵守）
+
+1. **注释与文案里不许出现「IP」二字**（例外：`ip_id` / `ipId` / `ip_profile` / `IPC` / `IpProfile` 等标识符与技术术语，以及产品名「个人IP内容闭环系统」）。**检测「IP」的那条护栏测试里出现「IP」是允许的**。
+2. **错误文案用半角冒号「: 」，进度文案用全角「：」**；一条消息里不许两种冒号并存；**进度文案不嵌错误文案**；**中性/成功提示不用半角冒号**。**英文原文只进 `tracing` 日志，不进用户可见文案**。
+3. **SQL 只出现在 `domain/<实体>.rs`**（**测试里也不许直接写 SQL**——造数 SQL 归 `domain/test_support.rs`）；`domain/**` **不许** `use tauri::`。
+   - 本切片的业务 SQL 归 `domain/prompt_version.rs` 与 `domain/feedback.rs`；
+   - **造数**用 `domain::test_support` 的函数。**若 `test_support.rs` 里缺造 `prompt_version` / `feedback_digest` 的函数，本切片加**（加在 `test_support.rs` 里，不许在测试文件里写裸 SQL）。
+   - **例外**：`infra/db.rs` 是数据库基建层，它**自己**的测试里用 SQL 是本分。
+4. **插 SQL 不写 `created_at` / `updated_at`**（UPDATE 必须显式写 `updated_at`——本切片没有需要 UPDATE 时间戳的表）。
+5. **只用 pnpm**；`vue-tsc` 用 `pnpm exec vue-tsc --noEmit`；vitest 是 `environment: 'node'` → **不许写组件测试**。
+6. **`cargo fmt` 不是门禁**；`cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings` 退出码必须 0。
+7. **变异测试是硬门禁**：每条新测试都要做一次变异验证（改坏生产代码 → 那条测试必须红 → **用 `cp` 备份还原**，**不许 `git checkout --`** → 还原后绿）。**不许删断言让测试变绿**。
+   - **还原必须用 `cp`，不许用保留 mtime 的写法**（`cp -p` / Python 的 `shutil.copy2`）：那会把备份文件的**旧 mtime** 一起带回来，cargo 认为「文件比上次编译记录还旧 = 没改过」→ **拿变异后的旧二进制跑测试** → 还原后的「绿检」是**假绿**。用 `cp`（当前 mtime）还原，cargo 才会重编。
+   - **每次改坏生产代码，都要确认 cargo 输出里有 `Compiling ip-desk v0.1.0`** 再看测试结果——只有 `Finished` 没有 `Compiling`，说明跑的是旧二进制，测试会**假绿**。还原后同样要确认**重新编过**。
+8. Git Bash 里跑任何 cargo 命令前先 `export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"`，并加 `-j 1`（**`-j 1` 必须写在 `--` 前面**）。**一次只跑一个 cargo。**
+9. **一个实现者同时只能跑一个**（共享工作区，避免 `git add` → `index.lock` 竞争）；**审查者只读且禁跑 cargo**；**绝不让审查者建 git worktree**。
+10. 计划文档的**代码块**必须与仓库文件逐字一致：`python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s7-digest-prompt.md --check` 退出码 0。**只有 `Create:` 标记的文件参与自动同步**（写模式是**计划 ← 仓库**，仓库是唯一真相）；`Modify:` 文件的代码块**不会**自动同步（需手工保持一致）。
+    - **标记的写法有讲究**：同步工具认的是 `- Create: \`路径\`` / `- Modify: \`路径\`` ——**前面那个 `- ` 必须有**。光秃秃一行 `Create: \`路径\``（没有 `- `）**工具认不出来**，代码块会挂到**上一个**标记头上，归属就错了。
+    - **每个 `Create:` 文件只有**紧跟其后的第一块**参与同步**——那一块必须是**整个文件**（实现 + `mod tests` 一起），且**首行与仓库文件首行一致**。后面再出现的同路径代码块一律跳过（那是局部片段，整文件替换会把它们抹掉）。
+11. **迁移文件里不许写 `BEGIN` / `COMMIT`**——本切片**不写迁移**。
+12. **任务体（`run_*_job`）不许出现 `tauri::` 符号**——要用 `tokio::task::spawn_blocking`（只有命令层才用 `tauri::async_runtime::spawn_blocking`）。
+13. **API Key 只进系统钥匙串**，明文永不回前端；**不许把凭证写进命令行**。
+14. **提交时用显式路径 `git add <file>`**，不许 `git add -A`（`target_review/` 是复审者的草稿目录，**不许 add**；实现者的 `src-tauri/.mut/` 变异备份目录也不许 add）。**提交信息不许直接用中文命令行参数**——Git Bash 的 cp936 会把它弄坏：写进 UTF-8 文件后用 `git commit -F <file>`。
+
+---
+
+## 四、文件地图
+
+| 文件 | 动作 | 职责 |
+|---|---|---|
+| `src-tauri/src/domain/llm_json.rs` | Create | 从模型输出里抠 JSON 的公共件（剥围栏 + 抠数组 + 抠对象） |
+| `src-tauri/src/domain/prompt_version.rs` | Create | `spec` 解析、版本 CRUD、激活（唯一生效）、取生效版本 |
+| `src-tauri/src/domain/feedback.rs` | Create | 周期解析、周期统计、复盘提示词、结果解析、落库（upsert） |
+| `src-tauri/src/domain/comment_tag.rs` | Modify | `extract_json_array` 与 `strip_fence` 搬去 `llm_json`（**行为不变**） |
+| `src-tauri/src/domain/prompt.rs` | Modify | `PromptOptions` 加三个字段；`[约束]` 段可被覆盖；`[历史]` 段多一行版本指令 |
+| `src-tauri/src/domain/mod.rs` | Modify | 加 3 个 `pub mod` |
+| `src-tauri/src/domain/test_support.rs` | Modify | 加造 `prompt_version` / `feedback_digest` 的函数 |
+| `src-tauri/src/models.rs` | Modify | `FeedbackDigest.top_topics` / `bad_topics` 改成 `Option<Vec<String>>` |
+| `src-tauri/src/commands/feedback.rs` | Create | 2 个命令（生成复盘 / 复盘历史） |
+| `src-tauri/src/commands/prompt.rs` | Create | 3 个命令（版本列表 / 新建版本 / 启用版本） |
+| `src-tauri/src/commands/mod.rs` | Modify | 加 2 个 `pub mod` |
+| `src-tauri/src/commands/article.rs` | Modify | `generate_article` 加 `prompt_id` 参数；取生效版本；`Target::NewArticle` 加 `prompt_id`；`draft.prompt_id` 落库 |
+| `src-tauri/src/commands/ip.rs` | Modify | `preview_prompt` 加 `version` 参数 |
+| `src-tauri/src/lib.rs` | Modify | 注册 5 个新命令 |
+| `src-tauri/tests/prompt_commands.rs` | Create | 5 个命令的 IPC 契约测试 |
+| `src/types/models.ts` | Modify | 加 `FeedbackDigest` / `PromptVersion` |
+| `src/api/prompt.ts` | Create | 3 个 invoke 封装 |
+| `src/api/feedback.ts` | Create | 2 个 invoke 封装 |
+| `src/api/__tests__/prompt.test.ts` | Create | 前端 invoke 的载荷形状 |
+| `src/api/__tests__/feedback.test.ts` | Create | 前端 invoke 的载荷形状 |
+| `src/stores/prompt.ts` | Create | 提示词版本的状态 |
+| `src/stores/feedback.ts` | Create | 复盘摘要的状态 |
+| `src/stores/__tests__/prompt.test.ts` | Create | 版本 store 的测试 |
+| `src/stores/__tests__/feedback.test.ts` | Create | 复盘 store 的测试 |
+| `src/pages/Settings.vue` | Modify | 新增「复盘摘要」与「提示词版本」两个区块 |
+| `src/pages/IpProfile.vue` | Modify | 预览接上生效版本与最近一条复盘指令 |
+| `src/pages/Studio.vue` | Modify | 文章列表显示「用的哪个版本」 |
+
+---
+
+## 五、任务清单
+
+| Task | 内容 | 依赖 |
+|---|---|---|
+| 1 | `domain/llm_json.rs`：抠 JSON 的公共件 | — |
+| 2 | `domain/prompt_version.rs`：`spec` 解析 + 版本 CRUD + 激活 | — |
+| 3 | `domain/feedback.rs`：周期统计 + 复盘提示词 + 解析 + 落库 | 1 |
+| 4 | `commands/prompt.rs` + `commands/feedback.rs`：5 个命令 + 注册 | 2、3 |
+| 5 | 生成链路接生效版本（`prompt::build` / `generate_article` / `article.prompt_id` / `preview_prompt`） | 2、3 |
+| 6 | IPC 契约测试（Rust）+ 前端 api 层测试 | 4、5 |
+| 7 | 前端 API + 类型 | 6 |
+| 8 | 前端 store（prompt / feedback）+ 测试 | 7 |
+| 9 | 设置页 + 人设页 + 创作台 | 8 |
+| 10 | 验收：门禁 + 真机 + 更新总览与推迟项登记 | 1–9 |
+
+**执行顺序就是编号顺序**：1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10。
+
+**为什么 Task 3 排在 Task 4 前面**：`commands/feedback.rs` 要用 `domain::feedback` 的函数。
+
+---
+
+## Task 1：`domain/llm_json.rs` —— 抠 JSON 的公共件
+
+**Files:**
+- Create: `src-tauri/src/domain/llm_json.rs`
+- Modify: `src-tauri/src/domain/comment_tag.rs`
+- Modify: `src-tauri/src/domain/mod.rs`
+
+**为什么要单独一个模块**：S6 的 `domain/comment_tag.rs` 里有 `strip_fence` 与 `extract_json_array`，S7 的复盘摘要要抠的是 **JSON 对象**（不是数组）。抄一份会漂，搬过去又会让 `comment_tag.rs` 的测试跟着改。**搬**：两个函数**原样**搬进新模块，`comment_tag.rs` 改成调用新模块的。**行为一个字都不改**——`extract_json_array` 那个「模型正文里有方括号会被带偏」的已知问题**本切片不修**（那是总览计划书里挂在「下一个动评论打标的切片」的推迟项）。
+
+- [ ] **Step 1：写新模块（连测试一起）**
+
+建 `src-tauri/src/domain/llm_json.rs`：
+
+```rust
+//! 从模型输出里抠 JSON 的公共件。
+//!
+//! **模型客户端只有流式一种形态**（`infra/llm.rs` 的 `TextGenerator`），
+//! 没有「让模型直接吐 JSON」的开关——所以拿到的永远是一整段文本，
+//! **自己从里面抠出 JSON**。
+//!
+//! **模型爱在 JSON 外面套一层 ``` 围栏**，还爱加一句「好的，这是结果：」——
+//! 所以先剥围栏，再按括号找区间。
+//!
+//! **抠不到就返回 `None`**：调用方据此报错，
+//! **不拿半截文本去解析**（那样报出来的是「JSON 不合法」，而真相是「压根没有 JSON」）。
+
+/// 去掉 ``` 围栏。
+///
+/// **连语言名与首尾空白一起剥掉**：```json\n[...]\n``` → `[...]`。
+///
+/// **只有一个 ``` 时，去掉首尾空白后整段返回**——模型只吐半个围栏是很常见的输出，
+/// 那时**不能去切**（`first == last` 时切出来的区间起止颠倒，**会 panic**）。
+pub fn strip_fence(text: &str) -> &str {
+    let trimmed = text.trim();
+    let Some(first) = trimmed.find("```") else {
+        return trimmed;
+    };
+    let Some(last) = trimmed.rfind("```") else {
+        return trimmed;
+    };
+    if last <= first {
+        return trimmed;
+    }
+    let inner = &trimmed[first + 3..last];
+    // 围栏后面可能跟着语言名（```json / ```JSON）。
+    let inner = inner.trim_start();
+    match inner.find('\n') {
+        Some(i) => inner[i..].trim(),
+        None => inner.trim(),
+    }
+}
+
+/// 抠出 JSON **数组**的文本（第一个 `[` 到最后一个 `]`）。
+///
+/// **模型常在 JSON 外面套一层 ``` 围栏**，还爱加一句「好的，这是结果：」。
+/// 所以这里先去掉围栏，再取**第一个 `[` 到最后一个 `]`** 之间那一段。
+///
+/// **已知边界**：模型正文里若在 JSON 之前先写了带方括号的说明，
+/// 区间会从那个 `[` 起算，抠出来的东西不是合法 JSON。
+/// **本切片不改这条规则**（总览计划书里已登记为推迟项）。
+pub fn extract_json_array(raw: &str) -> Option<String> {
+    let text = strip_fence(raw);
+    let start = text.find('[')?;
+    let end = text.rfind(']')?;
+    if end <= start {
+        return None;
+    }
+    Some(text[start..=end].to_string())
+}
+
+/// 抠出 JSON **对象**的文本（第一个 `{` 到最后一个 `}`）。
+///
+/// 与 [`extract_json_array`] 同一套思路，区别只在括号种类。
+pub fn extract_json_object(raw: &str) -> Option<String> {
+    let text = strip_fence(raw);
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    Some(text[start..=end].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 剥掉围栏与语言名() {
+        assert_eq!(strip_fence("```json\n[1]\n```"), "[1]");
+        assert_eq!(strip_fence("```\n[1]\n```"), "[1]");
+    }
+
+    #[test]
+    fn 没有围栏时原样返回() {
+        assert_eq!(strip_fence("  [1]  "), "[1]");
+    }
+
+    #[test]
+    fn 半个围栏不切() {
+        // **不能 panic**：只有一个 ``` 时切出来的区间起止颠倒。
+        assert_eq!(strip_fence("```json\n[1]"), "```json\n[1]");
+    }
+
+    #[test]
+    fn 抠出数组() {
+        let raw = "好的，这是结果：\n```json\n[{\"id\": 1}]\n```";
+        assert_eq!(extract_json_array(raw).as_deref(), Some("[{\"id\": 1}]"));
+    }
+
+    #[test]
+    fn 抠不到数组时给None() {
+        assert!(extract_json_array("模型只说了一句话").is_none());
+    }
+
+    #[test]
+    fn 抠出对象() {
+        let raw = "```json\n{\"summary\": \"还行\"}\n```";
+        assert_eq!(
+            extract_json_object(raw).as_deref(),
+            Some("{\"summary\": \"还行\"}")
+        );
+    }
+
+    #[test]
+    fn 抠不到对象时给None() {
+        assert!(extract_json_object("模型只说了一句话").is_none());
+    }
+}
+```
+
+- [ ] **Step 2：在 `domain/mod.rs` 里加模块声明**
+
+`src-tauri/src/domain/mod.rs` 里加（**按字母序插到 `ip_profile` 之后**）：
+
+```rust
+pub mod llm_json;
+```
+
+- [ ] **Step 3：把 `comment_tag.rs` 里的两个函数换成调用新模块**
+
+`src-tauri/src/domain/comment_tag.rs`：
+
+1. 删掉 `pub fn extract_json_array`（`:64-76`）与 `fn strip_fence`（`:78-102`）这两个函数；
+2. 在文件顶部的 `use` 里加 `use crate::domain::llm_json::extract_json_array;`；
+3. `mod tests` 里那几条调用 `extract_json_array(...)` 的用例**不用改**（`use super::*` 会带进新 import 的名字）。
+
+改完 `cargo test` 必须**全绿**——**这三条用例的断言一个字都不许动**（它们是「搬过去之后行为没变」的证据）。
+
+- [ ] **Step 4：跑测试**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cd src-tauri && cargo test -j 1 llm_json
+```
+
+期望：7 条新用例全绿；再跑 `cargo test -j 1 comment_tag` 确认搬动没打破评论打标的用例。
+
+- [ ] **Step 5：变异验证**
+
+把 `extract_json_object` 里的 `text.rfind('}')` 改成 `text.find('}')`（这样「JSON 后面还有别的文字」就抠不出来了）：
+
+- 至少有一条新用例必须红；
+- 还原用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
+
+- [ ] **Step 6：提交**
+
+```bash
+git add src-tauri/src/domain/llm_json.rs src-tauri/src/domain/comment_tag.rs src-tauri/src/domain/mod.rs
+```
+
+提交信息写进 UTF-8 文件后 `git commit -F <file>`：
+
+```
+refactor(domain): 抠 JSON 的公共件收进 llm_json 模块
+```
+
+---
+
+## Task 2：`domain/prompt_version.rs` —— `spec` 解析 + 版本 CRUD + 激活
+
+**Files:**
+- Create: `src-tauri/src/domain/prompt_version.rs`
+- Modify: `src-tauri/src/domain/mod.rs`
+- Modify: `src-tauri/src/domain/test_support.rs`
+
+- [ ] **Step 1：写 `domain/prompt_version.rs`（连测试一起）**
+
+```rust
+//! 提示词版本：一套**生效的写作指令**，可切换、可回滚。
+//!
+//! **版本里存两样东西**：
+//! - `body`：自然语言指令（接进提示词的 `[历史]` 段）；
+//! - `spec`：结构化参数（字数区间、结构模板），**JSON 文本**。
+//!
+//! **`spec` 解析失败必须报错，不许静默退回默认值**——
+//! `domain/prompt.rs` 的注释早就写明了这个担心：
+//! 「用户改了提示词版本却看不到任何变化，且没有任何测试会红」。
+//!
+//! **同时只有一个生效版本**：激活时在一个事务里
+//! 先把该人设的所有版本置 0、再把目标置 1——不靠应用层自觉。
+
+use rusqlite::Connection;
+
+use crate::infra::db::DbConn;
+use crate::models::PromptVersion;
+
+/// 版本的**结构化参数**。
+///
+/// **键名用 camelCase**：前端用 `JSON.stringify` 拼出来，与实体模型的口径一致。
+///
+/// **`deny_unknown_fields`**：键名拼错（`wordrange`）必须报错——
+/// 放过它的话，用户改了参数却什么都没发生，且没有任何测试会红。
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PromptSpec {
+    /// 字数区间（如「1200-2000 字」）。`None` = 用默认值。
+    #[serde(default)]
+    pub word_range: Option<String>,
+    /// 结构模板（如「标题 + 3-5 个小节 + 结尾互动段」）。`None` = 用默认值。
+    #[serde(default)]
+    pub structure: Option<String>,
+}
+
+impl PromptSpec {
+    /// 这个 spec **有没有**给出任何一项参数。
+    ///
+    /// **「没给」不等于「给错了」**：字段没写 = 用默认值（由 `domain::prompt` 决定）；
+    /// 字段写错了 = 解析阶段就报错。两件事不许混。
+    pub fn is_empty(&self) -> bool {
+        self.word_range.is_none() && self.structure.is_none()
+    }
+}
+
+/// 解析 `spec` 文本。
+///
+/// **空 / 没有这一列 → 空的 spec**（两个字段都 `None`，用默认值）。
+///
+/// **不是合法 JSON → 报错**（不许静默退回默认）。
+/// **英文原文只进 `tracing`**，用户看到的是一句中文。
+pub fn parse_spec(raw: Option<&str>) -> Result<PromptSpec, String> {
+    let Some(text) = raw else {
+        return Ok(PromptSpec::default());
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(PromptSpec::default());
+    }
+    serde_json::from_str::<PromptSpec>(trimmed).map_err(|e| {
+        tracing::warn!(error = %e, "解析提示词版本参数失败");
+        "提示词版本的参数格式不对: 请检查是不是合法的 JSON".to_string()
+    })
+}
+
+/// 列出这个人设下的所有版本（**按 id 升序**——`v1` 在前）。
+pub fn list(conn: &DbConn, ip_id: i64) -> Result<Vec<PromptVersion>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, ip_id, version, body, spec, is_active, created_at
+             FROM prompt_version WHERE ip_id = ?1 ORDER BY id ASC",
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "准备查询提示词版本失败");
+            "读取提示词版本失败".to_string()
+        })?;
+    let rows = stmt
+        .query_map([ip_id], |row| {
+            Ok(PromptVersion {
+                id: row.get(0)?,
+                ip_id: row.get(1)?,
+                version: row.get(2)?,
+                body: row.get(3)?,
+                spec: row.get(4)?,
+                is_active: row.get::<_, i64>(5)? != 0,
+                created_at: row.get(6)?,
+            })
+        })
+        .map_err(|e| {
+            tracing::error!(error = %e, "查询提示词版本失败");
+            "读取提示词版本失败".to_string()
+        })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| {
+            tracing::error!(error = %e, "读取提示词版本的一行失败");
+            "读取提示词版本失败".to_string()
+        })?);
+    }
+    Ok(out)
+}
+
+/// 读一个版本。**不存在就报错**（不返回 `None`）。
+pub fn get(conn: &DbConn, id: i64) -> Result<PromptVersion, String> {
+    let v = conn
+        .query_row(
+            "SELECT id, ip_id, version, body, spec, is_active, created_at
+             FROM prompt_version WHERE id = ?1",
+            [id],
+            |row| {
+                Ok(PromptVersion {
+                    id: row.get(0)?,
+                    ip_id: row.get(1)?,
+                    version: row.get(2)?,
+                    body: row.get(3)?,
+                    spec: row.get(4)?,
+                    is_active: row.get::<_, i64>(5)? != 0,
+                    created_at: row.get(6)?,
+                })
+            },
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "读取提示词版本失败");
+            "提示词版本不存在".to_string()
+        })?;
+    Ok(v)
+}
+
+/// 这个人设**当前生效**的版本。**没有就返回 `None`**（不是错误）。
+pub fn active(conn: &DbConn, ip_id: i64) -> Result<Option<PromptVersion>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, ip_id, version, body, spec, is_active, created_at
+             FROM prompt_version WHERE ip_id = ?1 AND is_active = 1 ORDER BY id ASC LIMIT 1",
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "准备查询生效版本失败");
+            "读取生效的提示词版本失败".to_string()
+        })?;
+    let mut rows = stmt
+        .query_map([ip_id], |row| {
+            Ok(PromptVersion {
+                id: row.get(0)?,
+                ip_id: row.get(1)?,
+                version: row.get(2)?,
+                body: row.get(3)?,
+                spec: row.get(4)?,
+                is_active: row.get::<_, i64>(5)? != 0,
+                created_at: row.get(6)?,
+            })
+        })
+        .map_err(|e| {
+            tracing::error!(error = %e, "查询生效版本失败");
+            "读取生效的提示词版本失败".to_string()
+        })?;
+    match rows.next() {
+        Some(row) => Ok(Some(row.map_err(|e| {
+            tracing::error!(error = %e, "读取生效版本的一行失败");
+            "读取生效的提示词版本失败".to_string()
+        })?)),
+        None => Ok(None),
+    }
+}
+
+/// 新建一个版本（**不激活**——激活是另一件事，由人决定）。
+///
+/// **`spec` 先解析再插**：参数坏了就**不落库**，
+/// 否则库里会留下一条永远启用不了的版本。
+pub fn create(
+    conn: &DbConn,
+    ip_id: i64,
+    body: &str,
+    spec: Option<&str>,
+) -> Result<PromptVersion, String> {
+    let parsed = parse_spec(spec)?;
+    let body = body.trim().to_string();
+    if body.is_empty() && parsed.is_empty() {
+        return Err("提示词版本不能是空的: 请至少写一条指令或改一项参数".to_string());
+    }
+    // **版本名按已有数量顺延**：`v1`、`v2`……
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM prompt_version WHERE ip_id = ?1",
+            [ip_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "统计提示词版本数量失败");
+            "新建提示词版本失败".to_string()
+        })?;
+    let version = format!("v{}", count + 1);
+    // **不写 created_at**：交给 DB 的默认值填。
+    conn.execute(
+        "INSERT INTO prompt_version(ip_id, version, body, spec) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![ip_id, version, body, spec],
+    )
+    .map_err(|e| {
+        tracing::error!(error = %e, "写入提示词版本失败");
+        "新建提示词版本失败".to_string()
+    })?;
+    let id = conn.last_insert_rowid();
+    get(conn, id)
+}
+
+/// 启用一个版本（**同一个人设下，原来生效的那个自动失效**）。
+///
+/// **参数坏了的版本不许启用**——启用它等于让生成用一份「看不懂」的参数。
+pub fn activate(conn: &DbConn, id: i64) -> Result<PromptVersion, String> {
+    let v = get(conn, id)?;
+    parse_spec(v.spec.as_deref())?;
+    let tx = conn.unchecked_transaction().map_err(|e| {
+        tracing::error!(error = %e, "开启事务失败");
+        "启用提示词版本失败".to_string()
+    })?;
+    tx.execute(
+        "UPDATE prompt_version SET is_active = 0 WHERE ip_id = ?1",
+        [v.ip_id],
+    )
+    .map_err(|e| {
+        tracing::error!(error = %e, "把旧版本置为失效失败");
+        "启用提示词版本失败".to_string()
+    })?;
+    tx.execute(
+        "UPDATE prompt_version SET is_active = 1 WHERE id = ?1",
+        [v.id],
+    )
+    .map_err(|e| {
+        tracing::error!(error = %e, "启用提示词版本失败");
+        "启用提示词版本失败".to_string()
+    })?;
+    tx.commit().map_err(|e| {
+        tracing::error!(error = %e, "提交事务失败");
+        "启用提示词版本失败".to_string()
+    })?;
+    get(conn, v.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::infra::db::{conn, DbPool};
+    use crate::models::IpProfile;
+
+    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        (dir, pool)
+    }
+
+    fn seed_ip(pool: &DbPool) -> IpProfile {
+        crate::domain::ip_profile::save(pool, &IpProfile {
+            name: "测试".into(),
+            domain: "技术".into(),
+            persona: "写技术长文的人".into(),
+            ..Default::default()
+        })
+        .expect("建人设")
+    }
+
+    #[test]
+    fn 没有spec时解析出空的参数集() {
+        let spec = parse_spec(None).expect("解析");
+        assert!(spec.is_empty(), "没有 spec 时不该有任何参数");
+    }
+
+    #[test]
+    fn spec里给了参数就解析出来() {
+        let spec = parse_spec(Some(
+            r#"{"wordRange": "800 字", "structure": "只有开头"}"#,
+        ))
+        .expect("解析");
+        assert_eq!(spec.word_range.as_deref(), Some("800 字"));
+        assert_eq!(spec.structure.as_deref(), Some("只有开头"));
+        assert!(!spec.is_empty());
+    }
+
+    #[test]
+    fn spec不是合法JSON时报错() {
+        let err = parse_spec(Some("{这不是 JSON")).expect_err("应该报错");
+        assert!(err.contains("提示词版本的参数格式不对"));
+    }
+
+    #[test]
+    fn spec键名拼错时报错() {
+        // **拼错的键名必须报错**：放过它的话，用户改了参数却什么都没发生。
+        let err = parse_spec(Some(r#"{"wordrange": "800 字"}"#)).expect_err("应该报错");
+        assert!(err.contains("提示词版本的参数格式不对"));
+    }
+
+    #[test]
+    fn spec里只写一个字段时另一个是空的() {
+        let spec = parse_spec(Some(r#"{"wordRange": "800 字"}"#)).expect("解析");
+        assert_eq!(spec.word_range.as_deref(), Some("800 字"));
+        assert!(spec.structure.is_none(), "没写的字段是「没给」，不是「空串」");
+        assert!(!spec.is_empty());
+    }
+
+    #[test]
+    fn 新建版本默认不生效() {
+        let (dir, pool) = temp_pool();
+        let ip = seed_ip(&pool);
+        let c = conn(&pool).expect("取连接");
+        let v = create(&c, ip.id, "开头直接给结论", None).expect("新建");
+        assert!(!v.is_active);
+        assert_eq!(v.version, "v1");
+        assert!(v.created_at.is_some(), "创建时间应由数据库默认值填上");
+        drop(dir);
+    }
+
+    #[test]
+    fn body与spec都空时拒绝新建() {
+        let (dir, pool) = temp_pool();
+        let ip = seed_ip(&pool);
+        let c = conn(&pool).expect("取连接");
+        let err = create(&c, ip.id, "   ", None).expect_err("应该报错");
+        assert!(err.contains("提示词版本不能是空的"));
+        drop(dir);
+    }
+
+    #[test]
+    fn 激活一个版本时另一个自动失效() {
+        let (dir, pool) = temp_pool();
+        let ip = seed_ip(&pool);
+        let c = conn(&pool).expect("取连接");
+        let v1 = create(&c, ip.id, "第一条", None).expect("新建");
+        let v2 = create(&c, ip.id, "第二条", None).expect("新建");
+
+        activate(&c, v1.id).expect("启用");
+        assert!(active(&c, ip.id).expect("读生效版本").expect("有生效版本").id == v1.id);
+        assert!(!get(&c, v2.id).expect("读版本").is_active);
+
+        // **切回旧版本就是回滚**
+        activate(&c, v2.id).expect("启用");
+        assert!(active(&c, ip.id).expect("读生效版本").expect("有生效版本").id == v2.id);
+        assert!(!get(&c, v1.id).expect("读版本").is_active);
+        drop(dir);
+    }
+
+    #[test]
+    fn 激活只影响同一个人设() {
+        let (dir, pool) = temp_pool();
+        let ip1 = seed_ip(&pool);
+        let ip2 = seed_ip(&pool);
+        let c = conn(&pool).expect("取连接");
+        let a = create(&c, ip1.id, "甲的", None).expect("新建");
+        let b = create(&c, ip2.id, "乙的", None).expect("新建");
+        activate(&c, a.id).expect("启用");
+        assert!(get(&c, b.id).expect("读版本").is_active == false);
+        assert!(active(&c, ip2.id).expect("读生效版本").is_none());
+        drop(dir);
+    }
+
+    #[test]
+    fn 参数坏了的版本不许启用() {
+        let (dir, pool) = temp_pool();
+        let ip = seed_ip(&pool);
+        let c = conn(&pool).expect("取连接");
+        let v = create(&c, ip.id, "指令", None).expect("新建");
+        // **绕过 create 直接写坏参数**（模拟库里已有的坏行）。
+        c.execute(
+            "UPDATE prompt_version SET spec = ?1 WHERE id = ?2",
+            rusqlite::params!["{坏掉的", v.id],
+        )
+        .expect("写坏参数");
+        let err = activate(&c, v.id).expect_err("应该报错");
+        assert!(err.contains("提示词版本的参数格式不对"));
+        drop(dir);
+    }
+}
+```
+
+- [ ] **Step 2：在 `domain/mod.rs` 里加模块声明**
+
+```rust
+pub mod prompt_version;
+```
+
+- [ ] **Step 3：跑测试**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cd src-tauri && cargo test -j 1 prompt_version
+```
+
+期望：10 条用例全绿。
+
+- [ ] **Step 4：变异验证（至少两处）**
+
+1. 把 `parse_spec` 里的 `serde_json::from_str::<PromptSpec>(trimmed)` 改成 `Ok(PromptSpec::default())`（**静默退回默认**）→ `spec不是合法JSON时报错` 与 `spec键名拼错时报错` 两条必须红；
+2. 把 `activate` 里第一条 `UPDATE ... SET is_active = 0` 删掉 → `激活一个版本时另一个自动失效` 必须红。
+
+还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
+
+- [ ] **Step 5：提交**
+
+```bash
+git add src-tauri/src/domain/prompt_version.rs src-tauri/src/domain/mod.rs
+```
+
+提交信息写进 UTF-8 文件后 `git commit -F <file>`：
+
+```
+feat(domain): 提示词版本——spec 解析、版本 CRUD、激活与回滚
+```
+
+## Task 3：`domain/feedback.rs` —— 周期统计 + 复盘提示词 + 解析 + 落库
+
+**Files:**
+- Create: `src-tauri/src/domain/feedback.rs`
+- Modify: `src-tauri/src/domain/mod.rs`
+- Modify: `src-tauri/src/models.rs`（`FeedbackDigest.top_topics` / `bad_topics` 改成 `Option<Vec<String>>`）
+- Modify: `src-tauri/src/domain/test_support.rs`（加造发布数据与复盘摘要的函数）
+
+- [ ] **Step 1：先改 `models.rs` 里的 `FeedbackDigest`**
+
+`src-tauri/src/models.rs` 里把
+
+```rust
+    pub top_topics: Option<String>,
+    pub bad_topics: Option<String>,
+```
+
+改成
+
+```rust
+    /// 表现好的话题。**库里那一列是 TEXT，存的是 JSON 数组文本**。
+    ///
+    /// Rust 侧用 `Vec<String>` 而不是 `String`：
+    /// 前端要把它当**列表**渲染（一个话题一个标签），
+    /// 拿一整串 JSON 文本去渲染只会显示成 `["话题一","话题二"]`。
+    pub top_topics: Option<Vec<String>>,
+    /// 表现差的话题。**同上**，库里存 JSON 数组文本。
+    pub bad_topics: Option<Vec<String>>,
+```
+
+`models.rs` 里那条 `timestamp_fields_are_optional` 测试不受影响（没动时间字段）。
+
+- [ ] **Step 2：写 `domain/feedback.rs`（连测试一起）**
+
+```rust
+//! 复盘：把周期内的发布数据与评论标签交给模型解读，产出一条「下一轮该怎么写」的指令。
+//!
+//! **模型只做解读，不做算数**：条数、阅读、点赞这些数字**由 Rust 侧查好**再写进提示词——
+//! 模型算数会把 3 篇说成「很多篇」，而且没人能核对。
+//!
+//! **周期是一段日期区间**（`YYYY-MM-DD~YYYY-MM-DD`），不是 ISO 周号：
+//! 周号对用户没有直观含义，而区间能一眼看懂「复盘的是哪几天」。
+//!
+//! **按日期部分比较，不按整串比较**：`substr(published_at, 1, 10) BETWEEN 起 AND 止`。
+//! 整串比较时 `2026-12-24 10:00:00 > '2026-12-24'`——**区间最后一天会被整段漏掉**。
+
+use chrono::{Datelike, Duration, Local, NaiveDate};
+use serde::Deserialize;
+
+use crate::domain::llm_json;
+use crate::infra::db::DbConn;
+use crate::infra::llm::LlmRequest;
+use crate::models::FeedbackDigest;
+
+/// 一次复盘用多少 token。
+pub const MAX_TOKENS: i64 = 2048;
+
+/// 默认复盘周期：**最近 7 天**（含今天）。
+///
+/// **含今天**：复盘的是「刚发出去的那批」，不含今天的话，
+/// 用户当天发的文章根本不在这次复盘里。
+pub fn default_period() -> String {
+    let end = Local::now().date_naive();
+    let start = end - Duration::days(6);
+    format!("{start}~{end}")
+}
+
+/// 解析周期文本，返回（起始日，结束日）。
+///
+/// **格式必须是 `YYYY-MM-DD~YYYY-MM-DD`**：起始日不晚于结束日。
+pub fn parse_period(period: &str) -> Result<(NaiveDate, NaiveDate), String> {
+    let trimmed = period.trim();
+    let Some((from, to)) = trimmed.split_once('~') else {
+        return Err("复盘周期的格式不对: 请用「起始日~结束日」，例：2026-12-18~2026-12-24".to_string());
+    };
+    let start = NaiveDate::parse_from_str(from.trim(), "%Y-%m-%d")
+        .map_err(|_| "复盘周期的起始日期不对: 请写成 2026-12-18 这样的格式".to_string())?;
+    let end = NaiveDate::parse_from_str(to.trim(), "%Y-%m-%d")
+        .map_err(|_| "复盘周期的结束日期不对: 请写成 2026-12-24 这样的格式".to_string())?;
+    if start > end {
+        return Err("复盘周期的起始日期不能晚于结束日期".to_string());
+    }
+    Ok((start, end))
+}
+
+/// 周期里的一篇表现最好的文章。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopArticle {
+    /// 文章标题。
+    pub title: String,
+    /// 阅读数（这个周期内该文章所有发布记录的合计）。
+    pub views: i64,
+    /// 点赞数。
+    pub likes: i64,
+    /// 评论条数。
+    pub comments: i64,
+}
+
+/// 周期内的统计（**模型看到的全部事实**）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DigestStats {
+    /// 发布条数。
+    pub published: i64,
+    /// 阅读合计。
+    pub views: i64,
+    /// 点赞合计。
+    pub likes: i64,
+    /// 收藏合计。
+    pub saves: i64,
+    /// 转发合计。
+    pub shares: i64,
+    /// 涨粉合计。
+    pub fans: i64,
+    /// 评论条数。
+    pub comments: i64,
+    /// 阅读最高的三篇。
+    pub top_articles: Vec<TopArticle>,
+    /// 情感倾向分布（中文标签 → 条数）。
+    pub sentiments: Vec<(String, i64)>,
+    /// 用户意图分布。
+    pub intents: Vec<(String, i64)>,
+    /// 话题类型分布。
+    pub topics: Vec<(String, i64)>,
+}
+
+/// 统计周期内的发布数据与评论标签。
+///
+/// **发布时间落在周期外的记录不计入**——`published_at` 是 `NULL` 的记录
+/// **也算作「不在周期内」**：不知道哪天发的，就不能算进任何一段周期。
+///
+/// **评论按它所属的发布记录的时间算**：评论没有自己的发布时间列，
+/// 只能挂在它那条发布记录上。
+pub fn collect_stats(
+    conn: &DbConn,
+    ip_id: i64,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Result<DigestStats, String> {
+    let from = start.format("%Y-%m-%d").to_string();
+    let to = end.format("%Y-%m-%d").to_string();
+
+    let mut stats = DigestStats::default();
+
+    // **总量**：一条发布记录算一条发布。
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(pr.views), 0),
+                        COALESCE(SUM(pr.likes), 0),
+                        COALESCE(SUM(pr.saves), 0),
+                        COALESCE(SUM(pr.shares), 0),
+                        COALESCE(SUM(pr.fans), 0)
+                 FROM publish_record pr
+                 JOIN article a ON a.id = pr.article_id
+                 WHERE a.ip_id = ?1
+                   AND pr.published_at IS NOT NULL
+                   AND substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3",
+            )
+            .map_err(|e| {
+                tracing::error!(error = %e, "准备统计发布数据失败");
+                "统计复盘数据失败".to_string()
+            })?;
+        let row = stmt
+            .query_row(rusqlite::params![ip_id, from, to], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|e| {
+                tracing::error!(error = %e, "统计发布数据失败");
+                "统计复盘数据失败".to_string()
+            })?;
+        stats.published = row.0;
+        stats.views = row.1;
+        stats.likes = row.2;
+        stats.saves = row.3;
+        stats.shares = row.4;
+        stats.fans = row.5;
+    }
+
+    // **评论条数**。
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT COUNT(*)
+                 FROM comment c
+                 JOIN publish_record pr ON pr.id = c.record_id
+                 JOIN article a ON a.id = pr.article_id
+                 WHERE a.ip_id = ?1
+                   AND substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3",
+            )
+            .map_err(|e| {
+                tracing::error!(error = %e, "准备统计评论条数失败");
+                "统计复盘数据失败".to_string()
+            })?;
+        stats.comments = stmt
+            .query_row(rusqlite::params![ip_id, from, to], |r| r.get::<_, i64>(0))
+            .map_err(|e| {
+                tracing::error!(error = %e, "统计评论条数失败");
+                "统计复盘数据失败".to_string()
+            })?;
+    }
+
+    // **三组标签的分布**。
+    stats.sentiments = label_distribution(conn, ip_id, &from, &to, SENTIMENT_SQL)?;
+    stats.intents = label_distribution(conn, ip_id, &from, &to, INTENT_SQL)?;
+    stats.topics = label_distribution(conn, ip_id, &from, &to, TOPIC_SQL)?;
+
+    // **阅读最高的三篇**。
+    stats.top_articles = top_articles(conn, ip_id, &from, &to)?;
+
+    Ok(stats)
+}
+
+/// 查一组标签的分布。
+///
+/// **`sql` 是本文件里的三个常量之一**，不是用户输入——
+/// 列名要拼进 SQL，所以不许拿外部字符串往里塞。
+fn label_distribution(
+    conn: &DbConn,
+    ip_id: i64,
+    from: &str,
+    to: &str,
+    sql: &str,
+) -> Result<Vec<(String, i64)>, String> {
+    let mut stmt = conn.prepare(sql).map_err(|e| {
+        tracing::error!(error = %e, "准备统计标签分布失败");
+        "统计复盘数据失败".to_string()
+    })?;
+    let rows = stmt
+        .query_map(rusqlite::params![ip_id, from, to], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map_err(|e| {
+            tracing::error!(error = %e, "统计标签分布失败");
+            "统计复盘数据失败".to_string()
+        })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| {
+            tracing::error!(error = %e, "读取标签分布的一行失败");
+            "统计复盘数据失败".to_string()
+        })?);
+    }
+    // **按条数从多到少**：模型先看到最常见的那种反馈。
+    out.sort_by(|a, b| b.1.cmp(&a.1));
+    Ok(out)
+}
+
+/// 情感倾向分布。
+const SENTIMENT_SQL: &str = "
+    SELECT c.sentiment, COUNT(*)
+    FROM comment c
+    JOIN publish_record pr ON pr.id = c.record_id
+    JOIN article a ON a.id = pr.article_id
+    WHERE a.ip_id = ?1
+      AND substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3
+      AND c.sentiment IS NOT NULL
+    GROUP BY c.sentiment";
+
+/// 用户意图分布。
+const INTENT_SQL: &str = "
+    SELECT c.intent, COUNT(*)
+    FROM comment c
+    JOIN publish_record pr ON pr.id = c.record_id
+    JOIN article a ON a.id = pr.article_id
+    WHERE a.ip_id = ?1
+      AND substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3
+      AND c.intent IS NOT NULL
+    GROUP BY c.intent";
+
+/// 话题类型分布。
+const TOPIC_SQL: &str = "
+    SELECT c.topic, COUNT(*)
+    FROM comment c
+    JOIN publish_record pr ON pr.id = c.record_id
+    JOIN article a ON a.id = pr.article_id
+    WHERE a.ip_id = ?1
+      AND substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3
+      AND c.topic IS NOT NULL
+    GROUP BY c.topic";
+
+/// 查阅读最高的三篇。
+fn top_articles(
+    conn: &DbConn,
+    ip_id: i64,
+    from: &str,
+    to: &str,
+) -> Result<Vec<TopArticle>, String> {
+    // **每篇文章的合计**：同一篇文章可能发在多个平台上，
+    // 那是多条发布记录——要按文章合计，不是取最大的一条。
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.title,
+                    COALESCE(SUM(pr.views), 0),
+                    COALESCE(SUM(pr.likes), 0)
+             FROM publish_record pr
+             JOIN article a ON a.id = pr.article_id
+             WHERE a.ip_id = ?1
+               AND substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3
+             GROUP BY a.id, a.title
+             ORDER BY 3 DESC, a.id ASC
+             LIMIT 3",
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "准备查表现最好的文章失败");
+            "统计复盘数据失败".to_string()
+        })?;
+    let mut rows = stmt
+        .query_map(rusqlite::params![ip_id, from, to], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|e| {
+            tracing::error!(error = %e, "查表现最好的文章失败");
+            "统计复盘数据失败".to_string()
+        })?;
+    let mut picked = Vec::new();
+    for r in rows {
+        picked.push(r.map_err(|e| {
+            tracing::error!(error = %e, "读取表现最好的文章的一行失败");
+            "统计复盘数据失败".to_string()
+        })?);
+    }
+    if picked.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // **每篇文章的评论条数**（单独一条 SQL：JOIN 之后再 GROUP 会把评论数放大）。
+    let mut cstmt = conn
+        .prepare(
+            "SELECT pr.article_id, COUNT(*)
+             FROM comment c
+             JOIN publish_record pr ON pr.id = c.record_id
+             JOIN article a ON a.id = pr.article_id
+             WHERE a.ip_id = ?1
+               AND substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3
+             GROUP BY pr.article_id",
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "准备统计各文章评论数失败");
+            "统计复盘数据失败".to_string()
+        })?;
+    let crows = cstmt
+        .query_map(rusqlite::params![ip_id, from, to], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map_err(|e| {
+            tracing::error!(error = %e, "统计各文章评论数失败");
+            "统计复盘数据失败".to_string()
+        })?;
+    let mut counts = Vec::new();
+    for r in crows {
+        counts.push(r.map_err(|e| {
+            tracing::error!(error = %e, "读取各文章评论数的一行失败");
+            "统计复盘数据失败".to_string()
+        })?);
+    }
+
+    Ok(picked
+        .into_iter()
+        .map(|(id, title, views, likes)| {
+            let comments = counts
+                .iter()
+                .find(|(aid, _)| *aid == id)
+                .map(|(_, n)| *n)
+                .unwrap_or(0);
+            TopArticle {
+                title,
+                views,
+                likes,
+                comments,
+            }
+        })
+        .collect())
+}
+
+/// 一条复盘结论（**模型给的内容**）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DigestContent {
+    /// 整体情况。
+    pub summary: String,
+    /// 给下一轮的写作指令。
+    pub directives: String,
+    /// 表现好的话题。
+    pub top_topics: Vec<String>,
+    /// 表现差的话题。
+    pub bad_topics: Vec<String>,
+}
+
+/// 模型给的那份 JSON（原始形状）。
+///
+/// **不用 `deny_unknown_fields`**：模型爱多给字段，
+/// 那种多出来的东西不该让整次复盘失败。
+/// （版本参数 `spec` 相反——那一份是**用户**给的，拼错键名必须报错。）
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDigest {
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    directives: String,
+    #[serde(default)]
+    top_topics: Vec<String>,
+    #[serde(default)]
+    bad_topics: Vec<String>,
+}
+
+/// 从模型输出里解析出复盘结论。
+///
+/// **模型客户端只有流式一种形态**（`infra/llm.rs`），没有「直接吐 JSON」的开关——
+/// 所以先从整段文本里**抠出 JSON 对象**，再解析。
+///
+/// **`summary` 与 `directives` 都必须有内容**：空的话这份结论没法用，
+/// 存进库后下一轮提示词里会出现一句空话。
+pub fn parse_content(raw: &str) -> Result<DigestContent, String> {
+    let json = llm_json::extract_json_object(raw)
+        .ok_or_else(|| "模型没有返回可解析的结果".to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_str(&json).map_err(|_| "模型返回的内容不是合法的 JSON".to_string())?;
+    let parsed: RawDigest =
+        serde_json::from_value(value).map_err(|_| "模型返回的内容不是一份复盘结论".to_string())?;
+    let summary = parsed.summary.trim().to_string();
+    let directives = parsed.directives.trim().to_string();
+    if summary.is_empty() || directives.is_empty() {
+        return Err("模型没有给出可用的复盘结论".to_string());
+    }
+    Ok(DigestContent {
+        summary,
+        directives,
+        top_topics: clean_list(parsed.top_topics),
+        bad_topics: clean_list(parsed.bad_topics),
+    })
+}
+
+/// 去掉列表里的空白项。
+fn clean_list(items: Vec<String>) -> Vec<String> {
+    items
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 把复盘结论写进库（**同一个周期重跑就覆盖**）。
+///
+/// **`created_at` 不动**：它是「这行第一次建的时间」，不是「最后一次复盘的时间」。
+/// `feedback_digest` **没有 `updated_at` 列**——加一列要写迁移 006，
+/// **本切片不做**（登记成推迟项）。
+pub fn save(
+    conn: &DbConn,
+    ip_id: i64,
+    period: &str,
+    content: &DigestContent,
+) -> Result<FeedbackDigest, String> {
+    // **话题列表存成 JSON 数组文本**：那一列是 TEXT。
+    let top = serde_json::to_string(&content.top_topics).map_err(|e| {
+        tracing::error!(error = %e, "序列化表现好的话题失败");
+        "写入复盘摘要失败".to_string()
+    })?;
+    let bad = serde_json::to_string(&content.bad_topics).map_err(|e| {
+        tracing::error!(error = %e, "序列化表现差的话题失败");
+        "写入复盘摘要失败".to_string()
+    })?;
+    conn.execute(
+        "INSERT INTO feedback_digest (ip_id, period, summary, directives, top_topics, bad_topics)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(ip_id, period) DO UPDATE SET
+             summary = excluded.summary,
+             directives = excluded.directives,
+             top_topics = excluded.top_topics,
+             bad_topics = excluded.bad_topics",
+        rusqlite::params![
+            ip_id,
+            period,
+            content.summary,
+            content.directives,
+            top,
+            bad
+        ],
+    )
+    .map_err(|e| {
+        tracing::error!(error = %e, "写入复盘摘要失败");
+        "写入复盘摘要失败".to_string()
+    })?;
+    get_by_period(conn, ip_id, period)
+}
+
+/// 读某个周期的那一条复盘。
+fn get_by_period(
+    conn: &DbConn,
+    ip_id: i64,
+    period: &str,
+) -> Result<FeedbackDigest, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, ip_id, period, summary, directives, top_topics, bad_topics, created_at
+             FROM feedback_digest WHERE ip_id = ?1 AND period = ?2",
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "准备读取复盘摘要失败");
+            "读取复盘摘要失败".to_string()
+        })?;
+    let mut rows = stmt
+        .query_map(rusqlite::params![ip_id, period], |row| {
+            Ok(FeedbackDigest {
+                id: row.get(0)?,
+                ip_id: row.get(1)?,
+                period: row.get(2)?,
+                summary: row.get(3)?,
+                directives: row.get(4)?,
+                top_topics: decode_topics(row.get(5)?),
+                bad_topics: decode_topics(row.get(6)?),
+                created_at: row.get(7)?,
+            })
+        })
+        .map_err(|e| {
+            tracing::error!(error = %e, "读取复盘摘要失败");
+            "读取复盘摘要失败".to_string()
+        })?;
+    match rows.next() {
+        Some(row) => row.map_err(|e| {
+            tracing::error!(error = %e, "读取复盘摘要的一行失败");
+            "读取复盘摘要失败".to_string()
+        }),
+        None => Err("复盘摘要不存在".to_string()),
+    }
+}
+
+/// 把库里那一列的 JSON 数组文本读回列表。
+///
+/// **读不出来就当空列表**：这一列是给模型生成的内容，
+/// 坏了一列不该让整条复盘摘要打不开。
+fn decode_topics(raw: Option<String>) -> Option<Vec<String>> {
+    let text = raw?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<Vec<String>>(&text) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!(error = %e, "复盘摘要里的话题列表读不出来，当作空列表");
+            None
+        }
+    }
+}
+
+/// 列出这个人设下的复盘摘要（**按周期倒序**：最近的在前）。
+///
+/// **按 `period` 排，不按 `created_at`**：`created_at` 是「这行第一次建的时间」，
+/// 重跑同一个周期时它不动——按它排的话，重跑过的旧周期会排到新周期后面去。
+pub fn list(conn: &DbConn, ip_id: i64, limit: i64) -> Result<Vec<FeedbackDigest>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, ip_id, period, summary, directives, top_topics, bad_topics, created_at
+             FROM feedback_digest WHERE ip_id = ?1 ORDER BY period DESC, id DESC LIMIT ?2",
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "准备查询复盘摘要失败");
+            "读取复盘摘要失败".to_string()
+        })?;
+    let rows = stmt
+        .query_map(rusqlite::params![ip_id, limit], |row| {
+            Ok(FeedbackDigest {
+                id: row.get(0)?,
+                ip_id: row.get(1)?,
+                period: row.get(2)?,
+                summary: row.get(3)?,
+                directives: row.get(4)?,
+                top_topics: decode_topics(row.get(5)?),
+                bad_topics: decode_topics(row.get(6)?),
+                created_at: row.get(7)?,
+            })
+        })
+        .map_err(|e| {
+            tracing::error!(error = %e, "查询复盘摘要失败");
+            "读取复盘摘要失败".to_string()
+        })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| {
+            tracing::error!(error = %e, "读取复盘摘要的一行失败");
+            "读取复盘摘要失败".to_string()
+        })?);
+    }
+    Ok(out)
+}
+
+/// 最近一条复盘的**反馈指令**（给下一轮提示词用）。
+///
+/// **没有复盘就返回 `None`**（不是错误）：那是「第一次生成」的正常状态。
+///
+/// **按 `period` 倒序取第一条**：周期是这段反馈真正对应的那段时间，
+/// 比「哪一行先建的」更贴近语义。
+pub fn latest_directives(conn: &DbConn, ip_id: i64) -> Result<Option<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT directives FROM feedback_digest
+             WHERE ip_id = ?1 AND directives IS NOT NULL AND trim(directives) <> ''
+             ORDER BY period DESC, id DESC LIMIT 1",
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "准备查询最新反馈指令失败");
+            "读取复盘摘要失败".to_string()
+        })?;
+    let mut rows = stmt
+        .query_map([ip_id], |row| row.get::<_, String>(0))
+        .map_err(|e| {
+            tracing::error!(error = %e, "查询最新反馈指令失败");
+            "读取复盘摘要失败".to_string()
+        })?;
+    match rows.next() {
+        Some(row) => Ok(row.ok()),
+        None => Ok(None),
+    }
+}
+
+/// 拼复盘提示词。
+///
+/// **统计是 Rust 侧算好的**：模型只做解读。
+pub fn build_request(
+    stats: &DigestStats,
+    period: &str,
+    model: &str,
+    temperature: f64,
+    max_tokens: i64,
+) -> LlmRequest {
+    let mut body = String::new();
+    body.push_str(&format!("发布条数：{}\n", stats.published));
+    body.push_str(&format!(
+        "阅读合计：{}　点赞合计：{}　收藏合计：{}　转发合计：{}　涨粉合计：{}\n",
+        stats.views, stats.likes, stats.saves, stats.shares, stats.fans
+    ));
+    body.push_str(&format!("评论条数：{}\n", stats.comments));
+    body.push_str("评论情感倾向分布：\n");
+    body.push_str(&format_distribution(&stats.sentiments));
+    body.push_str("评论用户意图分布：\n");
+    body.push_str(&format_distribution(&stats.intents));
+    body.push_str("评论话题类型分布：\n");
+    body.push_str(&format_distribution(&stats.topics));
+    body.push_str("阅读最高的几篇：\n");
+    for a in &stats.top_articles {
+        body.push_str(&format!(
+            "- {}（阅读 {}，点赞 {}，评论 {}）\n",
+            a.title, a.views, a.likes, a.comments
+        ));
+    }
+    if stats.top_articles.is_empty() {
+        body.push_str("- （无）\n");
+    }
+
+    let user = format!(
+        "下面是 {period} 这一段时间的发布数据与评论标签统计。\n\
+         请解读这些数据，给出下一轮写作的调整建议。\n\
+         只输出一个 JSON 对象，形如 {{\"summary\": \"整体情况\", \"directives\": \"给下一轮的写作指令\", \"topTopics\": [\"表现好的话题\"], \"badTopics\": [\"表现差的话题\"]}}，不要输出别的。\n\
+         数据如下：\n{body}"
+    );
+    LlmRequest {
+        system: "你是内容复盘助手，只输出 JSON，不要解释。".to_string(),
+        user,
+        model: model.to_string(),
+        temperature,
+        max_tokens,
+    }
+}
+
+/// 把一组分布写成「标签：条数」的行。
+fn format_distribution(items: &[(String, i64)]) -> String {
+    if items.is_empty() {
+        return "- （无）\n".to_string();
+    }
+    let mut out = String::new();
+    for (label, n) in items {
+        out.push_str(&format!("- {label}：{n} 条\n"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::infra::db::DbPool;
+    use crate::models::IpProfile;
+
+    fn temp_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let pool = crate::infra::db::open(&dir.path().join("ip.db")).expect("打开数据库");
+        (dir, pool)
+    }
+
+    fn seed_ip(pool: &DbPool) -> IpProfile {
+        crate::domain::ip_profile::save(pool, &IpProfile {
+            name: "测试".into(),
+            domain: "技术".into(),
+            persona: "写技术长文的人".into(),
+            ..Default::default()
+        })
+        .expect("建人设")
+    }
+
+    /// 造一条「某天发布过、有一组平台数据」的文章。
+    fn seed_publish(
+        conn: &rusqlite::Connection,
+        ip_id: i64,
+        title: &str,
+        published_at: &str,
+        views: i64,
+        likes: i64,
+    ) -> i64 {
+        let aid = crate::domain::test_support::insert_article(conn, ip_id, title, "正文").expect("建文章");
+        let rid = crate::domain::test_support::insert_publish_record(conn, aid, "zhihu").expect("建发布记录");
+        crate::domain::test_support::set_publish_record_published_at(conn, rid, published_at)
+            .expect("写发布时间");
+        crate::domain::test_support::set_publish_record_metrics(conn, rid, views, likes, 0, 0, 0)
+            .expect("写平台数据");
+        rid
+    }
+
+    fn period_of(s: &str) -> (NaiveDate, NaiveDate) {
+        parse_period(s).expect("解析周期")
+    }
+
+    #[test]
+    fn 默认周期是最近七天且含今天() {
+        let p = default_period();
+        let (start, end) = parse_period(&p).expect("默认周期要能解析");
+        assert_eq!(end, Local::now().date_naive(), "默认周期要含今天");
+        assert_eq!((end - start).num_days(), 6, "默认周期是 7 天（含今天）");
+    }
+
+    #[test]
+    fn 周期格式不对时报错() {
+        let err = parse_period("2026-12-18").expect_err("应该报错");
+        assert!(err.contains("复盘周期的格式不对"), "实际: {err}");
+        let err = parse_period("2026/12/18~2026/12/24").expect_err("应该报错");
+        assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
+        let err = parse_period("2026-12-24~2026-12-18").expect_err("应该报错");
+        assert!(err.contains("不能晚于结束日期"), "实际: {err}");
+    }
+
+    #[test]
+    fn 周期内的发布数据被统计到() {
+        let (dir, pool) = temp_pool();
+        let ip = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        seed_publish(&c, ip.id, "甲", "2026-12-20 10:00:00", 100, 10);
+        seed_publish(&c, ip.id, "乙", "2026-12-24 10:00:00", 50, 5);
+        seed_publish(&c, ip.id, "丙", "2026-12-10 10:00:00", 999, 99);
+
+        let stats = collect_stats(&c, ip.id, period_of("2026-12-18~2026-12-24").0, period_of("2026-12-18~2026-12-24").1)
+            .expect("统计");
+        assert_eq!(stats.published, 2, "周期外的那篇不该算进来");
+        assert_eq!(stats.views, 150);
+        assert_eq!(stats.likes, 15);
+        drop(dir);
+    }
+
+    #[test]
+    fn 周期最后一天的文章不会被漏掉() {
+        // **按整串比较时 `2026-12-24 10:00:00 > '2026-12-24'`**，
+        // 区间最后一天会被整段漏掉——这条钉住「按日期部分比较」。
+        let (dir, pool) = temp_pool();
+        let ip = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        seed_publish(&c, ip.id, "最后一天", "2026-12-24 23:59:59", 10, 1);
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip.id, start, end).expect("统计");
+        assert_eq!(stats.published, 1, "最后一天那篇必须算进来");
+        drop(dir);
+    }
+
+    #[test]
+    fn 没有发布时间的记录不计入() {
+        let (dir, pool) = temp_pool();
+        let ip = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let aid = crate::domain::test_support::insert_article(&c, ip.id, "不知道哪天发的", "正文")
+            .expect("建文章");
+        crate::domain::test_support::insert_publish_record(&c, aid, "zhihu").expect("建发布记录");
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip.id, start, end).expect("统计");
+        assert_eq!(stats.published, 0, "不知道哪天发的，不该算进任何一段周期");
+        drop(dir);
+    }
+
+    #[test]
+    fn 评论按它所属的发布记录算() {
+        let (dir, pool) = temp_pool();
+        let ip = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let rid = seed_publish(&c, ip.id, "甲", "2026-12-20 10:00:00", 100, 10);
+        crate::domain::test_support::insert_comment(&c, rid, "写得好", Some("positive"), Some("求更新"), Some("干货"))
+            .expect("建评论");
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip.id, start, end).expect("统计");
+        assert_eq!(stats.comments, 1);
+        assert_eq!(stats.sentiments, vec![("positive".to_string(), 1)]);
+        assert_eq!(stats.intents, vec![("求更新".to_string(), 1)]);
+        assert_eq!(stats.topics, vec![("干货".to_string(), 1)]);
+        drop(dir);
+    }
+
+    #[test]
+    fn 表现最好的是按文章合计的() {
+        let (dir, pool) = temp_pool();
+        let ip = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        // 同一篇文章发在两个平台上：120 + 80 = 200。
+        let aid = crate::domain::test_support::insert_article(&c, ip.id, "两平台", "正文").expect("建文章");
+        for (platform, views) in [("zhihu", 120), ("wechat", 80)] {
+            let rid = crate::domain::test_support::insert_publish_record(&c, aid, platform).expect("建发布记录");
+            crate::domain::test_support::set_publish_record_published_at(&c, rid, "2026-12-20 10:00:00")
+                .expect("写发布时间");
+            crate::domain::test_support::set_publish_record_metrics(&c, rid, views, 1, 0, 0, 0)
+                .expect("写平台数据");
+        }
+        seed_publish(&c, ip.id, "单平台", "2026-12-20 10:00:00", 150, 1);
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip.id, start, end).expect("统计");
+        assert_eq!(stats.top_articles.len(), 2);
+        assert_eq!(stats.top_articles[0].title, "两平台");
+        assert_eq!(stats.top_articles[0].views, 200, "同一篇文章的多条发布记录要合计");
+        drop(dir);
+    }
+
+    #[test]
+    fn 解析模型给的结论() {
+        let raw = "```json\n{\"summary\": \"整体还行\", \"directives\": \"多用反例\", \"topTopics\": [\"反例\"], \"badTopics\": []}\n```";
+        let out = parse_content(raw).expect("解析");
+        assert_eq!(out.summary, "整体还行");
+        assert_eq!(out.directives, "多用反例");
+        assert_eq!(out.top_topics, vec!["反例".to_string()]);
+        assert!(out.bad_topics.is_empty());
+    }
+
+    #[test]
+    fn 结论缺了要点时报错() {
+        let err = parse_content(r#"{"summary": "整体还行", "directives": "  "}"#).expect_err("应该报错");
+        assert!(err.contains("模型没有给出可用的复盘结论"), "实际: {err}");
+        let err = parse_content("模型只说了一句话").expect_err("应该报错");
+        assert!(err.contains("模型没有返回可解析的结果"), "实际: {err}");
+    }
+
+    #[test]
+    fn 复盘结论能存能读() {
+        let (dir, pool) = temp_pool();
+        let ip = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let content = DigestContent {
+            summary: "整体还行".into(),
+            directives: "多用反例".into(),
+            top_topics: vec!["反例".into()],
+            bad_topics: vec!["口号".into()],
+        };
+        let saved = save(&c, ip.id, "2026-12-18~2026-12-24", &content).expect("存");
+        assert_eq!(saved.summary, "整体还行");
+        assert_eq!(saved.top_topics, Some(vec!["反例".to_string()]));
+        assert_eq!(saved.bad_topics, Some(vec!["口号".to_string()]));
+        assert!(saved.created_at.is_some(), "创建时间应由数据库默认值填上");
+        drop(dir);
+    }
+
+    #[test]
+    fn 同一个周期重跑是覆盖不是追加() {
+        let (dir, pool) = temp_pool();
+        let ip = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let first = save(
+            &c,
+            ip.id,
+            "2026-12-18~2026-12-24",
+            &DigestContent {
+                summary: "第一版".into(),
+                directives: "第一版指令".into(),
+                top_topics: vec![],
+                bad_topics: vec![],
+            },
+        )
+        .expect("存");
+        let second = save(
+            &c,
+            ip.id,
+            "2026-12-18~2026-12-24",
+            &DigestContent {
+                summary: "第二版".into(),
+                directives: "第二版指令".into(),
+                top_topics: vec![],
+                bad_topics: vec![],
+            },
+        )
+        .expect("存");
+        assert_eq!(first.id, second.id, "同一个周期重跑要落在同一行");
+        assert_eq!(second.summary, "第二版");
+        let all = list(&c, ip.id, 10).expect("列");
+        assert_eq!(all.len(), 1, "重跑不该多出一行");
+        drop(dir);
+    }
+
+    #[test]
+    fn 列表按周期倒序() {
+        let (dir, pool) = temp_pool();
+        let ip = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        for p in ["2026-12-01~2026-12-07", "2026-12-18~2026-12-24"] {
+            save(
+                &c,
+                ip.id,
+                p,
+                &DigestContent {
+                    summary: "结论".into(),
+                    directives: "指令".into(),
+                    top_topics: vec![],
+                    bad_topics: vec![],
+                },
+            )
+            .expect("存");
+        }
+        let all = list(&c, ip.id, 10).expect("列");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].period, "2026-12-18~2026-12-24", "最近的周期要排在前面");
+        drop(dir);
+    }
+
+    #[test]
+    fn 最新反馈指令取最近那个周期() {
+        let (dir, pool) = temp_pool();
+        let ip = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        assert!(latest_directives(&c, ip.id).expect("读").is_none(), "没有复盘时是「没有」，不是错误");
+        for (p, d) in [
+            ("2026-12-01~2026-12-07", "老指令"),
+            ("2026-12-18~2026-12-24", "新指令"),
+        ] {
+            save(
+                &c,
+                ip.id,
+                p,
+                &DigestContent {
+                    summary: "结论".into(),
+                    directives: d.into(),
+                    top_topics: vec![],
+                    bad_topics: vec![],
+                },
+            )
+            .expect("存");
+        }
+        assert_eq!(
+            latest_directives(&c, ip.id).expect("读").as_deref(),
+            Some("新指令")
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn 提示词里带着统计数字() {
+        let stats = DigestStats {
+            published: 3,
+            views: 300,
+            likes: 30,
+            saves: 10,
+            shares: 5,
+            fans: 2,
+            comments: 7,
+            top_articles: vec![TopArticle {
+                title: "甲".into(),
+                views: 100,
+                likes: 10,
+                comments: 3,
+            }],
+            sentiments: vec![("positive".into(), 5)],
+            intents: vec![("求更新".into(), 2)],
+            topics: vec![("干货".into(), 4)],
+        };
+        let req = build_request(&stats, "2026-12-18~2026-12-24", "m", 0.2, MAX_TOKENS);
+        assert!(req.user.contains("2026-12-18~2026-12-24"), "提示词要带上周期");
+        assert!(req.user.contains("发布条数：3"), "提示词要带上发布条数");
+        assert!(req.user.contains("阅读合计：300"), "提示词要带上阅读合计");
+        assert!(req.user.contains("positive：5 条"), "提示词要带上标签分布");
+        assert!(req.user.contains("甲"), "提示词要带上表现最好的文章");
+        assert!(req.user.contains("只输出一个 JSON 对象"), "提示词要说明输出格式");
+    }
+}
+```
+
+- [ ] **Step 3：在 `domain/mod.rs` 里加模块声明**
+
+```rust
+pub mod feedback;
+```
+
+- [ ] **Step 4：在 `domain/test_support.rs` 里加三个造数函数**
+
+**测试里不许直接写 SQL**——造数 SQL 归 `test_support.rs`。在
+`src-tauri/src/domain/test_support.rs` 的「发布记录」那一节里加：
+
+```rust
+/// 给一条发布记录写发布时间（造「哪天发布的」）。
+///
+/// **发布时间不写在 `insert_publish_record` 里**：
+/// 那个函数是「只造一条发布记录」，发布时间是**另一件事**——
+/// 复盘的周期统计要靠它，把两件事混在一起会让「没有发布时间的记录」
+/// 造不出来。
+pub fn set_publish_record_published_at(
+    conn: &rusqlite::Connection,
+    id: i64,
+    published_at: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE publish_record SET published_at = ?1 WHERE id = ?2",
+        params![published_at, id],
+    )
+    .map_err(|e| fail(&e, "改测试发布记录发布时间失败"))?;
+    Ok(())
+}
+
+/// 给一条发布记录写平台侧数据（阅读、点赞、收藏、转发、涨粉）。
+pub fn set_publish_record_metrics(
+    conn: &rusqlite::Connection,
+    id: i64,
+    views: i64,
+    likes: i64,
+    saves: i64,
+    shares: i64,
+    fans: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE publish_record
+         SET views = ?1, likes = ?2, saves = ?3, shares = ?4, fans = ?5
+         WHERE id = ?6",
+        params![views, likes, saves, shares, fans, id],
+    )
+    .map_err(|e| fail(&e, "改测试发布记录数据失败"))?;
+    Ok(())
+}
+
+/// 建一条复盘摘要，返回它的 id。
+pub fn insert_feedback_digest(
+    conn: &rusqlite::Connection,
+    ip_id: i64,
+    period: &str,
+    summary: &str,
+    directives: &str,
+) -> Result<i64, String> {
+    conn.execute(
+        "INSERT INTO feedback_digest (ip_id, period, summary, directives)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![ip_id, period, summary, directives],
+    )
+    .map_err(|e| fail(&e, "插入测试复盘摘要失败"))?;
+    Ok(conn.last_insert_rowid())
+}
+```
+
+- [ ] **Step 5：跑测试**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cd src-tauri && cargo test -j 1 feedback
+```
+
+期望：13 条用例全绿。
+
+- [ ] **Step 6：变异验证（至少三处）**
+
+1. 把 `collect_stats` 里的 `substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3` 改成 `pr.published_at BETWEEN ?2 AND ?3` → `周期最后一天的文章不会被漏掉` 必须红；
+2. 把 `parse_content` 里的 `if summary.is_empty() || directives.is_empty()` 改成 `if false` → `结论缺了要点时报错` 必须红；
+3. 把 `save` 里的 `ON CONFLICT(ip_id, period) DO UPDATE SET` 整段删掉 → `同一个周期重跑是覆盖不是追加` 必须红。
+
+还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
+
+- [ ] **Step 7：提交**
+
+```bash
+git add src-tauri/src/domain/feedback.rs src-tauri/src/domain/mod.rs src-tauri/src/models.rs src-tauri/src/domain/test_support.rs
+```
+
+提交信息写进 UTF-8 文件后 `git commit -F <file>`：
+
+```
+feat(domain): 复盘——周期统计、提示词、结论解析与落库
+```
+
+---
+
+## Task 4：五个命令 + 注册
+
+**Files:**
+- Create: `src-tauri/src/commands/prompt.rs`
+- Create: `src-tauri/src/commands/feedback.rs`
+- Modify: `src-tauri/src/commands/mod.rs`
+- Modify: `src-tauri/src/lib.rs`
+
+- [ ] **Step 1：写 `commands/prompt.rs`**
+
+```rust
+//! 提示词版本相关的命令层。
+//!
+//! **三个命令**：列版本、新建版本、启用版本。
+//!
+//! **命令层只做编排**：解析与落库在 `domain::prompt_version`。
+//! **启用不删**：版本一旦启用过就留在库里——
+//! 要「回滚」就得还能切回去，删掉就没有回滚可说了。
+
+use crate::domain::prompt_version;
+use crate::models::PromptVersion;
+use crate::state::AppState;
+
+/// 列出这个人设下的所有提示词版本（按 id 升序）。
+#[tauri::command]
+pub async fn list_prompt_versions(
+    state: tauri::State<'_, AppState>,
+    ip_id: i64,
+) -> Result<Vec<PromptVersion>, String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = crate::infra::db::conn(&pool)?;
+        prompt_version::list(&c, ip_id)
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("读取提示词版本", &e))?
+}
+
+/// 新建一个提示词版本。**不自动启用**——启用是另一件事，由人决定。
+#[tauri::command]
+pub async fn create_prompt_version(
+    state: tauri::State<'_, AppState>,
+    ip_id: i64,
+    body: String,
+    spec: Option<String>,
+) -> Result<PromptVersion, String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = crate::infra::db::conn(&pool)?;
+        prompt_version::create(&c, ip_id, &body, spec.as_deref())
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("新建提示词版本", &e))?
+}
+
+/// 启用一个提示词版本（同一个人设下，原来生效的那个自动失效）。
+///
+/// **这就是「回滚」**：启用一个旧版本，下一批文章立刻回到那个写法。
+#[tauri::command]
+pub async fn activate_prompt(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+) -> Result<PromptVersion, String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = crate::infra::db::conn(&pool)?;
+        prompt_version::activate(&c, id)
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("启用提示词版本", &e))?
+}
+```
+
+- [ ] **Step 2：写 `commands/feedback.rs`**
+
+```rust
+//! 复盘相关的命令层。
+//!
+//! **两个命令**：跑一次复盘、列已有的复盘摘要。
+//!
+//! **额度什么时候扣**：**统计之后、问模型之前**。
+//! 「这个周期没有发布记录」是**查库就能知道**的事——
+//! 不查模型就别扣额度，否则用户点几次「生成复盘」就把当天额度用光了。
+//!
+//! **与整篇生成、评论打标共用同一个计数桶**（`JOB_GENERATE`）：
+//! 三者都是模型请求，都该算进「今天的模型调用次数」。
+
+use std::sync::Arc;
+
+use crate::commands::article::{BUDGET_USAGE_LABEL, JOB_GENERATE};
+use crate::commands::job::{create_generate_task, mark_task_running, write_task_result};
+use crate::commands::settings::api_key_for;
+use crate::domain::{feedback, task_run};
+use crate::infra::config::Settings;
+use crate::infra::db::DbPool;
+use crate::infra::llm::{ChunkSink, OpenAiCompatClient, TextGenerator};
+use crate::models::FeedbackDigest;
+use crate::state::AppState;
+
+/// 跑一次复盘：把周期内的数据交给模型解读，结果存进库。
+///
+/// **用轻量模型**：复盘是归纳任务，用主模型是浪费。
+#[tauri::command]
+pub async fn build_digest(
+    state: tauri::State<'_, AppState>,
+    ip_id: i64,
+    period: Option<String>,
+) -> Result<FeedbackDigest, String> {
+    let settings = state.settings()?;
+    let pool = state.db().clone();
+
+    // **周期先解析**：用户填的周期不对，一个模型请求都不该发。
+    let period = match period.as_deref() {
+        Some(p) if !p.trim().is_empty() => p.trim().to_string(),
+        _ => feedback::default_period(),
+    };
+    let (start, end) = feedback::parse_period(&period)?;
+
+    // **统计先查**：没有发布记录就**不扣额度**直接报错。
+    let stats = tauri::async_runtime::spawn_blocking({
+        let p = pool.clone();
+        move || {
+            let c = crate::infra::db::conn(&p)?;
+            feedback::collect_stats(&c, ip_id, start, end)
+        }
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("统计复盘数据", &e))??;
+
+    if stats.published == 0 {
+        return Err("这段时间里没有发布记录，先发布几篇再来复盘".to_string());
+    }
+
+    // **闸门 + 建任务记录**（顺序与整篇生成、评论打标一致）。
+    let task = create_generate_task(
+        &pool,
+        JOB_GENERATE,
+        "创建复盘任务",
+        settings.max_calls_per_day as i64,
+        BUDGET_USAGE_LABEL,
+    )
+    .await?;
+
+    // **标记开始执行**：闸门数的是「今天开始执行过几次」——
+    // 少了这一步，这次调用就不计入今天的额度。
+    // **写失败只记日志、不上抛**：它不致命。
+    if let Err(e) = mark_task_running(pool.clone(), task.id).await {
+        tracing::error!(error = %e, "标记复盘任务开始执行失败");
+    }
+
+    match run_digest(&pool, &settings, ip_id, &period, &stats).await {
+        Ok(out) => {
+            if !write_task_result(&pool, task.id, task_run::STATUS_SUCCESS, "复盘完成").await {
+                tracing::error!(task_id = task.id, "复盘任务的成功状态没写进任务表");
+            }
+            Ok(out)
+        }
+        Err(e) => {
+            // **失败也要收尾**：任务行停在「排队中」的话，
+            // 任务中心里会一直挂着一个跑不起来的任务。
+            if !write_task_result(&pool, task.id, task_run::STATUS_FAILED, &e).await {
+                tracing::error!(task_id = task.id, "复盘任务的失败状态没写进任务表");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// 列出这个人设下的复盘摘要（**按周期倒序**）。
+#[tauri::command]
+pub async fn list_digests(
+    state: tauri::State<'_, AppState>,
+    ip_id: i64,
+    limit: Option<i64>,
+) -> Result<Vec<FeedbackDigest>, String> {
+    let pool = state.db().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = crate::infra::db::conn(&pool)?;
+        feedback::list(&c, ip_id, limit.unwrap_or(20))
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("读取复盘摘要", &e))?
+}
+
+/// 问一次模型，把解读写进库（**命令层里的一个函数**，不是任务体）。
+///
+/// **名字不叫 `run_*_job`**：它不是后台任务，是一次命令调用里的一步。
+async fn run_digest(
+    pool: &DbPool,
+    settings: &Settings,
+    ip_id: i64,
+    period: &str,
+    stats: &feedback::DigestStats,
+) -> Result<FeedbackDigest, String> {
+    // **轻量模型**：复盘是归纳任务，用主模型是浪费。
+    let cfg = settings.llm_light.clone();
+    let generator: Arc<dyn TextGenerator> = Arc::new(OpenAiCompatClient::new(
+        cfg.base_url.clone(),
+        api_key_for(&cfg),
+        cfg.timeout_secs,
+    )?);
+    let req = feedback::build_request(
+        stats,
+        period,
+        &cfg.model,
+        cfg.temperature as f64,
+        feedback::MAX_TOKENS,
+    );
+    // **不需要增量展示**：复盘的结果是一整段，攒起来最后取 JSON 就行。
+    let sink: ChunkSink = Arc::new(|_chunk: &str| {});
+    let text = generator.generate(req, sink).await?;
+    let content = feedback::parse_content(&text)?;
+    tauri::async_runtime::spawn_blocking({
+        let p = pool.clone();
+        let period = period.to_string();
+        move || {
+            let c = crate::infra::db::conn(&p)?;
+            feedback::save(&c, ip_id, &period, &content)
+        }
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("写入复盘摘要", &e))?
+}
+```
+
+- [ ] **Step 3：在 `commands/mod.rs` 里加模块声明**
+
+按字母序插到 `pub mod comment;` 之后：
+
+```rust
+pub mod feedback;
+```
+
+以及（`pub mod ip;` 之后）：
+
+```rust
+pub mod prompt;
+```
+
+- [ ] **Step 4：在 `lib.rs` 里注册五个命令**
+
+`src-tauri/src/lib.rs` 的 `tauri::generate_handler![...]` 里，
+在 `commands::ip::preview_prompt,` 那一行**后面**加：
+
+```rust
+            commands::prompt::list_prompt_versions,
+            commands::prompt::create_prompt_version,
+            commands::prompt::activate_prompt,
+            commands::feedback::build_digest,
+            commands::feedback::list_digests,
+```
+
+- [ ] **Step 5：跑编译与测试**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
+```
+
+期望：**退出码 0**（把输出重定向到文件再 `echo $?`，**不要看 `tail` 的退出码**）。
+
+- [ ] **Step 6：提交**
+
+```bash
+git add src-tauri/src/commands/prompt.rs src-tauri/src/commands/feedback.rs src-tauri/src/commands/mod.rs src-tauri/src/lib.rs
+```
+
+提交信息写进 UTF-8 文件后 `git commit -F <file>`：
+
+```
+feat(commands): 提示词版本与复盘摘要的五个命令
+```
+
+---
+
+## Task 5：生成链路接生效版本
+
+**Files:**
+- Modify: `src-tauri/src/domain/prompt.rs`
+- Modify: `src-tauri/src/commands/ip.rs`
+- Modify: `src-tauri/src/commands/article.rs`
+
+**这一步是整个切片的要害**：前面四个任务造出来的版本与复盘，
+**必须真的改变生成出来的东西**，否则「反馈指令实际改变下一批文章写法」就是空话。
+
+- [ ] **Step 1：改 `domain/prompt.rs` 的 `PromptOptions`**
+
+把
+
+```rust
+/// 拼装提示词时的可选输入。S1 大多是 `None`，
+/// S2/S3/S7 会陆续把素材摘要、反馈指令接进来。
+///
+/// **没有 `prompt_version.spec` 字段**：S7 接提示词版本时再加。
+/// 现在放进来就得定死一个解析格式（哪一行是字数区间、哪一行是结构），
+/// 而那个格式一旦定错会**静默退回默认值**——用户改了提示词版本却看不到任何变化，
+/// 且没有任何测试会红。等 S7 真有生效版本时，连同格式与测试一起加。
+#[derive(Debug, Clone, Default)]
+pub struct PromptOptions<'a> {
+    /// `feedback_digest.directives` —— 上一周期反馈指令
+    pub directives: Option<&'a str>,
+    /// 本次选题
+    pub topic: Option<&'a str>,
+    /// 本次素材（**摘要或原文**：采集存的是 RSS 全文）。
+    ///
+    /// 原样交给 `material_block`——边界与截断在那里做。
+    pub material_summary: Option<&'a str>,
+}
+```
+
+改成
+
+```rust
+/// 拼装提示词时的可选输入。S1 大多是 `None`，
+/// S2/S3/S7 会陆续把素材摘要、反馈指令接进来。
+///
+/// **S7 接上了提示词版本**：`version_body` 是生效版本的自然语言指令，
+/// `word_range` / `structure` 是生效版本给的结构化参数。
+///
+/// **版本参数的解析格式在 `domain::prompt_version` 里定死**
+/// （`{"wordRange": ..., "structure": ...}` 的 JSON），
+/// **解析失败在那里就报错**——不许静默退回默认值：
+/// 用户改了提示词版本却看不到任何变化，且没有任何测试会红。
+#[derive(Debug, Clone, Default)]
+pub struct PromptOptions<'a> {
+    /// `feedback_digest.directives` —— 上一周期反馈指令
+    pub directives: Option<&'a str>,
+    /// 本次选题
+    pub topic: Option<&'a str>,
+    /// 本次素材（**摘要或原文**：采集存的是 RSS 全文）。
+    ///
+    /// 原样交给 `material_block`——边界与截断在那里做。
+    pub material_summary: Option<&'a str>,
+    /// 生效版本的自然语言指令（接进 `[历史]` 段）。
+    pub version_body: Option<&'a str>,
+    /// 生效版本给的字数区间。`None` = 用 [`DEFAULT_WORD_RANGE`]。
+    pub word_range: Option<&'a str>,
+    /// 生效版本给的结构模板。`None` = 用 [`DEFAULT_STRUCTURE`]。
+    pub structure: Option<&'a str>,
+}
+```
+
+- [ ] **Step 2：改 `domain/prompt.rs` 的历史段模板与约束段取值**
+
+把
+
+```rust
+/// 历史段模板。
+const HISTORY_TEMPLATE: &str = "[历史] 上一周期反馈指令：{directives}";
+```
+
+改成
+
+```rust
+/// 历史段模板。
+///
+/// **两行**：第一行是**上一周期反馈指令**（复盘自动更新），
+/// 第二行是**生效版本指令**（手动切换、可回滚）。
+///
+/// **两行都是真的**：复盘给的是「这一周期的观察」，
+/// 版本给的是「当前生效的写法」——缺一不可。
+const HISTORY_TEMPLATE: &str = "[历史] 上一周期反馈指令：{directives}\n生效版本指令：{version_body}";
+```
+
+把
+
+```rust
+/// 历史段在没有复盘摘要时的说明。
+const NO_DIGEST_HINT: &str = "暂无（这是第一次生成，还没有复盘反馈）";
+```
+
+改成
+
+```rust
+/// 历史段在没有复盘摘要时的说明。
+const NO_DIGEST_HINT: &str = "暂无（这是第一次生成，还没有复盘反馈）";
+
+/// 历史段在没有生效版本时的说明。
+///
+/// **「没启用版本」与「版本里没写指令」是两件事**：
+/// 前者是「用户还没设过」，后者是「设了，但这一版没写自然语言指令」。
+/// 但两者的**结果**一样（历史段里没有版本指令），
+/// 所以给同一句说明——**分成两句只会让界面多一个说不清的选项**。
+const NO_VERSION_HINT: &str = "暂无（还没有启用提示词版本）";
+```
+
+把 `build()` 里约束段的那一段
+
+```rust
+    let mut constraint = render(
+        CONSTRAINT_TEMPLATE,
+        &[
+            ("banned_topics", &banned_topics),
+            ("banned_words", &banned_words),
+            ("word_range", DEFAULT_WORD_RANGE),
+            ("structure", DEFAULT_STRUCTURE),
+        ],
+    );
+```
+
+改成
+
+```rust
+    // **版本覆盖字数区间与结构**：生效版本给了就用版本给的。
+    //
+    // **默认值住在这里，不住 `domain::prompt_version`**——
+    // 那是「这套提示词长什么样」的地盘，两个地方各写一份默认值，
+    // 改了一处忘了另一处，用户看到的字数区间就会与质检的口径对不上。
+    let word_range = match options.word_range {
+        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => DEFAULT_WORD_RANGE.to_string(),
+    };
+    let structure = match options.structure {
+        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => DEFAULT_STRUCTURE.to_string(),
+    };
+    let mut constraint = render(
+        CONSTRAINT_TEMPLATE,
+        &[
+            ("banned_topics", &banned_topics),
+            ("banned_words", &banned_words),
+            ("word_range", &word_range),
+            ("structure", &structure),
+        ],
+    );
+```
+
+把 `build()` 里历史段的那一段
+
+```rust
+    let directives = fallback_text(options.directives, NO_DIGEST_HINT);
+    let history = render(HISTORY_TEMPLATE, &[("directives", &directives)]);
+```
+
+改成
+
+```rust
+    let directives = fallback_text(options.directives, NO_DIGEST_HINT);
+    let version_body = fallback_text(options.version_body, NO_VERSION_HINT);
+    let history = render(
+        HISTORY_TEMPLATE,
+        &[("directives", &directives), ("version_body", &version_body)],
+    );
+```
+
+- [ ] **Step 3：给 `domain/prompt.rs` 加三条测试**
+
+在 `domain/prompt.rs` 的 `mod tests` 里加：
+
+```rust
+    /// **生效版本覆盖字数区间与结构**。
+    ///
+    /// **这是「版本真的起作用」的证据**：不改这里的话，
+    /// 版本存进库里也只是存着，生成出来的文章一模一样。
+    #[test]
+    fn the_active_version_overrides_the_word_range_and_structure() {
+        let preview = build(
+            &profile(),
+            &PromptOptions {
+                word_range: Some("800 字"),
+                structure: Some("只有开头"),
+                ..Default::default()
+            },
+        );
+        assert!(preview.constraint.contains("字数区间：800 字"), "约束段：{}", preview.constraint);
+        assert!(preview.constraint.contains("结构：只有开头"), "约束段：{}", preview.constraint);
+        // **默认值不该再出现**——出现了说明覆盖没生效。
+        assert!(!preview.constraint.contains(DEFAULT_WORD_RANGE), "约束段：{}", preview.constraint);
+        assert!(!preview.constraint.contains(DEFAULT_STRUCTURE), "约束段：{}", preview.constraint);
+    }
+
+    /// **没给版本参数时用默认值**（一个字都不许多）。
+    #[test]
+    fn without_a_version_the_defaults_are_used() {
+        let preview = build(&profile(), &PromptOptions::default());
+        assert!(preview.constraint.contains(DEFAULT_WORD_RANGE), "约束段：{}", preview.constraint);
+        assert!(preview.constraint.contains(DEFAULT_STRUCTURE), "约束段：{}", preview.constraint);
+    }
+
+    /// **生效版本的指令进历史段的第二行**。
+    ///
+    /// **第一行是复盘指令，第二行是版本指令**——两行都在，
+    /// 少了哪一行，用户都说不清「这一批为什么会这么写」。
+    #[test]
+    fn the_active_version_body_reaches_the_history_segment() {
+        let preview = build(
+            &profile(),
+            &PromptOptions {
+                version_body: Some("开头直接给结论"),
+                directives: Some("多用反例"),
+                ..Default::default()
+            },
+        );
+        assert!(preview.history.contains("多用反例"), "历史段：{}", preview.history);
+        assert!(preview.history.contains("生效版本指令：开头直接给结论"), "历史段：{}", preview.history);
+        // **两行**：反馈指令一行、版本指令一行。
+        assert_eq!(preview.history.lines().count(), 2, "历史段应该正好两行：{}", preview.history);
+    }
+
+    /// **没有生效版本时，历史段要说清楚是「还没启用」**。
+    #[test]
+    fn without_an_active_version_the_history_segment_says_so() {
+        let preview = build(&profile(), &PromptOptions::default());
+        assert!(preview.history.contains("还没有启用提示词版本"), "历史段：{}", preview.history);
+    }
+```
+
+- [ ] **Step 4：改 `commands/ip.rs` 的 `preview_prompt`**
+
+把
+
+```rust
+#[tauri::command]
+pub fn preview_prompt(
+    profile: IpProfile,
+    directives: Option<String>,
+) -> Result<PromptPreview, String> {
+    Ok(prompt::build(
+        &profile,
+        &PromptOptions {
+            directives: directives.as_deref(),
+            topic: None,
+            material_summary: None,
+        },
+    ))
+}
+```
+
+改成
+
+```rust
+#[tauri::command]
+pub fn preview_prompt(
+    profile: IpProfile,
+    directives: Option<String>,
+    version: Option<PromptVersion>,
+) -> Result<PromptPreview, String> {
+    // **版本由前端传进来**：领域层的 `prompt::build` 是**纯函数**，
+    // 不碰数据库——这里也不查库。
+    //
+    // **参数坏了就报错**：静默退回默认值的话，
+    // 用户改了版本却看不到任何变化，且没有任何测试会红。
+    let spec = match version.as_ref() {
+        Some(v) => Some(prompt_version::parse_spec(v.spec.as_deref())?),
+        None => None,
+    };
+    Ok(prompt::build(
+        &profile,
+        &PromptOptions {
+            directives: directives.as_deref(),
+            topic: None,
+            material_summary: None,
+            version_body: version.as_ref().map(|v| v.body.as_str()),
+            word_range: spec.as_ref().and_then(|s| s.word_range.as_deref()),
+            structure: spec.as_ref().and_then(|s| s.structure.as_deref()),
+        },
+    ))
+}
+```
+
+文件顶部的 `use` 改成：
+
+```rust
+use crate::domain::ip_profile;
+use crate::domain::prompt::{self, PromptOptions, PromptPreview};
+use crate::domain::prompt_version;
+use crate::models::{IpProfile, PromptVersion};
+use crate::state::AppState;
+```
+
+- [ ] **Step 5：改 `commands/article.rs` 的 `Target` 与 `generate_article`**
+
+**(a) `Target` 枚举加 `prompt_id`**：
+
+把
+
+```rust
+enum Target {
+    /// 整篇生成：产出一篇**新**文章。
+    NewArticle {
+        /// 用了哪条素材（可选）。
+        material_id: Option<i64>,
+    },
+    /// 局部重写：把现有文章的某个区间改写掉，**回填**原文章。
+    Section(SectionEdit),
+}
+```
+
+改成
+
+```rust
+enum Target {
+    /// 整篇生成：产出一篇**新**文章。
+    NewArticle {
+        /// 用了哪条素材（可选）。
+        material_id: Option<i64>,
+        /// 用了哪个提示词版本（**记进 `article.prompt_id`**）。
+        ///
+        /// `None` = 当时没有生效版本。
+        /// **局部重写没有这一项**：改写走的是同一条提示词，
+        /// 但**不新建文章**，也就没有「这一篇是哪个版本产的」可记。
+        prompt_id: Option<i64>,
+    },
+    /// 局部重写：把现有文章的某个区间改写掉，**回填**原文章。
+    Section(SectionEdit),
+}
+```
+
+**(b) `generate_article` 命令加 `prompt_id` 参数**：
+
+**(b-1) 先加 import**：`src-tauri/src/commands/article.rs` 顶部那一行
+
+```rust
+use crate::domain::{
+    article as article_store, generate, ip_profile, material as material_store, prompt, qc,
+    task_run,
+};
+```
+
+改成
+
+```rust
+use crate::domain::{
+    article as article_store, feedback, generate, ip_profile, material as material_store, prompt,
+    prompt_version, qc, task_run,
+};
+```
+
+（**`feedback` 与 `prompt_version` 是这一步新用到的**——
+不加 import 编译不过，编译器会替我们数出来。）
+
+
+把签名
+
+```rust
+pub async fn generate_article(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    ip_id: i64,
+    material_id: Option<i64>,
+) -> Result<TaskRun, String> {
+```
+
+改成
+
+```rust
+pub async fn generate_article(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    ip_id: i64,
+    material_id: Option<i64>,
+    prompt_id: Option<i64>,
+) -> Result<TaskRun, String> {
+```
+
+把选项那一段
+
+```rust
+    let options = prompt::PromptOptions {
+        directives: None,
+        topic: material.as_ref().map(|m| m.title.as_str()),
+        material_summary: material
+            .as_ref()
+            .and_then(|m| m.summary.as_deref().or(m.content.as_deref())),
+    };
+```
+
+改成
+
+```rust
+    // **版本与反馈指令先查出来**：
+    // - 版本：**不传就用这个人生效的那个**；
+    // - 反馈指令：最近一条复盘的 `directives`（**没有也不影响**）。
+    //
+    // **版本参数坏了就报错**：静默退回默认值的话，
+    // 用户改了版本却看不到任何变化。
+    let (version, directives) = tauri::async_runtime::spawn_blocking({
+        let p = pool.clone();
+        move || {
+            let c = conn(&p)?;
+            let version = match prompt_id {
+                Some(id) => {
+                    let v = prompt_version::get(&c, id)?;
+                    if v.ip_id != ip_id {
+                        return Err("提示词版本不属于该人设".to_string());
+                    }
+                    Some(v)
+                }
+                None => prompt_version::active(&c, ip_id)?,
+            };
+            let directives = feedback::latest_directives(&c, ip_id)?;
+            Ok::<_, String>((version, directives))
+        }
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("读取提示词版本", &e))??;
+
+    let spec = match version.as_ref() {
+        Some(v) => prompt_version::parse_spec(v.spec.as_deref())?,
+        None => prompt_version::PromptSpec::default(),
+    };
+
+    let options = prompt::PromptOptions {
+        directives: directives.as_deref(),
+        topic: material.as_ref().map(|m| m.title.as_str()),
+        material_summary: material
+            .as_ref()
+            .and_then(|m| m.summary.as_deref().or(m.content.as_deref())),
+        version_body: version
+            .as_ref()
+            .map(|v| v.body.as_str())
+            .filter(|b| !b.trim().is_empty()),
+        word_range: spec.word_range.as_deref(),
+        structure: spec.structure.as_deref(),
+    };
+```
+
+把落库目标那一行
+
+```rust
+                        target: Target::NewArticle { material_id },
+```
+
+改成
+
+```rust
+                        target: Target::NewArticle {
+                            material_id,
+                            // **用哪一版就记哪一版**：文章表那一列是「这篇是哪个版本产的」，
+                            // 将来回看时才知道它为什么长那样。
+                            prompt_id: version.as_ref().map(|v| v.id),
+                        },
+```
+
+**注意**：`version` 已经被 `options` 借用了（`version.as_ref().map(|v| v.body.as_str())` 借的是 `version` 里的 `String`），
+而上面那句 `version.as_ref().map(|v| v.id)` 只是复制一个 `i64`——**不冲突**。
+
+**(c) `store_result` 与 `store_new_article` 带上 `prompt_id`**：
+
+把
+
+```rust
+    match target {
+        Target::NewArticle { material_id } => {
+            store_new_article(pool, profile, *material_id, raw, task_id).await
+        }
+        Target::Section(edit) => rewrite_section(pool, profile, edit, raw, task_id).await,
+    }
+```
+
+改成
+
+```rust
+    match target {
+        Target::NewArticle {
+            material_id,
+            prompt_id,
+        } => {
+            store_new_article(pool, profile, *material_id, *prompt_id, raw, task_id).await
+        }
+        Target::Section(edit) => rewrite_section(pool, profile, edit, raw, task_id).await,
+    }
+```
+
+把 `store_new_article` 的签名
+
+```rust
+async fn store_new_article(
+    pool: &DbPool,
+    profile: &IpProfile,
+    material_id: Option<i64>,
+    raw: &str,
+    task_id: i64,
+) -> Result<ArticleReady, String> {
+```
+
+改成
+
+```rust
+async fn store_new_article(
+    pool: &DbPool,
+    profile: &IpProfile,
+    material_id: Option<i64>,
+    prompt_id: Option<i64>,
+    raw: &str,
+    task_id: i64,
+) -> Result<ArticleReady, String> {
+```
+
+并把闭包里 `build_draft` 之后那一句
+
+```rust
+        let (draft, report) = generate::build_draft(&profile, material_id, &title, &content, &history)?;
+```
+
+改成
+
+```rust
+        let (mut draft, report) = generate::build_draft(&profile, material_id, &title, &content, &history)?;
+        // **记下这篇是哪个提示词版本产的**。
+        //
+        // **在落库前写**：落库之后 article 行就有了 id，
+        // 那时再改就得再 UPDATE 一遍。
+        draft.prompt_id = prompt_id;
+```
+
+**(d) 改 `Target::NewArticle` 的构造点与 `store_new_article` 的调用点**
+
+`src-tauri/src/commands/article.rs` 的 `mod tests` 里，
+**所有** `Target::NewArticle { material_id: None }` 改成
+`Target::NewArticle { material_id: None, prompt_id: None }`，
+**所有** `Target::NewArticle { material_id: Some(x) }` 改成
+`Target::NewArticle { material_id: Some(x), prompt_id: None }`。
+
+**所有** `store_new_article(&pool, &p, None, &raw, task_id)` 改成
+`store_new_article(&pool, &p, None, None, &raw, task_id)`。
+
+**一条命令都不许漏**——漏一处就编译不过，编译器会替我们数出来。
+
+- [ ] **Step 6：给 `commands/article.rs` 加一条测试**
+
+**「版本真的改变生成结果」这条钉在命令层**：领域层只证明 `prompt::build` 会用参数，
+命令层要证明**生成时用的是生效版本**、且**文章记下了用的是哪一版**。
+
+在 `commands/article.rs` 的 `mod tests` 里加：
+
+```rust
+    /// **生成用的是生效版本，且文章记下了用的是哪一版**。
+    ///
+    /// **这是整个 S7 的验收点**：版本存进库里只是存着，
+    /// 生成时不用它就等于没做。
+    #[tokio::test]
+    async fn the_generated_article_records_the_active_prompt_version() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let p = seed_ip(&pool).expect("建人设");
+        // **建一个并启用的版本**。
+        let v = crate::domain::prompt_version::create(&c, p.id, "开头直接给结论", None)
+            .expect("建版本");
+        crate::domain::prompt_version::activate(&c, v.id).expect("启用");
+
+        let raw = "标题\n\n正文内容";
+        let ready = store_new_article(&pool, &p, None, Some(v.id), raw, 1)
+            .await
+            .expect("落库");
+        assert_eq!(
+            ready.article.prompt_id,
+            Some(v.id),
+            "文章必须记下用的是哪个提示词版本"
+        );
+    }
+```
+
+`temp_pool()` 与 `seed_ip()` **这个文件里已经有了**（`mod tests` 里现成的），
+**直接用，不要另写一份**。
+
+- [ ] **Step 7：跑测试**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cd src-tauri && cargo test -j 1 prompt
+cd src-tauri && cargo test -j 1 article
+```
+
+期望：`domain::prompt` 的新用例与 `commands::article` 的新用例全绿。
+
+- [ ] **Step 8：变异验证（至少三处）**
+
+1. 把 `domain/prompt.rs` 里 `let word_range = match options.word_range {` 改成 `let word_range = DEFAULT_WORD_RANGE.to_string();` → `the_active_version_overrides_the_word_range_and_structure` 必须红；
+2. 把 `commands/article.rs` 里 `draft.prompt_id = prompt_id;` 删掉 → `the_generated_article_records_the_active_prompt_version` 必须红；
+3. 把 `commands/article.rs` 里 `version_body: version.as_ref().map(|v| v.body.as_str())` 改成 `version_body: None` → `the_active_version_body_reaches_the_history_segment`（领域层那条会被命令层覆盖不到，所以要**同时**在 `domain/prompt.rs` 里把 `options.version_body` 忽略掉）——
+   **更简单的做法**：变异 `domain/prompt.rs` 里 `let version_body = fallback_text(options.version_body, NO_VERSION_HINT);` → `let version_body = NO_VERSION_HINT.to_string();`，
+   那条领域层用例必红。
+
+还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
+
+- [ ] **Step 9：提交**
+
+```bash
+git add src-tauri/src/domain/prompt.rs src-tauri/src/commands/ip.rs src-tauri/src/commands/article.rs
+```
+
+提交信息写进 UTF-8 文件后 `git commit -F <file>`：
+
+```
+feat(prompt): 生成链路接生效版本——参数覆盖、版本指令与版本留痕
+```
+
+## Task 6：IPC 契约测试
+
+**Files:**
+- Create: `src-tauri/tests/prompt_commands.rs`
+
+**这一步钉的是「命令名与参数键不得漂移」**：
+前端传 snake_case 会得到 "missing required key"，而那是**运行期**才炸，编译期看不出来。
+
+- [ ] **Step 1：写 `src-tauri/tests/prompt_commands.rs`**
+
+```rust
+//! 提示词版本与复盘命令的 IPC 契约：**命令名与参数键不得漂移**。
+//!
+//! 后端 Rust 侧写的是 `ip_id`，但 tauri-macros 默认
+//! `argument_case = ArgumentCase::Camel`——前端必须发 `ipId`。
+//! 传 snake_case 会得到 "missing required key"，而那是**运行期**才炸，
+//! 编译期看不出来。
+//!
+//! **写法参照 `src-tauri/tests/comment_commands.rs`**：用 Tauri 的 mock runtime
+//! **真的把命令调起来**，看它收不收这个键。
+//!
+//! **不许在本文件里写裸 SQL**：造数走 `domain::test_support` 的函数
+//! （`src-tauri/tests/no_raw_sql.rs` 会扫这个文件）。
+
+use ip_desk_lib::commands::{feedback, ip, prompt};
+use ip_desk_lib::domain::test_support;
+use ip_desk_lib::infra::config::SettingsStore;
+use ip_desk_lib::infra::db;
+use ip_desk_lib::state::AppState;
+use serde_json::{Value, json};
+use std::path::Path;
+use tauri::ipc::{CallbackFn, InvokeBody};
+use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context, noop_assets};
+use tauri::webview::InvokeRequest;
+use tauri::{Manager, WebviewWindowBuilder};
+
+/// 造一个带真实 SQLite 的 mock 应用，返回**人设 id**。
+fn mock_app(dir: &Path) -> (tauri::App<MockRuntime>, i64) {
+    let pool = db::open(&dir.join("prompt.db")).expect("打开数据库");
+    let store = SettingsStore::new(dir.join("settings.json"));
+
+    // **先建一个人设**（走造数函数，**不写裸 SQL**）。
+    let conn = db::conn(&pool).expect("取连接");
+    let ip_id = test_support::insert_ip_profile(&conn).expect("插人设");
+    drop(conn);
+
+    let app = mock_builder()
+        .manage(AppState::new(pool, store))
+        .invoke_handler(tauri::generate_handler![
+            ip::preview_prompt,
+            prompt::list_prompt_versions,
+            prompt::create_prompt_version,
+            prompt::activate_prompt,
+            feedback::build_digest,
+            feedback::list_digests,
+        ])
+        .build(mock_context(noop_assets()))
+        .expect("构建 mock 应用");
+    // mock_context 里没有默认窗口，invoke 需要一个 webview 来收 IPC 消息
+    WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("创建主窗口");
+    (app, ip_id)
+}
+
+/// 发一条 invoke，返回 JSON 结果（成功是 Ok，失败是 Err）。
+fn invoke(app: &tauri::App<MockRuntime>, cmd: &str, body: Value) -> Result<Value, Value> {
+    let webview = app.get_webview_window("main").expect("取主窗口");
+    get_ipc_response(
+        &webview,
+        InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "http://tauri.localhost".parse().unwrap(),
+            body: InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        },
+    )
+    .map(|body| body.deserialize::<Value>().expect("响应应是合法 JSON"))
+}
+
+/// 一个能用的 `IpProfile` 请求体（键名是 camelCase）。
+fn profile_json(ip_id: i64) -> Value {
+    json!({
+        "id": ip_id,
+        "name": "老王",
+        "domain": "后端架构",
+        "persona": "写了十年后端",
+        "tone": null,
+        "audience": null,
+        "fixedViews": null,
+        "catchphrases": null,
+        "endingTpl": null,
+        "bannedTopics": null,
+        "bannedWords": null,
+        "endingMarkers": null,
+        "bannedWholeWord": false,
+        "createdAt": null,
+        "updatedAt": null
+    })
+}
+
+/// 错误文案里有没有「missing required key」。
+fn is_missing_key(err: &Value) -> bool {
+    err.as_str().map(|s| s.contains("missing required key")).unwrap_or(false)
+}
+
+#[test]
+fn 建版本用_ip_id_这个键() {
+    let dir = tempfile::tempdir().expect("建临时目录");
+    let (app, ip_id) = mock_app(dir.path());
+
+    let v = invoke(
+        &app,
+        "create_prompt_version",
+        json!({ "ipId": ip_id, "body": "开头直接给结论", "spec": null }),
+    )
+    .expect("建版本");
+
+    assert_eq!(v["ipId"].as_i64(), Some(ip_id), "返回的版本要属于这个人设");
+    assert_eq!(v["body"].as_str(), Some("开头直接给结论"));
+    assert_eq!(v["isActive"].as_bool(), Some(false), "新建的版本默认不生效");
+}
+
+#[test]
+fn 建版本用_snake_case_的键会报缺少参数() {
+    let dir = tempfile::tempdir().expect("建临时目录");
+    let (app, ip_id) = mock_app(dir.path());
+
+    let err = invoke(
+        &app,
+        "create_prompt_version",
+        json!({ "ip_id": ip_id, "body": "开头直接给结论" }),
+    )
+    .expect_err("snake_case 的键不该被收下");
+
+    assert!(is_missing_key(&err), "实际错误：{err}");
+}
+
+#[test]
+fn 启用版本用_id_这个键() {
+    let dir = tempfile::tempdir().expect("建临时目录");
+    let (app, ip_id) = mock_app(dir.path());
+
+    let v = invoke(
+        &app,
+        "create_prompt_version",
+        json!({ "ipId": ip_id, "body": "第一版", "spec": null }),
+    )
+    .expect("建版本");
+    let id = v["id"].as_i64().expect("版本 id");
+
+    let active = invoke(&app, "activate_prompt", json!({ "id": id })).expect("启用");
+    assert_eq!(active["isActive"].as_bool(), Some(true), "启用后就是生效的");
+    assert_eq!(active["id"].as_i64(), Some(id));
+}
+
+#[test]
+fn 列版本用_ip_id_这个键() {
+    let dir = tempfile::tempdir().expect("建临时目录");
+    let (app, ip_id) = mock_app(dir.path());
+
+    invoke(
+        &app,
+        "create_prompt_version",
+        json!({ "ipId": ip_id, "body": "第一版", "spec": null }),
+    )
+    .expect("建版本");
+
+    let list = invoke(&app, "list_prompt_versions", json!({ "ipId": ip_id })).expect("列版本");
+    let arr = list.as_array().expect("应是数组");
+    assert_eq!(arr.len(), 1);
+}
+
+#[test]
+fn 预览能吃下版本并把它接进提示词() {
+    let dir = tempfile::tempdir().expect("建临时目录");
+    let (app, ip_id) = mock_app(dir.path());
+
+    let v = invoke(
+        &app,
+        "create_prompt_version",
+        json!({ "ipId": ip_id, "body": "开头直接给结论", "spec": null }),
+    )
+    .expect("建版本");
+
+    let r = invoke(
+        &app,
+        "preview_prompt",
+        json!({ "profile": profile_json(ip_id), "directives": null, "version": v }),
+    )
+    .expect("预览");
+
+    let history = r["history"].as_str().expect("历史段是字符串");
+    assert!(
+        history.contains("生效版本指令：开头直接给结论"),
+        "版本指令要进历史段，实际：{history}"
+    );
+}
+
+#[test]
+fn 预览不传版本也能用() {
+    let dir = tempfile::tempdir().expect("建临时目录");
+    let (app, ip_id) = mock_app(dir.path());
+
+    // **不传 `version` 这个键**：`Option` 型的参数缺了就是 `None`。
+    let r = invoke(
+        &app,
+        "preview_prompt",
+        json!({ "profile": profile_json(ip_id) }),
+    )
+    .expect("预览");
+
+    let history = r["history"].as_str().expect("历史段是字符串");
+    assert!(
+        history.contains("还没有启用提示词版本"),
+        "没有版本时要说清楚，实际：{history}"
+    );
+}
+
+#[test]
+fn 版本参数坏了预览要报错() {
+    let dir = tempfile::tempdir().expect("建临时目录");
+    let (app, ip_id) = mock_app(dir.path());
+
+    let v = invoke(
+        &app,
+        "create_prompt_version",
+        json!({ "ipId": ip_id, "body": "开头直接给结论", "spec": "{不是JSON" }),
+    )
+    // **建版本时就会拒绝坏 spec**。
+    .expect_err("坏 spec 不该被收下");
+    assert!(
+        v.as_str().unwrap_or_default().contains("提示词版本的参数格式不对"),
+        "实际错误：{v}"
+    );
+}
+
+#[test]
+fn 复盘周期里没有发布记录时报中文错() {
+    let dir = tempfile::tempdir().expect("建临时目录");
+    let (app, ip_id) = mock_app(dir.path());
+
+    // **库里没有发布记录** → 查库就知道没数据 → **不调模型**直接报错。
+    let err = invoke(&app, "build_digest", json!({ "ipId": ip_id, "period": null }))
+        .expect_err("没有数据不该成功");
+
+    let msg = err.as_str().unwrap_or_default();
+    assert!(
+        msg.contains("没有发布记录"),
+        "实际错误：{msg}"
+    );
+    assert!(
+        !msg.contains("missing required key"),
+        "这不是参数键的问题，实际错误：{msg}"
+    );
+}
+
+#[test]
+fn 复盘周期格式不对时报中文错() {
+    let dir = tempfile::tempdir().expect("建临时目录");
+    let (app, ip_id) = mock_app(dir.path());
+
+    let err = invoke(
+        &app,
+        "build_digest",
+        json!({ "ipId": ip_id, "period": "2026-12-18" }),
+    )
+    .expect_err("格式不对不该成功");
+
+    let msg = err.as_str().unwrap_or_default();
+    assert!(msg.contains("复盘周期的格式不对"), "实际错误：{msg}");
+}
+
+#[test]
+fn 列复盘用_ip_id_这个键() {
+    let dir = tempfile::tempdir().expect("建临时目录");
+    let (app, ip_id) = mock_app(dir.path());
+
+    let conn = db::conn(&app.state::<AppState>().db().clone()).expect("取连接");
+    test_support::insert_feedback_digest(&conn, ip_id, "2026-12-18~2026-12-24", "整体还行", "多用反例")
+        .expect("插复盘摘要");
+    drop(conn);
+
+    let list = invoke(&app, "list_digests", json!({ "ipId": ip_id, "limit": null }))
+        .expect("列复盘");
+    let arr = list.as_array().expect("应是数组");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["period"].as_str(), Some("2026-12-18~2026-12-24"));
+    assert_eq!(arr[0]["directives"].as_str(), Some("多用反例"));
+}
+```
+
+- [ ] **Step 2：跑测试**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cd src-tauri && cargo test -j 1 --test prompt_commands
+```
+
+期望：10 条用例全绿。
+
+- [ ] **Step 3：变异验证（至少两处）**
+
+1. 把 `src-tauri/src/commands/prompt.rs` 里 `create_prompt_version` 的参数 `ip_id: i64` 改成 `ip_id: String` → `建版本用_ip_id_这个键` 必须红；
+2. 把 `src-tauri/src/commands/ip.rs` 里 `version_body: version.as_ref().map(|v| v.body.as_str())` 改成 `version_body: None` → `预览能吃下版本并把它接进提示词` 必须红。
+
+还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
+
+- [ ] **Step 4：提交**
+
+```bash
+git add src-tauri/tests/prompt_commands.rs
+```
+
+提交信息写进 UTF-8 文件后 `git commit -F <file>`：
+
+```
+test(ipc): 提示词版本与复盘的命令契约
+```
+
+---
+
+## Task 7：前端 API 与类型
+
+**Files:**
+- Create: `src/api/prompt.ts`
+- Create: `src/api/feedback.ts`
+- Create: `src/api/__tests__/prompt.test.ts`
+- Create: `src/api/__tests__/feedback.test.ts`
+- Modify: `src/api/ip.ts`
+- Modify: `src/api/__tests__/ip.test.ts`
+- Modify: `src/types/models.ts`
+
+- [ ] **Step 1：改 `src/types/models.ts` 的 `FeedbackDigest`**
+
+把
+
+```ts
+export interface FeedbackDigest {
+  id: number
+  ipId: number
+  period: string
+  summary: string
+  directives: string
+  topTopics: string | null
+  badTopics: string | null
+  createdAt: string | null
+}
+```
+
+改成
+
+```ts
+export interface FeedbackDigest {
+  id: number
+  ipId: number
+  period: string
+  summary: string
+  directives: string
+  /**
+   * 表现好的话题。**是列表，不是 JSON 文本**——
+   * 后端 `FeedbackDigest.top_topics` 是 `Option<Vec<String>>`，
+   * 库里那一列存 JSON 数组文本，但**接口这一头已经拆开了**。
+   */
+  topTopics: string[] | null
+  /** 表现差的话题。同上。 */
+  badTopics: string[] | null
+  createdAt: string | null
+}
+```
+
+- [ ] **Step 2：写 `src/api/prompt.ts`**
+
+```ts
+import { invokeApi } from './client'
+import type { PromptVersion } from '../types/models'
+
+/**
+ * 列出这个人设下的所有提示词版本（按 id 升序）。
+ */
+export const listPromptVersions = (ipId: number) =>
+  invokeApi<PromptVersion[]>('list_prompt_versions', { ipId })
+
+/**
+ * 新建一个提示词版本。**不自动启用**——
+ * 启用是另一件事（`activatePrompt`），由人决定。
+ *
+ * `spec` 是**版本参数**的 JSON 文本（形如
+ * `{"wordRange": "1500 字", "structure": "标题 + 4 个小节"}`）。
+ * 传 `null` 表示「这一版不改参数，用默认的」。
+ *
+ * **参数名是 camelCase**：后端 Rust 侧写的是 `ip_id`，
+ * 但 tauri-macros 默认 `argument_case = ArgumentCase::Camel`。
+ */
+export const createPromptVersion = (ipId: number, body: string, spec: string | null) =>
+  invokeApi<PromptVersion>('create_prompt_version', { ipId, body, spec })
+
+/**
+ * 启用一个提示词版本（同一个人设下，原来生效的那个自动失效）。
+ *
+ * **这就是「回滚」**：启用一个旧版本，下一批文章立刻回到那个写法。
+ */
+export const activatePrompt = (id: number) =>
+  invokeApi<PromptVersion>('activate_prompt', { id })
+```
+
+- [ ] **Step 3：写 `src/api/feedback.ts`**
+
+```ts
+import { invokeApi } from './client'
+import type { FeedbackDigest } from '../types/models'
+
+/**
+ * 跑一次复盘：把周期内的发布数据与评论标签交给模型解读，结果存进库。
+ *
+ * `period` 不传就是**最近 7 天**（含今天）。
+ */
+export const buildDigest = (ipId: number, period?: string | null) =>
+  invokeApi<FeedbackDigest>('build_digest', { ipId, period: period ?? null })
+
+/**
+ * 列出这个人设下的复盘摘要（**按周期倒序**：最近的在前）。
+ */
+export const listDigests = (ipId: number, limit?: number | null) =>
+  invokeApi<FeedbackDigest[]>('list_digests', { ipId, limit: limit ?? null })
+```
+
+- [ ] **Step 4：改 `src/api/ip.ts` 的 `previewPrompt`**
+
+把
+
+```ts
+/**
+ * 预览四段提示词。入参是表单当前状态，可以还没保存。
+ *
+ * 后端的 `directives` 参数是 `Option<String>`——Tauri v2 对缺失的 `Option` 键
+ * 直接给 `None`，所以这里**不传** `directives` 不会报错。
+ */
+export const previewPrompt = (profile: IpProfile) =>
+  invokeApi<PromptPreview>('preview_prompt', { profile })
+```
+
+改成
+
+```ts
+/**
+ * 预览四段提示词。入参是表单当前状态，可以还没保存。
+ *
+ * 后端的 `directives` 与 `version` 都是 `Option<...>`——Tauri v2 对缺失的
+ * `Option` 键直接给 `None`，所以这里**不传**也不会报错。
+ *
+ * **`version` 传的是整个版本对象**（不是 id）：后端的
+ * `domain::prompt::build` 是**纯函数**、不碰数据库，
+ * 版本由前端查好了传过去。**后端不认「只给 id」**——
+ * 那会让纯函数去查库，把「提示词拼装」与「数据库」绑在一起。
+ */
+export const previewPrompt = (
+  profile: IpProfile,
+  directives?: string | null,
+  version?: PromptVersion | null,
+) =>
+  invokeApi<PromptPreview>('preview_prompt', {
+    profile,
+    directives: directives ?? null,
+    version: version ?? null,
+  })
+```
+
+文件顶部的 `import` 改成：
+
+```ts
+import { invokeApi } from './client'
+import type { IpProfile, PromptPreview, PromptVersion } from '../types/models'
+```
+
+- [ ] **Step 5：改 `src/api/__tests__/ip.test.ts` 的 `preview_prompt` 那条**
+
+把
+
+```ts
+  it('preview_prompt 把表单当前状态传过去', async () => {
+    invokeMock.mockResolvedValue({ system: 's' })
+    await previewPrompt(DRAFT)
+    expect(invokeMock).toHaveBeenCalledWith('preview_prompt', { profile: DRAFT })
+  })
+```
+
+改成
+
+```ts
+  it('preview_prompt 把表单当前状态与版本一起传过去', async () => {
+    invokeMock.mockResolvedValue({ system: 's' })
+    const version = {
+      id: 3,
+      ipId: 1,
+      version: 'v1',
+      body: '开头直接给结论',
+      spec: null,
+      isActive: true,
+      createdAt: null,
+    }
+    await previewPrompt(DRAFT, '多用反例', version)
+    expect(invokeMock).toHaveBeenCalledWith('preview_prompt', {
+      profile: DRAFT,
+      directives: '多用反例',
+      version,
+    })
+  })
+
+  it('preview_prompt 不传版本与指令时给 null', async () => {
+    invokeMock.mockResolvedValue({ system: 's' })
+    await previewPrompt(DRAFT)
+    expect(invokeMock).toHaveBeenCalledWith('preview_prompt', {
+      profile: DRAFT,
+      directives: null,
+      version: null,
+    })
+  })
+```
+
+- [ ] **Step 6：写 `src/api/__tests__/prompt.test.ts`**
+
+```ts
+import { describe, expect, it, vi } from 'vitest'
+
+const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }))
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: invokeMock,
+}))
+
+// client.ts 在模块顶层 import 了 naive-ui 的 createDiscreteApi。
+// 与 settings.test.ts 同样替换成空实现，避免把整个 naive-ui 拖进 node 环境。
+vi.mock('naive-ui', () => ({
+  createDiscreteApi: vi.fn(() => ({ message: { error: vi.fn() } })),
+}))
+
+import { activatePrompt, createPromptVersion, listPromptVersions } from '../prompt'
+
+describe('prompt api', () => {
+  it('list_prompt_versions 把 ipId 放进具名参数', async () => {
+    invokeMock.mockResolvedValue([])
+    await listPromptVersions(7)
+    expect(invokeMock).toHaveBeenCalledWith('list_prompt_versions', { ipId: 7 })
+  })
+
+  it('create_prompt_version 把 body 与 spec 一起传过去', async () => {
+    invokeMock.mockResolvedValue({ id: 1 })
+    await createPromptVersion(7, '开头直接给结论', '{"wordRange": "1500 字"}')
+    expect(invokeMock).toHaveBeenCalledWith('create_prompt_version', {
+      ipId: 7,
+      body: '开头直接给结论',
+      spec: '{"wordRange": "1500 字"}',
+    })
+  })
+
+  it('create_prompt_version 不给 spec 时传 null', async () => {
+    invokeMock.mockResolvedValue({ id: 1 })
+    await createPromptVersion(7, '开头直接给结论', null)
+    expect(invokeMock).toHaveBeenCalledWith('create_prompt_version', {
+      ipId: 7,
+      body: '开头直接给结论',
+      spec: null,
+    })
+  })
+
+  it('activate_prompt 把 id 放进具名参数', async () => {
+    invokeMock.mockResolvedValue({ id: 1 })
+    await activatePrompt(3)
+    expect(invokeMock).toHaveBeenCalledWith('activate_prompt', { id: 3 })
+  })
+})
+```
+
+- [ ] **Step 7：写 `src/api/__tests__/feedback.test.ts`**
+
+```ts
+import { describe, expect, it, vi } from 'vitest'
+
+const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }))
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: invokeMock,
+}))
+
+vi.mock('naive-ui', () => ({
+  createDiscreteApi: vi.fn(() => ({ message: { error: vi.fn() } })),
+}))
+
+import { buildDigest, listDigests } from '../feedback'
+
+describe('feedback api', () => {
+  it('build_digest 把 ipId 放进具名参数', async () => {
+    invokeMock.mockResolvedValue({ id: 1 })
+    await buildDigest(7)
+    expect(invokeMock).toHaveBeenCalledWith('build_digest', { ipId: 7, period: null })
+  })
+
+  it('build_digest 带周期时把周期传过去', async () => {
+    invokeMock.mockResolvedValue({ id: 1 })
+    await buildDigest(7, '2026-12-18~2026-12-24')
+    expect(invokeMock).toHaveBeenCalledWith('build_digest', {
+      ipId: 7,
+      period: '2026-12-18~2026-12-24',
+    })
+  })
+
+  it('list_digests 把 ipId 与 limit 一起传过去', async () => {
+    invokeMock.mockResolvedValue([])
+    await listDigests(7, 20)
+    expect(invokeMock).toHaveBeenCalledWith('list_digests', { ipId: 7, limit: 20 })
+  })
+
+  it('list_digests 不给 limit 时传 null', async () => {
+    invokeMock.mockResolvedValue([])
+    await listDigests(7)
+    expect(invokeMock).toHaveBeenCalledWith('list_digests', { ipId: 7, limit: null })
+  })
+})
+```
+
+- [ ] **Step 8：跑前端测试**
+
+```bash
+cd /d/work-ai/0401-lumen-Person-IP && pnpm vitest run src/api
+```
+
+期望：新增的 9 条用例（prompt 4 条 + feedback 4 条 + ip 1 条）全绿，
+**既有的 ip 用例一条不许红**。
+
+- [ ] **Step 9：跑类型检查**
+
+```bash
+cd /d/work-ai/0401-lumen-Person-IP && pnpm exec vue-tsc --noEmit
+```
+
+期望：**退出码 0**。
+
+- [ ] **Step 10：提交**
+
+```bash
+git add src/api/prompt.ts src/api/feedback.ts src/api/ip.ts src/api/__tests__/prompt.test.ts src/api/__tests__/feedback.test.ts src/api/__tests__/ip.test.ts src/types/models.ts
+```
+
+提交信息写进 UTF-8 文件后 `git commit -F <file>`：
+
+```
+feat(web): 提示词版本与复盘的前端接口与类型
+```
+
+---
+
+## Task 8：前端 store
+
+**Files:**
+- Create: `src/stores/prompt.ts`
+- Create: `src/stores/feedback.ts`
+- Create: `src/stores/__tests__/prompt.test.ts`
+- Create: `src/stores/__tests__/feedback.test.ts`
+- Modify: `src/stores/ip.ts`
+- Modify: `src/stores/__tests__/ip.test.ts`
+
+- [ ] **Step 1：写 `src/stores/prompt.ts`**
+
+```ts
+import { defineStore } from 'pinia'
+import { computed, ref } from 'vue'
+import { activatePrompt, createPromptVersion, listPromptVersions } from '../api/prompt'
+import { withToast } from '../api/client'
+import type { PromptVersion } from '../types/models'
+
+export const usePromptStore = defineStore('prompt', () => {
+  /** 这个人设下的所有版本（按 id 升序）。 */
+  const versions = ref<PromptVersion[]>([])
+  /**
+   * 「读失败」与「还没有版本」要分开。
+   *
+   * 读失败时列表可能一条都没读到，界面若还说「还没有版本」，
+   * 那是在断言「从来没有过版本」——与 `stores/ip.ts` 的 `failed` 同一口径。
+   */
+  const failed = ref(false)
+  /** 正在读。 */
+  const loading = ref(false)
+
+  /**
+   * 当前生效的版本。
+   *
+   * **从列表里找出来的，不是另查一次**：
+   * 列表是按 id 升序的，同一个人设下**最多只有一个** `isActive` 为真
+   * （后端 `activate` 在事务里保证），所以从列表里找就够。
+   */
+  const activeVersion = computed<PromptVersion | null>(
+    () => versions.value.find((v) => v.isActive) ?? null,
+  )
+
+  /** 读这个人设下的所有版本。 */
+  async function loadVersions(ipId: number): Promise<void> {
+    loading.value = true
+    const list = await withToast(listPromptVersions(ipId), '读取提示词版本')
+    loading.value = false
+    if (list) {
+      versions.value = list
+      failed.value = false
+    } else {
+      failed.value = true
+    }
+  }
+
+  /**
+   * 新建一个版本。**不自动启用**——
+   * 启用是另一件事（`activate`），由人决定。
+   */
+  async function createVersion(ipId: number, body: string, spec: string | null): Promise<boolean> {
+    const created = await withToast(createPromptVersion(ipId, body, spec), '新建提示词版本')
+    if (!created) return false
+    // **把新建的塞回列表**：省掉一次读请求，
+    // 用户新建完就能在列表里看到它。
+    versions.value = [...versions.value, created]
+    return true
+  }
+
+  /**
+   * 启用一个版本（同一个人设下，原来生效的那个自动失效）。
+   *
+   * **这就是「回滚」**：启用一个旧版本，下一批文章立刻回到那个写法。
+   */
+  async function activate(id: number): Promise<boolean> {
+    const activated = await withToast(activatePrompt(id), '启用提示词版本')
+    if (!activated) return false
+    // **就地改那一行的 `isActive`**：后端已经把旧的那一个置失效了，
+    // 但前端手里的旧行还写着「生效」——不改它的话，
+    // 界面会同时显示两个「生效中」。
+    versions.value = versions.value.map((v) => ({
+      ...v,
+      isActive: v.id === activated.id,
+    }))
+    return true
+  }
+
+  return { versions, failed, loading, activeVersion, loadVersions, createVersion, activate }
+})
+```
+
+- [ ] **Step 2：写 `src/stores/feedback.ts`**
+
+```ts
+import { defineStore } from 'pinia'
+import { computed, ref } from 'vue'
+import { buildDigest, listDigests } from '../api/feedback'
+import { withToast } from '../api/client'
+import type { FeedbackDigest } from '../types/models'
+
+export const useFeedbackStore = defineStore('feedback', () => {
+  /** 复盘摘要列表（**按周期倒序**：最近的在前）。 */
+  const digests = ref<FeedbackDigest[]>([])
+  /** 「读失败」与「还没有复盘」要分开。 */
+  const failed = ref(false)
+  /** 正在读。 */
+  const loading = ref(false)
+  /** 正在跑一次复盘。 */
+  const building = ref(false)
+
+  /**
+   * 最近一条复盘。
+   *
+   * **列表是按周期倒序的**，第一条就是最近的那个周期。
+   */
+  const latest = computed<FeedbackDigest | null>(() => digests.value[0] ?? null)
+
+  /**
+   * 最近一条复盘的**反馈指令**（给下一轮提示词用）。
+   *
+   * **`null` = 没有复盘**：那是「第一次生成」的正常状态，不是错误。
+   */
+  const latestDirectives = computed<string | null>(() => latest.value?.directives ?? null)
+
+  /** 读这个人设下的复盘摘要。 */
+  async function load(ipId: number): Promise<void> {
+    loading.value = true
+    const list = await withToast(listDigests(ipId), '读取复盘摘要')
+    loading.value = false
+    if (list) {
+      digests.value = list
+      failed.value = false
+    } else {
+      failed.value = true
+    }
+  }
+
+  /**
+   * 跑一次复盘。
+   *
+   * **跑完要重新读列表**：同一个周期重跑是**覆盖**，
+   * 库里还是那一行，但内容换了——不重读的话界面显示的还是旧结论。
+   */
+  async function build(ipId: number, period: string | null): Promise<boolean> {
+    building.value = true
+    const created = await withToast(buildDigest(ipId, period), '生成复盘摘要')
+    building.value = false
+    if (!created) return false
+    await load(ipId)
+    return true
+  }
+
+  return { digests, failed, loading, building, latest, latestDirectives, load, build }
+})
+```
+
+- [ ] **Step 3：改 `src/stores/ip.ts`**
+
+**(a) 顶部 import 加一行**：
+
+```ts
+import type { IpProfile, PromptPreview, PromptVersion } from '../types/models'
+```
+
+（把原来那行 `import type { IpProfile, PromptPreview } from '../types/models'` 改掉。）
+
+**(b) 加两个 ref 与一个 setter**：
+
+在 `const preview = ref<PromptPreview | null>(null)` 后面加：
+
+```ts
+  /**
+   * 当前生效的提示词版本。
+   *
+   * **由页面塞进来**，不由这个 store 去查——
+   * 提示词版本住在 `stores/prompt.ts` 里，而 `stores/ip.ts` **不 import 它**：
+   * 两个 store 互相 import 会绕成一圈，Pinia 初始化顺序一旦变就会炸。
+   * 页面把两者都拿到手，再调 `setPromptContext` 递给这里。
+   */
+  const activeVersion = ref<PromptVersion | null>(null)
+  /**
+   * 最近一条复盘的反馈指令。
+   *
+   * 同上：由页面塞进来。
+   */
+  const latestDirectives = ref<string | null>(null)
+```
+
+在 `fieldValue` 之前加：
+
+```ts
+  /**
+   * 把「生效版本」与「反馈指令」递给这个 store。
+   *
+   * **预览要用它们**：提示词的四段里有两段是它们给的——
+   * `[约束]` 段用版本的字数区间与结构，`[历史]` 段用版本的指令与复盘的指令。
+   * 不递给它，预览里就永远看不到版本与反馈的效果。
+   */
+  function setPromptContext(version: PromptVersion | null, directives: string | null): void {
+    activeVersion.value = version
+    latestDirectives.value = directives
+  }
+```
+
+**(c) 改 `refreshPreview`**：
+
+把
+
+```ts
+  /** 立即刷新预览。 */
+  async function refreshPreview(): Promise<void> {
+    const p = await withToast(previewPrompt(draft.value), '生成提示词预览')
+    if (p) preview.value = p
+  }
+```
+
+改成
+
+```ts
+  /**
+   * 立即刷新预览。
+   *
+   * **带上生效版本与反馈指令**：不带上，预览里就看不到它们的效果——
+   * 用户改了版本，界面上的四段提示词却一点没变。
+   */
+  async function refreshPreview(): Promise<void> {
+    const p = await withToast(
+      previewPrompt(draft.value, latestDirectives.value, activeVersion.value),
+      '生成提示词预览',
+    )
+    if (p) preview.value = p
+  }
+```
+
+**(d) `return` 里加上两个 ref 与 setter**：
+
+把
+
+```ts
+  return {
+    ips, draft, currentId, preview, isDraftingNew, failed,
+    loadIps, select, view, ensureSelected, createNew, save,
+    schedulePreview, refreshPreview, cancelPreview,
+    fieldValue, setField,
+  }
+```
+
+改成
+
+```ts
+  return {
+    ips, draft, currentId, preview, isDraftingNew, failed,
+    activeVersion, latestDirectives,
+    loadIps, select, view, ensureSelected, createNew, save,
+    schedulePreview, refreshPreview, cancelPreview,
+    fieldValue, setField, setPromptContext,
+  }
+```
+
+- [ ] **Step 4：写 `src/stores/__tests__/prompt.test.ts`**
+
+```ts
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { setActivePinia, createPinia } from 'pinia'
+
+const { listMock, createMock, activateMock } = vi.hoisted(() => ({
+  listMock: vi.fn(),
+  createMock: vi.fn(),
+  activateMock: vi.fn(),
+}))
+
+vi.mock('../../api/prompt', () => ({
+  listPromptVersions: listMock,
+  createPromptVersion: createMock,
+  activatePrompt: activateMock,
+}))
+
+/**
+ * 必须 mock 掉 `api/client`：它在模块顶层 import 了 naive-ui 的
+ * `createDiscreteApi`，而本机 vitest 是 `environment: 'node'`（没有 DOM）。
+ *
+ * **语义要跟真的 `withToast` 一致**：失败时返回 `null`。
+ */
+vi.mock('../../api/client', () => ({
+  withToast: async (p: Promise<unknown>) => {
+    try {
+      return await p
+    } catch {
+      return null
+    }
+  },
+}))
+
+import { usePromptStore } from '../prompt'
+
+/** 造一个版本。 */
+function version(id: number, active: boolean) {
+  return {
+    id,
+    ipId: 1,
+    version: `v${id}`,
+    body: `第 ${id} 版`,
+    spec: null,
+    isActive: active,
+    createdAt: null,
+  }
+}
+
+describe('prompt store', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    listMock.mockReset()
+    createMock.mockReset()
+    activateMock.mockReset()
+  })
+
+  it('读版本成功后 failed 是 false', async () => {
+    listMock.mockResolvedValue([version(1, true), version(2, false)])
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    expect(store.failed).toBe(false)
+    expect(store.versions).toHaveLength(2)
+  })
+
+  it('读版本失败时 failed 是 true', async () => {
+    listMock.mockRejectedValue(new Error('boom'))
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    expect(store.failed, '「不知道」不等于「没有」').toBe(true)
+    expect(store.versions).toEqual([])
+  })
+
+  it('生效版本是从列表里找出来的那个', async () => {
+    listMock.mockResolvedValue([version(1, false), version(2, true), version(3, false)])
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    expect(store.activeVersion?.id).toBe(2)
+  })
+
+  it('没有生效版本时是 null', async () => {
+    listMock.mockResolvedValue([version(1, false)])
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    expect(store.activeVersion).toBeNull()
+  })
+
+  it('新建版本后列表里就有它了', async () => {
+    listMock.mockResolvedValue([])
+    createMock.mockResolvedValue(version(1, false))
+    const store = usePromptStore()
+    const ok = await store.createVersion(1, '开头直接给结论', null)
+    expect(ok).toBe(true)
+    expect(store.versions).toHaveLength(1)
+    expect(store.activeVersion, '新建的版本不自动生效').toBeNull()
+  })
+
+  it('新建失败时返回 false', async () => {
+    createMock.mockRejectedValue(new Error('boom'))
+    const store = usePromptStore()
+    const ok = await store.createVersion(1, '', null)
+    expect(ok).toBe(false)
+  })
+
+  /**
+   * **启用一个版本后，列表里只有它是「生效」的。**
+   *
+   * 后端在事务里把旧的那个置失效了，但**前端手里的旧行还写着「生效」**——
+   * 不就地改的话，界面会同时显示两个「生效中」，
+   * 而用户看到两个生效版本时，根本不知道该信哪个。
+   */
+  it('启用一个版本后只有它是生效的', async () => {
+    listMock.mockResolvedValue([version(1, true), version(2, false)])
+    activateMock.mockResolvedValue({ ...version(2, true) })
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    await store.activate(2)
+    expect(store.activeVersion?.id).toBe(2)
+    expect(store.versions.filter((v) => v.isActive)).toHaveLength(1)
+  })
+})
+```
+
+- [ ] **Step 5：写 `src/stores/__tests__/feedback.test.ts`**
+
+```ts
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { setActivePinia, createPinia } from 'pinia'
+
+const { listMock, buildMock } = vi.hoisted(() => ({
+  listMock: vi.fn(),
+  buildMock: vi.fn(),
+}))
+
+vi.mock('../../api/feedback', () => ({
+  listDigests: listMock,
+  buildDigest: buildMock,
+}))
+
+vi.mock('../../api/client', () => ({
+  withToast: async (p: Promise<unknown>) => {
+    try {
+      return await p
+    } catch {
+      return null
+    }
+  },
+}))
+
+import { useFeedbackStore } from '../feedback'
+
+/** 造一条复盘摘要。 */
+function digest(id: number, period: string, directives: string) {
+  return {
+    id,
+    ipId: 1,
+    period,
+    summary: '整体还行',
+    directives,
+    topTopics: ['反例'],
+    badTopics: [],
+    createdAt: null,
+  }
+}
+
+describe('feedback store', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    listMock.mockReset()
+    buildMock.mockReset()
+  })
+
+  it('读到的第一条就是最近那个周期', async () => {
+    listMock.mockResolvedValue([
+      digest(2, '2026-12-18~2026-12-24', '新指令'),
+      digest(1, '2026-12-01~2026-12-07', '老指令'),
+    ])
+    const store = useFeedbackStore()
+    await store.load(1)
+    expect(store.latest?.period).toBe('2026-12-18~2026-12-24')
+    expect(store.latestDirectives).toBe('新指令')
+  })
+
+  it('没有复盘时反馈指令是 null', async () => {
+    listMock.mockResolvedValue([])
+    const store = useFeedbackStore()
+    await store.load(1)
+    expect(store.latest).toBeNull()
+    expect(store.latestDirectives, '没有复盘是正常状态，不是错误').toBeNull()
+  })
+
+  it('读失败时 failed 是 true', async () => {
+    listMock.mockRejectedValue(new Error('boom'))
+    const store = useFeedbackStore()
+    await store.load(1)
+    expect(store.failed).toBe(true)
+  })
+
+  it('跑完复盘要重读列表', async () => {
+    listMock.mockResolvedValue([])
+    buildMock.mockResolvedValue(digest(1, '2026-12-18~2026-12-24', '新指令'))
+    const store = useFeedbackStore()
+    const ok = await store.build(1, null)
+    expect(ok).toBe(true)
+    // **重读**：同一个周期重跑是覆盖，库里还是那一行但内容换了。
+    expect(listMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('复盘失败时返回 false', async () => {
+    buildMock.mockRejectedValue(new Error('boom'))
+    const store = useFeedbackStore()
+    const ok = await store.build(1, null)
+    expect(ok).toBe(false)
+  })
+})
+```
+
+- [ ] **Step 6：改 `src/stores/__tests__/ip.test.ts`**
+
+**(a)** 顶部 mock 那一段不用改（`../../api/ip` 整个被 mock 掉了，
+`previewPrompt` 已经是 mock 函数，参数由断言决定）。
+
+**(b)** 把
+
+```ts
+  it('预览用的是草稿当前状态', async () => {
+    previewMock.mockResolvedValue({ system: 's', constraint: 'c', history: 'h', current: 'c2', full: 'f' })
+    const store = useIpStore()
+    store.draft.name = '老王'
+    await store.refreshPreview()
+    expect(previewMock).toHaveBeenCalledWith(expect.objectContaining({ name: '老王' }))
+  })
+```
+
+改成
+
+```ts
+  it('预览用的是草稿当前状态', async () => {
+    previewMock.mockResolvedValue({ system: 's', constraint: 'c', history: 'h', current: 'c2', full: 'f' })
+    const store = useIpStore()
+    store.draft.name = '老王'
+    await store.refreshPreview()
+    expect(previewMock).toHaveBeenCalledWith(
+      expect.objectContaining({ name: '老王' }),
+      null,
+      null,
+    )
+  })
+```
+
+**(c)** 在同一个 `describe` 里加一条：
+
+```ts
+  /**
+   * **预览要带上生效版本与反馈指令。**
+   *
+   * 不带的话，用户改了提示词版本，界面上的四段提示词却一点没变——
+   * 「版本真的起作用」在界面上就无从验证。
+   */
+  it('预览带上生效版本与反馈指令', async () => {
+    previewMock.mockResolvedValue({ system: 's', constraint: 'c', history: 'h', current: 'c2', full: 'f' })
+    const store = useIpStore()
+    const version = {
+      id: 3,
+      ipId: 1,
+      version: 'v1',
+      body: '开头直接给结论',
+      spec: null,
+      isActive: true,
+      createdAt: null,
+    }
+    store.setPromptContext(version, '多用反例')
+    await store.refreshPreview()
+    expect(previewMock).toHaveBeenCalledWith(
+      expect.anything(),
+      '多用反例',
+      version,
+    )
+  })
+```
+
+- [ ] **Step 7：跑前端测试**
+
+```bash
+cd /d/work-ai/0401-lumen-Person-IP && pnpm vitest run src/stores
+```
+
+期望：新增的 13 条用例（prompt 7 条 + feedback 5 条 + ip 1 条）全绿，
+**既有的 ip 用例一条不许红**。
+
+- [ ] **Step 8：跑类型检查**
+
+```bash
+cd /d/work-ai/0401-lumen-Person-IP && pnpm exec vue-tsc --noEmit
+```
+
+期望：**退出码 0**。
+
+- [ ] **Step 9：提交**
+
+```bash
+git add src/stores/prompt.ts src/stores/feedback.ts src/stores/ip.ts src/stores/__tests__/prompt.test.ts src/stores/__tests__/feedback.test.ts src/stores/__tests__/ip.test.ts
+```
+
+提交信息写进 UTF-8 文件后 `git commit -F <file>`：
+
+```
+feat(web): 提示词版本与复盘的 store
+```
+
+---
+
+## Task 9：三个页面
+
+**Files:**
+- Modify: `src/pages/Settings.vue`
+- Modify: `src/pages/IpProfile.vue`
+- Modify: `src/pages/Studio.vue`
+
+**这一步是「看得见」的部分**：版本与复盘不是藏在库里，
+用户得能在界面上建、启用、看结论。
+
+- [ ] **Step 1：改 `src/pages/IpProfile.vue`——预览要用生效版本**
+
+**(a)** 顶部 import 加两行：
+
+```ts
+import { usePromptStore } from '../stores/prompt'
+import { useFeedbackStore } from '../stores/feedback'
+```
+
+并在 `const store = useIpStore()` 后面加：
+
+```ts
+const promptStore = usePromptStore()
+const feedbackStore = useFeedbackStore()
+```
+
+**(b)** 加一个「把版本与反馈指令递给 ip store」的函数：
+
+```ts
+/**
+ * 把「生效版本」与「最近一条复盘的指令」递给 `ip` store。
+ *
+ * **预览要用它们**：`[约束]` 段用版本的字数区间与结构，
+ * `[历史]` 段用版本的指令与复盘的指令。
+ */
+async function loadPromptContext() {
+  const ipId = store.draft.id
+  if (!ipId) {
+    store.setPromptContext(null, null)
+    return
+  }
+  await Promise.all([promptStore.loadVersions(ipId), feedbackStore.load(ipId)])
+  store.setPromptContext(promptStore.activeVersion, feedbackStore.latestDirectives)
+  // **重排一次预览**：版本变了，预览的四段也要跟着变。
+  store.schedulePreview()
+}
+```
+
+**(c)** 把 `onMounted` 改成：
+
+```ts
+onMounted(async () => {
+  await store.loadIps()
+  // **不要无条件选默认人设**（理由同 `stores/ip.ts` 的 `ensureSelected` 注释）：
+  // 那样会把用户切回最早建的那个人设，并冲掉**没保存的草稿**。
+  await store.ensureSelected()
+  await loadPromptContext()
+})
+```
+
+**(d)** 把切换人设的那一行
+
+```ts
+function onSelect(value: string | number | null) {
+  if (value == null) return
+  void store.select(Number(value))
+}
+```
+
+改成
+
+```ts
+function onSelect(value: string | number | null) {
+  if (value == null) return
+  void store.select(Number(value)).then(loadPromptContext)
+}
+```
+
+**(e)** 把「切换人设后重新拉预览」那个 watch 改成：
+
+```ts
+// 草稿里的关键字段变了就重排预览（表单 onInput 已经调 schedulePreview，
+// 这里覆盖「载入草稿」这条路径）
+watch(() => store.draft.id, () => store.schedulePreview())
+```
+
+（**这一行不用改**——版本与反馈指令的加载由 `loadPromptContext` 负责，
+草稿 id 变化时重排预览那条路径照旧。）
+
+**(f)** 在「提示词实时预览」那张卡的标题上写清楚**预览用的是哪个版本**：
+
+把
+
+```html
+    <n-card title="提示词实时预览（四段）" :bordered="false">
+```
+
+改成
+
+```html
+    <n-card title="提示词实时预览（四段）" :bordered="false">
+      <template #header-extra>
+        <n-text v-if="promptStore.activeVersion" depth="3" style="font-size: 12px">
+          生效版本：{{ promptStore.activeVersion.version }}
+        </n-text>
+        <n-text v-else depth="3" style="font-size: 12px">生效版本：暂无</n-text>
+      </template>
+```
+
+- [ ] **Step 2：改 `src/pages/Settings.vue`——加两块**
+
+**(a)** 顶部 import 改一批：
+
+```ts
+import { onMounted, ref } from 'vue'
+import {
+  NButton,
+  NCard,
+  NDescriptions,
+  NDescriptionsItem,
+  NDivider,
+  NInput,
+  NSpace,
+  NSpin,
+  NTag,
+  NText,
+} from 'naive-ui'
+import { deleteApiKey, getSettings, hasApiKey, ping, setApiKey } from '../api/settings'
+import { withToast } from '../api/client'
+import { useIpStore } from '../stores/ip'
+import { usePromptStore } from '../stores/prompt'
+import { useFeedbackStore } from '../stores/feedback'
+import type { Settings } from '../types/models'
+```
+
+并在 `const failed = ref(false)` 后面加：
+
+```ts
+const ipStore = useIpStore()
+const promptStore = usePromptStore()
+const feedbackStore = useFeedbackStore()
+```
+
+**(b)** 加「复盘摘要」那一块的脚本：
+
+```ts
+/**
+ * 复盘周期。**空 = 最近 7 天**（后端自己算）。
+ */
+const digestPeriod = ref('')
+/** 正在跑复盘。 */
+const digestRunning = ref(false)
+
+/** 跑一次复盘。 */
+async function onBuildDigest() {
+  const ipId = ipStore.currentId
+  if (!ipId) {
+    toastError('先在「人设配置」里选中一个人设')
+    return
+  }
+  digestRunning.value = true
+  try {
+    await feedbackStore.build(ipId, digestPeriod.value.trim() || null)
+  } finally {
+    digestRunning.value = false
+  }
+}
+
+/** 新建一个提示词版本。 */
+const versionBody = ref('')
+/** 新建版本的参数（字数区间）。空 = 用默认的。 */
+const versionWordRange = ref('')
+/** 新建版本的参数（结构模板）。空 = 用默认的。 */
+const versionStructure = ref('')
+
+/** 新建一个提示词版本（**不自动启用**）。 */
+async function onCreateVersion() {
+  const ipId = ipStore.currentId
+  if (!ipId) {
+    toastError('先在「人设配置」里选中一个人设')
+    return
+  }
+  // **参数拼成 JSON 文本**：后端认的是一个 JSON 对象，
+  // 两个字段都没填就不给 `spec`（后端会当成「用默认的」）。
+  const spec: Record<string, string> = {}
+  if (versionWordRange.value.trim()) spec.wordRange = versionWordRange.value.trim()
+  if (versionStructure.value.trim()) spec.structure = versionStructure.value.trim()
+  const ok = await promptStore.createVersion(
+    ipId,
+    versionBody.value,
+    Object.keys(spec).length > 0 ? JSON.stringify(spec) : null,
+  )
+  if (!ok) return
+  versionBody.value = ''
+  versionWordRange.value = ''
+  versionStructure.value = ''
+  toastSuccess('提示词版本已新建，启用后才会生效')
+}
+
+/** 启用一个提示词版本。 */
+async function onActivateVersion(id: number) {
+  const ok = await promptStore.activate(id)
+  if (!ok) return
+  toastSuccess('已切换生效版本')
+}
+```
+
+顶部还要补一个 import：
+
+```ts
+import { toastError, toastSuccess } from '../api/client'
+```
+
+（**并把原来那行 `import { withToast } from '../api/client'` 合并成一行**：
+`import { toastError, toastSuccess, withToast } from '../api/client'`。）
+
+**(c)** `onMounted` 改成：
+
+```ts
+onMounted(async () => {
+  await load()
+  await loadKeyState()
+  // **要有人设被选中**：版本与复盘都是**按人设**分的，
+  // 没有选中就不知道该列谁的。
+  await ipStore.loadIps()
+  await ipStore.ensureSelected()
+  const ipId = ipStore.currentId
+  if (!ipId) return
+  await Promise.all([promptStore.loadVersions(ipId), feedbackStore.load(ipId)])
+})
+```
+
+**(d)** 模板：在「模型密钥」那块之后、`<n-text v-if="health">` 之前，插入两块。
+
+```html
+    <n-divider style="margin: 16px 0" />
+
+    <n-space vertical size="medium">
+      <n-space align="center">
+        <n-text strong>复盘摘要</n-text>
+        <n-tag v-if="feedbackStore.failed" type="warning" size="small">读取失败</n-tag>
+        <n-text v-else-if="!feedbackStore.latest" depth="3" size="small">还没有复盘</n-text>
+      </n-space>
+      <n-text depth="3">
+        复盘把一段时间里的发布数据与评论标签交给模型解读，产出一条给下一轮的写作指令。
+        留空周期就是最近 7 天（含今天）。
+      </n-text>
+      <n-space align="center">
+        <n-input
+          v-model:value="digestPeriod"
+          placeholder="周期，例：2026-12-18~2026-12-24（留空 = 最近 7 天）"
+          style="max-width: 320px"
+          :disabled="digestRunning"
+        />
+        <n-button type="primary" :loading="digestRunning" @click="onBuildDigest">生成复盘</n-button>
+      </n-space>
+      <n-card v-if="feedbackStore.latest" size="small" :bordered="true">
+        <n-space vertical size="small">
+          <n-space align="center">
+            <n-tag size="small" type="info">{{ feedbackStore.latest.period }}</n-tag>
+            <n-text depth="3" style="font-size: 12px">
+              创建于 {{ feedbackStore.latest.createdAt ?? '—' }}
+            </n-text>
+          </n-space>
+          <n-text style="white-space: pre-wrap">{{ feedbackStore.latest.summary }}</n-text>
+          <n-text depth="2" style="white-space: pre-wrap">下一轮的指令：{{ feedbackStore.latest.directives }}</n-text>
+          <n-space v-if="feedbackStore.latest.topTopics?.length" align="center">
+            <n-text depth="3" style="font-size: 12px">表现好的话题</n-text>
+            <n-tag v-for="t in feedbackStore.latest.topTopics" :key="t" size="small" type="success">{{ t }}</n-tag>
+          </n-space>
+          <n-space v-if="feedbackStore.latest.badTopics?.length" align="center">
+            <n-text depth="3" style="font-size: 12px">表现差的话题</n-text>
+            <n-tag v-for="t in feedbackStore.latest.badTopics" :key="t" size="small" type="warning">{{ t }}</n-tag>
+          </n-space>
+        </n-space>
+      </n-card>
+    </n-space>
+
+    <n-divider style="margin: 16px 0" />
+
+    <n-space vertical size="medium">
+      <n-space align="center">
+        <n-text strong>提示词版本</n-text>
+        <n-tag v-if="promptStore.failed" type="warning" size="small">读取失败</n-tag>
+        <n-text v-else-if="!promptStore.versions.length" depth="3" size="small">还没有版本</n-text>
+      </n-space>
+      <n-text depth="3">
+        版本里可以写自然语言指令，也可以改字数区间与结构。
+        同时只有一个版本生效；启用旧版本就是回滚。版本不能删。
+      </n-text>
+      <n-card size="small" title="新建版本" :bordered="true">
+        <n-space vertical size="small">
+          <n-input
+            v-model:value="versionBody"
+            type="textarea"
+            placeholder="自然语言指令，例：开头直接给结论"
+            :autosize="{ minRows: 2, maxRows: 6 }"
+          />
+          <n-space align="center">
+            <n-input
+              v-model:value="versionWordRange"
+              placeholder="字数区间（留空用默认）"
+              style="max-width: 200px"
+            />
+            <n-input
+              v-model:value="versionStructure"
+              placeholder="结构模板（留空用默认）"
+              style="max-width: 260px"
+            />
+          </n-space>
+          <n-button type="primary" @click="onCreateVersion">新建版本</n-button>
+        </n-space>
+      </n-card>
+      <n-card v-for="v in promptStore.versions" :key="v.id" size="small" :bordered="true">
+        <n-space vertical size="small">
+          <n-space align="center">
+            <n-tag size="small" :type="v.isActive ? 'success' : 'default'">{{ v.version }}</n-tag>
+            <n-tag v-if="v.isActive" size="small" type="success">生效中</n-tag>
+            <n-text depth="3" style="font-size: 12px">
+              创建于 {{ v.createdAt ?? '—' }}
+            </n-text>
+          </n-space>
+          <n-text v-if="v.body" style="white-space: pre-wrap">{{ v.body }}</n-text>
+          <n-text v-else depth="3" style="font-size: 12px">（没有自然语言指令）</n-text>
+          <n-button v-if="!v.isActive" size="small" @click="onActivateVersion(v.id)">启用这个版本</n-button>
+        </n-space>
+      </n-card>
+    </n-space>
+```
+
+**(e)** 把最后的
+
+```html
+    <n-text v-if="health" depth="3" style="display: block; margin-top: 12px">健康检查：{{ health }}</n-text>
+```
+
+挪到**两块新内容之后**（原来是它在最后，现在它还在最后就行——
+上面两块插在它**前面**，所以这一行不用动）。
+
+- [ ] **Step 3：改 `src/pages/Studio.vue`——显示这篇用的是哪个版本**
+
+**(a)** 顶部 import 加：
+
+```ts
+import { usePromptStore } from '../stores/prompt'
+```
+
+并在其它 `use...Store()` 那一堆旁边加：
+
+```ts
+const promptStore = usePromptStore()
+```
+
+**(b)** 加一个「版本号」的计算属性：
+
+```ts
+/**
+ * 当前这篇文章用的是哪个提示词版本（**只显示版本名**）。
+ *
+ * **`null` = 当时没有生效版本**：那篇文章是**没有版本**的时候生成的，
+ * 显示成「无」比显示成空标签更清楚。
+ *
+ * **找不到就显示 `#id`**：版本列表没加载出来时（用户直接进了创作台）
+ * 至少还能看出是哪一条，而不是一片空白。
+ */
+const promptVersionLabel = computed(() => {
+  const id = art.current?.promptId
+  if (!id) return '无'
+  return promptStore.versions.find((v) => v.id === id)?.version ?? `#${id}`
+})
+```
+
+（`art` 是 `useArticleStore()`，`art.current` 是当前那篇 `Article | null`——
+`Article.promptId` 就是后端 `article.prompt_id` 那一列。）
+
+**(c)** 加载版本：创作台也得知道版本名，所以**切人设时要把版本读回来**。
+
+在 `Studio.vue` 里那个「换人设」的 watch 附近加：
+
+```ts
+// **版本名要靠列表才拿得到**：直接进创作台时列表是空的，
+// 标签会退化成「#12」——切人设时顺手读一次版本列表。
+watch(
+  () => ipId.value,
+  (id) => {
+    if (id) void promptStore.loadVersions(id)
+  },
+  { immediate: true },
+)
+```
+
+（`ipId` 是 `Studio.vue` 里现成的那个 computed（`art.current` 旁边那个
+`const ipId = computed(() => ip.currentId)`）——**直接用它，不要另造一个**。）
+
+**(d)** 在「质检」那张卡的上方加一行：
+
+**(c)** 在「质检」那张卡的上方加一行：
+
+```html
+        <n-space align="center" style="margin-bottom: 8px">
+          <n-tag size="small" type="info">提示词版本：{{ promptVersionLabel }}</n-tag>
+        </n-space>
+```
+
+- [ ] **Step 4：跑类型检查与前端测试**
+
+```bash
+cd /d/work-ai/0401-lumen-Person-IP && pnpm exec vue-tsc --noEmit
+cd /d/work-ai/0401-lumen-Person-IP && pnpm vitest run
+```
+
+期望：**退出码 0**，**全部前端用例全绿**。
+
+- [ ] **Step 5：提交**
+
+```bash
+git add src/pages/Settings.vue src/pages/IpProfile.vue src/pages/Studio.vue
+```
+
+提交信息写进 UTF-8 文件后 `git commit -F <file>`：
+
+```
+feat(web): 设置页加复盘摘要与提示词版本，人设页与创作台接生效版本
+```
+
+---
+
+## Task 10：验收
+
+**这一任务不改代码**：跑门禁、看真机、登记文档。
+
+- [ ] **Step 1：Rust 门禁**
+
+```bash
+export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+cd src-tauri && cargo test -j 1
+cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings
+```
+
+**一次只跑一个 cargo**（并行会撞 os error 1455：页面文件太小）。
+**看退出码，别看 `tail` 的退出码**：
+
+```bash
+cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings > /tmp/clippy.log 2>&1; echo "exit=$?"
+```
+
+期望：`exit=0`。
+
+- [ ] **Step 2：前端门禁**
+
+```bash
+cd /d/work-ai/0401-lumen-Person-IP && pnpm exec vue-tsc --noEmit
+cd /d/work-ai/0401-lumen-Person-IP && pnpm vitest run
+```
+
+期望：**两个都是退出码 0**。
+
+- [ ] **Step 3：计划书与仓库逐字一致**
+
+```bash
+cd /d/work-ai/0401-lumen-Person-IP && python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s7-digest-prompt.md --check; echo "exit=$?"
+```
+
+期望：`exit=0`。
+
+- [ ] **Step 4：真机跑一遍**
+
+```bash
+cd /d/work-ai/0401-lumen-Person-IP && pnpm dev
+```
+
+按顺序做这四件事，**每一步都要看见界面真的变了**：
+
+1. **人设页**：切到「人设配置」，看「提示词实时预览」那张卡——
+   没有版本时，历史段应显示「暂无（这是第一次生成，还没有复盘反馈）」与
+   「暂无（还没有启用提示词版本）」**两行**。
+2. **设置页 → 提示词版本**：填一条指令「开头直接给结论」，
+   点「新建版本」→ 列表里出现 `v1`；再点「启用这个版本」→
+   它变成「生效中」。
+3. **回人设页**：历史段的第二行应变成「生效版本指令：开头直接给结论」。
+   **这一步是 S7 的验收点**——版本真的接进了提示词。
+4. **设置页 → 复盘摘要**：点「生成复盘」。
+   - 库里没有发布记录 → 报「这段时间里没有发布记录，先发布几篇再来复盘」，
+     **且不扣额度**（任务中心里不该多出一条调用）；
+   - 有发布记录 → 跑完后出现一条复盘摘要，`summary` 与 `directives` 有内容。
+
+**再回到人设页**：历史段的第一行应变成「上一周期反馈指令：{directives}」。
+
+- [ ] **Step 5：更新总览计划书**
+
+在 `docs/superpowers/plans/` 里那份总览计划书的**切片地图**里，
+把 S7 那一行的状态从「未开始」改成「已完成」，
+并把**推迟项**登记进去：
+
+| 推迟项 | 为什么这轮不做 |
+| --- | --- |
+| `feedback_digest` 加 `updated_at` 列 | 要写迁移 006；`001_init.sql` 已定稿 |
+| 提示词版本可删除 | 版本一旦启用过就该留着，否则「回滚」没得回 |
+| 老库里 `published_at` 格式不对的记录 | 静默落选（查不到就不算进周期）；补一条迁移清洗是另一件事 |
+| `trim` 去重 / 选区改写同类 trim | 与本切片无关，且 `JOB_GENERATE` / `JOB_REWRITE` / `BUDGET_USAGE_LABEL` 的归属本切片只做了记录没动 |
+
+- [ ] **Step 6：写收尾报告**
+
+在 `docs/superpowers/` 下写一份本切片的收尾报告，写清楚：
+
+- 做了什么（S7 的三个交付物：复盘摘要、提示词版本、版本切换）；
+- 门禁结果（Rust 用例数、前端用例数、`vue-tsc`、`clippy`、`sync_plan_code --check`）；
+- **推迟项**（上面那张表）；
+- **下一个切片**：S8。
+
+- [ ] **Step 7：提交**
+
+```bash
+git add docs/superpowers/plans/
+```
+
+提交信息写进 UTF-8 文件后 `git commit -F <file>`：
+
+```
+docs: S7 收尾——门禁结果、推迟项登记与切片地图更新
+```
+
+---
+
+## 附：本切片的验收清单
+
+跑完整个计划后，**这七条必须同时成立**：
+
+1. **版本真的改变提示词**：`domain::prompt` 的
+   `the_active_version_overrides_the_word_range_and_structure` 与
+   `the_active_version_body_reaches_the_history_segment` 全绿，
+   界面上的历史段第二行能看到「生效版本指令：…」。
+2. **生成真的用了生效版本**：`commands::article` 的
+   `the_generated_article_records_the_active_prompt_version` 全绿——
+   **文章行里记着用的是哪一版**。
+3. **复盘真的改变下一批**：`feedback::latest_directives` 的指令
+   进了生成提示词的历史段第一行。
+4. **回滚可用**：启用一个旧版本后，下一批文章回到那个写法。
+5. **额度不被白白扣掉**：没有发布记录时点「生成复盘」，
+   **不产生模型调用**，任务中心里不多一条记录。
+6. **参数坏了看得见**：`spec` 拼错键名 → **报错**，
+   不是静默退回默认值。
+7. **版本与复盘按人设隔离**：A 人设的版本不会影响 B 人设。
+
+
