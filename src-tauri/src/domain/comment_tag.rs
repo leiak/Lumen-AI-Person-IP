@@ -16,8 +16,14 @@ use std::sync::{Arc, Mutex};
 use serde::Deserialize;
 
 use crate::domain::comment::TagAssignment;
+use crate::domain::llm_json::extract_json_array;
 use crate::infra::llm::{ChunkSink, LlmRequest, TextGenerator};
 use crate::models::Comment;
+
+/// **剥围栏的公共件在 `domain::llm_json` 里**——
+/// 这里只在测试里直接用它，生产代码走 `extract_json_array`。
+#[cfg(test)]
+use crate::domain::llm_json::strip_fence;
 
 /// 一次打多少条。
 ///
@@ -58,46 +64,6 @@ pub fn build_request(
         model: model.to_string(),
         temperature,
         max_tokens,
-    }
-}
-
-/// 从模型输出里抠出 JSON 数组的文本。
-///
-/// **模型常在 JSON 外面套一层 ``` 围栏**，还爱加一句「好的，这是结果：」。
-/// 所以这里先去掉围栏，再取**第一个 `[` 到最后一个 `]`** 之间那一段。
-pub fn extract_json_array(raw: &str) -> Option<String> {
-    let text = strip_fence(raw);
-    let start = text.find('[')?;
-    let end = text.rfind(']')?;
-    if end <= start {
-        return None;
-    }
-    Some(text[start..=end].to_string())
-}
-
-/// 去掉 ``` 围栏。
-///
-/// **连语言名与首尾空白一起剥掉**：```json\n[...]\n``` → `[...]`。
-///
-/// **只有一个 ``` 时，去掉首尾空白后整段返回**——模型只吐半个围栏是很常见的输出，
-/// 那时**不能去切**（`first == last` 时切出来的区间起止颠倒，**会 panic**）。
-fn strip_fence(text: &str) -> &str {
-    let trimmed = text.trim();
-    let Some(first) = trimmed.find("```") else {
-        return trimmed;
-    };
-    let Some(last) = trimmed.rfind("```") else {
-        return trimmed;
-    };
-    if last <= first {
-        return trimmed;
-    }
-    let inner = &trimmed[first + 3..last];
-    // 围栏后面可能跟着语言名（```json / ```JSON）。
-    let inner = inner.trim_start();
-    match inner.find('\n') {
-        Some(i) => inner[i..].trim(),
-        None => inner.trim(),
     }
 }
 

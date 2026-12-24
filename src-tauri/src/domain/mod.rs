@@ -10,6 +10,7 @@ pub mod ending;
 pub mod fingerprint;
 pub mod generate;
 pub mod ip_profile;
+pub mod llm_json;
 pub mod material;
 pub mod platform;
 pub mod prompt;
