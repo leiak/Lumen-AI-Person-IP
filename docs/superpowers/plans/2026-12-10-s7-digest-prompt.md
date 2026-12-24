@@ -3283,15 +3283,37 @@ cd src-tauri && cargo test -j 1 --test prompt_commands
 
 期望：10 条用例全绿。
 
-- [ ] **Step 3：变异验证（至少两处）**
+- [ ] **Step 3：变异验证（一条用例一处，共 10 处）**
 
-1. 把 `src-tauri/src/commands/prompt.rs` 里 `create_prompt_version` 的 `#[tauri::command]` 改成 `#[tauri::command(rename_all = "snake_case")]`（**参数键从 `ipId` 变成 `ip_id`**）→ `creating_a_version_takes_the_ip_id_key` 必须红（前端发的是 `ipId`，服务端要的是 `ip_id`）；
-2. 把 `src-tauri/src/commands/ip.rs` 里 `version_body: version.as_ref().map(|v| v.body.as_str())` 改成 `version_body: None` → `the_preview_takes_a_version_and_puts_it_into_the_prompt` 必须红。
+流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 --test prompt_commands` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
-> **第 1 处为什么不能改成「把 `ip_id: i64` 改成 `ip_id: String`」**：那会**编译不过**
-> （`prompt_version::create` 要的是 `i64`）——编译错误不是变异验证，
-> 它只说明「类型对不上」，钉不住「**参数键**不许漂」这件事本身。
-> 真正要钉的是**键名**，那就改**键名**。
+**不许删断言让测试变绿**，**不许改测试**。
+
+| # | 目标用例 | 变异 |
+|---|---|---|
+| 1 | `creating_a_version_takes_the_ip_id_key` | `commands/prompt.rs` 里 `create_prompt_version` 的参数 `ip_id` 改名成 `profile_id`（**函数体里的用处一起改**，否则编译不过） |
+| 2 | `a_snake_case_key_is_refused_with_a_missing_key_error` | `commands/prompt.rs` 里 `create_prompt_version` 的 `#[tauri::command]` → `#[tauri::command(rename_all = "snake_case")]` |
+| 3 | `activating_a_version_takes_the_id_key` | `domain/prompt_version.rs` 里 `activate` 的**第二条** UPDATE（`SET is_active = 1`）删掉 |
+| 4 | `listing_the_versions_takes_the_ip_id_key` | `commands/prompt.rs` 里 `list_prompt_versions` 的 `#[tauri::command]` → `#[tauri::command(rename_all = "snake_case")]` |
+| 5 | `the_preview_takes_a_version_and_puts_it_into_the_prompt` | `commands/ip.rs` 里 `version_body: version.as_ref().map(|v| v.body.as_str())` → `version_body: None` |
+| 6 | `the_preview_works_without_a_version` | `domain/prompt.rs` 里 `const NO_VERSION_HINT` 的值改成别的说法 |
+| 7 | `a_version_with_a_broken_spec_is_refused` | `domain/prompt_version.rs` 里 `create` 的 `let parsed = parse_spec(spec)?;` → `let parsed = PromptSpec::default();` |
+| 8 | `a_digest_without_publish_records_says_so_in_chinese` | `commands/feedback.rs` 里「没有发布记录」那句报错文案改掉 |
+| 9 | `a_digest_with_a_malformed_period_says_so_in_chinese` | `domain/feedback.rs` 里 `parse_period` 的「复盘周期的格式不对」那句文案改掉 |
+| 10 | `listing_the_digests_takes_the_ip_id_key` | `commands/feedback.rs` 里 `list_digests` 的 `#[tauri::command]` → `#[tauri::command(rename_all = "snake_case")]` |
+
+**第 1 处为什么不能改成「把 `ip_id: i64` 改成 `ip_id: String`」**：那会**编译不过**
+（`prompt_version::create` 要的是 `i64`）——编译错误不是变异验证，
+它只说明「类型对不上」，钉不住「**参数键**不许漂」这件事本身。
+真正要钉的是**键名**，那就改**键名**。
+
+**第 1 处与第 2 处为什么不是同一处**：第 1 条钉「**camelCase 的键要收得下**」，
+第 2 条钉「**snake_case 的键要收不下**」——两件事，
+一处改名会让 camelCase 失效，一处改 `rename_all` 会让 snake_case 生效。
+
+**第 3 处为什么动 `domain/prompt_version.rs` 而不是命令层**：
+命令层只是把结果原样透传，**真正决定「启用后 `isActive` 是不是 true」的是领域层**——
+在领域层上做变异，验的才是那条 IPC 断言。
 
 还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
 
@@ -3633,7 +3655,33 @@ cd /d/work-ai/0401-lumen-Person-IP && pnpm exec vue-tsc --noEmit
 
 期望：**退出码 0**。
 
-- [ ] **Step 10：提交**
+- [ ] **Step 10：变异验证（一条用例一处，共 10 处）**
+
+流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `pnpm exec vitest run src/api` → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
+
+**不许删断言让测试变绿**，**不许改测试**。
+
+| # | 目标用例 | 变异 |
+|---|---|---|
+| 1 | `list_prompt_versions 把 ipId 放进具名参数` | `src/api/prompt.ts` 里命令名 `'list_prompt_versions'` → `'list_prompt_version'` |
+| 2 | `create_prompt_version 把 body 与 spec 一起传过去` | `src/api/prompt.ts` 里 `createPromptVersion` 的参数对象删掉 `spec` |
+| 3 | `create_prompt_version 不给 spec 时传 null` | `src/api/prompt.ts` 里 `createPromptVersion` 的 `spec` → `spec ?? ''` |
+| 4 | `activate_prompt 把 id 放进具名参数` | `src/api/prompt.ts` 里 `activatePrompt` 的 `{ id }` → `{ versionId: id }` |
+| 5 | `build_digest 把 ipId 放进具名参数` | `src/api/feedback.ts` 里 `buildDigest` 的 `period ?? null` → `period ?? undefined` |
+| 6 | `build_digest 带周期时把周期传过去` | `src/api/feedback.ts` 里 `buildDigest` 的 `period: period ?? null` → `period: null` |
+| 7 | `list_digests 把 ipId 与 limit 一起传过去` | `src/api/feedback.ts` 里 `listDigests` 的参数对象删掉 `limit` |
+| 8 | `list_digests 不给 limit 时传 null` | `src/api/feedback.ts` 里 `listDigests` 的 `limit ?? null` → `limit ?? undefined` |
+| 9 | `preview_prompt 把表单当前状态与版本一起传过去` | `src/api/ip.ts` 里 `previewPrompt` 的 `directives ?? null` → `directives: undefined` |
+| 10 | `preview_prompt 不传版本与指令时给 null` | `src/api/ip.ts` 里 `previewPrompt` 的 `version ?? null` → `version: undefined` |
+
+**第 5 条与第 6 条为什么不是同一处**：第 5 条钉「**不传周期时给 `null` 而不是 `undefined`**」
+（`null` 与 `undefined` 在 `toHaveBeenCalledWith` 里**不相等**），
+第 6 条钉「**传了周期就原样传过去**」。
+
+**第 9 条与第 10 条为什么盯的是两个键**：一个是 `directives`，
+一个是 `version`——**两行都在**，少了哪一行，用户都说不清「预览里少了什么」。
+
+- [ ] **Step 11：提交**
 
 ```bash
 git add src/api/prompt.ts src/api/feedback.ts src/api/ip.ts src/api/__tests__/prompt.test.ts src/api/__tests__/feedback.test.ts src/api/__tests__/ip.test.ts src/types/models.ts
@@ -4212,7 +4260,38 @@ cd /d/work-ai/0401-lumen-Person-IP && pnpm exec vue-tsc --noEmit
 
 期望：**退出码 0**。
 
-- [ ] **Step 9：提交**
+- [ ] **Step 9：变异验证（一条用例一处，共 13 处）**
+
+流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `pnpm exec vitest run src/stores` → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
+
+**不许删断言让测试变绿**，**不许改测试**。
+
+| # | 目标用例 | 变异 |
+|---|---|---|
+| 1 | `读版本成功后 failed 是 false` | `src/stores/prompt.ts` 里 `loadVersions` 成功分支的 `failed.value = false` → `failed.value = true` |
+| 2 | `读版本失败时 failed 是 true` | `src/stores/prompt.ts` 里 `loadVersions` 失败分支的 `failed.value = true` → `failed.value = false` |
+| 3 | `生效版本是从列表里找出来的那个` | `src/stores/prompt.ts` 里 `versions.value.find((v) => v.isActive)` → `versions.value.find((v) => !v.isActive)` |
+| 4 | `没有生效版本时是 null` | `src/stores/prompt.ts` 里 `activeVersion` 的 `versions.value.find((v) => v.isActive) ?? null` → `versions.value[0] ?? null` |
+| 5 | `新建版本后列表里就有它了` | `src/stores/prompt.ts` 里 `versions.value = [...versions.value, created]` → `versions.value = [...versions.value]` |
+| 6 | `新建失败时返回 false` | `src/stores/prompt.ts` 里 `createVersion` 的 `if (!created) return false` → `if (!created) return true` |
+| 7 | `启用一个版本后只有它是生效的` | `src/stores/prompt.ts` 里 `isActive: v.id === activated.id` → `isActive: v.isActive || v.id === activated.id` |
+| 8 | `读到的第一条就是最近那个周期` | `src/stores/feedback.ts` 里 `latest` 的 `digests.value[0] ?? null` → `digests.value[digests.value.length - 1] ?? null` |
+| 9 | `没有复盘时反馈指令是 null` | `src/stores/feedback.ts` 里 `latestDirectives` 的 `latest.value?.directives ?? null` → `latest.value?.directives ?? '空'` |
+| 10 | `读失败时 failed 是 true` | `src/stores/feedback.ts` 里 `load` 失败分支的 `failed.value = true` → `failed.value = false` |
+| 11 | `跑完复盘要重读列表` | `src/stores/feedback.ts` 里 `build` 的 `await load(ipId)` 删掉 |
+| 12 | `复盘失败时返回 false` | `src/stores/feedback.ts` 里 `build` 的 `if (!created) return false` → `if (!created) return true` |
+| 13 | `预览带上生效版本与反馈指令` | `src/stores/ip.ts` 里 `previewPrompt(draft.value, latestDirectives.value, activeVersion.value)` → `previewPrompt(draft.value, null, null)` |
+
+**第 3、4 条为什么都动 `activeVersion`**：那两个用例问的是同一个问题的两面——
+「**哪个是生效的**」与「**没有生效的时给什么**」。
+第 3 条钉「**按 `isActive` 找，不是按别的条件找**」，
+第 4 条钉「**找不到就给 `null`，不许拿第一条充数**」。
+
+**第 1、2 条为什么盯的是同一个 `failed` 的两个方向**：
+「读失败」与「还没有版本」必须分开——
+一边把 `failed` 置真、一边置假，两条用例各盯一头。
+
+- [ ] **Step 10：提交**
 
 ```bash
 git add src/stores/prompt.ts src/stores/feedback.ts src/stores/ip.ts src/stores/__tests__/prompt.test.ts src/stores/__tests__/feedback.test.ts src/stores/__tests__/ip.test.ts
