@@ -2023,11 +2023,35 @@ cd src-tauri && cargo test -j 1 feedback
 
 期望：14 条用例全绿。
 
-- [ ] **Step 6：变异验证（至少三处）**
+- [ ] **Step 6：变异验证（一条用例一处，共 14 处）**
 
-1. 把 `collect_stats` 里的 `substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3` 改成 `pr.published_at BETWEEN ?2 AND ?3` → `an_article_on_the_last_day_of_the_period_is_not_missed` 必须红；
-2. 把 `parse_content` 里的 `if summary.is_empty() || directives.is_empty()` 改成 `if false` → `a_conclusion_without_the_essentials_is_refused` 必须红；
-3. 把 `save` 里的 `ON CONFLICT(ip_id, period) DO UPDATE SET` 整段删掉 → `re_running_the_same_period_overwrites_the_row` 必须红。
+流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 feedback` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
+
+**不许删断言让测试变绿**，**不许改测试**。
+
+| # | 目标用例 | 变异 |
+|---|---|---|
+| 1 | `the_default_period_is_the_last_seven_days_including_today` | `default_period` 里的 `end - Duration::days(6)` → `end - Duration::days(7)` |
+| 2 | `a_malformed_period_is_refused` | `parse_period` 里的 `if start > end` → `if false` |
+| 3 | `the_publish_data_inside_the_period_is_counted` | 总量 SQL 里的 `COALESCE(SUM(pr.views), 0)` → `COALESCE(SUM(pr.likes), 0)` |
+| 4 | `an_article_on_the_last_day_of_the_period_is_not_missed` | 总量 SQL 里的 `substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3` → `pr.published_at BETWEEN ?2 AND ?3` |
+| 5 | `a_record_without_a_publish_time_is_not_counted` | 总量 SQL 里删掉 `AND pr.published_at IS NOT NULL` |
+| 6 | `the_comments_are_counted_by_their_publish_record` | `SENTIMENT_SQL` 里的 `c.sentiment` → `c.topic` |
+| 7 | `the_best_articles_are_totalled_per_article` | `top_articles` 里的 `COALESCE(SUM(pr.views), 0)` → `MAX(pr.views)` |
+| 8 | `the_conclusion_given_by_the_model_is_parsed` | 删掉 `RawDigest` 上的 `#[serde(rename_all = "camelCase")]` |
+| 9 | `a_conclusion_without_the_essentials_is_refused` | `parse_content` 里的 `if summary.is_empty() || directives.is_empty()` → `if false` |
+| 10 | `a_digest_conclusion_can_be_stored_and_read_back` | `save` 里的 `serde_json::to_string(&content.top_topics)` → `serde_json::to_string(&Vec::<String>::new())` |
+| 11 | `re_running_the_same_period_overwrites_the_row` | 删掉 `save` 里的 `ON CONFLICT(ip_id, period) DO UPDATE SET ...` 整段 |
+| 12 | `the_list_is_ordered_by_period_descending` | `list` 里的 `ORDER BY period DESC, id DESC` → `ORDER BY period ASC, id ASC` |
+| 13 | `the_latest_directives_come_from_the_most_recent_period` | `latest_directives` 里的 `ORDER BY period DESC, id DESC` → `ORDER BY period ASC, id ASC` |
+| 14 | `the_prompt_carries_the_figures` | `build_request` 里的 `"发布条数：{}\n"` → `"发布量：{}\n"` |
+
+**第 3 条与第 4 条为什么不是同一处**：第 3 条钉「**周期外的记录不算进来**」，
+第 4 条钉「**周期最后一天算进来**」——两件不同的事，各有各的坑
+（前者是漏算，后者是整段漏掉最后一天）。
+
+**第 12 条与第 13 条虽然都是把 `DESC` 改成 `ASC`，但盯的是两处不同的 SQL**：
+一处是「列出来的顺序」，一处是「取到的指令是哪一条」。
 
 还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
 
