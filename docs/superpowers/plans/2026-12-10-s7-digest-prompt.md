@@ -148,7 +148,17 @@
 - Modify: `src-tauri/src/domain/comment_tag.rs`
 - Modify: `src-tauri/src/domain/mod.rs`
 
-**为什么要单独一个模块**：S6 的 `domain/comment_tag.rs` 里有 `strip_fence` 与 `extract_json_array`，S7 的复盘摘要要抠的是 **JSON 对象**（不是数组）。抄一份会漂，搬过去又会让 `comment_tag.rs` 的测试跟着改。**搬**：两个函数**原样**搬进新模块，`comment_tag.rs` 改成调用新模块的。**行为一个字都不改**——`extract_json_array` 那个「模型正文里有方括号会被带偏」的已知问题**本切片不修**（那是总览计划书里挂在「下一个动评论打标的切片」的推迟项）。
+**为什么要单独一个模块**：S6 的 `domain/comment_tag.rs` 里有 `strip_fence` 与 `extract_json_array`，S7 的复盘摘要要抠的是 **JSON 对象**（不是数组）。抄一份会漂，搬过去又会让 `comment_tag.rs` 的测试跟着改。**搬**：两个函数搬进新模块，`comment_tag.rs` 改成调用新模块的。
+
+**搬过去时发现 S6 那个 `strip_fence` 有个真 bug，顺手修了**：
+
+S6 原实现里 `inner.trim_start()` 把**换行也吃掉了**，随后「取第一个 `\n` 之后的内容」这一步就分不清「语言名那一行」与「内容第一行」——于是**不带语言名的围栏**（``` ```\n[1]\n``` ```）里，内容那一行被当成语言名丢掉，抠出来是**空串**。S6 的五条断言里没有这一种输入，所以它一直没被发现。
+
+修法是**一处**：`trim_start()` 换成 `trim_start_matches([' ', '\t'])`（**只去空格与制表符、保留换行**），切点改成 `inner[i + 1..]`。
+
+**这算「行为变了」，但不破坏任何已钉住的行为**：S6 `comment_tag.rs` 里 `the_language_name_in_the_fence_is_stripped` 的五条断言**原样全过**；变的只有「围栏里第一行是空白行」这一种输入——原来返回空串，现在返回内容。**原来那个空串是 bug**：模型给了一个完好的 JSON，却因为剥围栏剥没了而报「没有可解析的结果」。
+
+**`extract_json_array` 那个「模型正文里有方括号会被带偏」的已知问题本切片不修**（那是总览计划书里挂在「下一个动评论打标的切片」的推迟项）。
 
 - [ ] **Step 1：写新模块（连测试一起）**
 
@@ -229,35 +239,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 剥掉围栏与语言名() {
+    fn the_fence_and_the_language_name_are_stripped() {
         assert_eq!(strip_fence("```json\n[1]\n```"), "[1]");
         assert_eq!(strip_fence("```\n[1]\n```"), "[1]");
     }
 
     #[test]
-    fn 没有围栏时原样返回() {
+    fn a_text_without_a_fence_is_returned_as_is() {
         assert_eq!(strip_fence("  [1]  "), "[1]");
     }
 
     #[test]
-    fn 半个围栏不切() {
+    fn a_half_fence_is_not_cut() {
         // **不能 panic**：只有一个 ``` 时切出来的区间起止颠倒。
         assert_eq!(strip_fence("```json\n[1]"), "```json\n[1]");
     }
 
     #[test]
-    fn 抠出数组() {
+    fn the_json_array_is_extracted() {
         let raw = "好的，这是结果：\n```json\n[{\"id\": 1}]\n```";
         assert_eq!(extract_json_array(raw).as_deref(), Some("[{\"id\": 1}]"));
     }
 
     #[test]
-    fn 抠不到数组时给None() {
+    fn a_text_without_an_array_extracts_nothing() {
         assert!(extract_json_array("模型只说了一句话").is_none());
     }
 
     #[test]
-    fn 抠出对象() {
+    fn the_json_object_is_extracted() {
         let raw = "```json\n{\"summary\": \"还行\"}\n```";
         assert_eq!(
             extract_json_object(raw).as_deref(),
@@ -266,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn 抠不到对象时给None() {
+    fn a_text_without_an_object_extracts_nothing() {
         assert!(extract_json_object("模型只说了一句话").is_none());
     }
 }
@@ -297,7 +307,7 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cd src-tauri && cargo test -j 1 llm_json
 ```
 
-期望：7 条新用例全绿；再跑 `cargo test -j 1 comment_tag` 确认搬动没打破评论打标的用例。
+期望：8 条新用例全绿；再跑 `cargo test -j 1 comment_tag` 确认搬动没打破评论打标的用例。
 
 - [ ] **Step 5：变异验证**
 
@@ -342,8 +352,6 @@ refactor(domain): 抠 JSON 的公共件收进 llm_json 模块
 //!
 //! **同时只有一个生效版本**：激活时在一个事务里
 //! 先把该人设的所有版本置 0、再把目标置 1——不靠应用层自觉。
-
-use rusqlite::Connection;
 
 use crate::infra::db::DbConn;
 use crate::models::PromptVersion;
@@ -536,7 +544,8 @@ pub fn create(
 
 /// 启用一个版本（**同一个人设下，原来生效的那个自动失效**）。
 ///
-/// **参数坏了的版本不许启用**——启用它等于让生成用一份「看不懂」的参数。
+/// **参数坏了不许启用**——启用它等于让生成用一份「看不懂」的参数，
+/// 而那会在**几分钟后**（生成时）才炸，用户根本想不出是自己启用了什么。
 pub fn activate(conn: &DbConn, id: i64) -> Result<PromptVersion, String> {
     let v = get(conn, id)?;
     parse_spec(v.spec.as_deref())?;
@@ -591,13 +600,13 @@ mod tests {
     }
 
     #[test]
-    fn 没有spec时解析出空的参数集() {
+    fn an_absent_spec_parses_into_an_empty_parameter_set() {
         let spec = parse_spec(None).expect("解析");
         assert!(spec.is_empty(), "没有 spec 时不该有任何参数");
     }
 
     #[test]
-    fn spec里给了参数就解析出来() {
+    fn a_spec_with_parameters_parses_into_them() {
         let spec = parse_spec(Some(
             r#"{"wordRange": "800 字", "structure": "只有开头"}"#,
         ))
@@ -608,20 +617,20 @@ mod tests {
     }
 
     #[test]
-    fn spec不是合法JSON时报错() {
+    fn a_spec_that_is_not_valid_json_is_refused() {
         let err = parse_spec(Some("{这不是 JSON")).expect_err("应该报错");
         assert!(err.contains("提示词版本的参数格式不对"));
     }
 
     #[test]
-    fn spec键名拼错时报错() {
+    fn a_spec_with_a_misspelled_key_is_refused() {
         // **拼错的键名必须报错**：放过它的话，用户改了参数却什么都没发生。
         let err = parse_spec(Some(r#"{"wordrange": "800 字"}"#)).expect_err("应该报错");
         assert!(err.contains("提示词版本的参数格式不对"));
     }
 
     #[test]
-    fn spec里只写一个字段时另一个是空的() {
+    fn a_spec_with_one_field_leaves_the_other_empty() {
         let spec = parse_spec(Some(r#"{"wordRange": "800 字"}"#)).expect("解析");
         assert_eq!(spec.word_range.as_deref(), Some("800 字"));
         assert!(spec.structure.is_none(), "没写的字段是「没给」，不是「空串」");
@@ -629,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn 新建版本默认不生效() {
+    fn a_new_version_is_not_active_by_default() {
         let (dir, pool) = temp_pool();
         let ip = seed_ip(&pool);
         let c = conn(&pool).expect("取连接");
@@ -641,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn body与spec都空时拒绝新建() {
+    fn a_version_with_neither_body_nor_spec_is_refused() {
         let (dir, pool) = temp_pool();
         let ip = seed_ip(&pool);
         let c = conn(&pool).expect("取连接");
@@ -651,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn 激活一个版本时另一个自动失效() {
+    fn activating_a_version_deactivates_the_other_one() {
         let (dir, pool) = temp_pool();
         let ip = seed_ip(&pool);
         let c = conn(&pool).expect("取连接");
@@ -670,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn 激活只影响同一个人设() {
+    fn activating_a_version_only_affects_its_own_profile() {
         let (dir, pool) = temp_pool();
         let ip1 = seed_ip(&pool);
         let ip2 = seed_ip(&pool);
@@ -678,23 +687,21 @@ mod tests {
         let a = create(&c, ip1.id, "甲的", None).expect("新建");
         let b = create(&c, ip2.id, "乙的", None).expect("新建");
         activate(&c, a.id).expect("启用");
-        assert!(get(&c, b.id).expect("读版本").is_active == false);
+        assert!(!get(&c, b.id).expect("读版本").is_active);
         assert!(active(&c, ip2.id).expect("读生效版本").is_none());
         drop(dir);
     }
 
     #[test]
-    fn 参数坏了的版本不许启用() {
+    fn a_version_with_a_broken_spec_cannot_be_activated() {
         let (dir, pool) = temp_pool();
         let ip = seed_ip(&pool);
         let c = conn(&pool).expect("取连接");
         let v = create(&c, ip.id, "指令", None).expect("新建");
         // **绕过 create 直接写坏参数**（模拟库里已有的坏行）。
-        c.execute(
-            "UPDATE prompt_version SET spec = ?1 WHERE id = ?2",
-            rusqlite::params!["{坏掉的", v.id],
-        )
-        .expect("写坏参数");
+        // **造数 SQL 归 `domain::test_support.rs`**——测试里不许直接写 SQL。
+        crate::domain::test_support::set_prompt_version_spec(&c, v.id, "{坏掉的")
+            .expect("写坏参数");
         let err = activate(&c, v.id).expect_err("应该报错");
         assert!(err.contains("提示词版本的参数格式不对"));
         drop(dir);
@@ -708,7 +715,32 @@ mod tests {
 pub mod prompt_version;
 ```
 
-- [ ] **Step 3：跑测试**
+- [ ] **Step 3：在 `domain/test_support.rs` 里加一个造数函数**
+
+**测试里不许直接写 SQL**——造数 SQL 归 `test_support.rs`。
+
+在 `src-tauri/src/domain/test_support.rs` 里加：
+
+```rust
+/// 改一个提示词版本的参数（**造「参数坏了的版本」用**）。
+///
+/// **为什么单独一个函数**：`create` 走的是「先解析再插」，
+/// 插进去的参数一定是好的——要造一条**坏行**，只能绕过它直接改。
+pub fn set_prompt_version_spec(
+    conn: &rusqlite::Connection,
+    id: i64,
+    spec: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE prompt_version SET spec = ?1 WHERE id = ?2",
+        params![spec, id],
+    )
+    .map_err(|e| fail(&e, "改测试提示词版本参数失败"))?;
+    Ok(())
+}
+```
+
+- [ ] **Step 4：跑测试**
 
 ```bash
 export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
@@ -717,17 +749,17 @@ cd src-tauri && cargo test -j 1 prompt_version
 
 期望：10 条用例全绿。
 
-- [ ] **Step 4：变异验证（至少两处）**
+- [ ] **Step 5：变异验证（至少两处）**
 
-1. 把 `parse_spec` 里的 `serde_json::from_str::<PromptSpec>(trimmed)` 改成 `Ok(PromptSpec::default())`（**静默退回默认**）→ `spec不是合法JSON时报错` 与 `spec键名拼错时报错` 两条必须红；
-2. 把 `activate` 里第一条 `UPDATE ... SET is_active = 0` 删掉 → `激活一个版本时另一个自动失效` 必须红。
+1. 把 `parse_spec` 里的 `serde_json::from_str::<PromptSpec>(trimmed)` 改成 `Ok(PromptSpec::default())`（**静默退回默认**）→ `a_spec_that_is_not_valid_json_is_refused` 与 `a_spec_with_a_misspelled_key_is_refused` 两条必须红；
+2. 把 `activate` 里第一条 `UPDATE ... SET is_active = 0` 删掉 → `activating_a_version_deactivates_the_other_one` 必须红。
 
 还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
 
-- [ ] **Step 5：提交**
+- [ ] **Step 6：提交**
 
 ```bash
-git add src-tauri/src/domain/prompt_version.rs src-tauri/src/domain/mod.rs
+git add src-tauri/src/domain/prompt_version.rs src-tauri/src/domain/mod.rs src-tauri/src/domain/test_support.rs
 ```
 
 提交信息写进 UTF-8 文件后 `git commit -F <file>`：
@@ -782,7 +814,7 @@ feat(domain): 提示词版本——spec 解析、版本 CRUD、激活与回滚
 //! **按日期部分比较，不按整串比较**：`substr(published_at, 1, 10) BETWEEN 起 AND 止`。
 //! 整串比较时 `2026-12-24 10:00:00 > '2026-12-24'`——**区间最后一天会被整段漏掉**。
 
-use chrono::{Datelike, Duration, Local, NaiveDate};
+use chrono::{Duration, Local, NaiveDate};
 use serde::Deserialize;
 
 use crate::domain::llm_json;
@@ -1470,7 +1502,7 @@ mod tests {
     }
 
     #[test]
-    fn 默认周期是最近七天且含今天() {
+    fn the_default_period_is_the_last_seven_days_including_today() {
         let p = default_period();
         let (start, end) = parse_period(&p).expect("默认周期要能解析");
         assert_eq!(end, Local::now().date_naive(), "默认周期要含今天");
@@ -1478,7 +1510,7 @@ mod tests {
     }
 
     #[test]
-    fn 周期格式不对时报错() {
+    fn a_malformed_period_is_refused() {
         let err = parse_period("2026-12-18").expect_err("应该报错");
         assert!(err.contains("复盘周期的格式不对"), "实际: {err}");
         let err = parse_period("2026/12/18~2026/12/24").expect_err("应该报错");
@@ -1488,7 +1520,7 @@ mod tests {
     }
 
     #[test]
-    fn 周期内的发布数据被统计到() {
+    fn the_publish_data_inside_the_period_is_counted() {
         let (dir, pool) = temp_pool();
         let ip = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
@@ -1505,7 +1537,7 @@ mod tests {
     }
 
     #[test]
-    fn 周期最后一天的文章不会被漏掉() {
+    fn an_article_on_the_last_day_of_the_period_is_not_missed() {
         // **按整串比较时 `2026-12-24 10:00:00 > '2026-12-24'`**，
         // 区间最后一天会被整段漏掉——这条钉住「按日期部分比较」。
         let (dir, pool) = temp_pool();
@@ -1520,7 +1552,7 @@ mod tests {
     }
 
     #[test]
-    fn 没有发布时间的记录不计入() {
+    fn a_record_without_a_publish_time_is_not_counted() {
         let (dir, pool) = temp_pool();
         let ip = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
@@ -1535,7 +1567,7 @@ mod tests {
     }
 
     #[test]
-    fn 评论按它所属的发布记录算() {
+    fn the_comments_are_counted_by_their_publish_record() {
         let (dir, pool) = temp_pool();
         let ip = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
@@ -1553,7 +1585,7 @@ mod tests {
     }
 
     #[test]
-    fn 表现最好的是按文章合计的() {
+    fn the_best_articles_are_totalled_per_article() {
         let (dir, pool) = temp_pool();
         let ip = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
@@ -1577,7 +1609,7 @@ mod tests {
     }
 
     #[test]
-    fn 解析模型给的结论() {
+    fn the_conclusion_given_by_the_model_is_parsed() {
         let raw = "```json\n{\"summary\": \"整体还行\", \"directives\": \"多用反例\", \"topTopics\": [\"反例\"], \"badTopics\": []}\n```";
         let out = parse_content(raw).expect("解析");
         assert_eq!(out.summary, "整体还行");
@@ -1587,7 +1619,7 @@ mod tests {
     }
 
     #[test]
-    fn 结论缺了要点时报错() {
+    fn a_conclusion_without_the_essentials_is_refused() {
         let err = parse_content(r#"{"summary": "整体还行", "directives": "  "}"#).expect_err("应该报错");
         assert!(err.contains("模型没有给出可用的复盘结论"), "实际: {err}");
         let err = parse_content("模型只说了一句话").expect_err("应该报错");
@@ -1595,7 +1627,7 @@ mod tests {
     }
 
     #[test]
-    fn 复盘结论能存能读() {
+    fn a_digest_conclusion_can_be_stored_and_read_back() {
         let (dir, pool) = temp_pool();
         let ip = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
@@ -1614,7 +1646,7 @@ mod tests {
     }
 
     #[test]
-    fn 同一个周期重跑是覆盖不是追加() {
+    fn re_running_the_same_period_overwrites_the_row() {
         let (dir, pool) = temp_pool();
         let ip = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
@@ -1650,7 +1682,7 @@ mod tests {
     }
 
     #[test]
-    fn 列表按周期倒序() {
+    fn the_list_is_ordered_by_period_descending() {
         let (dir, pool) = temp_pool();
         let ip = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
@@ -1675,7 +1707,7 @@ mod tests {
     }
 
     #[test]
-    fn 最新反馈指令取最近那个周期() {
+    fn the_latest_directives_come_from_the_most_recent_period() {
         let (dir, pool) = temp_pool();
         let ip = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
@@ -1705,7 +1737,7 @@ mod tests {
     }
 
     #[test]
-    fn 提示词里带着统计数字() {
+    fn the_prompt_carries_the_figures() {
         let stats = DigestStats {
             published: 3,
             views: 300,
@@ -1811,13 +1843,13 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cd src-tauri && cargo test -j 1 feedback
 ```
 
-期望：13 条用例全绿。
+期望：14 条用例全绿。
 
 - [ ] **Step 6：变异验证（至少三处）**
 
-1. 把 `collect_stats` 里的 `substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3` 改成 `pr.published_at BETWEEN ?2 AND ?3` → `周期最后一天的文章不会被漏掉` 必须红；
-2. 把 `parse_content` 里的 `if summary.is_empty() || directives.is_empty()` 改成 `if false` → `结论缺了要点时报错` 必须红；
-3. 把 `save` 里的 `ON CONFLICT(ip_id, period) DO UPDATE SET` 整段删掉 → `同一个周期重跑是覆盖不是追加` 必须红。
+1. 把 `collect_stats` 里的 `substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3` 改成 `pr.published_at BETWEEN ?2 AND ?3` → `an_article_on_the_last_day_of_the_period_is_not_missed` 必须红；
+2. 把 `parse_content` 里的 `if summary.is_empty() || directives.is_empty()` 改成 `if false` → `a_conclusion_without_the_essentials_is_refused` 必须红；
+3. 把 `save` 里的 `ON CONFLICT(ip_id, period) DO UPDATE SET` 整段删掉 → `re_running_the_same_period_overwrites_the_row` 必须红。
 
 还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
 
@@ -2062,13 +2094,16 @@ async fn run_digest(
 
 - [ ] **Step 3：在 `commands/mod.rs` 里加模块声明**
 
-按字母序插到 `pub mod comment;` 之后：
+`src-tauri/src/commands/mod.rs` 现在是**按字母序**排的
+（article / comment / ip / job / material / publish / rewrite / settings / task）。
+
+**`feedback` 插到 `pub mod comment;` 之后**：
 
 ```rust
 pub mod feedback;
 ```
 
-以及（`pub mod ip;` 之后）：
+**`prompt` 插到 `pub mod publish;` 之后**（`p` 开头里 `prompt` 在 `publish` 后面）：
 
 ```rust
 pub mod prompt;
@@ -2833,7 +2868,7 @@ fn is_missing_key(err: &Value) -> bool {
 }
 
 #[test]
-fn 建版本用_ip_id_这个键() {
+fn creating_a_version_takes_the_ip_id_key() {
     let dir = tempfile::tempdir().expect("建临时目录");
     let (app, ip_id) = mock_app(dir.path());
 
@@ -2850,7 +2885,7 @@ fn 建版本用_ip_id_这个键() {
 }
 
 #[test]
-fn 建版本用_snake_case_的键会报缺少参数() {
+fn a_snake_case_key_is_refused_with_a_missing_key_error() {
     let dir = tempfile::tempdir().expect("建临时目录");
     let (app, ip_id) = mock_app(dir.path());
 
@@ -2865,7 +2900,7 @@ fn 建版本用_snake_case_的键会报缺少参数() {
 }
 
 #[test]
-fn 启用版本用_id_这个键() {
+fn activating_a_version_takes_the_id_key() {
     let dir = tempfile::tempdir().expect("建临时目录");
     let (app, ip_id) = mock_app(dir.path());
 
@@ -2883,7 +2918,7 @@ fn 启用版本用_id_这个键() {
 }
 
 #[test]
-fn 列版本用_ip_id_这个键() {
+fn listing_the_versions_takes_the_ip_id_key() {
     let dir = tempfile::tempdir().expect("建临时目录");
     let (app, ip_id) = mock_app(dir.path());
 
@@ -2900,7 +2935,7 @@ fn 列版本用_ip_id_这个键() {
 }
 
 #[test]
-fn 预览能吃下版本并把它接进提示词() {
+fn the_preview_takes_a_version_and_puts_it_into_the_prompt() {
     let dir = tempfile::tempdir().expect("建临时目录");
     let (app, ip_id) = mock_app(dir.path());
 
@@ -2926,7 +2961,7 @@ fn 预览能吃下版本并把它接进提示词() {
 }
 
 #[test]
-fn 预览不传版本也能用() {
+fn the_preview_works_without_a_version() {
     let dir = tempfile::tempdir().expect("建临时目录");
     let (app, ip_id) = mock_app(dir.path());
 
@@ -2946,7 +2981,7 @@ fn 预览不传版本也能用() {
 }
 
 #[test]
-fn 版本参数坏了预览要报错() {
+fn a_version_with_a_broken_spec_is_refused() {
     let dir = tempfile::tempdir().expect("建临时目录");
     let (app, ip_id) = mock_app(dir.path());
 
@@ -2964,7 +2999,7 @@ fn 版本参数坏了预览要报错() {
 }
 
 #[test]
-fn 复盘周期里没有发布记录时报中文错() {
+fn a_digest_without_publish_records_says_so_in_chinese() {
     let dir = tempfile::tempdir().expect("建临时目录");
     let (app, ip_id) = mock_app(dir.path());
 
@@ -2984,7 +3019,7 @@ fn 复盘周期里没有发布记录时报中文错() {
 }
 
 #[test]
-fn 复盘周期格式不对时报中文错() {
+fn a_digest_with_a_malformed_period_says_so_in_chinese() {
     let dir = tempfile::tempdir().expect("建临时目录");
     let (app, ip_id) = mock_app(dir.path());
 
@@ -3000,7 +3035,7 @@ fn 复盘周期格式不对时报中文错() {
 }
 
 #[test]
-fn 列复盘用_ip_id_这个键() {
+fn listing_the_digests_takes_the_ip_id_key() {
     let dir = tempfile::tempdir().expect("建临时目录");
     let (app, ip_id) = mock_app(dir.path());
 
@@ -3029,8 +3064,8 @@ cd src-tauri && cargo test -j 1 --test prompt_commands
 
 - [ ] **Step 3：变异验证（至少两处）**
 
-1. 把 `src-tauri/src/commands/prompt.rs` 里 `create_prompt_version` 的参数 `ip_id: i64` 改成 `ip_id: String` → `建版本用_ip_id_这个键` 必须红；
-2. 把 `src-tauri/src/commands/ip.rs` 里 `version_body: version.as_ref().map(|v| v.body.as_str())` 改成 `version_body: None` → `预览能吃下版本并把它接进提示词` 必须红。
+1. 把 `src-tauri/src/commands/prompt.rs` 里 `create_prompt_version` 的参数 `ip_id: i64` 改成 `ip_id: String` → `creating_a_version_takes_the_ip_id_key` 必须红；
+2. 把 `src-tauri/src/commands/ip.rs` 里 `version_body: version.as_ref().map(|v| v.body.as_str())` 改成 `version_body: None` → `the_preview_takes_a_version_and_puts_it_into_the_prompt` 必须红。
 
 还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
 
