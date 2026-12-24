@@ -72,42 +72,38 @@ pub fn extract_json_object(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    // **用例名用中文**：仓库门禁是 `clippy --all-targets -- -D warnings`，
-    // 中文名会触发 `non_snake_case`——只在这个模块里放行。
-    #![allow(non_snake_case)]
-
     use super::*;
 
     #[test]
-    fn 剥掉围栏与语言名() {
+    fn the_fence_and_the_language_name_are_stripped() {
         assert_eq!(strip_fence("```json\n[1]\n```"), "[1]");
         assert_eq!(strip_fence("```\n[1]\n```"), "[1]");
     }
 
     #[test]
-    fn 没有围栏时原样返回() {
+    fn a_text_without_a_fence_is_returned_as_is() {
         assert_eq!(strip_fence("  [1]  "), "[1]");
     }
 
     #[test]
-    fn 半个围栏不切() {
+    fn a_half_fence_is_not_cut() {
         // **不能 panic**：只有一个 ``` 时切出来的区间起止颠倒。
         assert_eq!(strip_fence("```json\n[1]"), "```json\n[1]");
     }
 
     #[test]
-    fn 抠出数组() {
+    fn the_json_array_is_extracted() {
         let raw = "好的，这是结果：\n```json\n[{\"id\": 1}]\n```";
         assert_eq!(extract_json_array(raw).as_deref(), Some("[{\"id\": 1}]"));
     }
 
     #[test]
-    fn 抠不到数组时给None() {
+    fn a_text_without_an_array_extracts_nothing() {
         assert!(extract_json_array("模型只说了一句话").is_none());
     }
 
     #[test]
-    fn 抠出对象() {
+    fn the_json_object_is_extracted() {
         let raw = "```json\n{\"summary\": \"还行\"}\n```";
         assert_eq!(
             extract_json_object(raw).as_deref(),
@@ -116,7 +112,7 @@ mod tests {
     }
 
     #[test]
-    fn 抠不到对象时给None() {
+    fn a_text_without_an_object_extracts_nothing() {
         assert!(extract_json_object("模型只说了一句话").is_none());
     }
 
@@ -124,7 +120,7 @@ mod tests {
     /// 取的是**最后一个 `}`**，不是第一个：
     /// 只取第一个的话，嵌套的那一层就被截断了（抠出来的不是合法 JSON）。
     #[test]
-    fn 抠出嵌套对象() {
+    fn a_nested_object_is_extracted_whole() {
         let raw = "```json\n{\"summary\": {\"good\": 1}}\n```";
         assert_eq!(
             extract_json_object(raw).as_deref(),
