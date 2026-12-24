@@ -162,7 +162,7 @@ S6 原实现里 `inner.trim_start()` 把**换行也吃掉了**，随后「取第
 
 - [ ] **Step 1：写新模块（连测试一起）**
 
-建 `src-tauri/src/domain/llm_json.rs`：
+创建 `src-tauri/src/domain/llm_json.rs`：
 
 ```rust
 //! 从模型输出里抠 JSON 的公共件。
@@ -196,9 +196,12 @@ pub fn strip_fence(text: &str) -> &str {
     }
     let inner = &trimmed[first + 3..last];
     // 围栏后面可能跟着语言名（```json / ```JSON）。
-    let inner = inner.trim_start();
+    // **只去空格与制表符，换行不去**：换行是「语言名那一行」与「内容第一行」的分界，
+    // 一起去掉就分不出来了——```\n[1]``` 这种**没有语言名**的围栏
+    // 会把内容那一行也当成语言名丢掉，抠出来是空串。
+    let inner = inner.trim_start_matches([' ', '\t']);
     match inner.find('\n') {
-        Some(i) => inner[i..].trim(),
+        Some(i) => inner[i + 1..].trim(),
         None => inner.trim(),
     }
 }
@@ -210,7 +213,7 @@ pub fn strip_fence(text: &str) -> &str {
 ///
 /// **已知边界**：模型正文里若在 JSON 之前先写了带方括号的说明，
 /// 区间会从那个 `[` 起算，抠出来的东西不是合法 JSON。
-/// **本切片不改这条规则**（总览计划书里已登记为推迟项）。
+/// **本任务不改这条规则**（总览计划书里已登记为推迟项）。
 pub fn extract_json_array(raw: &str) -> Option<String> {
     let text = strip_fence(raw);
     let start = text.find('[')?;
@@ -279,6 +282,18 @@ mod tests {
     fn a_text_without_an_object_extracts_nothing() {
         assert!(extract_json_object("模型只说了一句话").is_none());
     }
+
+    /// **嵌套的对象要抠全**——
+    /// 取的是**最后一个 `}`**，不是第一个：
+    /// 只取第一个的话，嵌套的那一层就被截断了（抠出来的不是合法 JSON）。
+    #[test]
+    fn a_nested_object_is_extracted_whole() {
+        let raw = "```json\n{\"summary\": {\"good\": 1}}\n```";
+        assert_eq!(
+            extract_json_object(raw).as_deref(),
+            Some("{\"summary\": {\"good\": 1}}")
+        );
+    }
 }
 ```
 
@@ -313,8 +328,15 @@ cd src-tauri && cargo test -j 1 llm_json
 
 把 `extract_json_object` 里的 `text.rfind('}')` 改成 `text.find('}')`（这样「JSON 后面还有别的文字」就抠不出来了）：
 
-- 至少有一条新用例必须红；
+- **必须有新用例红**——而且是**指定的那一条**：`a_nested_object_is_extracted_whole`。
+  **为什么必须是它**：其余用例的 JSON 里**只有一个 `}`**，改成 `find` 之后抠出来的东西**一模一样**，
+  测试照样绿——那种「变异了但没被抓住」等于没做变异验证。
+  嵌套对象的 JSON 里有**两个 `}`**（`{"summary": {"good": 1}}`），
+  `find` 只取到第一个，抠出来的不是合法 JSON → 那一条必红。
 - 还原用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
+
+> **第 8 条用例 `a_nested_object_is_extracted_whole` 就是为这一步加的**：
+> 没有它，上面这个变异**抓不住**（七条用例全部照样绿），变异验证就成了走过场。
 
 - [ ] **Step 6：提交**
 
@@ -338,6 +360,8 @@ refactor(domain): 抠 JSON 的公共件收进 llm_json 模块
 - Modify: `src-tauri/src/domain/test_support.rs`
 
 - [ ] **Step 1：写 `domain/prompt_version.rs`（连测试一起）**
+
+创建 `src-tauri/src/domain/prompt_version.rs`：
 
 ```rust
 //! 提示词版本：一套**生效的写作指令**，可切换、可回滚。
@@ -801,6 +825,8 @@ feat(domain): 提示词版本——spec 解析、版本 CRUD、激活与回滚
 `models.rs` 里那条 `timestamp_fields_are_optional` 测试不受影响（没动时间字段）。
 
 - [ ] **Step 2：写 `domain/feedback.rs`（连测试一起）**
+
+创建 `src-tauri/src/domain/feedback.rs`：
 
 ```rust
 //! 复盘：把周期内的发布数据与评论标签交给模型解读，产出一条「下一轮该怎么写」的指令。
@@ -1877,6 +1903,8 @@ feat(domain): 复盘——周期统计、提示词、结论解析与落库
 
 - [ ] **Step 1：写 `commands/prompt.rs`**
 
+创建 `src-tauri/src/commands/prompt.rs`：
+
 ```rust
 //! 提示词版本相关的命令层。
 //!
@@ -1941,6 +1969,8 @@ pub async fn activate_prompt(
 ```
 
 - [ ] **Step 2：写 `commands/feedback.rs`**
+
+创建 `src-tauri/src/commands/feedback.rs`：
 
 ```rust
 //! 复盘相关的命令层。
@@ -2768,6 +2798,8 @@ feat(prompt): 生成链路接生效版本——参数覆盖、版本指令与版
 
 - [ ] **Step 1：写 `src-tauri/tests/prompt_commands.rs`**
 
+创建 `src-tauri/tests/prompt_commands.rs`：
+
 ```rust
 //! 提示词版本与复盘命令的 IPC 契约：**命令名与参数键不得漂移**。
 //!
@@ -3134,6 +3166,8 @@ export interface FeedbackDigest {
 
 - [ ] **Step 2：写 `src/api/prompt.ts`**
 
+创建 `src/api/prompt.ts`：
+
 ```ts
 import { invokeApi } from './client'
 import type { PromptVersion } from '../types/models'
@@ -3168,6 +3202,8 @@ export const activatePrompt = (id: number) =>
 ```
 
 - [ ] **Step 3：写 `src/api/feedback.ts`**
+
+创建 `src/api/feedback.ts`：
 
 ```ts
 import { invokeApi } from './client'
@@ -3283,6 +3319,8 @@ import type { IpProfile, PromptPreview, PromptVersion } from '../types/models'
 
 - [ ] **Step 6：写 `src/api/__tests__/prompt.test.ts`**
 
+创建 `src/api/__tests__/prompt.test.ts`：
+
 ```ts
 import { describe, expect, it, vi } from 'vitest'
 
@@ -3336,6 +3374,8 @@ describe('prompt api', () => {
 ```
 
 - [ ] **Step 7：写 `src/api/__tests__/feedback.test.ts`**
+
+创建 `src/api/__tests__/feedback.test.ts`：
 
 ```ts
 import { describe, expect, it, vi } from 'vitest'
@@ -3425,6 +3465,8 @@ feat(web): 提示词版本与复盘的前端接口与类型
 
 - [ ] **Step 1：写 `src/stores/prompt.ts`**
 
+创建 `src/stores/prompt.ts`：
+
 ```ts
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
@@ -3505,6 +3547,8 @@ export const usePromptStore = defineStore('prompt', () => {
 ```
 
 - [ ] **Step 2：写 `src/stores/feedback.ts`**
+
+创建 `src/stores/feedback.ts`：
 
 ```ts
 import { defineStore } from 'pinia'
@@ -3674,6 +3718,8 @@ import type { IpProfile, PromptPreview, PromptVersion } from '../types/models'
 
 - [ ] **Step 4：写 `src/stores/__tests__/prompt.test.ts`**
 
+创建 `src/stores/__tests__/prompt.test.ts`：
+
 ```ts
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
@@ -3796,6 +3842,8 @@ describe('prompt store', () => {
 ```
 
 - [ ] **Step 5：写 `src/stores/__tests__/feedback.test.ts`**
+
+创建 `src/stores/__tests__/feedback.test.ts`：
 
 ```ts
 import { beforeEach, describe, expect, it, vi } from 'vitest'
