@@ -93,7 +93,7 @@
 | `src-tauri/src/domain/llm_json.rs` | Create | 从模型输出里抠 JSON 的公共件（剥围栏 + 抠数组 + 抠对象） |
 | `src-tauri/src/domain/prompt_version.rs` | Create | `spec` 解析、版本 CRUD、激活（唯一生效）、取生效版本 |
 | `src-tauri/src/domain/feedback.rs` | Create | 周期解析、周期统计、复盘提示词、结果解析、落库（upsert） |
-| `src-tauri/src/domain/comment_tag.rs` | Modify | `extract_json_array` 与 `strip_fence` 搬去 `llm_json`（**行为不变**） |
+| `src-tauri/src/domain/comment_tag.rs` | Modify | `extract_json_array` 与 `strip_fence` 搬去 `llm_json`（**行为变了**，见 Task 1 正文） |
 | `src-tauri/src/domain/prompt.rs` | Modify | `PromptOptions` 加三个字段；`[约束]` 段可被覆盖；`[历史]` 段多一行版本指令 |
 | `src-tauri/src/domain/mod.rs` | Modify | 加 3 个 `pub mod` |
 | `src-tauri/src/domain/test_support.rs` | Modify | 加造 `prompt_version` / `feedback_digest` 的函数 |
@@ -150,13 +150,17 @@
 
 **为什么要单独一个模块**：S6 的 `domain/comment_tag.rs` 里有 `strip_fence` 与 `extract_json_array`，S7 的复盘摘要要抠的是 **JSON 对象**（不是数组）。抄一份会漂，搬过去又会让 `comment_tag.rs` 的测试跟着改。**搬**：两个函数搬进新模块，`comment_tag.rs` 改成调用新模块的。
 
-**搬过去时发现 S6 那个 `strip_fence` 有个真 bug，顺手修了**：
+**搬过去时发现 S6 那个 `strip_fence` 有两个真 bug，顺手修了**：
 
-S6 原实现里 `inner.trim_start()` 把**换行也吃掉了**，随后「取第一个 `\n` 之后的内容」这一步就分不清「语言名那一行」与「内容第一行」——于是**不带语言名的围栏**（``` ```\n[1]\n``` ```）里，内容那一行被当成语言名丢掉，抠出来是**空串**。S6 的五条断言里没有这一种输入，所以它一直没被发现。
+**第一个（空串）**：S6 原实现里 `inner.trim_start()` 把**换行也吃掉了**，随后「取第一个 `\n` 之后的内容」这一步就分不清「语言名那一行」与「内容第一行」——于是**不带语言名的围栏**（``` ```\n[1]\n``` ```）里，内容那一行被当成语言名丢掉，抠出来是**空串**。S6 的五条断言里没有这一种输入，所以它一直没被发现。修法是**一处**：`trim_start()` 换成 `trim_start_matches([' ', '\t'])`（**只去空格与制表符、保留换行**），切点改成 `inner[i + 1..]`。
 
-修法是**一处**：`trim_start()` 换成 `trim_start_matches([' ', '\t'])`（**只去空格与制表符、保留换行**），切点改成 `inner[i + 1..]`。
+**第二个（panic）**：守卫写的是 `last <= first`，但真正要挡的是 `first + 3 <= last`——**围栏标记彼此重叠**时（连续四个以上反引号，`find` 落在最前面、`rfind` 落在最后面但两者相距不足 3），`&trimmed[first + 3..last]` 的**起点大于终点** → **切片 panic**。release profile 是 `panic = "abort"`，所以那是**整个应用 abort**，不是「命令失败」。守卫改成 `if last < first + 3`。
 
-**这算「行为变了」，但不破坏任何已钉住的行为**：S6 `comment_tag.rs` 里 `the_language_name_in_the_fence_is_stripped` 的五条断言**原样全过**；变的只有「围栏里第一行是空白行」这一种输入——原来返回空串，现在返回内容。**原来那个空串是 bug**：模型给了一个完好的 JSON，却因为剥围栏剥没了而报「没有可解析的结果」。
+**第三个（静默截断）**：「丢掉第一行」的启发式是**无条件**的——围栏**没有语言名**、而内容与 ` ``` ` 同行且内部带换行时（``` ```[1, 2,\n3]``` ```），第一行的内容被丢掉，抠出来是 `3]`——**静默产出非法 JSON**。改法是**收紧启发式**：只有当第一行**像语言名**（全是 ASCII 字母数字或 `+ - _ .`）时才丢，否则保留它（那是内容的一部分）。
+
+**这三条都算「行为变了」，但没有一条破坏已钉住的行为**：变的只有「围栏里第一行是空白行」「围栏标记重叠」「第一行不是语言名」这几种输入；S6 那五种输入（` ```json `、` ```JSON `、半个围栏、` ```[1,2]``` `、没有围栏）的结果**一个字都没变**。
+
+**`comment_tag.rs` 里那个 `the_language_name_in_the_fence_is_stripped` 用例改写成走 `extract_json_array`**——`strip_fence` 收回私有（它对外公开纯粹是为了这个用例），断言的那五种输入**搬家到 `llm_json.rs` 自己的 `mod tests` 里**（公共件的用例就该在公共件自己家里）。
 
 **`extract_json_array` 那个「模型正文里有方括号会被带偏」的已知问题本切片不修**（那是总览计划书里挂在「下一个动评论打标的切片」的推迟项）。
 
@@ -181,9 +185,13 @@ S6 原实现里 `inner.trim_start()` 把**换行也吃掉了**，随后「取第
 ///
 /// **连语言名与首尾空白一起剥掉**：```json\n[...]\n``` → `[...]`。
 ///
-/// **只有一个 ``` 时，去掉首尾空白后整段返回**——模型只吐半个围栏是很常见的输出，
-/// 那时**不能去切**（`first == last` 时切出来的区间起止颠倒，**会 panic**）。
-pub fn strip_fence(text: &str) -> &str {
+/// **只有一个 ``` 时（模型只吐半个围栏），或者两个围栏标记彼此重叠时
+/// （连续四个以上反引号），去掉首尾空白后整段返回**——
+/// 那时**不能去切**（切出来的区间起止颠倒，**会 panic**）。
+///
+/// **第一行不像语言名时保留它**：```[1, 2,\n3]``` 的第一行是内容的一部分，
+/// 丢它等于**静默产出半截 JSON**。
+fn strip_fence(text: &str) -> &str {
     let trimmed = text.trim();
     let Some(first) = trimmed.find("```") else {
         return trimmed;
@@ -191,7 +199,9 @@ pub fn strip_fence(text: &str) -> &str {
     let Some(last) = trimmed.rfind("```") else {
         return trimmed;
     };
-    if last <= first {
+    // **围栏标记重叠时整段返回**：第一个与最后一个 ``` 只隔 1~2 字节时
+    // （例如连续四个反引号），`first + 3` 会越过 `last` → 切片 panic。
+    if last < first + 3 {
         return trimmed;
     }
     let inner = &trimmed[first + 3..last];
@@ -201,9 +211,29 @@ pub fn strip_fence(text: &str) -> &str {
     // 会把内容那一行也当成语言名丢掉，抠出来是空串。
     let inner = inner.trim_start_matches([' ', '\t']);
     match inner.find('\n') {
-        Some(i) => inner[i + 1..].trim(),
+        Some(i) => {
+            let (head, rest) = inner.split_at(i);
+            let head = head.trim();
+            if head.is_empty() || looks_like_a_language_name(head) {
+                rest.trim()
+            } else {
+                // **第一行不是语言名**——它是内容的一部分，不许丢。
+                inner.trim()
+            }
+        }
         None => inner.trim(),
     }
+}
+
+/// 第一行**像不像**一个围栏语言名（`json` / `JSON` / `c++`）。
+///
+/// **判据**：全是 ASCII 字母数字或 `+ - _ .`。
+/// 中文、JSON 的括号与引号都**不算**——那些是**内容**，不是语言名。
+fn looks_like_a_language_name(head: &str) -> bool {
+    !head.is_empty()
+        && head
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '_' | '.'))
 }
 
 /// 抠出 JSON **数组**的文本（第一个 `[` 到最后一个 `]`）。
@@ -211,8 +241,8 @@ pub fn strip_fence(text: &str) -> &str {
 /// **模型常在 JSON 外面套一层 ``` 围栏**，还爱加一句「好的，这是结果：」。
 /// 所以这里先去掉围栏，再取**第一个 `[` 到最后一个 `]`** 之间那一段。
 ///
-/// **已知边界**：模型正文里若在 JSON 之前先写了带方括号的说明，
-/// 区间会从那个 `[` 起算，抠出来的东西不是合法 JSON。
+/// **已知边界**：模型正文里若在 JSON **之前或之后**写了带方括号的闲话
+/// （例如「详见 [注]」），区间会被那个括号带偏，抠出来的东西不是合法 JSON。
 /// **本任务不改这条规则**（总览计划书里已登记为推迟项）。
 pub fn extract_json_array(raw: &str) -> Option<String> {
     let text = strip_fence(raw);
@@ -227,6 +257,9 @@ pub fn extract_json_array(raw: &str) -> Option<String> {
 /// 抠出 JSON **对象**的文本（第一个 `{` 到最后一个 `}`）。
 ///
 /// 与 [`extract_json_array`] 同一套思路，区别只在括号种类。
+///
+/// **已知边界**：同 [`extract_json_array`]——JSON **前后**的闲话里
+/// 带了花括号，区间会被带偏（`rfind` 取的是最后一个 `}`）。
 pub fn extract_json_object(raw: &str) -> Option<String> {
     let text = strip_fence(raw);
     let start = text.find('{')?;
@@ -244,12 +277,20 @@ mod tests {
     #[test]
     fn the_fence_and_the_language_name_are_stripped() {
         assert_eq!(strip_fence("```json\n[1]\n```"), "[1]");
+        assert_eq!(strip_fence("```JSON\n[1]\n```"), "[1]");
+    }
+
+    /// **不带语言名的围栏也要留住内容**——
+    /// 老版本那版会把内容那一行当成语言名丢掉，抠出来是空串。
+    #[test]
+    fn a_fence_without_a_language_name_keeps_its_content() {
         assert_eq!(strip_fence("```\n[1]\n```"), "[1]");
     }
 
     #[test]
-    fn a_text_without_a_fence_is_returned_as_is() {
+    fn a_text_without_a_fence_is_returned_after_trimming() {
         assert_eq!(strip_fence("  [1]  "), "[1]");
+        assert_eq!(strip_fence("   没有围栏   "), "没有围栏");
     }
 
     #[test]
@@ -258,15 +299,48 @@ mod tests {
         assert_eq!(strip_fence("```json\n[1]"), "```json\n[1]");
     }
 
+    /// **围栏标记重叠时也不能切**——
+    /// 连续四个以上反引号时，`first + 3` 会越过 `last` → 切片 panic。
+    #[test]
+    fn overlapping_fences_are_not_cut() {
+        assert_eq!(strip_fence("````"), "````");
+        assert_eq!(strip_fence("`````"), "`````");
+    }
+
+    /// **第一行不是语言名时不许丢**——
+    /// 丢了等于**静默产出半截 JSON**（`[1, 2,\n3]` 会变成 `3]`）。
+    #[test]
+    fn a_first_line_that_is_not_a_language_name_is_kept() {
+        assert_eq!(strip_fence("```[1, 2,\n3]```"), "[1, 2,\n3]");
+    }
+
+    /// **围栏内容里没有换行**时也照样剥干净。
+    #[test]
+    fn a_fence_whose_content_has_no_newline_is_stripped() {
+        assert_eq!(strip_fence("```[1,2]```"), "[1,2]");
+    }
+
     #[test]
     fn the_json_array_is_extracted() {
         let raw = "好的，这是结果：\n```json\n[{\"id\": 1}]\n```";
         assert_eq!(extract_json_array(raw).as_deref(), Some("[{\"id\": 1}]"));
     }
 
+    /// **空数组也是合法答案**——模型回「没有标签」时给的就是 `[]`。
+    #[test]
+    fn an_empty_json_array_is_extracted() {
+        assert_eq!(extract_json_array("[]").as_deref(), Some("[]"));
+    }
+
     #[test]
     fn a_text_without_an_array_extracts_nothing() {
         assert!(extract_json_array("模型只说了一句话").is_none());
+    }
+
+    /// **`]` 早于 `[`**——抠不出数组，返回 `None`（不许 panic）。
+    #[test]
+    fn an_array_whose_brackets_are_reversed_extracts_nothing() {
+        assert_eq!(extract_json_array("]x["), None);
     }
 
     #[test]
@@ -278,9 +352,21 @@ mod tests {
         );
     }
 
+    /// **空对象也是合法答案**。
+    #[test]
+    fn an_empty_json_object_is_extracted() {
+        assert_eq!(extract_json_object("{}").as_deref(), Some("{}"));
+    }
+
     #[test]
     fn a_text_without_an_object_extracts_nothing() {
         assert!(extract_json_object("模型只说了一句话").is_none());
+    }
+
+    /// **`}` 早于 `{`**——抠不出对象，返回 `None`（不许 panic）。
+    #[test]
+    fn an_object_whose_braces_are_reversed_extracts_nothing() {
+        assert_eq!(extract_json_object("}x{"), None);
     }
 
     /// **嵌套的对象要抠全**——
@@ -311,9 +397,11 @@ pub mod llm_json;
 
 1. 删掉 `pub fn extract_json_array`（`:64-76`）与 `fn strip_fence`（`:78-102`）这两个函数；
 2. 在文件顶部的 `use` 里加 `use crate::domain::llm_json::extract_json_array;`；
-3. `mod tests` 里那几条调用 `extract_json_array(...)` 的用例**不用改**（`use super::*` 会带进新 import 的名字）。
+3. `mod tests` 里那几条调用 `extract_json_array(...)` 的用例**不用改**（`use super::*` 会带进新 import 的名字）；
+4. **`strip_fence` 收回私有**（`llm_json.rs` 里改成 `fn strip_fence`）——它对外公开纯粹是为了 `comment_tag.rs` 的测试。**那几条断言搬家到 `llm_json.rs` 自己的 `mod tests` 里**（公共件的用例就该在公共件自己家里），并**删掉** `comment_tag.rs` 模块顶层那条 `#[cfg(test)] use crate::domain::llm_json::strip_fence;`（仓库没有这个先例——「只为测试」的反向 import 放在 `mod tests` 块内部，见 `commands/job.rs:395-401`）；
+5. `comment_tag.rs` 里那个 `the_language_name_in_the_fence_is_stripped` 用例**改写成走 `extract_json_array`**（本模块生产代码真正依赖的那个函数），**断言的那五种输入一个不许少**；其中「没有围栏」那一条（`"   没有围栏   "`）表达不出「剥完是什么」，**挪到 `llm_json.rs` 里**。
 
-改完 `cargo test` 必须**全绿**——**这三条用例的断言一个字都不许动**（它们是「搬过去之后行为没变」的证据）。
+改完 `cargo test` 必须**全绿**——**改写后的断言结果与改写前一个字都不许变**（它们是「搬过去之后行为没变」的证据）。
 
 - [ ] **Step 4：跑测试**
 
@@ -322,32 +410,50 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cd src-tauri && cargo test -j 1 llm_json
 ```
 
-期望：8 条新用例全绿；再跑 `cargo test -j 1 comment_tag` 确认搬动没打破评论打标的用例。
+期望：16 条新用例全绿；再跑 `cargo test -j 1 comment_tag` 确认搬动没打破评论打标的用例。
 
-- [ ] **Step 5：变异验证**
+- [ ] **Step 5：变异验证（每条用例一次，共 16 处）**
 
-把 `extract_json_object` 里的 `text.rfind('}')` 改成 `text.find('}')`（这样「JSON 后面还有别的文字」就抠不出来了）：
+流程固定：把生产文件 `cp` 到 `src-tauri/.mut/llm_json.rs.bak`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 llm_json` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
-- **必须有新用例红**——而且是**指定的那一条**：`a_nested_object_is_extracted_whole`。
-  **为什么必须是它**：其余用例的 JSON 里**只有一个 `}`**，改成 `find` 之后抠出来的东西**一模一样**，
-  测试照样绿——那种「变异了但没被抓住」等于没做变异验证。
-  嵌套对象的 JSON 里有**两个 `}`**（`{"summary": {"good": 1}}`），
-  `find` 只取到第一个，抠出来的不是合法 JSON → 那一条必红。
-- 还原用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
+**不许删断言让测试变绿**，**不许改测试**。
 
-> **第 8 条用例 `a_nested_object_is_extracted_whole` 就是为这一步加的**：
-> 没有它，上面这个变异**抓不住**（七条用例全部照样绿），变异验证就成了走过场。
+| # | 目标用例 | 变异 |
+|---|---|---|
+| 1 | `the_fence_and_the_language_name_are_stripped` | `looks_like_a_language_name` 里 `c.is_ascii_alphanumeric()` → `c.is_ascii_lowercase()` |
+| 2 | `a_fence_without_a_language_name_keeps_its_content` | `rest.trim()` → `rest` |
+| 3 | `a_text_without_a_fence_is_returned_after_trimming` | `let trimmed = text.trim();` → `let trimmed = text;` |
+| 4 | `a_half_fence_is_not_cut` | `if last < first + 3` → `if last < first` |
+| 5 | `overlapping_fences_are_not_cut` | `if last < first + 3` → `if last <= first` |
+| 6 | `a_first_line_that_is_not_a_language_name_is_kept` | `looks_like_a_language_name` 改成**永远返回 true** |
+| 7 | `a_fence_whose_content_has_no_newline_is_stripped` | `&trimmed[first + 3..last]` → `&trimmed[first..last]` |
+| 8 | `the_json_array_is_extracted` | `extract_json_array` 里 `text.find('[')` → `text.find(']')` |
+| 9 | `an_empty_json_array_is_extracted` | `extract_json_array` 里 `text[start..=end]` → `text[start..end]` |
+| 10 | `a_text_without_an_array_extracts_nothing` | `extract_json_array` 里 `text.find('[')?` → `text.find('[').unwrap_or(0)` **且** `text.rfind(']')?` → `text.rfind(']').unwrap_or(text.len().saturating_sub(1))`（两处一起改） |
+| 11 | `an_array_whose_brackets_are_reversed_extracts_nothing` | 删掉 `extract_json_array` 里的 `if end <= start { return None; }` 整块 |
+| 12 | `the_json_object_is_extracted` | `extract_json_object` 里 `text.find('{')` → `text.find('}')` |
+| 13 | `an_empty_json_object_is_extracted` | `extract_json_object` 里 `text[start..=end]` → `text[start..end]` |
+| 14 | `a_text_without_an_object_extracts_nothing` | `extract_json_object` 里 `text.find('{')?` → `text.find('{').unwrap_or(0)` **且** `text.rfind('}')?` → `text.rfind('}').unwrap_or(text.len().saturating_sub(1))`（两处一起改） |
+| 15 | `an_object_whose_braces_are_reversed_extracts_nothing` | 删掉 `extract_json_object` 里的 `if end <= start { return None; }` 整块 |
+| 16 | `a_nested_object_is_extracted_whole` | `extract_json_object` 里 `text.rfind('}')` → `text.find('}')` |
+
+**第 16 条为什么必须是它**：其余对象用例的 JSON 里**只有一个 `}`**，改成 `find` 之后抠出来的东西**一模一样**，测试照样绿——那种「变异了但没被抓住」等于没做变异验证。嵌套对象的 JSON 里有**两个 `}`**（`{"summary": {"good": 1}}`），`find` 只取到第一个，抠出来的不是合法 JSON → 那一条必红。
+
+**第 4、5、11、15 条会 panic**（切片起止颠倒）——panic 也算「变红」，算通过。
+**第 1、7、8、9、12、13 条可能连带让别的用例也红**——只要**目标用例确实红了**就算通过。
 
 - [ ] **Step 6：提交**
 
 ```bash
-git add src-tauri/src/domain/llm_json.rs src-tauri/src/domain/comment_tag.rs src-tauri/src/domain/mod.rs
+git add src-tauri/src/domain/llm_json.rs src-tauri/src/domain/comment_tag.rs
 ```
+
+（`domain/mod.rs` 的 `pub mod llm_json;` 在前一个提交里已经加过了。**只 add 这两个文件**，不许 `git add -A`，`target_review/` 与 `src-tauri/.mut/` 都不许 add。）
 
 提交信息写进 UTF-8 文件后 `git commit -F <file>`：
 
 ```
-refactor(domain): 抠 JSON 的公共件收进 llm_json 模块
+fix(domain): 抠 JSON 的公共件修掉围栏重叠时的 panic，并收紧剥围栏的启发式
 ```
 
 ---
@@ -3098,8 +3204,13 @@ cd src-tauri && cargo test -j 1 --test prompt_commands
 
 - [ ] **Step 3：变异验证（至少两处）**
 
-1. 把 `src-tauri/src/commands/prompt.rs` 里 `create_prompt_version` 的参数 `ip_id: i64` 改成 `ip_id: String` → `creating_a_version_takes_the_ip_id_key` 必须红；
+1. 把 `src-tauri/src/commands/prompt.rs` 里 `create_prompt_version` 的 `#[tauri::command]` 改成 `#[tauri::command(rename_all = "snake_case")]`（**参数键从 `ipId` 变成 `ip_id`**）→ `creating_a_version_takes_the_ip_id_key` 必须红（前端发的是 `ipId`，服务端要的是 `ip_id`）；
 2. 把 `src-tauri/src/commands/ip.rs` 里 `version_body: version.as_ref().map(|v| v.body.as_str())` 改成 `version_body: None` → `the_preview_takes_a_version_and_puts_it_into_the_prompt` 必须红。
+
+> **第 1 处为什么不能改成「把 `ip_id: i64` 改成 `ip_id: String`」**：那会**编译不过**
+> （`prompt_version::create` 要的是 `i64`）——编译错误不是变异验证，
+> 它只说明「类型对不上」，钉不住「**参数键**不许漂」这件事本身。
+> 真正要钉的是**键名**，那就改**键名**。
 
 还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
 
