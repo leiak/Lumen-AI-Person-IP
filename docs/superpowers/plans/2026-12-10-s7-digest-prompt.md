@@ -150,7 +150,7 @@
 
 **为什么要单独一个模块**：S6 的 `domain/comment_tag.rs` 里有 `strip_fence` 与 `extract_json_array`，S7 的复盘摘要要抠的是 **JSON 对象**（不是数组）。抄一份会漂，搬过去又会让 `comment_tag.rs` 的测试跟着改。**搬**：两个函数搬进新模块，`comment_tag.rs` 改成调用新模块的。
 
-**搬过去时发现 S6 那个 `strip_fence` 有两个真 bug，顺手修了**：
+**搬过去时发现 S6 那个 `strip_fence` 有三个真 bug，顺手修了**：
 
 **第一个（空串）**：S6 原实现里 `inner.trim_start()` 把**换行也吃掉了**，随后「取第一个 `\n` 之后的内容」这一步就分不清「语言名那一行」与「内容第一行」——于是**不带语言名的围栏**（``` ```\n[1]\n``` ```）里，内容那一行被当成语言名丢掉，抠出来是**空串**。S6 的五条断言里没有这一种输入，所以它一直没被发现。修法是**一处**：`trim_start()` 换成 `trim_start_matches([' ', '\t'])`（**只去空格与制表符、保留换行**），切点改成 `inner[i + 1..]`。
 
@@ -159,6 +159,10 @@
 **第三个（静默截断）**：「丢掉第一行」的启发式是**无条件**的——围栏**没有语言名**、而内容与 ` ``` ` 同行且内部带换行时（``` ```[1, 2,\n3]``` ```），第一行的内容被丢掉，抠出来是 `3]`——**静默产出非法 JSON**。改法是**收紧启发式**：只有当第一行**像语言名**（全是 ASCII 字母数字或 `+ - _ .`）时才丢，否则保留它（那是内容的一部分）。
 
 **这三条都算「行为变了」，但没有一条破坏已钉住的行为**：变的只有「围栏里第一行是空白行」「围栏标记重叠」「第一行不是语言名」这几种输入；S6 那五种输入（` ```json `、` ```JSON `、半个围栏、` ```[1,2]``` `、没有围栏）的结果**一个字都没变**。
+
+**收紧启发式的取舍要记账**：JSON 的第一行只要是内容，就必然含 `[` `{` `"` 之一（**不可能像语言名**）——所以「含括号的闲话」与「JSON 内容」在信息上**不可区分**，只能二选一。选的是**宁可保留**：换来的是**响亮的解析失败**（「模型返回的内容不是合法的 JSON」），而不是**静默产出半截 JSON**。副作用是：**围栏里第一行是带方括号的闲话**（例如 ` ```说明：[见下]\n[1]\n``` `）时，区间会被那个括号带偏——这条已经登记进 `extract_json_array` 的「已知边界」（**围栏里的闲话同样算正文**）。
+
+**判据不必完美**：像 `c#`、`text/x-python` 这种语言名判不出来，后果只是**多留一行文字**——语言名里不会有方括号，区间端点不受影响，抠出来的 JSON 照样是对的。
 
 **`comment_tag.rs` 里那个 `the_language_name_in_the_fence_is_stripped` 用例改写成走 `extract_json_array`**——`strip_fence` 收回私有（它对外公开纯粹是为了这个用例），断言的那五种输入**搬家到 `llm_json.rs` 自己的 `mod tests` 里**（公共件的用例就该在公共件自己家里）。
 
@@ -207,8 +211,8 @@ fn strip_fence(text: &str) -> &str {
     let inner = &trimmed[first + 3..last];
     // 围栏后面可能跟着语言名（```json / ```JSON）。
     // **只去空格与制表符，换行不去**：换行是「语言名那一行」与「内容第一行」的分界，
-    // 一起去掉就分不出来了——```\n[1]``` 这种**没有语言名**的围栏
-    // 会把内容那一行也当成语言名丢掉，抠出来是空串。
+    // 一起去掉就分不出来了——```\n[1]``` 这种**没有语言名**的围栏，
+    // 内容那一行**不是**语言名，要靠下面那道判据保住，不能靠「吃掉换行」来区分。
     let inner = inner.trim_start_matches([' ', '\t']);
     match inner.find('\n') {
         Some(i) => {
@@ -229,6 +233,10 @@ fn strip_fence(text: &str) -> &str {
 ///
 /// **判据**：全是 ASCII 字母数字或 `+ - _ .`。
 /// 中文、JSON 的括号与引号都**不算**——那些是**内容**，不是语言名。
+///
+/// **判据不必完美**：像 `c#`、`text/x-python` 这种判不出来，
+/// 后果只是**多留一行文字**——语言名里不会有方括号，
+/// 区间端点不受影响，抠出来的 JSON 照样是对的。
 fn looks_like_a_language_name(head: &str) -> bool {
     !head.is_empty()
         && head
@@ -243,6 +251,7 @@ fn looks_like_a_language_name(head: &str) -> bool {
 ///
 /// **已知边界**：模型正文里若在 JSON **之前或之后**写了带方括号的闲话
 /// （例如「详见 [注]」），区间会被那个括号带偏，抠出来的东西不是合法 JSON。
+/// **围栏里的闲话同样算正文**——第一行只有「像语言名」时才会被剥掉。
 /// **本任务不改这条规则**（总览计划书里已登记为推迟项）。
 pub fn extract_json_array(raw: &str) -> Option<String> {
     let text = strip_fence(raw);
@@ -312,6 +321,14 @@ mod tests {
     #[test]
     fn a_first_line_that_is_not_a_language_name_is_kept() {
         assert_eq!(strip_fence("```[1, 2,\n3]```"), "[1, 2,\n3]");
+    }
+
+    /// **第一行是 `{` 时也是内容，不许丢**——
+    /// 那是对象的第一行（`{` 不在语言名的判据里）。
+    /// 丢了会把对象截成 `"a":1}`——**那不是合法 JSON**。
+    #[test]
+    fn a_fence_whose_content_starts_with_a_brace_keeps_its_content() {
+        assert_eq!(strip_fence("```{\n\"a\":1}\n```"), "{\n\"a\":1}");
     }
 
     /// **围栏内容里没有换行**时也照样剥干净。
@@ -410,9 +427,9 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cd src-tauri && cargo test -j 1 llm_json
 ```
 
-期望：16 条新用例全绿；再跑 `cargo test -j 1 comment_tag` 确认搬动没打破评论打标的用例。
+期望：17 条新用例全绿；再跑 `cargo test -j 1 comment_tag` 确认搬动没打破评论打标的用例。
 
-- [ ] **Step 5：变异验证（每条用例一次，共 16 处）**
+- [ ] **Step 5：变异验证（每条用例一次，共 17 处）**
 
 流程固定：把生产文件 `cp` 到 `src-tauri/.mut/llm_json.rs.bak`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 llm_json` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
@@ -436,6 +453,7 @@ cd src-tauri && cargo test -j 1 llm_json
 | 14 | `a_text_without_an_object_extracts_nothing` | `extract_json_object` 里 `text.find('{')?` → `text.find('{').unwrap_or(0)` **且** `text.rfind('}')?` → `text.rfind('}').unwrap_or(text.len().saturating_sub(1))`（两处一起改） |
 | 15 | `an_object_whose_braces_are_reversed_extracts_nothing` | 删掉 `extract_json_object` 里的 `if end <= start { return None; }` 整块 |
 | 16 | `a_nested_object_is_extracted_whole` | `extract_json_object` 里 `text.rfind('}')` → `text.find('}')` |
+| 17 | `a_fence_whose_content_starts_with_a_brace_keeps_its_content` | `looks_like_a_language_name` 的判据里加上 `'{'`（`matches!(c, '+' \| '-' \| '_' \| '.' \| '{')`）——把 `{` 当成语言名 |
 
 **第 16 条为什么必须是它**：其余对象用例的 JSON 里**只有一个 `}`**，改成 `find` 之后抠出来的东西**一模一样**，测试照样绿——那种「变异了但没被抓住」等于没做变异验证。嵌套对象的 JSON 里有**两个 `}`**（`{"summary": {"good": 1}}`），`find` 只取到第一个，抠出来的不是合法 JSON → 那一条必红。
 
