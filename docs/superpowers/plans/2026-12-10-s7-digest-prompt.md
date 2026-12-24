@@ -485,6 +485,47 @@ fix(domain): 抠 JSON 的公共件修掉围栏重叠时的 panic，并收紧剥�
 
 - [ ] **Step 1：写 `domain/prompt_version.rs`（连测试一起）**
 
+> **复审整改清单（本任务被代码质量审查提过一轮，以下 6 条是要点，
+> 代码块以仓库为准——`Create:` 标记的文件由 `tools/sync_plan_code.py`
+> 在写模式里从仓库同步回来）**：
+>
+> 1. **错误文案必须区分「查无此行」与「数据库出错」**——
+>    `get` 不能把两者都报成「提示词版本不存在」：
+>    数据库正忙时用户看到的是「这个版本没了」，会以为自己的版本被删了。
+>    照 `domain/ip_profile.rs:105-111` 的成例分开判
+>    （`QueryReturnedNoRows` → 「提示词版本不存在」，
+>    其余 → `format!("读取提示词版本失败: {}", brief_db_error(&e))`）。
+> 2. **本模块所有 SQL 失败都走 `infra::db::brief_db_error`**，
+>    不许再自己造一句笼统的「读取提示词版本失败」——
+>    `brief_db_error` 才分得出「数据库正忙」「引用的数据不存在或已被删除」
+>    「数据已存在（重复）」。**注意冒号是半角 + 一个空格**。
+> 3. **`list` / `get` / `active` 三处重复的 SELECT 与行映射要抽出来**——
+>    照 `domain/article.rs` 的成例：一个 `const COLUMNS: &str` +
+>    一个 `fn row_to_version(row: &rusqlite::Row<'_>) -> rusqlite::Result<PromptVersion>`，
+>    三处查询都用 `format!("SELECT {COLUMNS} FROM prompt_version ...")`。
+>    列顺序改一次要改三处，少改一处就是「某个查询少读一列」的静默 bug。
+> 4. **每个有取舍的选择都要写清楚取舍**——
+>    `activate` 的事务为什么用 `unchecked_transaction()`（收 `&DbConn` 而不是 `&mut`）、
+>    为什么不需要 `IMMEDIATE`（两条 UPDATE 之间没有「先读后写」的升级路径），
+>    都要有注释说清楚。
+> 5. **注释必须说真话**：
+>    - 模块文档里 `body` 那行要标明「**S7 Task 5 接线**」——
+>      到本任务为止 `body` **没有**接进任何提示词，
+>      `domain/prompt.rs` 的 `HISTORY_TEMPLATE` 仍然只有「上一周期反馈指令」。
+>      仓库的既有写法是会标明的（`domain/prompt.rs:25-28`：「S7 接提示词版本时再加」）。
+>    - 「版本名按已有数量顺延」要写明前提「**本切片不删版本**」——
+>      一旦支持删除，条数会回退，新版本会与旧版本重名。
+>    - `activate` 的文档要补一句「**回滚就是启用旧版本**」——
+>      本模块**没有**单独的 `rollback` 函数。
+>    - 「同时只有一个生效版本」那句不要说成「DB 层保证」——
+>      DB **没有**部分唯一索引，保证来自 `activate()` 这条唯一写路径 +
+>      两条 UPDATE 在**同一个事务**里。
+>    - `body` 与 `spec` **没有长度上限**这件事要写清楚（登记成推迟项），
+>      别让读者以为已经有上限了。
+> 6. **测试造数走 `domain::test_support.rs`**，不许调生产函数
+>    `ip_profile::save` 造数（那是生产路径，将来它一变，
+>    这个测试失败的原因就变成「人设保存失败」而不是「版本行为不对」）。
+
 创建 `src-tauri/src/domain/prompt_version.rs`：
 
 ```rust
@@ -907,9 +948,9 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cd src-tauri && cargo test -j 1 prompt_version
 ```
 
-期望：10 条用例全绿。
+期望：16 条用例全绿。
 
-- [ ] **Step 5：变异验证（每条用例一次，共 10 处）**
+- [ ] **Step 5：变异验证（每条用例一次，共 16 处）**
 
 流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 prompt_version` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
@@ -927,6 +968,32 @@ cd src-tauri && cargo test -j 1 prompt_version
 | 8 | `activating_a_version_deactivates_the_other_one` | 删掉 `activate` 里第一条 `UPDATE ... SET is_active = 0 WHERE ip_id = ?1` |
 | 9 | `activating_a_version_only_affects_its_own_profile` | 把那条 `UPDATE` 的 `WHERE ip_id = ?1` 改成 `WHERE 1 = 1`（**去掉了人设过滤**） |
 | 10 | `a_version_with_a_broken_spec_cannot_be_activated` | 删掉 `activate` 里的 `parse_spec(v.spec.as_deref())?;` |
+| 11 | `list_returns_the_versions_of_one_profile_in_creation_order` | `list` 里的 `ORDER BY id ASC` → `ORDER BY id DESC` |
+| 12 | `a_profile_with_no_active_version_has_none` | `active` 里的 `None => Ok(None)` → `None => Err("没有生效版本".to_string())` |
+| 13 | `a_blank_spec_parses_into_an_empty_parameter_set` | 删掉 `parse_spec` 里 `if trimmed.is_empty() { return Ok(PromptSpec::default()); }` 整块 |
+| 14 | `a_version_with_a_broken_spec_is_never_written` | 把 `create` 里的 `let parsed = parse_spec(spec)?;` **挪到 INSERT 之后**（先插后解析——库里会留下一条永远启用不了的版本） |
+| 15 | `a_version_with_only_parameters_and_no_body_is_allowed` | `create` 里的 `if body.is_empty() && parsed.is_empty()` → `body.is_empty() \|\| parsed.is_empty()` |
+| 16 | `a_missing_version_says_so_in_chinese` | 删掉 `get` 里 `rusqlite::Error::QueryReturnedNoRows => "提示词版本不存在".to_string()` 这一支（让「查无此行」也落进 `brief_db_error`，文案变成「记录不存在」） |
+
+**第 11–16 条为什么必须加**：第 1–10 条是**第一轮实现**的用例，
+但质量审查逐条核过之后发现：**有 6 处「改坏生产代码、10 条用例照样全绿」的洞**——
+也就是「断言了但抓不住」的存活变异。六处分别是：
+
+- `list` **一条用例都没有**（它是这个模块对外的列表接口，却完全没被执行过）；
+- `active` 返回 `None` 的分支没测（文档明写「没有就返回 `None`，不是错误」，
+  契约与实现之间没有任何用例）；
+- `parse_spec(Some("   "))`（空白串）没测（文档明写「空 / 没有这一列 → 空的 spec」）；
+- `create` 的「参数坏了不落库」没测（文档明写「`spec` 先解析再插」，
+  把 `parse_spec` 挪到 INSERT 之后，库里会留下一条永远启用不了的版本，全绿）；
+- 「body 空但 spec 有值 → 允许创建」没测（计划书决策表明写「空 body 允许」，
+  改成 `||` 之后「只改参数不改指令」的版本就建不出来了，全绿）；
+- 「查无此行」与「数据库出错」两条文案没分开（`get` 把两者都报成
+  「提示词版本不存在」——数据库正忙时用户以为自己的版本被删了）。
+
+**第 16 条是那道「必改」的回归钉子**：改完之后必须有一条用例
+明确说「查无此行时用户看到的是『提示词版本不存在』」。
+
+**「变异了但没被抓住」等于没做变异验证**——第 11–16 条就是为了把这六个洞堵上。
 
 **第 3、4 条为什么必须都在**：两条都指向 `parse_spec` 的同一处，但它们钉的是**两件不同的事**——第 3 条钉「不是合法 JSON 要报错」，第 4 条钉「键名拼错要报错」。只改一处（例如只把 `from_str` 换成默认值）只能抓住其中一条。
 
@@ -4812,6 +4879,7 @@ cd /d/work-ai/0401-lumen-Person-IP && pnpm dev
 | 提示词版本可删除 | 版本一旦启用过就该留着，否则「回滚」没得回 |
 | 老库里 `published_at` 格式不对的记录 | 静默落选（查不到就不算进周期）；补一条迁移清洗是另一件事 |
 | `trim` 去重 / 选区改写同类 trim | 与本切片无关，且 `JOB_GENERATE` / `JOB_REWRITE` / `BUDGET_USAGE_LABEL` 的归属本切片只做了记录没动 |
+| 提示词版本的 `body` 与 `spec` **没有长度上限** | 两者都会原样进提示词（`body` 进 `[历史]` 段，参数覆盖字数区间与结构），超长会撑爆上下文。`domain/ip_profile.rs` 的 `validate` 已经给所有进提示词的字段定了上限（如 persona 500 字），版本这一处**本切片没做**——加上限要同时改前端表单提示与验收口径，是独立一件事 |
 
 - [ ] **Step 6：写收尾报告**
 
