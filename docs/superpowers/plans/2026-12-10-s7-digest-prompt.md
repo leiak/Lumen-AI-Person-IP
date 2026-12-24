@@ -835,8 +835,20 @@ mod tests {
         let a = create(&c, ip1.id, "甲的", None).expect("新建");
         let b = create(&c, ip2.id, "乙的", None).expect("新建");
         activate(&c, a.id).expect("启用");
-        assert!(!get(&c, b.id).expect("读版本").is_active);
-        assert!(active(&c, ip2.id).expect("读生效版本").is_none());
+        // **甲已经生效了**——这时再启用乙，甲**不能**被带走。
+        // **只断言「乙没生效」是抓不住 bug 的**（乙本来就没生效过）；
+        // 必须先让甲生效，再启用乙，然后断言甲**仍然**生效。
+        activate(&c, b.id).expect("启用");
+        assert!(get(&c, a.id).expect("读版本").is_active, "启用乙不该动到甲");
+        assert!(get(&c, b.id).expect("读版本").is_active);
+        assert_eq!(
+            active(&c, ip1.id).expect("读生效版本").expect("有生效版本").id,
+            a.id
+        );
+        assert_eq!(
+            active(&c, ip2.id).expect("读生效版本").expect("有生效版本").id,
+            b.id
+        );
         drop(dir);
     }
 
@@ -897,12 +909,28 @@ cd src-tauri && cargo test -j 1 prompt_version
 
 期望：10 条用例全绿。
 
-- [ ] **Step 5：变异验证（至少两处）**
+- [ ] **Step 5：变异验证（每条用例一次，共 10 处）**
 
-1. 把 `parse_spec` 里的 `serde_json::from_str::<PromptSpec>(trimmed)` 改成 `Ok(PromptSpec::default())`（**静默退回默认**）→ `a_spec_that_is_not_valid_json_is_refused` 与 `a_spec_with_a_misspelled_key_is_refused` 两条必须红；
-2. 把 `activate` 里第一条 `UPDATE ... SET is_active = 0` 删掉 → `activating_a_version_deactivates_the_other_one` 必须红。
+流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 prompt_version` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
-还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
+**不许删断言让测试变绿**，**不许改测试**。
+
+| # | 目标用例 | 变异 |
+|---|---|---|
+| 1 | `an_absent_spec_parses_into_an_empty_parameter_set` | `PromptSpec::is_empty` 里的 `self.word_range.is_none() && self.structure.is_none()` → `false` |
+| 2 | `a_spec_with_parameters_parses_into_them` | 删掉 `PromptSpec` 上的 `#[serde(rename_all = "camelCase")]` |
+| 3 | `a_spec_that_is_not_valid_json_is_refused` | `parse_spec` 里的 `serde_json::from_str::<PromptSpec>(trimmed)` → `Ok(PromptSpec::default())`（**静默退回默认**） |
+| 4 | `a_spec_with_a_misspelled_key_is_refused` | 删掉 `PromptSpec` 上的 `deny_unknown_fields` |
+| 5 | `a_spec_with_one_field_leaves_the_other_empty` | 删掉 `structure` 字段上的 `#[serde(default)]` |
+| 6 | `a_new_version_is_not_active_by_default` | `create` 里的 `format!("v{}", count + 1)` → `format!("v{}", count)` |
+| 7 | `a_version_with_neither_body_nor_spec_is_refused` | 删掉 `create` 里 `if body.is_empty() && parsed.is_empty() { return Err(...) }` 整块 |
+| 8 | `activating_a_version_deactivates_the_other_one` | 删掉 `activate` 里第一条 `UPDATE ... SET is_active = 0 WHERE ip_id = ?1` |
+| 9 | `activating_a_version_only_affects_its_own_profile` | 把那条 `UPDATE` 的 `WHERE ip_id = ?1` 改成 `WHERE 1 = 1`（**去掉了人设过滤**） |
+| 10 | `a_version_with_a_broken_spec_cannot_be_activated` | 删掉 `activate` 里的 `parse_spec(v.spec.as_deref())?;` |
+
+**第 3、4 条为什么必须都在**：两条都指向 `parse_spec` 的同一处，但它们钉的是**两件不同的事**——第 3 条钉「不是合法 JSON 要报错」，第 4 条钉「键名拼错要报错」。只改一处（例如只把 `from_str` 换成默认值）只能抓住其中一条。
+
+**第 9 条为什么那样设计**：只断言「另一个人设的版本没生效」是**抓不住 bug** 的（它本来就没生效过）。所以那条用例是**先让甲生效、再启用乙**，然后断言**甲仍然生效**——去掉人设过滤的变异才会被抓住。
 
 - [ ] **Step 6：提交**
 
