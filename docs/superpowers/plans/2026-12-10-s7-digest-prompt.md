@@ -2735,7 +2735,9 @@ async fn store_new_article(
     async fn the_generated_article_records_the_active_prompt_version() {
         let (_dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
-        let p = seed_ip(&pool).expect("建人设");
+        // **这个文件里的造人设 helper 叫 `seed_profile`**（不是 `seed_ip`），
+        // 而且它**直接返回 `IpProfile`**（不是 `Result`）——不要多写 `.expect(...)`。
+        let p = seed_profile(&pool);
         // **建一个并启用的版本**。
         let v = crate::domain::prompt_version::create(&c, p.id, "开头直接给结论", None)
             .expect("建版本");
@@ -2753,7 +2755,7 @@ async fn store_new_article(
     }
 ```
 
-`temp_pool()` 与 `seed_ip()` **这个文件里已经有了**（`mod tests` 里现成的），
+`temp_pool()` 与 `seed_profile()` **这个文件里已经有了**（`mod tests` 里现成的），
 **直接用，不要另写一份**。
 
 - [ ] **Step 7：跑测试**
