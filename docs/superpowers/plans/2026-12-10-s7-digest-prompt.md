@@ -2944,13 +2944,24 @@ cd src-tauri && cargo test -j 1 article
 
 期望：`domain::prompt` 的新用例与 `commands::article` 的新用例全绿。
 
-- [ ] **Step 8：变异验证（至少三处）**
+- [ ] **Step 8：变异验证（一条新用例一处，共 5 处）**
 
-1. 把 `domain/prompt.rs` 里 `let word_range = match options.word_range {` 改成 `let word_range = DEFAULT_WORD_RANGE.to_string();` → `the_active_version_overrides_the_word_range_and_structure` 必须红；
-2. 把 `commands/article.rs` 里 `draft.prompt_id = prompt_id;` 删掉 → `the_generated_article_records_the_active_prompt_version` 必须红；
-3. 把 `commands/article.rs` 里 `version_body: version.as_ref().map(|v| v.body.as_str())` 改成 `version_body: None` → `the_active_version_body_reaches_the_history_segment`（领域层那条会被命令层覆盖不到，所以要**同时**在 `domain/prompt.rs` 里把 `options.version_body` 忽略掉）——
-   **更简单的做法**：变异 `domain/prompt.rs` 里 `let version_body = fallback_text(options.version_body, NO_VERSION_HINT);` → `let version_body = NO_VERSION_HINT.to_string();`，
-   那条领域层用例必红。
+流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 prompt` 与 `cargo test -j 1 article` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
+
+**不许删断言让测试变绿**，**不许改测试**。
+
+| # | 目标用例 | 变异 |
+|---|---|---|
+| 1 | `the_active_version_overrides_the_word_range_and_structure` | `domain/prompt.rs` 里 `let word_range = match options.word_range {` → `let word_range = DEFAULT_WORD_RANGE.to_string();` |
+| 2 | `without_a_version_the_defaults_are_used` | `domain/prompt.rs` 里 `let structure = match options.structure {` 的**兜底分支** `_ => DEFAULT_STRUCTURE.to_string()` → `_ => "随便写".to_string()` |
+| 3 | `the_active_version_body_reaches_the_history_segment` | `domain/prompt.rs` 里 `let version_body = fallback_text(options.version_body, NO_VERSION_HINT);` → `let version_body = NO_VERSION_HINT.to_string();` |
+| 4 | `without_an_active_version_the_history_segment_says_so` | `domain/prompt.rs` 里 `const NO_VERSION_HINT` 的值改成「暂无（还没启用）」 |
+| 5 | `the_generated_article_records_the_active_prompt_version` | `commands/article.rs` 里 `draft.prompt_id = prompt_id;` 整句删掉 |
+
+**第 3 条为什么动 `domain/prompt.rs` 而不是 `commands/article.rs`**：
+命令层那处 `version_body: None` 只能让**命令层**的行为变，
+**领域层那条用例照样绿**——用例住在哪里，就要在**它所在的层**上做变异，
+否则验的不是那条用例。
 
 还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
 
