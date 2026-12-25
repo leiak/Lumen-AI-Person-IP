@@ -1141,7 +1141,7 @@ feat(domain): 提示词版本——spec 解析、版本 CRUD、激活与回滚
 - Modify: `src-tauri/src/models.rs`（`FeedbackDigest.top_topics` / `bad_topics` 改成 `Option<Vec<String>>`）
 - Modify: `src-tauri/src/domain/test_support.rs`（加造发布数据与复盘摘要的函数）
 
-> **三条仓库约定（Task 2 的代码质量审查挑出来的，本任务一开始就照着做，
+> **五条仓库约定（Task 2 的代码质量审查挑出来的，本任务一开始就照着做，
 > 免得再返工一轮）**：
 >
 > 1. **SQL 失败一律走 `infra::db::brief_db_error`**——
@@ -1176,6 +1176,37 @@ feat(domain): 提示词版本——spec 解析、版本 CRUD、激活与回滚
 >    `topic IN ('选题','深度','观点','干货','标题')`。
 >    写一个不在表里的值（比如「求纠错」「吐槽」），INSERT 直接被约束挡下来，
 >    测试会红在「建评论」那一步，**不是**红在断言上——那种红查起来最费时间。
+
+> **本轮整改（两轮审查挑出来的，写代码之前先改好）**：
+>
+> 1. **`latest_directives` 不许把「读行出错」吞成「没有复盘」**——
+>    `Ok(row.ok())` 让「数据库正忙」和「还没复盘过」返回同一个值，
+>    而且这条错误路径**连一行日志都不留**。改成把两支分开：
+>    没有这一行 → `None`；读行失败 → 报错（走 `brief_db_error`）。
+>    （这一支**没有用例钉得住**——`directives` 是 `TEXT NOT NULL`，
+>    读行失败实际不可达。代码里如实写清楚，别让人以为它被测过。）
+> 2. **`list` 的 limit 要夹**——照 `domain/article.rs` 的 `effective_limit`：
+>    签名改成 `limit: Option<i64>`，`None` 用 `DEFAULT_LIMIT`（20），
+>    超出 `[1, MAX_LIMIT]`（200）的夹到边界。
+>    SQLite 里 `LIMIT -1` 是「不限量」，不夹就等于让前端决定拉多少。
+> 3. **周期格式错误那条文案里不许两种冒号并存**——
+>    原来写成「例：2026-12-18~2026-12-24」，半角 `": "` 与全角 `"："` 混在一条消息里，
+>    改成「例如 2026-12-18~2026-12-24」。
+> 4. **三组标签分布的 SQL 要带 `ORDER BY`**——
+>    只靠 Rust 那边的稳定排序，并列时的先后取决于 SQLite 的 `GROUP BY` 输出顺序，
+>    那不是承诺过的顺序。SQL 里排一次（条数降序、标签升序），Rust 再排一次，
+>    两处口径一致，并列也可复现。
+> 5. **注释里的理由要说准**：
+>    - 「JOIN 之后再 GROUP 会把评论数放大」**说反了**——被 JOIN 放大的是
+>      **每篇文章的浏览量合计**（一条发布记录被复制成「评论条数」行），
+>      评论条数本身不会因 JOIN 而放大。拆成两条 SQL 是为了不让浏览量被放大。
+>    - `decode_topics` 的文档写「读不出来就当空列表」，代码返回的是 `None`
+>      不是 `Some(vec![])`——改成「当没有话题」。
+> 6. **模块文档补两句**：`published` 数的是**发布记录**不是文章；
+>    周期排序实际按 `period` 的**起始日**（周期文本的字典序）。
+> 7. **已有那条用例的断言要补全**：`the_best_articles_are_totalled_per_article`
+>    现在只断言了篇数与第 0 篇的标题/阅读，
+>    第 1 篇的阅读数与两篇的点赞数都没断言——**只加不减**。
 
 - [ ] **Step 1：先改 `models.rs` 里的 `FeedbackDigest`**
 
@@ -2301,11 +2332,11 @@ mod tests {
 pub mod feedback;
 ```
 
-- [ ] **Step 4：在 `domain/test_support.rs` 里加四个造数函数**
+- [ ] **Step 4：在 `domain/test_support.rs` 里加五个造数函数**
 
 **测试里不许直接写 SQL**——造数 SQL 归 `test_support.rs`。在
 `src-tauri/src/domain/test_support.rs` 的「发布记录」那一节里加前两个，
-后两个另起一节「复盘摘要」：
+后三个另起一节「复盘摘要」：
 
 ```rust
 /// 给一条发布记录写发布时间（造「哪天发布的」）。
@@ -2347,6 +2378,8 @@ pub fn set_publish_record_metrics(
     Ok(())
 }
 
+// ---------- 复盘摘要 ----------
+
 /// 建一条复盘摘要，返回它的 id。
 pub fn insert_feedback_digest(
     conn: &rusqlite::Connection,
@@ -2380,6 +2413,19 @@ pub fn set_feedback_digest_topics(
     .map_err(|e| fail(&e, "改测试复盘摘要话题失败"))?;
     Ok(())
 }
+
+/// 读回一条复盘摘要的创建时间（`created_at` 的默认值有没有生效）。
+pub fn feedback_digest_created_at(
+    conn: &rusqlite::Connection,
+    id: i64,
+) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT created_at FROM feedback_digest WHERE id = ?1",
+        params![id],
+        |r| r.get(0),
+    )
+    .map_err(|e| fail(&e, "读复盘摘要创建时间失败"))
+}
 ```
 
 - [ ] **Step 5：跑测试**
@@ -2389,9 +2435,9 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cd src-tauri && cargo test -j 1 feedback
 ```
 
-期望：19 条用例全绿。
+期望：29 条用例全绿。
 
-- [ ] **Step 6：变异验证（一条用例一处，共 19 处）**
+- [ ] **Step 6：变异验证（一条用例一处，共 29 处）**
 
 流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 feedback` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
@@ -2418,6 +2464,16 @@ cd src-tauri && cargo test -j 1 feedback
 | 17 | `the_empty_items_in_a_topic_list_are_dropped` | 删掉 `clean_list` 里的 `.filter(\|s\| !s.is_empty())` |
 | 18 | `the_label_distribution_is_ordered_by_count` | `label_distribution` 里的 `out.sort_by_key(\|a\| std::cmp::Reverse(a.1))` → `out.sort_by_key(\|a\| a.1)` |
 | 19 | `a_digest_with_empty_directives_is_not_the_latest_one` | 删掉 `latest_directives` SQL 里的 `AND trim(directives) <> ''` |
+| 20 | `a_digest_only_counts_the_given_profile` | **总量 SQL** 里的 `WHERE a.ip_id = ?1` → `WHERE (a.ip_id = ?1 OR 1 = 1)` |
+| 21 | `an_article_keeps_its_own_comment_count` | 评论数那条 SQL 里的 `GROUP BY pr.article_id` → `GROUP BY pr.id` |
+| 22 | `only_the_three_best_articles_are_returned` | `top_articles` 里的 `LIMIT 3` → `LIMIT 4` |
+| 23 | `articles_with_the_same_reads_keep_a_stable_order` | `top_articles` 里的 `ORDER BY 3 DESC, a.id ASC` → `ORDER BY 3 DESC, a.id DESC` |
+| 24 | `one_article_on_two_platforms_counts_as_two_publishes` | **总量 SQL** 里的 `SELECT COUNT(*),` → `SELECT COUNT(DISTINCT pr.article_id),` |
+| 25 | `a_digest_with_extra_fields_is_still_readable` | 给 `RawDigest` 加上 `#[serde(deny_unknown_fields)]` |
+| 26 | `re_running_the_same_period_keeps_the_first_created_at` | `save` 的 `DO UPDATE SET` 里加上 `created_at = datetime('now','localtime')` |
+| 27 | `a_digest_with_an_empty_topic_list_is_read_as_no_topics` | `decode_topics` 里 `if text.trim().is_empty()` 那一支的 `None` → `Some(Vec::new())` |
+| 28 | `a_period_with_a_bad_end_date_says_so_in_chinese` | `parse_period` 里**结束日期**那条错误文案 → 换成**起始日**那条 |
+| 29 | `the_list_limit_is_clamped` | `effective_limit` 里的 `.clamp(1, MAX_LIMIT)` → 去掉整个 `.clamp(...)` |
 
 **第 3 条与第 4 条为什么不是同一处**：第 3 条钉「**周期外的记录不算进来**」，
 第 4 条钉「**周期最后一天算进来**」——两件不同的事，各有各的坑
@@ -2461,6 +2517,38 @@ cd src-tauri && cargo test -j 1 feedback
 所以改成把这一支的**文案**换掉：「复盘摘要不存在」变成
 「读取复盘摘要失败: 记录不存在」。断言里的「复盘摘要不存在」不见了，用例照样打红，
 而且这正是「两条文案混成一条」的真实后果。
+
+**第 20～29 条是哪来的**：
+Task 3 的代码质量审查与规格审查各挑出几处**行为没人钉住**的地方——
+核心算法（按文章合计、评论数单查一条 SQL、日期部分比较、跨人设过滤）
+写对了，但**没有一条用例看着它**。这类洞最费事：把生产代码改坏，19 条旧用例照样全绿。
+所以补 10 条用例，每条配一处变异：
+
+| 洞 | 用例 | 钉住什么 |
+|---|---|---|
+| 跨人设隔离没测 | `a_digest_only_counts_the_given_profile` | 四条 SQL 的 `a.ip_id = ?1` |
+| 评论条数没人断言 | `an_article_keeps_its_own_comment_count` | 「评论数单查一条 SQL」这个设计 |
+| `LIMIT 3` 没人测 | `only_the_three_best_articles_are_returned` | 表现最好的文章只回三篇 |
+| 并列时的次序没人测 | `articles_with_the_same_reads_keep_a_stable_order` | `a.id ASC` 兜底 |
+| 「发布条数」是记录数还是文章数没人钉 | `one_article_on_two_platforms_counts_as_two_publishes` | 一篇文章两个平台算两条发布 |
+| 省略 `deny_unknown_fields` 没测 | `a_digest_with_extra_fields_is_still_readable` | 模型多给字段不该整次失败 |
+| `created_at` 不动没测 | `re_running_the_same_period_keeps_the_first_created_at` | 重跑同一周期不改创建时间 |
+| `decode_topics` 的空串分支没测 | `a_digest_with_an_empty_topic_list_is_read_as_no_topics` | 空话题列表读成「没有话题」 |
+| 结束日期报错那条文案没人看 | `a_period_with_a_bad_end_date_says_so_in_chinese` | 起始日与结束日的文案是两条 |
+| `limit` 没夹 | `the_list_limit_is_clamped` | `LIMIT -1` 在 SQLite 里是「不限量」 |
+
+**第 21 条为什么改 `GROUP BY pr.article_id`**：
+这条用例造的是**一篇文章发在两个平台、每条发布记录各带一条评论**——
+正确的算法按文章分组，评论数是 2。
+改成按**发布记录**分组就变成两条「(文章, 1)」，
+Rust 那边按文章去配对时只会拿到第一条的 1 条，断言里的 2 条就红了。
+它正好是「JOIN 之后再 GROUP 会把数放大」这个坑的反面：
+把评论数塞回上面那条查询会放大的是**浏览量合计**，不是评论数本身。
+
+**第 25 条是「加一行」而不是「删一行」**：
+`RawDigest` **故意不写** `#[serde(deny_unknown_fields)]`——
+模型爱多给字段，那种多出来的东西不该让整次复盘失败。
+要钉住这个取舍，只能**加上**它，让那条用例红。
 
 还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
 
@@ -2675,7 +2763,11 @@ pub async fn list_digests(
     let pool = state.db().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let c = crate::infra::db::conn(&pool)?;
-        feedback::list(&c, ip_id, limit.unwrap_or(20))
+        // **limit 的夹取在 domain 层**：`feedback::list` 自己夹到
+        // `[1, MAX_LIMIT]`——SQLite 里 `LIMIT -1` 是「不限量」，
+        // 前端传个负数就变成全表拉取。命令层不重复夹一遍：
+        // 两处夹、夹法不一样时，又是一条静默的 bug。
+        feedback::list(&c, ip_id, limit)
     })
     .await
     .map_err(|e| crate::error::blocked_task_failed("读取复盘摘要", &e))?
