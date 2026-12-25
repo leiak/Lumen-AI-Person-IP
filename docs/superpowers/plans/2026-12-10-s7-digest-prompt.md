@@ -4146,7 +4146,9 @@ async fn run_digest(
 pub mod feedback;
 ```
 
-**`prompt` 插到 `pub mod publish;` 之后**（`p` 开头里 `prompt` 在 `publish` 后面）：
+**`prompt` 插到 `pub mod material;` 之后**（`material` 与 `publish` 之间）——
+**按字母序 `prompt` 在 `publish` 前面**（`pr` < `pu`），
+插到 `publish` 后面就把这个文件原有的字母序弄乱了：
 
 ```rust
 pub mod prompt;
