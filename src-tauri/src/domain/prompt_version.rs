@@ -75,9 +75,10 @@ pub fn parse_spec(raw: Option<&str>) -> Result<PromptSpec, String> {
     if trimmed.is_empty() {
         return Ok(PromptSpec::default());
     }
-    // **把错误类型钉死成 `serde_json::Error`**：错误类型一旦由调用处推断，
-    // 「解析失败」这一支就没法被单独改写成别的形状——
-    // 而它恰恰是**最该能被单独改坏**的地方（静默退回默认值是本模块最该防的事）。
+    // **把错误类型钉死成 `serde_json::Error`**：`from_str` 的错误类型本来就固定，
+    // 但**不写这个标注**，把右值换成 `Ok(PromptSpec::default())`
+    // （=「静默退回默认值」，本模块最该防的坏法）就**编不过**——`e` 的类型推不出来。
+    // 写上它，那个变异就能写成一行，变异验证才做得动。
     let parsed: Result<PromptSpec, serde_json::Error> = serde_json::from_str::<PromptSpec>(trimmed);
     parsed.map_err(|e| {
         tracing::warn!(error = %e, "解析提示词版本参数失败");
@@ -213,6 +214,10 @@ pub fn activate(conn: &DbConn, id: i64) -> Result<PromptVersion, String> {
     //
     // **`Drop` 会回滚**：第二条 UPDATE 失败时 `tx` 被 drop → 自动 ROLLBACK，
     // 不会出现「全都失效了、新的还没生效」的中间态。
+    //
+    // **这条原子性目前没有用例钉住**：要区分「有事务」与「无事务」，
+    // 得让**第二条** UPDATE 单独失败——没有便宜的注入点
+    // （别的连接持写锁时第一条也会先失败，两种写法表现一样）。
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("开启事务失败: {}", brief_db_error(&e)))?;
@@ -442,6 +447,18 @@ mod tests {
         let v = create(&c, ip_id, "  ", Some(r#"{"wordRange": "800 字"}"#)).expect("新建");
         assert_eq!(v.body, "");
         assert!(!v.is_active, "新建的版本默认不生效");
+        drop(dir);
+    }
+
+    #[test]
+    fn a_blank_spec_is_stored_as_null() {
+        let (dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        let v = create(&c, ip_id, "指令", Some("   ")).expect("新建");
+        // **空白 spec 存成 NULL**（不是空串）：存空串会让「没给参数」
+        // 与「给了空参数」分不清——前端拿到的分别是 `null` 与 `""`。
+        assert_eq!(v.spec, None, "空白 spec 该存成 NULL");
         drop(dir);
     }
 
