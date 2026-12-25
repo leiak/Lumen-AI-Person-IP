@@ -606,9 +606,10 @@ pub fn parse_spec(raw: Option<&str>) -> Result<PromptSpec, String> {
     if trimmed.is_empty() {
         return Ok(PromptSpec::default());
     }
-    // **把错误类型钉死成 `serde_json::Error`**：错误类型一旦由调用处推断，
-    // 「解析失败」这一支就没法被单独改写成别的形状——
-    // 而它恰恰是**最该能被单独改坏**的地方（静默退回默认值是本模块最该防的事）。
+    // **把错误类型钉死成 `serde_json::Error`**：`from_str` 的错误类型本来就固定，
+    // 但**不写这个标注**，把右值换成 `Ok(PromptSpec::default())`
+    // （=「静默退回默认值」，本模块最该防的坏法）就**编不过**——`e` 的类型推不出来。
+    // 写上它，那个变异就能写成一行，变异验证才做得动。
     let parsed: Result<PromptSpec, serde_json::Error> = serde_json::from_str::<PromptSpec>(trimmed);
     parsed.map_err(|e| {
         tracing::warn!(error = %e, "解析提示词版本参数失败");
@@ -744,6 +745,10 @@ pub fn activate(conn: &DbConn, id: i64) -> Result<PromptVersion, String> {
     //
     // **`Drop` 会回滚**：第二条 UPDATE 失败时 `tx` 被 drop → 自动 ROLLBACK，
     // 不会出现「全都失效了、新的还没生效」的中间态。
+    //
+    // **这条原子性目前没有用例钉住**：要区分「有事务」与「无事务」，
+    // 得让**第二条** UPDATE 单独失败——没有便宜的注入点
+    // （别的连接持写锁时第一条也会先失败，两种写法表现一样）。
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("开启事务失败: {}", brief_db_error(&e)))?;
@@ -977,6 +982,18 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_spec_is_stored_as_null() {
+        let (dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        let v = create(&c, ip_id, "指令", Some("   ")).expect("新建");
+        // **空白 spec 存成 NULL**（不是空串）：存空串会让「没给参数」
+        // 与「给了空参数」分不清——前端拿到的分别是 `null` 与 `""`。
+        assert_eq!(v.spec, None, "空白 spec 该存成 NULL");
+        drop(dir);
+    }
+
+    #[test]
     fn a_missing_version_says_so_in_chinese() {
         let (dir, pool) = temp_pool();
         let c = conn(&pool).expect("取连接");
@@ -1027,9 +1044,9 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cd src-tauri && cargo test -j 1 prompt_version
 ```
 
-期望：16 条用例全绿。
+期望：17 条用例全绿。
 
-- [ ] **Step 5：变异验证（每条用例一次，共 16 处）**
+- [ ] **Step 5：变异验证（每条用例一次，共 17 处）**
 
 流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 prompt_version` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
@@ -1052,7 +1069,19 @@ cd src-tauri && cargo test -j 1 prompt_version
 | 13 | `a_blank_spec_parses_into_an_empty_parameter_set` | 删掉 `parse_spec` 里 `if trimmed.is_empty() { return Ok(PromptSpec::default()); }` 整块 |
 | 14 | `a_version_with_a_broken_spec_is_never_written` | 把 `create` 里的 `let parsed = parse_spec(spec)?;` → `let parsed = parse_spec(spec).unwrap_or_default();`（**坏参数被静默吞掉，照样落库**） |
 | 15 | `a_version_with_only_parameters_and_no_body_is_allowed` | `create` 里的 `if body.is_empty() && parsed.is_empty()` → `body.is_empty() \|\| parsed.is_empty()` |
-| 16 | `a_missing_version_says_so_in_chinese` | 删掉 `get` 里 `rusqlite::Error::QueryReturnedNoRows => "提示词版本不存在".to_string()` 这一支（让「查无此行」也落进 `brief_db_error`，文案变成「记录不存在」） |
+| 16 | `a_missing_version_says_so_in_chinese` | `get` 里 `rusqlite::Error::QueryReturnedNoRows => "提示词版本不存在".to_string()` 这一支 → `other => format!("读取提示词版本失败: {}", brief_db_error(&other))`（让「查无此行」也落进 `brief_db_error`，文案变成「记录不存在」） |
+| 17 | `a_blank_spec_is_stored_as_null` | 删掉 `create` 里归一化空白 spec 的那三行（`let spec_text: Option<&str> = match spec { ... };`），让空白 spec 原样落库成空串 |
+
+**第 16 条为什么不是「删掉那一支」**：`match e` 少了分支会**编不过**——
+编不过的变异证明不了任何东西。所以把那一条**换成** `other =>` 那一支
+（`other` 兜住全部错误，包括「查无此行」），文案从「提示词版本不存在」变成
+「读取提示词版本失败: 记录不存在」，断言里的「提示词版本不存在」不见了，用例照样打红。
+
+**第 17 条为什么必须加**（代码质量复审新发现）：
+「空白 spec 存成 NULL」是**这轮整改新引入的行为**，原先 16 条用例没有一条钉住它——
+把归一化那三行删掉，库里存的就是空串，**16 条用例照样全绿**。
+而前端 Task 7 拿到的 `spec` 是 `null` 还是 `""`，正是这条归一化要解决的事；
+不钉住它，下一个人「顺手简化」掉，前端就悄悄回到「分不清」的状态。
 
 **第 11–16 条为什么必须加**：第 1–10 条是**第一轮实现**的用例，
 但质量审查逐条核过之后发现：**有 6 处「改坏生产代码、10 条用例照样全绿」的洞**——
@@ -1139,6 +1168,14 @@ feat(domain): 提示词版本——spec 解析、版本 CRUD、激活与回滚
 >    不调生产函数 `ip_profile::save` 造人设
 >    （那是生产路径，将来它一变，测试失败的原因就变成「人设保存失败」
 >    而不是「复盘行为不对」，排错方向被带偏）。
+>
+> 5. **造评论时标签只能用库里允许的值**——
+>    `comment` 表的三个标签列都有 CHECK 约束：
+>    `sentiment IN ('positive','neutral','negative','question')`、
+>    `intent IN ('求更新','质疑','纠错','催更','无')`、
+>    `topic IN ('选题','深度','观点','干货','标题')`。
+>    写一个不在表里的值（比如「求纠错」「吐槽」），INSERT 直接被约束挡下来，
+>    测试会红在「建评论」那一步，**不是**红在断言上——那种红查起来最费时间。
 
 - [ ] **Step 1：先改 `models.rs` 里的 `FeedbackDigest`**
 
@@ -2205,8 +2242,8 @@ mod tests {
             rid,
             "第三条",
             Some("negative"),
-            Some("求纠错"),
-            Some("吐槽"),
+            Some("质疑"),
+            Some("观点"),
         )
         .expect("建评论");
 
@@ -2365,7 +2402,7 @@ cd src-tauri && cargo test -j 1 feedback
 | 2 | `a_malformed_period_is_refused` | `parse_period` 里的 `if start > end` → `if false` |
 | 3 | `the_publish_data_inside_the_period_is_counted` | 总量 SQL 里的 `COALESCE(SUM(pr.views), 0)` → `COALESCE(SUM(pr.likes), 0)` |
 | 4 | `an_article_on_the_last_day_of_the_period_is_not_missed` | 总量 SQL 里的 `substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3` → `pr.published_at BETWEEN ?2 AND ?3` |
-| 5 | `a_record_without_a_publish_time_is_not_counted` | 总量 SQL 里删掉 `AND pr.published_at IS NOT NULL` |
+| 5 | `a_record_without_a_publish_time_is_not_counted` | 总量 SQL 里的 `AND pr.published_at IS NOT NULL` → `AND pr.published_at IS NULL` |
 | 6 | `the_comments_are_counted_by_their_publish_record` | `SENTIMENT_SQL` 里的 `c.sentiment` → `c.intent`（两处都改：`SELECT` 与 `GROUP BY`） |
 | 7 | `the_best_articles_are_totalled_per_article` | `top_articles` 里的 `COALESCE(SUM(pr.views), 0)` → `MAX(pr.views)` |
 | 8 | `the_conclusion_given_by_the_model_is_parsed` | 删掉 `RawDigest` 上的 `#[serde(rename_all = "camelCase")]` |
@@ -2375,7 +2412,7 @@ cd src-tauri && cargo test -j 1 feedback
 | 12 | `the_list_is_ordered_by_period_descending` | `list` 里的 `ORDER BY period DESC, id DESC` → `ORDER BY period ASC, id ASC` |
 | 13 | `the_latest_directives_come_from_the_most_recent_period` | `latest_directives` 里的 `ORDER BY period DESC, id DESC` → `ORDER BY period ASC, id ASC` |
 | 14 | `the_prompt_carries_the_figures` | `build_request` 里的 `"发布条数：{}\n"` → `"发布量：{}\n"` |
-| 15 | `a_missing_digest_says_so_in_chinese` | 删掉 `get_by_period` 里 `None => Err("复盘摘要不存在".to_string())` 这一支（让「没有这一行」也落进 `brief_db_error`，文案变成「记录不存在」） |
+| 15 | `a_missing_digest_says_so_in_chinese` | `get_by_period` 里 `None => Err("复盘摘要不存在".to_string())` → `None => Err(format!("读取复盘摘要失败: {}", brief_db_error(&rusqlite::Error::QueryReturnedNoRows)))` |
 | 16 | `a_digest_with_a_broken_topic_list_is_still_readable` | `decode_topics` 里的 `Ok(v) => Some(v)` → `Ok(v) => Some(Vec::new())` |
 | 17 | `the_empty_items_in_a_topic_list_are_dropped` | 删掉 `clean_list` 里的 `.filter(\|s\| !s.is_empty())` |
 | 18 | `the_label_distribution_is_ordered_by_count` | `label_distribution` 里的 `out.sort_by(\|a, b\| b.1.cmp(&a.1))` → `out.sort_by(\|a, b\| a.1.cmp(&b.1))` |
@@ -2387,6 +2424,21 @@ cd src-tauri && cargo test -j 1 feedback
 
 **第 12 条与第 13 条虽然都是把 `DESC` 改成 `ASC`，但盯的是两处不同的 SQL**：
 一处是「列出来的顺序」，一处是「取到的指令是哪一条」。
+
+**第 5 条为什么是「把谓词反过来」而不是「删掉那一行」**：
+`published_at` 是 `NULL` 时，`substr(NULL, 1, 10)` 还是 `NULL`，
+`NULL BETWEEN ?2 AND ?3` 的结果是 `NULL`——**不是真**，
+所以 WHERE 本来就不收它。**光删掉 `AND pr.published_at IS NOT NULL`，
+这条用例照样全绿**（变异存活了，什么也没钉住）。
+只有把谓词反过来（`IS NOT NULL` → `IS NULL`），
+那条「不知道哪天发的」记录才会被算进来，断言 `published == 0` 才会红。
+
+**第 15 条为什么不是「删掉那一支」**：
+`match rows.next()` 删掉 `None` 分支会**编不过**（分支不全），
+编不过的变异不算变异——它证明不了任何东西。
+所以改成把这一支的**文案**换掉：「复盘摘要不存在」变成
+「读取复盘摘要失败: 记录不存在」。断言里的「复盘摘要不存在」不见了，用例照样打红，
+而且这正是「两条文案混成一条」的真实后果。
 
 还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
 
