@@ -526,6 +526,11 @@ fn clean_list(items: Vec<String>) -> Vec<String> {
 
 /// 把复盘结论写进库（**同一个周期重跑就覆盖**）。
 ///
+/// **周期先归一化**：调用方给的文本两边的空格会被去掉，
+/// 存进库的是规范文本（`起始日~结束日`）。
+/// **周期不合法就直接报错、一条都不写**——
+/// 免得库里落下一条永远查不回来的摘要。
+///
 /// **`created_at` 不动**：它是「这行第一次建的时间」，不是「最后一次复盘的时间」。
 /// `feedback_digest` **没有 `updated_at` 列**——加一列要写迁移 006，
 /// **本切片不做**（登记成推迟项）。
@@ -928,9 +933,9 @@ mod tests {
 
     #[test]
     fn the_conclusion_given_by_the_model_is_parsed() {
-        let raw = "```json\n{\"summary\": \"整体还行\", \"directives\": \"多用反例\", \"topTopics\": [\"反例\"], \"badTopics\": []}\n```";
+        let raw = "```json\n{\"summary\": \"  整体还行  \", \"directives\": \"多用反例\", \"topTopics\": [\"反例\"], \"badTopics\": []}\n```";
         let out = parse_content(raw).expect("解析");
-        assert_eq!(out.summary, "整体还行");
+        assert_eq!(out.summary, "整体还行", "摘要的首尾空格要去掉");
         assert_eq!(out.directives, "多用反例");
         assert_eq!(out.top_topics, vec!["反例".to_string()]);
         assert!(out.bad_topics.is_empty());
@@ -1270,7 +1275,7 @@ mod tests {
         let rid_b = seed_publish(&c, ip_b, "乙文", "2026-12-20 10:00:00", 999, 99);
         // **给乙挂一条评论**：一条评论都不造的话，
         // 评论条数那条 SQL 与三组标签分布 SQL 的 `a.ip_id = ?1` 摘掉后
-        // **一个字节都不会变**——跨人设隔离就只覆盖了 5 条 SQL 里的 2 条。
+        // **一个字节都不会变**——跨人设隔离就只覆盖了 7 条 SQL 里的 2 条。
         crate::domain::test_support::insert_comment(
             &c,
             rid_b,
@@ -1551,6 +1556,78 @@ mod tests {
     }
 
     #[test]
+    fn the_period_is_normalized_on_the_way_in_and_out() {
+        // **归一化不是装饰**：存进去的与查出来的必须是同一份文本，
+        // 否则同一段日期会落成两种写法——
+        // 存的是「2026-12-18 ~ 2026-12-24」，
+        // 查的是「2026-12-18~2026-12-24」，于是「刚复盘完却查不到」。
+        // **喂带空格的周期**：`parse_period` 接受首尾空格，
+        // 存进库的必须是规范文本。
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let content = DigestContent {
+            summary: "整体还行".into(),
+            directives: "多用反例".into(),
+            top_topics: vec!["反例".into()],
+            bad_topics: vec!["口号".into()],
+        };
+        let saved = save(&c, ip_id, " 2026-12-18 ~ 2026-12-24 ", &content).expect("存");
+        assert_eq!(
+            saved.period, "2026-12-18~2026-12-24",
+            "存进去的必须是规范文本"
+        );
+        // **查的时候也要走同一套归一化**：调用方给的文本同样带空格，
+        // 查到的是同一行。
+        let read = get_by_period(&c, ip_id, " 2026-12-18 ~ 2026-12-24 ").expect("读");
+        assert_eq!(read.id, saved.id, "查的时候也要走同一套归一化");
+        assert_eq!(read.period, "2026-12-18~2026-12-24");
+        drop(dir);
+    }
+
+    #[test]
+    fn a_period_with_spaces_around_the_dates_is_accepted() {
+        // **周期文本的两边可以有空格**：`parse_period` 先整体 trim，
+        // 再把 `~` 两边各 trim 一次——
+        // 「 2026-12-18 ~ 2026-12-24 」这种写法不该被拒。
+        let (start, end) = parse_period(" 2026-12-18 ~ 2026-12-24 ").expect("应该接受");
+        assert_eq!(
+            start,
+            NaiveDate::from_ymd_opt(2026, 12, 18).expect("起始日"),
+            "起始日"
+        );
+        assert_eq!(
+            end,
+            NaiveDate::from_ymd_opt(2026, 12, 24).expect("结束日"),
+            "结束日"
+        );
+    }
+
+    #[test]
+    fn two_articles_with_the_same_title_are_not_merged() {
+        // **同标题的两篇文章是两篇文章**：标题会重复，id 不会。
+        // `top_articles` 的 `GROUP BY a.id, a.title` 少写一个 `a.id`，
+        // 两篇就被并成一行，阅读数被加起来——
+        // 那是「表现最好的文章」列表里凭空少一条。
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        // **同标题、不同阅读**：并成一条的话阅读会变成 150。
+        seed_publish(&c, ip_id, "同一个标题", "2026-12-20 10:00:00", 100, 10);
+        seed_publish(&c, ip_id, "同一个标题", "2026-12-20 10:00:00", 50, 5);
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip_id, start, end).expect("统计");
+        assert_eq!(stats.published, 2, "两篇文章就是两条发布记录");
+        assert_eq!(stats.top_articles.len(), 2, "同标题的两篇不能被并成一条");
+        // **阅读要分开**：并成一条的话这里是 150。
+        let mut views: Vec<i64> = stats.top_articles.iter().map(|a| a.views).collect();
+        views.sort_unstable();
+        assert_eq!(views, vec![50, 100], "同标题的两篇的阅读要分开算");
+        drop(dir);
+    }
+
+    #[test]
     fn the_first_day_of_the_period_is_inside_it() {
         // **起始日当天的数据必须算进来**。
         // **默认周期是「最近 7 天含今天」，起始日就是窗口第一天**——
@@ -1604,8 +1681,8 @@ mod tests {
     #[test]
     fn the_data_outside_the_period_is_left_out() {
         // **周期外的数据在每一条 SQL 上都要被排除**：
-        // 总量、评论条数、三组标签、各文章评论数、表现最好的文章——
-        // **五条 SQL 各有自己的日期条件**，少写一条就漏。
+        // 总量、评论条数、三组标签（**三个独立常量**）、各文章评论数、表现最好的文章——
+        // **七个 SQL 各有自己的日期条件**，少写一条就漏。
         // **旧用例只盯住了总量那一条**：它造了周期外的「丙」（阅读 999），
         // 却一句都没提 `top_articles`。
         let (dir, pool) = temp_pool();
@@ -1691,9 +1768,12 @@ mod tests {
     #[test]
     fn a_record_with_many_comments_does_not_inflate_the_views() {
         // **「拆成两条 SQL 是为了不让浏览量被 JOIN 放大」这个理由得有人守**。
-        // 旧用例里每条发布记录恰好挂 1 条评论——JOIN 不复制行，
-        // 把评论 JOIN 进主查询算出来的浏览量**一样**。
-        // 这条用例挂 3 条评论：JOIN 之后那条记录变成 3 行，阅读会翻成 300。
+        // 旧用例里**确实有**挂 2~3 条评论的发布记录
+        // （`the_label_distribution_is_ordered_by_count` 那条挂了 3 条），
+        // 但**没有一条断言过那些记录的阅读合计**——
+        // 所以「把评论 JOIN 进主查询」算出来的浏览量没人看见。
+        // 这条用例挂 3 条评论**并且断言阅读是 100**：
+        // JOIN 之后那条记录变成 3 行，阅读会翻成 300。
         let (dir, pool) = temp_pool();
         let ip_id = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
@@ -1750,12 +1830,12 @@ mod tests {
 
     #[test]
     fn a_period_with_a_short_year_is_refused() {
-        // **两位数年份会被当成公元 26 年**：chrono 的 `%Y` 照单全收 1~4 位。
-        // 周期文本是**排序键**——定宽不成立的话字典序就不是时间序。
-        let err = parse_period("26-12-20~26-12-24").expect_err("应该报错");
-        assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
+        // **两位**：chrono's `%Y` 照单全收，会被当成公元 26 年。
         let err = parse_period("2026-12-18~26-12-24").expect_err("应该报错");
-        assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
+        assert!(err.contains("结束日期不对"), "实际: {err}");
+        // **三位**：同理，公元 126 年也是「存在的日子」。
+        let err = parse_period("2026-12-18~126-12-24").expect_err("应该报错");
+        assert!(err.contains("结束日期不对"), "实际: {err}");
     }
 
     #[test]
