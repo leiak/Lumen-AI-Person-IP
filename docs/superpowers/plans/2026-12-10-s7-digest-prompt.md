@@ -1267,7 +1267,8 @@ feat(domain): 提示词版本——spec 解析、版本 CRUD、激活与回滚
 //! 那就是**两次发布**——「发布了多少」是发布记录的事，不是文章的事。
 //!
 //! **周期排序实际按 `period` 的起始日**：周期文本是 `起始日~结束日`，
-//! 字典序排下来就等于按起始日排（结束日只在同一段周期内部才起作用）。
+//! 字典序排下来就等于按起始日排（**结束日只在两段周期的起始日相同时才参与比较**——
+//! 起始日不同的两段周期，字典序先比起始日就分出先后，结束日根本没机会上场）。
 
 use chrono::{Duration, Local, NaiveDate};
 use serde::Deserialize;
@@ -1290,6 +1291,10 @@ pub const MAX_LIMIT: i64 = 200;
 ///
 /// **为什么要夹**：SQLite 里 `LIMIT -1` 是「不限量」——
 /// 不夹就等于让前端决定要拉多少条，一个 `-1` 能把整张表拖回来。
+///
+/// **`Some(0)` 也夹到 1**：「0 条」在这个列表上没有意义
+/// （要问「有没有复盘」有专门的 `latest_directives`），
+/// 与仓库其它列表（`domain/article.rs` / `domain/material.rs`）用同一把尺子。
 fn effective_limit(limit: Option<i64>) -> i64 {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
@@ -1511,11 +1516,18 @@ fn label_distribution(
     // **按条数从多到少**：模型先看到最常见的那种反馈。
     // **并列时按标签升序**：SQL 那边已经排过一次（`ORDER BY COUNT(*) DESC, c.xxx ASC`），
     // 这里是**稳定排序**——条数相同的保持 SQL 给的顺序，也就是标签升序。
+    // **注意「标签升序」是 BINARY 字节序，不是拼音序**：
+    // SQLite 对 TEXT 的 `ASC` 按 UTF-8 字节比，所以 `'negative'`（`n`=110）
+    // 排在 `'positive'`（`p`=112）前面——确定性没问题，但别按拼音去猜顺序。
     out.sort_by_key(|a| std::cmp::Reverse(a.1));
     Ok(out)
 }
 
 /// 情感倾向分布。
+///
+/// **三组标签 SQL 的 `ORDER BY` 里那个 `ASC` 是 BINARY 字节序，不是拼音序**：
+/// SQLite 对 TEXT 的 `ASC` 按 UTF-8 字节比（`'n'`=110 < `'p'`=112）。
+/// 确定性没问题，但别被「升序」两个字误导成拼音序。
 const SENTIMENT_SQL: &str = "
     SELECT c.sentiment, COUNT(*)
     FROM comment c
@@ -2355,6 +2367,46 @@ mod tests {
     }
 
     #[test]
+    fn the_label_distribution_breaks_ties_by_label() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let rid = seed_publish(&c, ip_id, "甲", "2026-12-20 10:00:00", 100, 10);
+        // **两条评论的条数相同**（1 : 1），只剩标签这一根能决定次序。
+        crate::domain::test_support::insert_comment(
+            &c,
+            rid,
+            "第一条",
+            Some("positive"),
+            None,
+            None,
+        )
+        .expect("建评论");
+        crate::domain::test_support::insert_comment(
+            &c,
+            rid,
+            "第二条",
+            Some("negative"),
+            None,
+            None,
+        )
+        .expect("建评论");
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip_id, start, end).expect("统计");
+        assert_eq!(stats.sentiments.len(), 2);
+        // **标签升序 = BINARY 字节序，不是拼音序**：
+        // SQLite 对 TEXT 的 `ASC` 按 UTF-8 字节比，`'n'`(110) < `'p'`(112)，
+        // 所以 `negative` 排在 `positive` 前面。
+        assert_eq!(
+            stats.sentiments[0].0, "negative",
+            "条数并列时按标签升序排（BINARY 字节序）"
+        );
+        assert_eq!(stats.sentiments[1].0, "positive");
+        drop(dir);
+    }
+
+    #[test]
     fn a_digest_with_empty_directives_is_not_the_latest_one() {
         let (dir, pool) = temp_pool();
         let ip_id = seed_ip(&pool);
@@ -2405,7 +2457,19 @@ mod tests {
         seed_publish(&c, ip_a, "甲文", "2026-12-20 10:00:00", 100, 10);
         // 乙那篇的阅读**故意更大**：它要是混进来，
         // 就会挤进「表现最好的三篇」里，断言才抓得住。
-        seed_publish(&c, ip_b, "乙文", "2026-12-20 10:00:00", 999, 99);
+        let rid_b = seed_publish(&c, ip_b, "乙文", "2026-12-20 10:00:00", 999, 99);
+        // **给乙挂一条评论**：一条评论都不造的话，
+        // 评论条数那条 SQL 与三组标签分布 SQL 的 `a.ip_id = ?1` 摘掉后
+        // **一个字节都不会变**——跨人设隔离就只覆盖了 5 条 SQL 里的 2 条。
+        crate::domain::test_support::insert_comment(
+            &c,
+            rid_b,
+            "乙的评论",
+            Some("negative"),
+            Some("质疑"),
+            Some("观点"),
+        )
+        .expect("建评论");
 
         let (start, end) = period_of("2026-12-18~2026-12-24");
         let stats = collect_stats(&c, ip_a, start, end).expect("统计");
@@ -2413,6 +2477,13 @@ mod tests {
         assert_eq!(stats.views, 100, "只统计这个人设下的阅读");
         assert_eq!(stats.top_articles.len(), 1, "表现最好的文章也只算这个人设下的");
         assert_eq!(stats.top_articles[0].title, "甲文");
+        assert_eq!(stats.comments, 0, "别人的人设下的评论不该算进来");
+        assert!(
+            stats.sentiments.is_empty(),
+            "别人的人设下的情感标签不该算进来"
+        );
+        assert!(stats.intents.is_empty(), "别人的人设下的意图标签不该算进来");
+        assert!(stats.topics.is_empty(), "别人的人设下的话题标签不该算进来");
         drop(dir);
     }
 
@@ -2421,10 +2492,15 @@ mod tests {
         let (dir, pool) = temp_pool();
         let ip_id = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
-        // 同一篇文章发在两个平台上，每条记录各挂一条评论。
-        let aid = crate::domain::test_support::insert_article(&c, ip_id, "两平台", "正文").expect("建文章");
+        // **两篇文章**：第一篇发在两个平台上（两条发布记录、共 2 条评论），
+        // 第二篇只发一条（1 条评论）。
+        // **只造一篇文章的话，那个「2」几乎恒真**：
+        // 「把评论 JOIN 进主查询」这个错误实现算出来的数也是 2，两边重合，
+        // 断言就抓不住它了。第二篇的 1 条评论让两篇文章的数**不一样**，
+        // 归属错了就露馅。
+        let aid_a = crate::domain::test_support::insert_article(&c, ip_id, "两平台", "正文").expect("建文章");
         for (platform, views, text) in [("zhihu", 100, "第一条"), ("wechat", 50, "第二条")] {
-            let rid = crate::domain::test_support::insert_publish_record(&c, aid, platform).expect("建发布记录");
+            let rid = crate::domain::test_support::insert_publish_record(&c, aid_a, platform).expect("建发布记录");
             crate::domain::test_support::set_publish_record_published_at(&c, rid, "2026-12-20 10:00:00")
                 .expect("写发布时间");
             crate::domain::test_support::set_publish_record_metrics(&c, rid, views, 1, 0, 0, 0)
@@ -2439,13 +2515,29 @@ mod tests {
             )
             .expect("建评论");
         }
+        // 第二篇：**阅读比第一篇低**，这样「表现最好的文章」里的次序是确定的
+        // （按阅读降序、文章 id 升序），断言才稳。
+        let rid_b = seed_publish(&c, ip_id, "单平台", "2026-12-20 10:00:00", 10, 1);
+        crate::domain::test_support::insert_comment(
+            &c,
+            rid_b,
+            "第二篇的评论",
+            Some("neutral"),
+            Some("质疑"),
+            Some("观点"),
+        )
+        .expect("建评论");
 
         let (start, end) = period_of("2026-12-18~2026-12-24");
         let stats = collect_stats(&c, ip_id, start, end).expect("统计");
-        assert_eq!(stats.comments, 2, "两条发布记录上的评论都要算");
+        assert_eq!(stats.comments, 3, "三条发布记录上的评论都要算");
         assert_eq!(
             stats.top_articles[0].comments, 2,
             "评论条数要归到它自己那篇文章上"
+        );
+        assert_eq!(
+            stats.top_articles[1].comments, 1,
+            "另一篇文章只归它自己那一条评论"
         );
         drop(dir);
     }
@@ -2611,6 +2703,37 @@ mod tests {
             MAX_LIMIT,
             "超出上限就夹到上限"
         );
+    }
+
+    #[test]
+    fn the_list_limit_is_clamped_end_to_end() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        // **两条摘要，两个不同的周期**：`save` 是 upsert，同一个周期会覆盖，
+        // 那样库里只剩一条，「夹取」就看不出差别了。
+        for p in ["2026-12-18~2026-12-24", "2026-12-25~2026-12-31"] {
+            crate::domain::test_support::insert_feedback_digest(&c, ip_id, p, "结论", "指令")
+                .expect("建复盘摘要");
+        }
+
+        // **这条用例盯的是 `list` 里那一次 `effective_limit` 调用**，
+        // 不是 `effective_limit` 这个纯函数——
+        // 少了那一次调用，条数就没人夹了。
+        assert_eq!(list(&c, ip_id, Some(0)).expect("列").len(), 1, "0 条夹到 1");
+        assert_eq!(
+            list(&c, ip_id, Some(-1)).expect("列").len(),
+            1,
+            "SQLite 里 LIMIT -1 是「不限量」，必须夹住"
+        );
+        assert_eq!(list(&c, ip_id, Some(1)).expect("列").len(), 1);
+        assert_eq!(
+            list(&c, ip_id, None).expect("列").len(),
+            2,
+            "没给条数就用默认的（默认大于两条）"
+        );
+        assert_eq!(list(&c, ip_id, Some(5)).expect("列").len(), 2);
+        drop(dir);
     }
 }
 ```
@@ -2784,8 +2907,8 @@ cd src-tauri && cargo test -j 1 feedback
 | 28 | `a_period_with_a_bad_end_date_says_so_in_chinese` | `parse_period` 里**结束日期**那条错误文案 → 换成**起始日**那条 |
 | 29 | `the_list_limit_is_clamped` | `effective_limit` 里的 `.clamp(1, MAX_LIMIT)` → 去掉整个 `.clamp(...)` |
 | 30 | `the_list_limit_is_clamped_end_to_end` | `list` 里的 `let limit = effective_limit(limit);` → `let limit = limit.unwrap_or(DEFAULT_LIMIT);` |
-| 31 | `a_digest_only_counts_the_given_profile` | **评论条数 SQL**（`FROM comment c` 那条）里的 `WHERE a.ip_id = ?1` → `WHERE (a.ip_id = ?1 OR 1 = 1)` |
-| 32 | `a_digest_only_counts_the_given_profile` | `SENTIMENT_SQL` 常量里的 `WHERE a.ip_id = ?1` → `WHERE (a.ip_id = ?1 OR 1 = 1)` |
+| 31 | `a_digest_only_counts_the_given_profile` | **评论条数那条「总量」SQL**（`SELECT COUNT(*)` + `FROM comment c`，**不带 `GROUP BY` 的那条**）里的 `WHERE a.ip_id = ?1` → `WHERE (a.ip_id = ?1 OR 1 = 1)`——锚点连着上面两行 `FROM comment c` 一起写，才唯一 |
+| 32 | `a_digest_only_counts_the_given_profile` | `SENTIMENT_SQL` 常量里的 `WHERE a.ip_id = ?1` → `WHERE (a.ip_id = ?1 OR 1 = 1)`——锚点连着下面两行（`AND substr(...)` 与 `AND c.sentiment IS NOT NULL`）一起写，才唯一 |
 | 33 | `the_label_distribution_breaks_ties_by_label` | 三组标签 SQL 里的 `ORDER BY COUNT(*) DESC, c.xxx ASC` → `ORDER BY COUNT(*) DESC, c.xxx DESC` |
 
 **第 3 条与第 4 条为什么不是同一处**：第 3 条钉「**周期外的记录不算进来**」，
