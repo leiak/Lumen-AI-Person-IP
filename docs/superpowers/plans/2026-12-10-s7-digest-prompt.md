@@ -1264,6 +1264,12 @@ feat(domain): 提示词版本——spec 解析、版本 CRUD、激活与回滚
 //! **按日期部分比较，不按整串比较**：`substr(published_at, 1, 10) BETWEEN 起 AND 止`。
 //! 整串比较时 `2026-12-24 10:00:00 > '2026-12-24'`——**区间最后一天会被整段漏掉**。
 //!
+//! **周期文本必须定宽**（`YYYY-MM-DD`，年份四位、月份与日期各两位）：
+//! 周期文本是**排序键**——`list` 与 `latest_directives` 都按 `period` 排，
+//! 定宽不成立的话字典序就不是时间序，
+//! 唯一索引 `idx_digest_ip_period` 也是**文本**比较，
+//! 同一段日期的两种写法会落成两行。
+//!
 //! **`published` 数的是发布记录，不是文章**：同一篇文章发在两个平台上，
 //! 那就是**两次发布**——「发布了多少」是发布记录的事，不是文章的事。
 //!
@@ -1310,22 +1316,60 @@ pub fn default_period() -> String {
     format!("{start}~{end}")
 }
 
+/// 判断一段日期文本是不是**定宽**的 `YYYY-MM-DD`。
+///
+/// **为什么要自己校验**：chrono 的 `%Y-%m-%d` **照单全收 1~4 位**——
+/// `26-12-20` 会被当成公元 26 年，`2026-1-2` 也能过。
+/// 周期文本是**排序键**，定宽不成立的话字典序就不是时间序。
+///
+/// **只管定宽，不管「是不是个存在的日子」**：
+/// 那件事交给 chrono 的解析（`2026-02-30` 解析失败就报错）。
+fn is_canonical_date(text: &str) -> bool {
+    let Some((year, rest)) = text.split_once('-') else {
+        return false;
+    };
+    let Some((month, day)) = rest.split_once('-') else {
+        return false;
+    };
+    year.len() == 4 && month.len() == 2 && day.len() == 2
+}
+
 /// 解析周期文本，返回（起始日，结束日）。
 ///
 /// **格式必须是 `YYYY-MM-DD~YYYY-MM-DD`**：起始日不晚于结束日。
+///
+/// **日期必须定宽**（年份四位、月份与日期各两位）——
+/// 理由见 [`is_canonical_date`]。
 pub fn parse_period(period: &str) -> Result<(NaiveDate, NaiveDate), String> {
     let trimmed = period.trim();
     let Some((from, to)) = trimmed.split_once('~') else {
         return Err("复盘周期的格式不对: 请用「起始日~结束日」，例如 2026-12-18~2026-12-24".to_string());
     };
-    let start = NaiveDate::parse_from_str(from.trim(), "%Y-%m-%d")
+    let from = from.trim();
+    let to = to.trim();
+    if !is_canonical_date(from) {
+        return Err("复盘周期的起始日期不对: 请写成 2026-12-18 这样的格式（年份四位，月份与日期各两位）".to_string());
+    }
+    if !is_canonical_date(to) {
+        return Err("复盘周期的结束日期不对: 请写成 2026-12-24 这样的格式（年份四位，月份与日期各两位）".to_string());
+    }
+    let start = NaiveDate::parse_from_str(from, "%Y-%m-%d")
         .map_err(|_| "复盘周期的起始日期不对: 请写成 2026-12-18 这样的格式".to_string())?;
-    let end = NaiveDate::parse_from_str(to.trim(), "%Y-%m-%d")
+    let end = NaiveDate::parse_from_str(to, "%Y-%m-%d")
         .map_err(|_| "复盘周期的结束日期不对: 请写成 2026-12-24 这样的格式".to_string())?;
     if start > end {
         return Err("复盘周期的起始日期不能晚于结束日期".to_string());
     }
     Ok((start, end))
+}
+
+/// 把一段周期写成规范文本（`起始日~结束日`，定宽）。
+///
+/// **为什么要有这个出口**：存进去的周期文本必须是规范文本——
+/// `save` 与 `get_by_period` 都用它把调用方给的文本归一化，
+/// 免得同一段日期落成两种写法。
+pub fn format_period(start: NaiveDate, end: NaiveDate) -> String {
+    format!("{start}~{end}")
 }
 
 /// 周期里的一篇表现最好的文章。
@@ -1370,8 +1414,10 @@ pub struct DigestStats {
 
 /// 复盘摘要的列。
 ///
-/// **`get_by_period` 与 `list` 各查一遍同一组列**——
-/// 列顺序改一次要改两处，少改一处就是「某个查询少读一列」的静默 bug。
+/// **`get_by_period` 与 `list` 用的是同一个常量**——
+/// 列改一次两处一起改，不会「某个查询少读一列」。
+/// **`row_to_digest` 按列名取值**（不是按下标），
+/// 所以列的**顺序**改了也不会读错值。
 const DIGEST_COLUMNS: &str =
     "id, ip_id, period, summary, directives, top_topics, bad_topics, created_at";
 
@@ -1583,7 +1629,7 @@ fn top_articles(
              WHERE a.ip_id = ?1
                AND substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3
              GROUP BY a.id, a.title
-             ORDER BY 3 DESC, a.id ASC
+             ORDER BY COALESCE(SUM(pr.views), 0) DESC, a.id ASC
              LIMIT 3",
         )
         .map_err(|e| {
@@ -1744,6 +1790,9 @@ pub fn save(
     period: &str,
     content: &DigestContent,
 ) -> Result<FeedbackDigest, String> {
+    // **周期先归一化**：存进去的必须是规范文本。
+    let (start, end) = parse_period(period)?;
+    let period = format_period(start, end);
     // **话题列表存成 JSON 数组文本**：那一列是 TEXT。
     let top = serde_json::to_string(&content.top_topics).map_err(|e| {
         tracing::error!(error = %e, "序列化表现好的话题失败");
@@ -1774,7 +1823,7 @@ pub fn save(
         tracing::error!(error = %e, "写入复盘摘要失败");
         format!("写入复盘摘要失败: {}", brief_db_error(&e))
     })?;
-    get_by_period(conn, ip_id, period)
+    get_by_period(conn, ip_id, &period)
 }
 
 /// 读某个周期的那一条复盘。
@@ -1788,6 +1837,9 @@ fn get_by_period(
     ip_id: i64,
     period: &str,
 ) -> Result<FeedbackDigest, String> {
+    // **查询也走同一套归一化**：存的与查的都是规范文本。
+    let (start, end) = parse_period(period)?;
+    let period = format_period(start, end);
     let sql = format!(
         "SELECT {DIGEST_COLUMNS} FROM feedback_digest WHERE ip_id = ?1 AND period = ?2"
     );
@@ -2013,9 +2065,16 @@ mod tests {
 
     #[test]
     fn the_default_period_is_the_last_seven_days_including_today() {
+        // **前后各取一次**：只取一次的话，跨过午夜的那一瞬间
+        // 「取到的今天」和「算出来的今天」会差一天，测试假红。
+        let before = Local::now().date_naive();
         let p = default_period();
+        let after = Local::now().date_naive();
         let (start, end) = parse_period(&p).expect("默认周期要能解析");
-        assert_eq!(end, Local::now().date_naive(), "默认周期要含今天");
+        assert!(
+            end == before || end == after,
+            "默认周期要含今天（取到的今天：{before} 或 {after}，实际：{end}）"
+        );
         assert_eq!((end - start).num_days(), 6, "默认周期是 7 天（含今天）");
     }
 
@@ -2274,6 +2333,11 @@ mod tests {
         assert!(req.user.contains("2026-12-18~2026-12-24"), "提示词要带上周期");
         assert!(req.user.contains("发布条数：3"), "提示词要带上发布条数");
         assert!(req.user.contains("阅读合计：300"), "提示词要带上阅读合计");
+        assert!(req.user.contains("点赞合计：30"), "提示词要带上点赞合计");
+        assert!(req.user.contains("收藏合计：10"), "提示词要带上收藏合计");
+        assert!(req.user.contains("转发合计：5"), "提示词要带上转发合计");
+        assert!(req.user.contains("涨粉合计：2"), "提示词要带上涨粉合计");
+        assert!(req.user.contains("评论条数：7"), "提示词要带上评论条数");
         assert!(req.user.contains("positive：5 条"), "提示词要带上标签分布");
         assert!(req.user.contains("甲"), "提示词要带上表现最好的文章");
         assert!(req.user.contains("只输出一个 JSON 对象"), "提示词要说明输出格式");
@@ -2495,10 +2559,12 @@ mod tests {
         let c = crate::infra::db::conn(&pool).expect("取连接");
         // **两篇文章**：第一篇发在两个平台上（两条发布记录、共 2 条评论），
         // 第二篇只发一条（1 条评论）。
-        // **只造一篇文章的话，那个「2」几乎恒真**：
-        // 「把评论 JOIN 进主查询」这个错误实现算出来的数也是 2，两边重合，
-        // 断言就抓不住它了。第二篇的 1 条评论让两篇文章的数**不一样**，
-        // 归属错了就露馅。
+        // **为什么要两篇**：两篇文章的评论数**不一样**，
+        // 「评论条数归到自己那篇文章上」这条断言才抓得住归属错。
+        // **「把评论 JOIN 进主查询」那个错误实现**：它算出来的评论数
+        // 仍然是 2 和 1，**这条用例抓不住它**——
+        // 抓住它的是 `a_record_with_many_comments_does_not_inflate_the_views`
+        // （那条用例挂 3 条评论，JOIN 之后浏览量会翻成 300）。
         let aid_a = crate::domain::test_support::insert_article(&c, ip_id, "两平台", "正文").expect("建文章");
         for (platform, views, text) in [("zhihu", 100, "第一条"), ("wechat", 50, "第二条")] {
             let rid = crate::domain::test_support::insert_publish_record(&c, aid_a, platform).expect("建发布记录");
@@ -2711,8 +2777,10 @@ mod tests {
         let (dir, pool) = temp_pool();
         let ip_id = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
-        // **两条摘要，两个不同的周期**：`save` 是 upsert，同一个周期会覆盖，
-        // 那样库里只剩一条，「夹取」就看不出差别了。
+        // **两条摘要，两个不同的周期**：这里造数用的是
+        // `test_support::insert_feedback_digest`——**那是普通 INSERT**，
+        // 同一个周期会撞唯一索引**报错**（不是覆盖）。
+        // 所以要造两条摘要就得用两个不同周期。
         for p in ["2026-12-18~2026-12-24", "2026-12-25~2026-12-31"] {
             crate::domain::test_support::insert_feedback_digest(&c, ip_id, p, "结论", "指令")
                 .expect("建复盘摘要");
@@ -2735,6 +2803,233 @@ mod tests {
         );
         assert_eq!(list(&c, ip_id, Some(5)).expect("列").len(), 2);
         drop(dir);
+    }
+
+    #[test]
+    fn the_first_day_of_the_period_is_inside_it() {
+        // **起始日当天的数据必须算进来**。
+        // **默认周期是「最近 7 天含今天」，起始日就是窗口第一天**——
+        // 日期条件写成 `> 起始日` 的话，那一天会整段消失，
+        // 而**没有一条旧用例造过起始日当天的记录**
+        // （旧用例只有 12-10、12-20、12-24）。
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        // 起始日当天（12-18），挂一条评论。
+        let rid_first = seed_publish(&c, ip_id, "第一天", "2026-12-18 00:00:00", 10, 1);
+        crate::domain::test_support::insert_comment(
+            &c,
+            rid_first,
+            "第一天的评论",
+            Some("positive"),
+            Some("求更新"),
+            Some("干货"),
+        )
+        .expect("建评论");
+        // 最后一天（12-24）。
+        seed_publish(&c, ip_id, "最后一天", "2026-12-24 23:59:59", 20, 2);
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip_id, start, end).expect("统计");
+        assert_eq!(stats.published, 2, "起始日当天的发布也要算进来");
+        assert_eq!(stats.views, 30, "两天的阅读都要算进来");
+        assert_eq!(stats.likes, 3);
+        assert_eq!(stats.comments, 1, "起始日当天那条评论也要算进来");
+        assert_eq!(
+            stats.top_articles.len(),
+            2,
+            "起始日当天的文章也要出现在表现最好的文章里"
+        );
+        assert_eq!(stats.top_articles[0].title, "最后一天", "按阅读降序：20 在前");
+        assert_eq!(stats.top_articles[1].title, "第一天");
+        assert_eq!(
+            stats.top_articles[1].comments, 1,
+            "起始日当天那条评论要归到它自己那篇文章上"
+        );
+        assert_eq!(
+            stats.sentiments,
+            vec![("positive".to_string(), 1)],
+            "起始日当天的评论也要进标签分布"
+        );
+        assert_eq!(stats.intents, vec![("求更新".to_string(), 1)]);
+        assert_eq!(stats.topics, vec![("干货".to_string(), 1)]);
+        drop(dir);
+    }
+
+    #[test]
+    fn the_data_outside_the_period_is_left_out() {
+        // **周期外的数据在每一条 SQL 上都要被排除**：
+        // 总量、评论条数、三组标签、各文章评论数、表现最好的文章——
+        // **五条 SQL 各有自己的日期条件**，少写一条就漏。
+        // **旧用例只盯住了总量那一条**：它造了周期外的「丙」（阅读 999），
+        // 却一句都没提 `top_articles`。
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        // **同一篇文章，两条发布记录**：一条在周期外、一条在周期内。
+        // **必须同一篇**：只有这样，「各文章评论数」那条 SQL 的日期条件
+        // 才看得见——文章在列表里（周期内的那条记录），
+        // 评论数却可能把周期外那条记录的评论也算进来。
+        let aid = crate::domain::test_support::insert_article(&c, ip_id, "甲", "正文").expect("建文章");
+        let rid_out = crate::domain::test_support::insert_publish_record(&c, aid, "zhihu")
+            .expect("建发布记录");
+        crate::domain::test_support::set_publish_record_published_at(
+            &c,
+            rid_out,
+            "2026-12-10 10:00:00",
+        )
+        .expect("写发布时间");
+        crate::domain::test_support::set_publish_record_metrics(&c, rid_out, 999, 99, 0, 0, 0)
+            .expect("写平台数据");
+        crate::domain::test_support::insert_comment(
+            &c,
+            rid_out,
+            "周期外的评论",
+            Some("negative"),
+            Some("质疑"),
+            Some("观点"),
+        )
+        .expect("建评论");
+        // 同一篇文章，周期内的那条发布记录。
+        let rid_in = crate::domain::test_support::insert_publish_record(&c, aid, "wechat")
+            .expect("建发布记录");
+        crate::domain::test_support::set_publish_record_published_at(
+            &c,
+            rid_in,
+            "2026-12-20 10:00:00",
+        )
+        .expect("写发布时间");
+        crate::domain::test_support::set_publish_record_metrics(&c, rid_in, 100, 10, 0, 0, 0)
+            .expect("写平台数据");
+        crate::domain::test_support::insert_comment(
+            &c,
+            rid_in,
+            "周期内的评论",
+            Some("positive"),
+            Some("求更新"),
+            Some("干货"),
+        )
+        .expect("建评论");
+        // 第二篇：周期内，不挂评论。
+        seed_publish(&c, ip_id, "乙", "2026-12-20 10:00:00", 50, 5);
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip_id, start, end).expect("统计");
+        assert_eq!(stats.published, 2, "周期外的那条发布不算");
+        assert_eq!(stats.views, 150, "周期外的阅读 999 不算进来");
+        assert_eq!(stats.likes, 15);
+        assert_eq!(stats.comments, 1, "周期外那条发布记录上的评论也不算");
+        assert_eq!(
+            stats.top_articles.len(),
+            2,
+            "周期外那条发布记录不进「表现最好的文章」"
+        );
+        assert_eq!(stats.top_articles[0].title, "甲", "按阅读降序：100 在前");
+        assert_eq!(
+            stats.top_articles[0].views, 100,
+            "甲的阅读只算周期内那条记录（999 不算）"
+        );
+        assert_eq!(
+            stats.top_articles[0].comments, 1,
+            "甲的评论数只算周期内那条记录上的那条评论"
+        );
+        assert_eq!(
+            stats.sentiments,
+            vec![("positive".to_string(), 1)],
+            "周期外那条评论不进标签分布"
+        );
+        assert_eq!(stats.intents, vec![("求更新".to_string(), 1)]);
+        assert_eq!(stats.topics, vec![("干货".to_string(), 1)]);
+        drop(dir);
+    }
+
+    #[test]
+    fn a_record_with_many_comments_does_not_inflate_the_views() {
+        // **「拆成两条 SQL 是为了不让浏览量被 JOIN 放大」这个理由得有人守**。
+        // 旧用例里每条发布记录恰好挂 1 条评论——JOIN 不复制行，
+        // 把评论 JOIN 进主查询算出来的浏览量**一样**。
+        // 这条用例挂 3 条评论：JOIN 之后那条记录变成 3 行，阅读会翻成 300。
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let rid = seed_publish(&c, ip_id, "挂三条评论", "2026-12-20 10:00:00", 100, 10);
+        for text in ["第一条", "第二条", "第三条"] {
+            crate::domain::test_support::insert_comment(
+                &c,
+                rid,
+                text,
+                Some("positive"),
+                Some("求更新"),
+                Some("干货"),
+            )
+            .expect("建评论");
+        }
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip_id, start, end).expect("统计");
+        assert_eq!(stats.published, 1, "一条发布记录就是一条发布");
+        assert_eq!(stats.views, 100, "评论不该把浏览量放大成 300");
+        assert_eq!(stats.likes, 10, "评论不该把点赞放大成 30");
+        assert_eq!(stats.comments, 3, "三条评论都要算");
+        assert_eq!(
+            stats.top_articles[0].views, 100,
+            "表现最好的文章里的阅读也不能被放大"
+        );
+        assert_eq!(stats.top_articles[0].comments, 3);
+        drop(dir);
+    }
+
+    #[test]
+    fn the_saves_the_shares_and_the_fans_are_counted() {
+        // **收藏、转发、涨粉这三项旧用例一次都没碰过**：
+        // `seed_publish` 造数时它们全是 0，断言里也从来没出现过。
+        // **三个值互不相同**：一样的话「谁是谁」分不出来。
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let aid = crate::domain::test_support::insert_article(&c, ip_id, "甲", "正文").expect("建文章");
+        let rid = crate::domain::test_support::insert_publish_record(&c, aid, "zhihu")
+            .expect("建发布记录");
+        crate::domain::test_support::set_publish_record_published_at(&c, rid, "2026-12-20 10:00:00")
+            .expect("写发布时间");
+        crate::domain::test_support::set_publish_record_metrics(&c, rid, 100, 10, 3, 5, 7)
+            .expect("写平台数据");
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip_id, start, end).expect("统计");
+        assert_eq!(stats.saves, 3, "收藏合计");
+        assert_eq!(stats.shares, 5, "转发合计");
+        assert_eq!(stats.fans, 7, "涨粉合计");
+        drop(dir);
+    }
+
+    #[test]
+    fn a_period_with_a_short_year_is_refused() {
+        // **两位数年份会被当成公元 26 年**：chrono 的 `%Y` 照单全收 1~4 位。
+        // 周期文本是**排序键**——定宽不成立的话字典序就不是时间序。
+        let err = parse_period("26-12-20~26-12-24").expect_err("应该报错");
+        assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
+        let err = parse_period("2026-12-18~26-12-24").expect_err("应该报错");
+        assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
+    }
+
+    #[test]
+    fn a_period_with_a_short_month_or_day_is_refused() {
+        // **月份与日期也必须定宽**：chrono's `%m` / `%d` 同样收 1 位。
+        let err = parse_period("2026-1-2~2026-1-9").expect_err("应该报错");
+        assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
+        let err = parse_period("2026-12-18~2026-1-9").expect_err("应该报错");
+        assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
+    }
+
+    #[test]
+    fn a_period_text_is_written_in_the_canonical_form() {
+        // **存进去的周期文本必须是规范文本**：
+        // `NaiveDate` 的 `Display` 一定是 `YYYY-MM-DD`（补零），
+        // 所以 `format_period` 的输出永远定宽。
+        let start = NaiveDate::from_ymd_opt(2026, 1, 2).expect("造起始日");
+        let end = NaiveDate::from_ymd_opt(2026, 1, 9).expect("造结束日");
+        assert_eq!(format_period(start, end), "2026-01-02~2026-01-09");
     }
 }
 ```
