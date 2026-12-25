@@ -3085,12 +3085,15 @@ mod tests {
 
     #[test]
     fn a_period_with_a_short_year_is_refused() {
-        // **两位**：chrono's `%Y` 照单全收，会被当成公元 26 年。
+        // **两位**：chrono's `%Y` 照单全收 1~4 位，会被当成公元 26 年。
+        // 周期文本是**排序键**——定宽不成立的话字典序就不是时间序。
+        let err = parse_period("26-12-20~26-12-24").expect_err("应该报错");
+        assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
         let err = parse_period("2026-12-18~26-12-24").expect_err("应该报错");
-        assert!(err.contains("结束日期不对"), "实际: {err}");
-        // **三位**：同理，公元 126 年也是「存在的日子」。
+        assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
+        // **三位**：公元 126 年也是「存在的日子」，同样得拒。
         let err = parse_period("2026-12-18~126-12-24").expect_err("应该报错");
-        assert!(err.contains("结束日期不对"), "实际: {err}");
+        assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
     }
 
     #[test]
@@ -3918,11 +3921,14 @@ Rust 那边按文章去配对时只会拿到第一条的 1 条，断言里的 2 
 >
 >     #[test]
 >     fn a_period_with_a_short_year_is_refused() {
->         // **两位数年份会被当成公元 26 年**：chrono 的 `%Y` 照单全收 1~4 位。
+>         // **两位**：chrono's `%Y` 照单全收 1~4 位，会被当成公元 26 年。
 >         // 周期文本是**排序键**——定宽不成立的话字典序就不是时间序。
 >         let err = parse_period("26-12-20~26-12-24").expect_err("应该报错");
 >         assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
 >         let err = parse_period("2026-12-18~26-12-24").expect_err("应该报错");
+>         assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
+>         // **三位**：公元 126 年也是「存在的日子」，同样得拒。
+>         let err = parse_period("2026-12-18~126-12-24").expect_err("应该报错");
 >         assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
 >     }
 >
@@ -4169,12 +4175,15 @@ Rust 那边按文章去配对时只会拿到第一条的 1 条，断言里的 2 
 > ```rust
 >     #[test]
 >     fn a_period_with_a_short_year_is_refused() {
->         // **两位**：chrono's `%Y` 照单全收，会被当成公元 26 年。
+>         // **两位**：chrono's `%Y` 照单全收 1~4 位，会被当成公元 26 年。
+>         // 周期文本是**排序键**——定宽不成立的话字典序就不是时间序。
+>         let err = parse_period("26-12-20~26-12-24").expect_err("应该报错");
+>         assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
 >         let err = parse_period("2026-12-18~26-12-24").expect_err("应该报错");
->         assert!(err.contains("结束日期不对"), "实际: {err}");
->         // **三位**：同理，公元 126 年也是「存在的日子」。
+>         assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
+>         // **三位**：公元 126 年也是「存在的日子」，同样得拒。
 >         let err = parse_period("2026-12-18~126-12-24").expect_err("应该报错");
->         assert!(err.contains("结束日期不对"), "实际: {err}");
+>         assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
 >     }
 > ```
 >
