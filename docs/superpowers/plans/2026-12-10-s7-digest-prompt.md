@@ -3211,11 +3211,11 @@ cd src-tauri && cargo test -j 1 feedback
 | 36 | `the_data_outside_the_period_is_left_out` | **`top_articles` SQL** 的日期条件：同样改写——锚点连着下面一行 `GROUP BY a.id, a.title` 一起写（**13 空格的 `WHERE a.ip_id = ?1` + 15 空格的日期行**在「各文章评论数」那条 SQL 里一模一样，只写两行会改错地方） |
 | 37 | `the_data_outside_the_period_is_left_out` | **各文章评论数 SQL** 的日期条件：同样改写——锚点连着下面一行 `GROUP BY pr.article_id` 一起写 |
 | 38 | `the_data_outside_the_period_is_left_out` | **三组标签常量**（`SENTIMENT_SQL` / `INTENT_SQL` / `TOPIC_SQL`，**三处都改**）的日期条件：同样改写——锚点是 `WHERE a.ip_id = ?1`（4 空格）+ 日期行（6 空格）+ `AND c.xxx IS NOT NULL` 三行一起写 |
-| 39 | `the_first_day_of_the_period_is_inside_it` | **总量 SQL** 的日期条件：`BETWEEN ?2 AND ?3` → `> ?2 AND <= ?3`——锚点同第 34 条（连 `AND pr.published_at IS NOT NULL` 一起写） |
-| 40 | `the_first_day_of_the_period_is_inside_it` | **评论条数 SQL** 的日期条件：同样改写——锚点同第 35 条 |
-| 41 | `the_first_day_of_the_period_is_inside_it` | **`top_articles` SQL** 的日期条件：同样改写——锚点连 `GROUP BY a.id, a.title` |
-| 42 | `the_first_day_of_the_period_is_inside_it` | **各文章评论数 SQL** 的日期条件：同样改写——锚点连 `GROUP BY pr.article_id` |
-| 43 | `the_first_day_of_the_period_is_inside_it` | **三组标签常量**（**三处都改**）的日期条件：同样改写——锚点是 `WHERE a.ip_id = ?1` + 日期行 + `AND c.xxx IS NOT NULL` |
+| 39 | `the_first_day_of_the_period_is_inside_it` | **总量 SQL** 的日期条件：**整段日期表达式替换**——`substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3` → `substr(pr.published_at, 1, 10) > ?2 AND substr(pr.published_at, 1, 10) <= ?3`（**不能只换 `BETWEEN ?2 AND ?3` 那几个字**：那样会写出 `substr(...) > ?2 AND <= ?3` 这种半截 SQL，跑起来直接报错，测不出东西）——锚点同第 34 条（连 `AND pr.published_at IS NOT NULL` 一起写） |
+| 40 | `the_first_day_of_the_period_is_inside_it` | **评论条数 SQL** 的日期条件：同样按第 39 条的写法**整段替换日期表达式**——锚点同第 35 条 |
+| 41 | `the_first_day_of_the_period_is_inside_it` | **`top_articles` SQL** 的日期条件：同样按第 39 条的写法**整段替换日期表达式**——锚点连 `GROUP BY a.id, a.title` |
+| 42 | `the_first_day_of_the_period_is_inside_it` | **各文章评论数 SQL** 的日期条件：同样按第 39 条的写法**整段替换日期表达式**——锚点连 `GROUP BY pr.article_id` |
+| 43 | `the_first_day_of_the_period_is_inside_it` | **三组标签常量**（**三处都改**）的日期条件：同样按第 39 条的写法**整段替换日期表达式**——锚点是 `WHERE a.ip_id = ?1` + 日期行 + `AND c.xxx IS NOT NULL` |
 | 44 | `a_record_with_many_comments_does_not_inflate_the_views` | **总量 SQL** 里加一句 `LEFT JOIN comment c ON c.record_id = pr.id`——加在 `JOIN article a ON a.id = pr.article_id`（**17 空格**那一行）后面。JOIN 之后那条挂 3 条评论的发布记录变成 3 行，`COUNT(*)` 变 3、`SUM(pr.views)` 变 300 |
 | 45 | `the_saves_the_shares_and_the_fans_are_counted` | **总量 SQL** 里的 `COALESCE(SUM(pr.saves), 0),` → `COALESCE(SUM(pr.shares), 0),`——**这两行一起当锚点**（上面是 `COALESCE(SUM(pr.likes), 0),`、下面是 `COALESCE(SUM(pr.shares), 0),`） |
 | 46 | `the_saves_the_shares_and_the_fans_are_counted` | **总量 SQL** 里的 `COALESCE(SUM(pr.shares), 0),` → `COALESCE(SUM(pr.saves), 0),`——锚点连着上面一行 `COALESCE(SUM(pr.saves), 0),` 一起写 |
@@ -3412,7 +3412,7 @@ Rust 那边按文章去配对时只会拿到第一条的 1 条，断言里的 2 
 > 2. **起始日当天没有任何用例**。所有用例造出来的 `published_at` 只有
 >    `2026-12-10` / `2026-12-20` / `2026-12-24` / `NULL` 四种，
 >    **起始日 `2026-12-18` 一次都没被造过**——
->    `BETWEEN ?2 AND ?3` 改成 `> ?2 AND <= ?3` 全绿。
+>    `BETWEEN ?2 AND ?3` 改成 `> ?2 AND <= ?3` 全绿。（真去改的时候要把整段 `substr(pr.published_at, 1, 10)` 表达式一起换，只换 `BETWEEN ?2 AND ?3` 那几个字会写出半截 SQL）
 >    而默认周期是「最近 7 天含今天」，**起始日就是窗口第一天**：
 >    那一行改错了，窗口的第一天会整段消失。
 > 3. **「拆两条 SQL 是为了不让浏览量被 JOIN 放大」这个理由没人守**。
