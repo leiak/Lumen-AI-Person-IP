@@ -1443,7 +1443,7 @@ fn label_distribution(
         })?);
     }
     // **按条数从多到少**：模型先看到最常见的那种反馈。
-    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.sort_by_key(|a| std::cmp::Reverse(a.1));
     Ok(out)
 }
 
@@ -1506,7 +1506,7 @@ fn top_articles(
             tracing::error!(error = %e, "准备查表现最好的文章失败");
             format!("统计复盘数据失败: {}", brief_db_error(&e))
         })?;
-    let mut rows = stmt
+    let rows = stmt
         .query_map(rusqlite::params![ip_id, from, to], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -2301,10 +2301,11 @@ mod tests {
 pub mod feedback;
 ```
 
-- [ ] **Step 4：在 `domain/test_support.rs` 里加三个造数函数**
+- [ ] **Step 4：在 `domain/test_support.rs` 里加四个造数函数**
 
 **测试里不许直接写 SQL**——造数 SQL 归 `test_support.rs`。在
-`src-tauri/src/domain/test_support.rs` 的「发布记录」那一节里加：
+`src-tauri/src/domain/test_support.rs` 的「发布记录」那一节里加前两个，
+后两个另起一节「复盘摘要」：
 
 ```rust
 /// 给一条发布记录写发布时间（造「哪天发布的」）。
@@ -2402,7 +2403,7 @@ cd src-tauri && cargo test -j 1 feedback
 | 2 | `a_malformed_period_is_refused` | `parse_period` 里的 `if start > end` → `if false` |
 | 3 | `the_publish_data_inside_the_period_is_counted` | 总量 SQL 里的 `COALESCE(SUM(pr.views), 0)` → `COALESCE(SUM(pr.likes), 0)` |
 | 4 | `an_article_on_the_last_day_of_the_period_is_not_missed` | 总量 SQL 里的 `substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3` → `pr.published_at BETWEEN ?2 AND ?3` |
-| 5 | `a_record_without_a_publish_time_is_not_counted` | 总量 SQL 里的 `AND pr.published_at IS NOT NULL` → `AND pr.published_at IS NULL` |
+| 5 | `a_record_without_a_publish_time_is_not_counted` | 总量 SQL 里的 `AND pr.published_at IS NOT NULL` **连同下一行的日期条件** → `AND (pr.published_at IS NULL OR substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3)` |
 | 6 | `the_comments_are_counted_by_their_publish_record` | `SENTIMENT_SQL` 里的 `c.sentiment` → `c.intent`（两处都改：`SELECT` 与 `GROUP BY`） |
 | 7 | `the_best_articles_are_totalled_per_article` | `top_articles` 里的 `COALESCE(SUM(pr.views), 0)` → `MAX(pr.views)` |
 | 8 | `the_conclusion_given_by_the_model_is_parsed` | 删掉 `RawDigest` 上的 `#[serde(rename_all = "camelCase")]` |
@@ -2413,9 +2414,9 @@ cd src-tauri && cargo test -j 1 feedback
 | 13 | `the_latest_directives_come_from_the_most_recent_period` | `latest_directives` 里的 `ORDER BY period DESC, id DESC` → `ORDER BY period ASC, id ASC` |
 | 14 | `the_prompt_carries_the_figures` | `build_request` 里的 `"发布条数：{}\n"` → `"发布量：{}\n"` |
 | 15 | `a_missing_digest_says_so_in_chinese` | `get_by_period` 里 `None => Err("复盘摘要不存在".to_string())` → `None => Err(format!("读取复盘摘要失败: {}", brief_db_error(&rusqlite::Error::QueryReturnedNoRows)))` |
-| 16 | `a_digest_with_a_broken_topic_list_is_still_readable` | `decode_topics` 里的 `Ok(v) => Some(v)` → `Ok(v) => Some(Vec::new())` |
+| 16 | `a_digest_with_a_broken_topic_list_is_still_readable` | `decode_topics` 里 **`Err` 那一支**的 `None` → `Some(Vec::new())` |
 | 17 | `the_empty_items_in_a_topic_list_are_dropped` | 删掉 `clean_list` 里的 `.filter(\|s\| !s.is_empty())` |
-| 18 | `the_label_distribution_is_ordered_by_count` | `label_distribution` 里的 `out.sort_by(\|a, b\| b.1.cmp(&a.1))` → `out.sort_by(\|a, b\| a.1.cmp(&b.1))` |
+| 18 | `the_label_distribution_is_ordered_by_count` | `label_distribution` 里的 `out.sort_by_key(\|a\| std::cmp::Reverse(a.1))` → `out.sort_by_key(\|a\| a.1)` |
 | 19 | `a_digest_with_empty_directives_is_not_the_latest_one` | 删掉 `latest_directives` SQL 里的 `AND trim(directives) <> ''` |
 
 **第 3 条与第 4 条为什么不是同一处**：第 3 条钉「**周期外的记录不算进来**」，
@@ -2425,13 +2426,34 @@ cd src-tauri && cargo test -j 1 feedback
 **第 12 条与第 13 条虽然都是把 `DESC` 改成 `ASC`，但盯的是两处不同的 SQL**：
 一处是「列出来的顺序」，一处是「取到的指令是哪一条」。
 
-**第 5 条为什么是「把谓词反过来」而不是「删掉那一行」**：
+**第 5 条为什么不是「把谓词反过来」**：
 `published_at` 是 `NULL` 时，`substr(NULL, 1, 10)` 还是 `NULL`，
 `NULL BETWEEN ?2 AND ?3` 的结果是 `NULL`——**不是真**，
 所以 WHERE 本来就不收它。**光删掉 `AND pr.published_at IS NOT NULL`，
 这条用例照样全绿**（变异存活了，什么也没钉住）。
-只有把谓词反过来（`IS NOT NULL` → `IS NULL`），
-那条「不知道哪天发的」记录才会被算进来，断言 `published == 0` 才会红。
+**把谓词反过来（`IS NOT NULL` → `IS NULL`）也一样打不死**——
+日期条件那一支照样把 NULL 行挡在外面（`TRUE AND NULL` 还是 `NULL`，
+而 WHERE 只收 `TRUE`）。**实测：这条变异存活了，用例照样全绿。**
+所以这条变异改成**把日期条件也一起打开**：
+`AND (pr.published_at IS NULL OR substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3)`
+——「不知道哪天发的」那条记录这才被算进来，断言 `published == 0` 才会红。
+
+**第 16 条为什么改的是 `Err` 那一支**：
+那条用例造的是**坏掉的**话题列表（`{坏掉了`），
+`serde_json::from_str` 解析失败 → 走的是 **`Err` 那一支**，不是 `Ok` 那一支。
+改 `Ok(v) => Some(v)` 对这条用例**没有任何影响**
+（实测：变异存活了，用例照样全绿，反而打死了另一条
+`a_digest_conclusion_can_be_stored_and_read_back`）。
+所以这条变异改 `Err` 那一支的 `None` → `Some(Vec::new())`：
+「坏了一列就当它没有」这个约定才真的被钉住。
+
+**第 18 条为什么是 `sort_by_key` 而不是 `sort_by`**：
+`out.sort_by(|a, b| b.1.cmp(&a.1))` 过不了 clippy
+（`clippy::unnecessary_sort_by`；仓库的门禁是
+`cargo clippy --all-targets -- -D warnings`，而仓库里**一条 `#[allow]` 都没有**）。
+所以生产代码写成 `out.sort_by_key(|a| std::cmp::Reverse(a.1))`，
+这条变异相应地改成 `out.sort_by_key(|a| a.1)`（升序 →
+断言「条数多的排前面」照样打红）。
 
 **第 15 条为什么不是「删掉那一支」**：
 `match rows.next()` 删掉 `None` 分支会**编不过**（分支不全），
