@@ -2744,9 +2744,9 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cd src-tauri && cargo test -j 1 feedback
 ```
 
-期望：29 条用例全绿。
+期望：31 条用例全绿。
 
-- [ ] **Step 6：变异验证（一条用例一处，共 29 处）**
+- [ ] **Step 6：变异验证（一条用例一处，共 33 处）**
 
 流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 feedback` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
@@ -2773,7 +2773,7 @@ cd src-tauri && cargo test -j 1 feedback
 | 17 | `the_empty_items_in_a_topic_list_are_dropped` | 删掉 `clean_list` 里的 `.filter(\|s\| !s.is_empty())` |
 | 18 | `the_label_distribution_is_ordered_by_count` | `label_distribution` 里的 `out.sort_by_key(\|a\| std::cmp::Reverse(a.1))` → `out.sort_by_key(\|a\| a.1)` |
 | 19 | `a_digest_with_empty_directives_is_not_the_latest_one` | 删掉 `latest_directives` SQL 里的 `AND trim(directives) <> ''` |
-| 20 | `a_digest_only_counts_the_given_profile` | **总量 SQL** 里的 `WHERE a.ip_id = ?1` → `WHERE (a.ip_id = ?1 OR 1 = 1)` |
+| 20 | `a_digest_only_counts_the_given_profile` | **总量 SQL**（`FROM publish_record pr` 那条）里的 `WHERE a.ip_id = ?1` → `WHERE (a.ip_id = ?1 OR 1 = 1)`——**锚点连下一行 `AND pr.published_at IS NOT NULL` 一起写**，这一行在本文件出现 7 次，只写一行会改错地方 |
 | 21 | `an_article_keeps_its_own_comment_count` | 评论数那条 SQL 里的 `GROUP BY pr.article_id` → `GROUP BY pr.id` |
 | 22 | `only_the_three_best_articles_are_returned` | `top_articles` 里的 `LIMIT 3` → `LIMIT 4` |
 | 23 | `articles_with_the_same_reads_keep_a_stable_order` | `top_articles` 里的 `ORDER BY 3 DESC, a.id ASC` → `ORDER BY 3 DESC, a.id DESC` |
@@ -2783,6 +2783,10 @@ cd src-tauri && cargo test -j 1 feedback
 | 27 | `a_digest_with_an_empty_topic_list_is_read_as_no_topics` | `decode_topics` 里 `if text.trim().is_empty()` 那一支的 `None` → `Some(Vec::new())` |
 | 28 | `a_period_with_a_bad_end_date_says_so_in_chinese` | `parse_period` 里**结束日期**那条错误文案 → 换成**起始日**那条 |
 | 29 | `the_list_limit_is_clamped` | `effective_limit` 里的 `.clamp(1, MAX_LIMIT)` → 去掉整个 `.clamp(...)` |
+| 30 | `the_list_limit_is_clamped_end_to_end` | `list` 里的 `let limit = effective_limit(limit);` → `let limit = limit.unwrap_or(DEFAULT_LIMIT);` |
+| 31 | `a_digest_only_counts_the_given_profile` | **评论条数 SQL**（`FROM comment c` 那条）里的 `WHERE a.ip_id = ?1` → `WHERE (a.ip_id = ?1 OR 1 = 1)` |
+| 32 | `a_digest_only_counts_the_given_profile` | `SENTIMENT_SQL` 常量里的 `WHERE a.ip_id = ?1` → `WHERE (a.ip_id = ?1 OR 1 = 1)` |
+| 33 | `the_label_distribution_breaks_ties_by_label` | 三组标签 SQL 里的 `ORDER BY COUNT(*) DESC, c.xxx ASC` → `ORDER BY COUNT(*) DESC, c.xxx DESC` |
 
 **第 3 条与第 4 条为什么不是同一处**：第 3 条钉「**周期外的记录不算进来**」，
 第 4 条钉「**周期最后一天算进来**」——两件不同的事，各有各的坑
@@ -2827,7 +2831,7 @@ cd src-tauri && cargo test -j 1 feedback
 「读取复盘摘要失败: 记录不存在」。断言里的「复盘摘要不存在」不见了，用例照样打红，
 而且这正是「两条文案混成一条」的真实后果。
 
-**第 20～29 条是哪来的**：
+**第 20～33 条是哪来的**：
 Task 3 的代码质量审查与规格审查各挑出几处**行为没人钉住**的地方——
 核心算法（按文章合计、评论数单查一条 SQL、日期部分比较、跨人设过滤）
 写对了，但**没有一条用例看着它**。这类洞最费事：把生产代码改坏，19 条旧用例照样全绿。
@@ -2845,6 +2849,10 @@ Task 3 的代码质量审查与规格审查各挑出几处**行为没人钉住**
 | `decode_topics` 的空串分支没测 | `a_digest_with_an_empty_topic_list_is_read_as_no_topics` | 空话题列表读成「没有话题」 |
 | 结束日期报错那条文案没人看 | `a_period_with_a_bad_end_date_says_so_in_chinese` | 起始日与结束日的文案是两条 |
 | `limit` 没夹 | `the_list_limit_is_clamped` | `LIMIT -1` 在 SQLite 里是「不限量」 |
+| `limit` 的夹取**没端到端钉住**（复审挑出来的存活变异） | `the_list_limit_is_clamped_end_to_end` | `list` 里那一次 `effective_limit` 调用 |
+| 评论条数 SQL 与标签分布 SQL 的跨人设过滤没测 | `a_digest_only_counts_the_given_profile`（加强） | 评论数与三组分布的 `a.ip_id = ?1` |
+| 评论数「归到自己那篇文章上」几乎恒真 | `an_article_keeps_its_own_comment_count`（加强） | 两篇文章的评论数各不相同 |
+| 「并列时按标签升序」没人钉 | `the_label_distribution_breaks_ties_by_label` | `ORDER BY … c.xxx ASC` 的兜底 |
 
 **第 21 条为什么改 `GROUP BY pr.article_id`**：
 这条用例造的是**一篇文章发在两个平台、每条发布记录各带一条评论**——
@@ -2866,6 +2874,56 @@ Rust 那边按文章去配对时只会拿到第一条的 1 条，断言里的 2 
 把 `created_at` 改成「重跑时重新取当前时间」照样绿，那个变异打不死。
 所以先用 `set_feedback_digest_created_at` 钉成一个早得多的时间，
 再重跑、再读回，断言它还是那个钉死的值。
+
+**第三轮整改（复审挑出来的残角，写代码之前先改好）**：
+
+> **为什么要再开一轮**：两个审查者**各自独立**发现了同一条**存活变异**——
+> 把 `list` 里的 `let limit = effective_limit(limit);` 删掉，29 条用例照样全绿。
+> 原因很直白：`the_list_limit_is_clamped` 测的是 `effective_limit` 这个**纯函数**，
+> `list` 里那一次**调用**没人盯。变异存活了就是没做变异验证，这条洞得关。
+>
+> 1. **补一条端到端用例** `the_list_limit_is_clamped_end_to_end`：
+>    造 2 条摘要，断言 `list(&c, ip_id, Some(0))` 回 **1** 条、
+>    `Some(-1)` 回 **1** 条（`LIMIT -1` 在 SQLite 里是「不限量」，不夹就是 2 条）、
+>    `Some(1)` 回 1 条、`None` 回 2 条。
+> 2. **把 `an_article_keeps_its_own_comment_count` 造得更狠**：
+>    原来只有一篇文章、每条记录恰好一条评论——
+>    「评论数归到自己那篇文章上」这条断言在那种数据下**几乎恒真**，
+>    而且那个 2 与「错误实现（把评论 JOIN 进主查询）」算出来的数**重合**。
+>    改成**两篇文章**：第一篇两个平台共 2 条评论，第二篇 1 条评论，
+>    断言第一篇 `comments == 2`、第二篇 `comments == 1`、`stats.comments == 3`。
+>    **用例名不变**（变异表指着它）。
+> 3. **把 `a_digest_only_counts_the_given_profile` 造得更全**：
+>    原来**一条评论都没造**，所以评论条数 SQL 与三组标签分布 SQL 的
+>    `a.ip_id = ?1` 摘掉后**一个字节都不会变**——隔离只覆盖了 5 条 SQL 里的 2 条。
+>    给**乙**那篇挂一条评论（标签用库里允许的值），断言
+>    `stats.comments == 0`、`stats.sentiments.is_empty()`、
+>    `stats.intents.is_empty()`、`stats.topics.is_empty()`。
+>    **用例名不变**。
+> 4. **补一条并列用例** `the_label_distribution_breaks_ties_by_label`：
+>    造两条**条数相同**的评论标签，断言它们按**标签升序**排。
+>    （`ORDER BY` 里的 `ASC` 不能「删掉」来验——SQLite 的 `GROUP BY` 输出
+>    本来就常常是分组键升序，删了照样绿。改成把 `ASC` 换成 `DESC` 才打得住。）
+> 5. **变异表第 20 条的写法订正**：原来写「总量 SQL 里的 `WHERE a.ip_id = ?1`」，
+>    **这一行在本文件出现 7 次**，粗粒度替换会一次改多处。
+>    改成连着下一行一起引用，锚点唯一。
+> 6. **三处注释订正**：
+>    - 模块文档里「结束日只在同一段周期内部才起作用」**不准**——
+>      实际是**结束日只在两段周期起始日相同时才参与比较**。
+>    - `effective_limit` 的文档补一句「`Some(0)` 也夹到 1：
+>      「0 条」在这个列表上没有意义（要问「有没有复盘」有专门的 `latest_directives`），
+>      与仓库其它列表（`article.rs` / `material.rs`）用同一把尺子」。
+>    - 「标签升序」点明一句：**SQLite 对 TEXT 的 `ASC` 用的是 BINARY（UTF-8 字节序）**，
+>      不是拼音序——确定性没问题，但别被「升序」两个字误导。
+>
+> **第三轮新增与加强的用例（造数与断言照这张表）**：
+>
+> | 用例 | 造数 | 断言 |
+> |---|---|---|
+> | `the_list_limit_is_clamped_end_to_end`（**新**） | 造 **2** 条摘要（同一个周期不行——`save` 会覆盖，要两个不同周期） | `list(&c, ip_id, Some(0))` 回 1 条、`Some(-1)` 回 1 条、`Some(1)` 回 1 条、`None` 回 2 条、`Some(5)` 回 2 条 |
+> | `an_article_keeps_its_own_comment_count`（**加强**，名字不变） | 第一篇文章：两个平台各一条发布记录、共 **2** 条评论；第二篇文章：一条发布记录、**1** 条评论 | `top_articles[0].comments == 2`、`top_articles[1].comments == 1`、`stats.comments == 3` |
+> | `a_digest_only_counts_the_given_profile`（**加强**，名字不变） | 甲人设一篇文章一条发布记录阅读 100；乙人设一篇文章一条发布记录阅读 **999**，并**给乙那条记录挂一条评论**（标签用库里允许的值） | `published == 1`、`views == 100`、`top_articles.len() == 1` 且第 0 篇是甲那篇、`stats.comments == 0`、`stats.sentiments.is_empty()`、`stats.intents.is_empty()`、`stats.topics.is_empty()` |
+> | `the_label_distribution_breaks_ties_by_label`（**新**） | 一篇文章一条发布记录，挂**两条**评论，情感标签分别是 `positive` 与 `negative`（条数相同） | `stats.sentiments.len() == 2`，且 `sentiments[0].0 == "negative"`、`sentiments[1].0 == "positive"`（**BINARY 字节序**：`n` < `p`） |
 
 还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
 
