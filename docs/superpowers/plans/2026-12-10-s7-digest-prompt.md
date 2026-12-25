@@ -1207,6 +1207,21 @@ feat(domain): 提示词版本——spec 解析、版本 CRUD、激活与回滚
 > 7. **已有那条用例的断言要补全**：`the_best_articles_are_totalled_per_article`
 >    现在只断言了篇数与第 0 篇的标题/阅读，
 >    第 1 篇的阅读数与两篇的点赞数都没断言——**只加不减**。
+>
+> **新增的 10 条用例（造数与断言照这张表，别自己发挥）**：
+>
+> | 用例 | 造数 | 断言 |
+> |---|---|---|
+> | `a_digest_only_counts_the_given_profile` | 两个 profile（`insert_ip_profile_with` 各建一个）；甲人设一篇文章一条发布记录、阅读 100；乙人设一篇文章一条发布记录、阅读 **999**（故意更大，好让乙那篇挤进「表现最好的三篇」） | `published == 1`、`views == 100`、`top_articles.len() == 1` 且第 0 篇是甲那篇 |
+> | `an_article_keeps_its_own_comment_count` | 一篇文章、两个平台各一条发布记录（阅读 100 与 50）、**每条记录各挂一条评论** | `top_articles[0].comments == 2`、`stats.comments == 2` |
+> | `only_the_three_best_articles_are_returned` | 四篇文章，阅读 400 / 300 / 200 / 100 | `top_articles.len() == 3`，标题依次是 400、300、200 那三篇 |
+> | `articles_with_the_same_reads_keep_a_stable_order` | 两篇文章，阅读都是 100 | 第 0 篇是**先建**的那篇（id 小），第 1 篇是后建的 |
+> | `one_article_on_two_platforms_counts_as_two_publishes` | 一篇文章、两个平台各一条发布记录 | `published == 2`、`top_articles.len() == 1`（一篇文章还是一篇文章） |
+> | `a_digest_with_extra_fields_is_still_readable` | `parse_content` 喂一段**多出字段**的 JSON | 不报错，`summary` 是「整体还行」 |
+> | `re_running_the_same_period_keeps_the_first_created_at` | `insert_feedback_digest` 后用 `set_feedback_digest_created_at` 钉成 `2020-01-01 00:00:00`，再 `save` 同一个周期 | 读回的 `created_at` 还是 `2020-01-01 00:00:00` |
+> | `a_digest_with_an_empty_topic_list_is_read_as_no_topics` | 一条摘要把话题列表写成空串 `""`，另一条不写（NULL） | 两条读回来 `top_topics` 都是 `None` |
+> | `a_period_with_a_bad_end_date_says_so_in_chinese` | `parse_period("2026-12-18~2026/12/24")` | 错误文案里有「复盘周期的结束日期不对」 |
+> | `the_list_limit_is_clamped` | 直接调 `effective_limit` | `None` → `DEFAULT_LIMIT`；`Some(0)` 与 `Some(-1)` → `1`；`Some(9999)` → `MAX_LIMIT` |
 
 - [ ] **Step 1：先改 `models.rs` 里的 `FeedbackDigest`**
 
@@ -2332,11 +2347,11 @@ mod tests {
 pub mod feedback;
 ```
 
-- [ ] **Step 4：在 `domain/test_support.rs` 里加五个造数函数**
+- [ ] **Step 4：在 `domain/test_support.rs` 里加六个造数函数**
 
 **测试里不许直接写 SQL**——造数 SQL 归 `test_support.rs`。在
 `src-tauri/src/domain/test_support.rs` 的「发布记录」那一节里加前两个，
-后三个另起一节「复盘摘要」：
+后四个另起一节「复盘摘要」：
 
 ```rust
 /// 给一条发布记录写发布时间（造「哪天发布的」）。
@@ -2425,6 +2440,26 @@ pub fn feedback_digest_created_at(
         |r| r.get(0),
     )
     .map_err(|e| fail(&e, "读复盘摘要创建时间失败"))
+}
+
+/// 把一条复盘摘要的创建时间**钉死**（造「这行是早先建的」）。
+///
+/// **为什么要钉死**：`created_at` 的默认值是 `datetime('now','localtime')`，
+/// **只精确到秒**——不钉死的话，「建好立刻重跑」两条用例跑在同一秒里，
+/// 「创建时间没变」这条断言就是**碰巧**成立：把 `created_at` 改成
+/// 「重跑时重新取当前时间」也照样绿。钉成一个早得多的时间，
+/// 那个变异才真的打不死。
+pub fn set_feedback_digest_created_at(
+    conn: &rusqlite::Connection,
+    id: i64,
+    created_at: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE feedback_digest SET created_at = ?1 WHERE id = ?2",
+        params![created_at, id],
+    )
+    .map_err(|e| fail(&e, "改测试复盘摘要创建时间失败"))?;
+    Ok(())
 }
 ```
 
@@ -2549,6 +2584,14 @@ Rust 那边按文章去配对时只会拿到第一条的 1 条，断言里的 2 
 `RawDigest` **故意不写** `#[serde(deny_unknown_fields)]`——
 模型爱多给字段，那种多出来的东西不该让整次复盘失败。
 要钉住这个取舍，只能**加上**它，让那条用例红。
+
+**第 26 条为什么先把 `created_at` 钉死**：
+`created_at` 的默认值 `datetime('now','localtime')` **只精确到秒**。
+不钉死的话，「建好立刻重跑」跑在同一秒里，
+「创建时间没变」这条断言就是**碰巧**成立——
+把 `created_at` 改成「重跑时重新取当前时间」照样绿，那个变异打不死。
+所以先用 `set_feedback_digest_created_at` 钉成一个早得多的时间，
+再重跑、再读回，断言它还是那个钉死的值。
 
 还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
 
