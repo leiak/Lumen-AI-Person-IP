@@ -513,6 +513,39 @@ pub fn set_feedback_digest_topics(
     Ok(())
 }
 
+/// 读回一条复盘摘要的创建时间（`created_at` 的默认值有没有生效）。
+pub fn feedback_digest_created_at(
+    conn: &rusqlite::Connection,
+    id: i64,
+) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT created_at FROM feedback_digest WHERE id = ?1",
+        params![id],
+        |r| r.get(0),
+    )
+    .map_err(|e| fail(&e, "读复盘摘要创建时间失败"))
+}
+
+/// 把一条复盘摘要的创建时间**钉死**（造「这行是早先建的」）。
+///
+/// **为什么要钉死**：`created_at` 的默认值是 `datetime('now','localtime')`，
+/// **只精确到秒**——不钉死的话，「建好立刻重跑」两条用例跑在同一秒里，
+/// 「创建时间没变」这条断言就是**碰巧**成立：把 `created_at` 改成
+/// 「重跑时重新取当前时间」也照样绿。钉成一个早得多的时间，
+/// 那个变异才真的打不死。
+pub fn set_feedback_digest_created_at(
+    conn: &rusqlite::Connection,
+    id: i64,
+    created_at: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE feedback_digest SET created_at = ?1 WHERE id = ?2",
+        params![created_at, id],
+    )
+    .map_err(|e| fail(&e, "改测试复盘摘要创建时间失败"))?;
+    Ok(())
+}
+
 // ---------- 任务 ----------
 
 /// 建一条任务记录，返回它的 id。

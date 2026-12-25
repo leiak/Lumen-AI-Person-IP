@@ -8,6 +8,12 @@
 //!
 //! **按日期部分比较，不按整串比较**：`substr(published_at, 1, 10) BETWEEN 起 AND 止`。
 //! 整串比较时 `2026-12-24 10:00:00 > '2026-12-24'`——**区间最后一天会被整段漏掉**。
+//!
+//! **`published` 数的是发布记录，不是文章**：同一篇文章发在两个平台上，
+//! 那就是**两次发布**——「发布了多少」是发布记录的事，不是文章的事。
+//!
+//! **周期排序实际按 `period` 的起始日**：周期文本是 `起始日~结束日`，
+//! 字典序排下来就等于按起始日排（结束日只在同一段周期内部才起作用）。
 
 use chrono::{Duration, Local, NaiveDate};
 use serde::Deserialize;
@@ -19,6 +25,20 @@ use crate::models::FeedbackDigest;
 
 /// 一次复盘用多少 token。
 pub const MAX_TOKENS: i64 = 2048;
+
+/// 列表条数默认值。
+pub const DEFAULT_LIMIT: i64 = 20;
+
+/// 列表条数上限。
+pub const MAX_LIMIT: i64 = 200;
+
+/// 把传入的 limit 夹到 `[1, MAX_LIMIT]`；`None` 用默认条数。
+///
+/// **为什么要夹**：SQLite 里 `LIMIT -1` 是「不限量」——
+/// 不夹就等于让前端决定要拉多少条，一个 `-1` 能把整张表拖回来。
+fn effective_limit(limit: Option<i64>) -> i64 {
+    limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
+}
 
 /// 默认复盘周期：**最近 7 天**（含今天）。
 ///
@@ -36,7 +56,7 @@ pub fn default_period() -> String {
 pub fn parse_period(period: &str) -> Result<(NaiveDate, NaiveDate), String> {
     let trimmed = period.trim();
     let Some((from, to)) = trimmed.split_once('~') else {
-        return Err("复盘周期的格式不对: 请用「起始日~结束日」，例：2026-12-18~2026-12-24".to_string());
+        return Err("复盘周期的格式不对: 请用「起始日~结束日」，例如 2026-12-18~2026-12-24".to_string());
     };
     let start = NaiveDate::parse_from_str(from.trim(), "%Y-%m-%d")
         .map_err(|_| "复盘周期的起始日期不对: 请写成 2026-12-18 这样的格式".to_string())?;
@@ -64,7 +84,7 @@ pub struct TopArticle {
 /// 周期内的统计（**模型看到的全部事实**）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DigestStats {
-    /// 发布条数。
+    /// 发布条数（数的是**发布记录**，不是文章）。
     pub published: i64,
     /// 阅读合计。
     pub views: i64,
@@ -235,6 +255,8 @@ fn label_distribution(
         })?);
     }
     // **按条数从多到少**：模型先看到最常见的那种反馈。
+    // **并列时按标签升序**：SQL 那边已经排过一次（`ORDER BY COUNT(*) DESC, c.xxx ASC`），
+    // 这里是**稳定排序**——条数相同的保持 SQL 给的顺序，也就是标签升序。
     out.sort_by_key(|a| std::cmp::Reverse(a.1));
     Ok(out)
 }
@@ -248,7 +270,8 @@ const SENTIMENT_SQL: &str = "
     WHERE a.ip_id = ?1
       AND substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3
       AND c.sentiment IS NOT NULL
-    GROUP BY c.sentiment";
+    GROUP BY c.sentiment
+    ORDER BY COUNT(*) DESC, c.sentiment ASC";
 
 /// 用户意图分布。
 const INTENT_SQL: &str = "
@@ -259,7 +282,8 @@ const INTENT_SQL: &str = "
     WHERE a.ip_id = ?1
       AND substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3
       AND c.intent IS NOT NULL
-    GROUP BY c.intent";
+    GROUP BY c.intent
+    ORDER BY COUNT(*) DESC, c.intent ASC";
 
 /// 话题类型分布。
 const TOPIC_SQL: &str = "
@@ -270,7 +294,8 @@ const TOPIC_SQL: &str = "
     WHERE a.ip_id = ?1
       AND substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3
       AND c.topic IS NOT NULL
-    GROUP BY c.topic";
+    GROUP BY c.topic
+    ORDER BY COUNT(*) DESC, c.topic ASC";
 
 /// 查阅读最高的三篇。
 fn top_articles(
@@ -322,7 +347,10 @@ fn top_articles(
         return Ok(Vec::new());
     }
 
-    // **每篇文章的评论条数**（单独一条 SQL：JOIN 之后再 GROUP 会把评论数放大）。
+    // **每篇文章的评论条数**（单独一条 SQL）。
+    // **拆开的原因是浏览量会被 JOIN 放大**：一条发布记录挂了几条评论，
+    // JOIN 之后它就被复制成好几行，浏览量合计跟着翻倍。
+    // 评论条数本身不会因 JOIN 而放大——它数的就是那些复制出来的行。
     let mut cstmt = conn
         .prepare(
             "SELECT pr.article_id, COUNT(*)
@@ -517,7 +545,7 @@ fn get_by_period(
 
 /// 把库里那一列的 JSON 数组文本读回列表。
 ///
-/// **读不出来就当空列表**：这一列是给模型生成的内容，
+/// **读不出来就当没有话题**：这一列是给模型生成的内容，
 /// 坏了一列不该让整条复盘摘要打不开。
 fn decode_topics(raw: Option<String>) -> Option<Vec<String>> {
     let text = raw?;
@@ -527,7 +555,7 @@ fn decode_topics(raw: Option<String>) -> Option<Vec<String>> {
     match serde_json::from_str::<Vec<String>>(&text) {
         Ok(v) => Some(v),
         Err(e) => {
-            tracing::warn!(error = %e, "复盘摘要里的话题列表读不出来，当作空列表");
+            tracing::warn!(error = %e, "复盘摘要里的话题列表读不出来，当作没有话题");
             None
         }
     }
@@ -537,7 +565,15 @@ fn decode_topics(raw: Option<String>) -> Option<Vec<String>> {
 ///
 /// **按 `period` 排，不按 `created_at`**：`created_at` 是「这行第一次建的时间」，
 /// 重跑同一个周期时它不动——按它排的话，重跑过的旧周期会排到新周期后面去。
-pub fn list(conn: &DbConn, ip_id: i64, limit: i64) -> Result<Vec<FeedbackDigest>, String> {
+///
+/// **条数会夹**（见 [`effective_limit`]）：`None` 用 [`DEFAULT_LIMIT`]，
+/// 超出 `[1, MAX_LIMIT]` 的夹到边界。
+pub fn list(
+    conn: &DbConn,
+    ip_id: i64,
+    limit: Option<i64>,
+) -> Result<Vec<FeedbackDigest>, String> {
+    let limit = effective_limit(limit);
     let sql = format!(
         "SELECT {DIGEST_COLUMNS} FROM feedback_digest
          WHERE ip_id = ?1 ORDER BY period DESC, id DESC LIMIT ?2"
@@ -566,6 +602,15 @@ pub fn list(conn: &DbConn, ip_id: i64, limit: i64) -> Result<Vec<FeedbackDigest>
 ///
 /// **没有复盘就返回 `None`**（不是错误）：那是「第一次生成」的正常状态。
 ///
+/// **「没有这一行」与「读行出错」是两条路**：
+/// 没有行 → `None`（正常状态）；读行失败 → 报错。
+/// **两者混成一条会把用户带偏**——数据库正忙时用户会以为自己的复盘没了。
+///
+/// **读行失败那一支没有用例钉得住**：`directives` 是 `TEXT NOT NULL`，
+/// 库里存的值永远是字符串，**读行失败实际不可达**。
+/// 写成两支是为了不把「数据库出错」吞成「没有复盘」，
+/// **不是**因为它被测过——改这一支的时候别指望有测试替你把关。
+///
 /// **按 `period` 倒序取第一条**：周期是这段反馈真正对应的那段时间，
 /// 比「哪一行先建的」更贴近语义。
 pub fn latest_directives(conn: &DbConn, ip_id: i64) -> Result<Option<String>, String> {
@@ -586,7 +631,10 @@ pub fn latest_directives(conn: &DbConn, ip_id: i64) -> Result<Option<String>, St
             format!("读取复盘摘要失败: {}", brief_db_error(&e))
         })?;
     match rows.next() {
-        Some(row) => Ok(row.ok()),
+        Some(row) => row.map(Some).map_err(|e| {
+            tracing::error!(error = %e, "读取最新反馈指令的一行失败");
+            format!("读取复盘摘要失败: {}", brief_db_error(&e))
+        }),
         None => Ok(None),
     }
 }
@@ -800,6 +848,10 @@ mod tests {
         assert_eq!(stats.top_articles.len(), 2);
         assert_eq!(stats.top_articles[0].title, "两平台");
         assert_eq!(stats.top_articles[0].views, 200, "同一篇文章的多条发布记录要合计");
+        assert_eq!(stats.top_articles[0].likes, 2, "点赞也要合计");
+        assert_eq!(stats.top_articles[1].title, "单平台");
+        assert_eq!(stats.top_articles[1].views, 150, "只发一条的文章不会被另一篇的数盖住");
+        assert_eq!(stats.top_articles[1].likes, 1);
         drop(dir);
     }
 
@@ -871,7 +923,7 @@ mod tests {
         .expect("存");
         assert_eq!(first.id, second.id, "同一个周期重跑要落在同一行");
         assert_eq!(second.summary, "第二版");
-        let all = list(&c, ip_id, 10).expect("列");
+        let all = list(&c, ip_id, Some(10)).expect("列");
         assert_eq!(all.len(), 1, "重跑不该多出一行");
         drop(dir);
     }
@@ -895,7 +947,7 @@ mod tests {
             )
             .expect("存");
         }
-        let all = list(&c, ip_id, 10).expect("列");
+        let all = list(&c, ip_id, Some(10)).expect("列");
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].period, "2026-12-18~2026-12-24", "最近的周期要排在前面");
         drop(dir);
@@ -1083,5 +1135,227 @@ mod tests {
             "空的反馈指令不该被当成「最新指令」"
         );
         drop(dir);
+    }
+
+    /// 造第二个测试人设，返回它的 id。
+    fn seed_another_ip(conn: &rusqlite::Connection, name: &str) -> i64 {
+        crate::domain::test_support::insert_ip_profile_with(conn, name, "技术", "人设").expect("插入人设")
+    }
+
+    #[test]
+    fn a_digest_only_counts_the_given_profile() {
+        let (dir, pool) = temp_pool();
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let ip_a = seed_ip(&pool);
+        let ip_b = seed_another_ip(&c, "另一个人设");
+        seed_publish(&c, ip_a, "甲文", "2026-12-20 10:00:00", 100, 10);
+        // 乙那篇的阅读**故意更大**：它要是混进来，
+        // 就会挤进「表现最好的三篇」里，断言才抓得住。
+        seed_publish(&c, ip_b, "乙文", "2026-12-20 10:00:00", 999, 99);
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip_a, start, end).expect("统计");
+        assert_eq!(stats.published, 1, "别人的人设不该算进来");
+        assert_eq!(stats.views, 100, "只统计这个人设下的阅读");
+        assert_eq!(stats.top_articles.len(), 1, "表现最好的文章也只算这个人设下的");
+        assert_eq!(stats.top_articles[0].title, "甲文");
+        drop(dir);
+    }
+
+    #[test]
+    fn an_article_keeps_its_own_comment_count() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        // 同一篇文章发在两个平台上，每条记录各挂一条评论。
+        let aid = crate::domain::test_support::insert_article(&c, ip_id, "两平台", "正文").expect("建文章");
+        for (platform, views, text) in [("zhihu", 100, "第一条"), ("wechat", 50, "第二条")] {
+            let rid = crate::domain::test_support::insert_publish_record(&c, aid, platform).expect("建发布记录");
+            crate::domain::test_support::set_publish_record_published_at(&c, rid, "2026-12-20 10:00:00")
+                .expect("写发布时间");
+            crate::domain::test_support::set_publish_record_metrics(&c, rid, views, 1, 0, 0, 0)
+                .expect("写平台数据");
+            crate::domain::test_support::insert_comment(
+                &c,
+                rid,
+                text,
+                Some("positive"),
+                Some("求更新"),
+                Some("干货"),
+            )
+            .expect("建评论");
+        }
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip_id, start, end).expect("统计");
+        assert_eq!(stats.comments, 2, "两条发布记录上的评论都要算");
+        assert_eq!(
+            stats.top_articles[0].comments, 2,
+            "评论条数要归到它自己那篇文章上"
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn only_the_three_best_articles_are_returned() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        for (title, views) in [("四百", 400), ("三百", 300), ("两百", 200), ("一百", 100)] {
+            seed_publish(&c, ip_id, title, "2026-12-20 10:00:00", views, 1);
+        }
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip_id, start, end).expect("统计");
+        assert_eq!(stats.top_articles.len(), 3, "只取表现最好的三篇");
+        assert_eq!(stats.top_articles[0].title, "四百");
+        assert_eq!(stats.top_articles[1].title, "三百");
+        assert_eq!(stats.top_articles[2].title, "两百");
+        drop(dir);
+    }
+
+    #[test]
+    fn articles_with_the_same_reads_keep_a_stable_order() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        seed_publish(&c, ip_id, "先建的", "2026-12-20 10:00:00", 100, 1);
+        seed_publish(&c, ip_id, "后建的", "2026-12-20 10:00:00", 100, 1);
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip_id, start, end).expect("统计");
+        assert_eq!(stats.top_articles.len(), 2);
+        assert_eq!(
+            stats.top_articles[0].title, "先建的",
+            "阅读数并列时按文章 id 升序，先建的排前面"
+        );
+        assert_eq!(stats.top_articles[1].title, "后建的");
+        drop(dir);
+    }
+
+    #[test]
+    fn one_article_on_two_platforms_counts_as_two_publishes() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let aid = crate::domain::test_support::insert_article(&c, ip_id, "两平台", "正文").expect("建文章");
+        for platform in ["zhihu", "wechat"] {
+            let rid = crate::domain::test_support::insert_publish_record(&c, aid, platform).expect("建发布记录");
+            crate::domain::test_support::set_publish_record_published_at(&c, rid, "2026-12-20 10:00:00")
+                .expect("写发布时间");
+            crate::domain::test_support::set_publish_record_metrics(&c, rid, 10, 1, 0, 0, 0)
+                .expect("写平台数据");
+        }
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip_id, start, end).expect("统计");
+        assert_eq!(stats.published, 2, "发了两次就是两条发布记录");
+        assert_eq!(stats.top_articles.len(), 1, "文章还是那一篇");
+        drop(dir);
+    }
+
+    #[test]
+    fn a_digest_with_extra_fields_is_still_readable() {
+        let raw = r#"{"summary": "整体还行", "directives": "多用反例", "topTopics": ["反例"], "extraField": 123, "another": {"nested": true}}"#;
+        let out = parse_content(raw).expect("多出来的字段不该让整次复盘失败");
+        assert_eq!(out.summary, "整体还行");
+        assert_eq!(out.directives, "多用反例");
+        assert_eq!(out.top_topics, vec!["反例".to_string()]);
+    }
+
+    #[test]
+    fn re_running_the_same_period_keeps_the_first_created_at() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let id = crate::domain::test_support::insert_feedback_digest(
+            &c,
+            ip_id,
+            "2026-12-18~2026-12-24",
+            "第一版",
+            "第一版指令",
+        )
+        .expect("建复盘摘要");
+        // **钉成早得多的时间**：默认值只精确到秒，
+        // 不钉死的话「建好立刻重跑」跑在同一秒里，这条断言就是碰巧成立。
+        crate::domain::test_support::set_feedback_digest_created_at(&c, id, "2020-01-01 00:00:00")
+            .expect("钉死创建时间");
+        save(
+            &c,
+            ip_id,
+            "2026-12-18~2026-12-24",
+            &DigestContent {
+                summary: "第二版".into(),
+                directives: "第二版指令".into(),
+                top_topics: vec![],
+                bad_topics: vec![],
+            },
+        )
+        .expect("重跑");
+        let d = get_by_period(&c, ip_id, "2026-12-18~2026-12-24").expect("读");
+        assert_eq!(
+            d.created_at.as_deref(),
+            Some("2020-01-01 00:00:00"),
+            "重跑不该改创建时间——它是「这行第一次建的时间」"
+        );
+        assert_eq!(
+            crate::domain::test_support::feedback_digest_created_at(&c, d.id).expect("读创建时间"),
+            Some("2020-01-01 00:00:00".to_string()),
+            "库里那一列还是原来那个时间"
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn a_digest_with_an_empty_topic_list_is_read_as_no_topics() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let id = crate::domain::test_support::insert_feedback_digest(
+            &c,
+            ip_id,
+            "2026-12-18~2026-12-24",
+            "结论",
+            "指令",
+        )
+        .expect("建复盘摘要");
+        crate::domain::test_support::set_feedback_digest_topics(&c, id, "").expect("写空话题列表");
+        // 另一条**不写**话题列表（库里是 NULL）。
+        crate::domain::test_support::insert_feedback_digest(
+            &c,
+            ip_id,
+            "2026-12-25~2026-12-31",
+            "结论二",
+            "指令二",
+        )
+        .expect("建复盘摘要");
+
+        let d1 = get_by_period(&c, ip_id, "2026-12-18~2026-12-24").expect("读");
+        let d2 = get_by_period(&c, ip_id, "2026-12-25~2026-12-31").expect("读");
+        assert_eq!(d1.top_topics, None, "空串与没写过一样，都是「没有话题」");
+        assert_eq!(d2.top_topics, None, "没写过话题列表就是「没有话题」");
+        drop(dir);
+    }
+
+    #[test]
+    fn a_period_with_a_bad_end_date_says_so_in_chinese() {
+        let err = parse_period("2026-12-18~2026/12/24").expect_err("应该报错");
+        assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
+    }
+
+    #[test]
+    fn the_list_limit_is_clamped() {
+        assert_eq!(effective_limit(None), DEFAULT_LIMIT, "没给条数就用默认的");
+        assert_eq!(effective_limit(Some(0)), 1, "0 条没有意义，夹到 1");
+        assert_eq!(
+            effective_limit(Some(-1)),
+            1,
+            "负数在 SQLite 里是「不限量」，必须夹住"
+        );
+        assert_eq!(
+            effective_limit(Some(9999)),
+            MAX_LIMIT,
+            "超出上限就夹到上限"
+        );
     }
 }
