@@ -7,6 +7,7 @@ pub mod comment_fetch;
 pub mod comment_parse;
 pub mod comment_tag;
 pub mod ending;
+pub mod feedback;
 pub mod fingerprint;
 pub mod generate;
 pub mod ip_profile;

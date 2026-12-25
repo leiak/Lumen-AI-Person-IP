@@ -438,6 +438,81 @@ pub fn insert_publish_record(
     Ok(conn.last_insert_rowid())
 }
 
+/// 给一条发布记录写发布时间（造「哪天发布的」）。
+///
+/// **发布时间不写在 `insert_publish_record` 里**：
+/// 那个函数是「只造一条发布记录」，发布时间是**另一件事**——
+/// 复盘的周期统计要靠它，把两件事混在一起会让「没有发布时间的记录」
+/// 造不出来。
+pub fn set_publish_record_published_at(
+    conn: &rusqlite::Connection,
+    id: i64,
+    published_at: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE publish_record SET published_at = ?1 WHERE id = ?2",
+        params![published_at, id],
+    )
+    .map_err(|e| fail(&e, "改测试发布记录发布时间失败"))?;
+    Ok(())
+}
+
+/// 给一条发布记录写平台侧数据（阅读、点赞、收藏、转发、涨粉）。
+pub fn set_publish_record_metrics(
+    conn: &rusqlite::Connection,
+    id: i64,
+    views: i64,
+    likes: i64,
+    saves: i64,
+    shares: i64,
+    fans: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE publish_record
+         SET views = ?1, likes = ?2, saves = ?3, shares = ?4, fans = ?5
+         WHERE id = ?6",
+        params![views, likes, saves, shares, fans, id],
+    )
+    .map_err(|e| fail(&e, "改测试发布记录数据失败"))?;
+    Ok(())
+}
+
+// ---------- 复盘摘要 ----------
+
+/// 建一条复盘摘要，返回它的 id。
+pub fn insert_feedback_digest(
+    conn: &rusqlite::Connection,
+    ip_id: i64,
+    period: &str,
+    summary: &str,
+    directives: &str,
+) -> Result<i64, String> {
+    conn.execute(
+        "INSERT INTO feedback_digest (ip_id, period, summary, directives)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![ip_id, period, summary, directives],
+    )
+    .map_err(|e| fail(&e, "插入测试复盘摘要失败"))?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// 给一条复盘摘要写话题列表（造「这一列是坏的」）。
+///
+/// **坏话题列表不该让整条摘要打不开**——那是模型生成的内容，
+/// 坏了一列就当它没有。
+pub fn set_feedback_digest_topics(
+    conn: &rusqlite::Connection,
+    id: i64,
+    topics: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE feedback_digest SET top_topics = ?1 WHERE id = ?2",
+        params![topics, id],
+    )
+    .map_err(|e| fail(&e, "改测试复盘摘要话题失败"))?;
+    Ok(())
+}
+
 // ---------- 任务 ----------
 
 /// 建一条任务记录，返回它的 id。

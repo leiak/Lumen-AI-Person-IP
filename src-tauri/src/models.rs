@@ -649,8 +649,14 @@ pub struct FeedbackDigest {
     pub period: String,
     pub summary: String,
     pub directives: String,
-    pub top_topics: Option<String>,
-    pub bad_topics: Option<String>,
+    /// 表现好的话题。**库里那一列是 TEXT，存的是 JSON 数组文本**。
+    ///
+    /// Rust 侧用 `Vec<String>` 而不是 `String`：
+    /// 前端要把它当**列表**渲染（一个话题一个标签），
+    /// 拿一整串 JSON 文本去渲染只会显示成 `["话题一","话题二"]`。
+    pub top_topics: Option<Vec<String>>,
+    /// 表现差的话题。**同上**，库里存 JSON 数组文本。
+    pub bad_topics: Option<Vec<String>>,
     /// 由数据库默认值填充（`datetime('now','localtime')`）。
     ///
     /// `None` = 尚未持久化（交给 DB 填）；`Some(s)` = DB 已填的真实时间。
