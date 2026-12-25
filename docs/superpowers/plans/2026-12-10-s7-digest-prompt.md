@@ -532,7 +532,8 @@ fix(domain): 抠 JSON 的公共件修掉围栏重叠时的 panic，并收紧剥�
 //! 提示词版本：一套**生效的写作指令**，可切换、可回滚。
 //!
 //! **版本里存两样东西**：
-//! - `body`：自然语言指令（接进提示词的 `[历史]` 段）；
+//! - `body`：自然语言指令（**S7 Task 5 接线**——到本任务为止它**还没有**接进任何提示词，
+//!   `domain/prompt.rs` 的 `HISTORY_TEMPLATE` 仍然只有「上一周期反馈指令」那一行）；
 //! - `spec`：结构化参数（字数区间、结构模板），**JSON 文本**。
 //!
 //! **`spec` 解析失败必须报错，不许静默退回默认值**——
@@ -541,9 +542,24 @@ fix(domain): 抠 JSON 的公共件修掉围栏重叠时的 panic，并收紧剥�
 //!
 //! **同时只有一个生效版本**：激活时在一个事务里
 //! 先把该人设的所有版本置 0、再把目标置 1——不靠应用层自觉。
+//!
+//! **但这不是数据库层给的保证**：`prompt_version` 表**没有**部分唯一索引
+//! （`001_init.sql` 里只有普通索引 `idx_prompt_ip`），
+//! 保证来自 **`activate()` 这条唯一的写路径** +
+//! 那两条 UPDATE 在**同一个事务**里。
+//!
+//! **`body` 与 `spec` 都没有长度上限**（推迟项）：两者都会原样进提示词，
+//! 超长会撑爆上下文——本切片不做长度校验。
 
-use crate::infra::db::DbConn;
+use crate::infra::db::{brief_db_error, DbConn};
 use crate::models::PromptVersion;
+use rusqlite::params;
+
+/// 版本表的列（**三处查询共用**）。
+///
+/// **为什么抽出来**：列顺序（或列集合）改一次要改三处，
+/// 少改一处就是「某个查询少读一列」的静默 bug。
+const COLUMNS: &str = "id, ip_id, version, body, spec, is_active, created_at";
 
 /// 版本的**结构化参数**。
 ///
@@ -578,6 +594,10 @@ impl PromptSpec {
 ///
 /// **不是合法 JSON → 报错**（不许静默退回默认）。
 /// **英文原文只进 `tracing`**，用户看到的是一句中文。
+///
+/// **键名拼错也走这一条文案**（说不太准：「不是合法 JSON」这说法对拼错的键名不严格，
+/// 但键名拼错时 JSON **是**合法的、只是键不对）。前端用 `JSON.stringify` 拼参数、
+/// 用户不手写，这条路径用户基本看不到，不值得为它单开一句文案。
 pub fn parse_spec(raw: Option<&str>) -> Result<PromptSpec, String> {
     let Some(text) = raw else {
         return Ok(PromptSpec::default());
@@ -586,106 +606,78 @@ pub fn parse_spec(raw: Option<&str>) -> Result<PromptSpec, String> {
     if trimmed.is_empty() {
         return Ok(PromptSpec::default());
     }
-    serde_json::from_str::<PromptSpec>(trimmed).map_err(|e| {
+    // **把错误类型钉死成 `serde_json::Error`**：错误类型一旦由调用处推断，
+    // 「解析失败」这一支就没法被单独改写成别的形状——
+    // 而它恰恰是**最该能被单独改坏**的地方（静默退回默认值是本模块最该防的事）。
+    let parsed: Result<PromptSpec, serde_json::Error> = serde_json::from_str::<PromptSpec>(trimmed);
+    parsed.map_err(|e| {
         tracing::warn!(error = %e, "解析提示词版本参数失败");
         "提示词版本的参数格式不对: 请检查是不是合法的 JSON".to_string()
     })
 }
 
-/// 列出这个人设下的所有版本（**按 id 升序**——`v1` 在前）。
+/// 行 → 实体（按列名取值）。
+fn row_to_version(row: &rusqlite::Row<'_>) -> rusqlite::Result<PromptVersion> {
+    Ok(PromptVersion {
+        id: row.get("id")?,
+        ip_id: row.get("ip_id")?,
+        version: row.get("version")?,
+        body: row.get("body")?,
+        spec: row.get("spec")?,
+        is_active: row.get::<_, i64>("is_active")? != 0,
+        created_at: row.get("created_at")?,
+    })
+}
+
+/// 列出这个人设下的所有版本（**按 id 升序**——id 随创建递增，
+/// 所以看起来就是 `v1`、`v2` 的顺序）。
 pub fn list(conn: &DbConn, ip_id: i64) -> Result<Vec<PromptVersion>, String> {
+    let sql = format!("SELECT {COLUMNS} FROM prompt_version WHERE ip_id = ?1 ORDER BY id ASC");
     let mut stmt = conn
-        .prepare(
-            "SELECT id, ip_id, version, body, spec, is_active, created_at
-             FROM prompt_version WHERE ip_id = ?1 ORDER BY id ASC",
-        )
-        .map_err(|e| {
-            tracing::error!(error = %e, "准备查询提示词版本失败");
-            "读取提示词版本失败".to_string()
-        })?;
+        .prepare(&sql)
+        .map_err(|e| format!("准备查询提示词版本失败: {}", brief_db_error(&e)))?;
     let rows = stmt
-        .query_map([ip_id], |row| {
-            Ok(PromptVersion {
-                id: row.get(0)?,
-                ip_id: row.get(1)?,
-                version: row.get(2)?,
-                body: row.get(3)?,
-                spec: row.get(4)?,
-                is_active: row.get::<_, i64>(5)? != 0,
-                created_at: row.get(6)?,
-            })
-        })
-        .map_err(|e| {
-            tracing::error!(error = %e, "查询提示词版本失败");
-            "读取提示词版本失败".to_string()
-        })?;
+        .query_map(params![ip_id], row_to_version)
+        .map_err(|e| format!("查询提示词版本失败: {}", brief_db_error(&e)))?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r.map_err(|e| {
-            tracing::error!(error = %e, "读取提示词版本的一行失败");
-            "读取提示词版本失败".to_string()
-        })?);
+        out.push(r.map_err(|e| format!("读取提示词版本的一行失败: {}", brief_db_error(&e)))?);
     }
     Ok(out)
 }
 
 /// 读一个版本。**不存在就报错**（不返回 `None`）。
+///
+/// **「查无此行」与「数据库出错」必须分开**：
+/// 数据库正忙时若也报成「提示词版本不存在」，用户会以为自己的版本被删了。
 pub fn get(conn: &DbConn, id: i64) -> Result<PromptVersion, String> {
-    let v = conn
-        .query_row(
-            "SELECT id, ip_id, version, body, spec, is_active, created_at
-             FROM prompt_version WHERE id = ?1",
-            [id],
-            |row| {
-                Ok(PromptVersion {
-                    id: row.get(0)?,
-                    ip_id: row.get(1)?,
-                    version: row.get(2)?,
-                    body: row.get(3)?,
-                    spec: row.get(4)?,
-                    is_active: row.get::<_, i64>(5)? != 0,
-                    created_at: row.get(6)?,
-                })
-            },
-        )
-        .map_err(|e| {
-            tracing::error!(error = %e, "读取提示词版本失败");
-            "提示词版本不存在".to_string()
+    let sql = format!("SELECT {COLUMNS} FROM prompt_version WHERE id = ?1");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("准备查询提示词版本失败: {}", brief_db_error(&e)))?;
+    let row = stmt
+        .query_row(params![id], row_to_version)
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => "提示词版本不存在".to_string(),
+            other => format!("读取提示词版本失败: {}", brief_db_error(&other)),
         })?;
-    Ok(v)
+    Ok(row)
 }
 
 /// 这个人设**当前生效**的版本。**没有就返回 `None`**（不是错误）。
 pub fn active(conn: &DbConn, ip_id: i64) -> Result<Option<PromptVersion>, String> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM prompt_version WHERE ip_id = ?1 AND is_active = 1 ORDER BY id ASC LIMIT 1"
+    );
     let mut stmt = conn
-        .prepare(
-            "SELECT id, ip_id, version, body, spec, is_active, created_at
-             FROM prompt_version WHERE ip_id = ?1 AND is_active = 1 ORDER BY id ASC LIMIT 1",
-        )
-        .map_err(|e| {
-            tracing::error!(error = %e, "准备查询生效版本失败");
-            "读取生效的提示词版本失败".to_string()
-        })?;
+        .prepare(&sql)
+        .map_err(|e| format!("准备查询生效版本失败: {}", brief_db_error(&e)))?;
     let mut rows = stmt
-        .query_map([ip_id], |row| {
-            Ok(PromptVersion {
-                id: row.get(0)?,
-                ip_id: row.get(1)?,
-                version: row.get(2)?,
-                body: row.get(3)?,
-                spec: row.get(4)?,
-                is_active: row.get::<_, i64>(5)? != 0,
-                created_at: row.get(6)?,
-            })
-        })
-        .map_err(|e| {
-            tracing::error!(error = %e, "查询生效版本失败");
-            "读取生效的提示词版本失败".to_string()
-        })?;
+        .query_map(params![ip_id], row_to_version)
+        .map_err(|e| format!("查询生效版本失败: {}", brief_db_error(&e)))?;
     match rows.next() {
         Some(row) => Ok(Some(row.map_err(|e| {
-            tracing::error!(error = %e, "读取生效版本的一行失败");
-            "读取生效的提示词版本失败".to_string()
+            format!("读取生效版本的一行失败: {}", brief_db_error(&e))
         })?)),
         None => Ok(None),
     }
@@ -706,62 +698,67 @@ pub fn create(
     if body.is_empty() && parsed.is_empty() {
         return Err("提示词版本不能是空的: 请至少写一条指令或改一项参数".to_string());
     }
+    // **空白 spec 归一成 NULL**：存空串会让「没给参数」与「给了空参数」分不清。
+    let spec_text: Option<&str> = match spec {
+        Some(s) if s.trim().is_empty() => None,
+        other => other,
+    };
     // **版本名按已有数量顺延**：`v1`、`v2`……
+    //
+    // **前提是「本切片不删版本」**：一旦支持删除，条数会回退，
+    // 新版本的名字会与旧版本重名。
     let count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM prompt_version WHERE ip_id = ?1",
-            [ip_id],
+            params![ip_id],
             |row| row.get(0),
         )
-        .map_err(|e| {
-            tracing::error!(error = %e, "统计提示词版本数量失败");
-            "新建提示词版本失败".to_string()
-        })?;
+        .map_err(|e| format!("统计提示词版本数量失败: {}", brief_db_error(&e)))?;
     let version = format!("v{}", count + 1);
     // **不写 created_at**：交给 DB 的默认值填。
     conn.execute(
         "INSERT INTO prompt_version(ip_id, version, body, spec) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![ip_id, version, body, spec],
+        params![ip_id, version, body, spec_text],
     )
-    .map_err(|e| {
-        tracing::error!(error = %e, "写入提示词版本失败");
-        "新建提示词版本失败".to_string()
-    })?;
+    .map_err(|e| format!("写入提示词版本失败: {}", brief_db_error(&e)))?;
     let id = conn.last_insert_rowid();
     get(conn, id)
 }
 
 /// 启用一个版本（**同一个人设下，原来生效的那个自动失效**）。
 ///
+/// **回滚就是启用旧版本**——本模块**没有**单独的 `rollback` 函数：
+/// 旧版本一直留着，启用它就是回去。
+///
 /// **参数坏了不许启用**——启用它等于让生成用一份「看不懂」的参数，
 /// 而那会在**几分钟后**（生成时）才炸，用户根本想不出是自己启用了什么。
 pub fn activate(conn: &DbConn, id: i64) -> Result<PromptVersion, String> {
     let v = get(conn, id)?;
     parse_spec(v.spec.as_deref())?;
-    let tx = conn.unchecked_transaction().map_err(|e| {
-        tracing::error!(error = %e, "开启事务失败");
-        "启用提示词版本失败".to_string()
-    })?;
+    // **事务取舍**：用 `unchecked_transaction()`——它收 `&Connection`，
+    // 不必把连接借成 `&mut`（这里拿到的是 `&DbConn`，借不出 `&mut`）。
+    //
+    // **为什么不需要 IMMEDIATE**：这两条 UPDATE 之间没有「先读后写」的升级路径——
+    // 事务里第一条语句就是写，撞不到 `SQLITE_BUSY_SNAPSHOT`
+    // （那是「读事务读到旧快照、升级写锁时别人已提交」才会撞的）。
+    //
+    // **`Drop` 会回滚**：第二条 UPDATE 失败时 `tx` 被 drop → 自动 ROLLBACK，
+    // 不会出现「全都失效了、新的还没生效」的中间态。
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启事务失败: {}", brief_db_error(&e)))?;
     tx.execute(
         "UPDATE prompt_version SET is_active = 0 WHERE ip_id = ?1",
-        [v.ip_id],
+        params![v.ip_id],
     )
-    .map_err(|e| {
-        tracing::error!(error = %e, "把旧版本置为失效失败");
-        "启用提示词版本失败".to_string()
-    })?;
+    .map_err(|e| format!("把旧版本置为失效失败: {}", brief_db_error(&e)))?;
     tx.execute(
         "UPDATE prompt_version SET is_active = 1 WHERE id = ?1",
-        [v.id],
+        params![v.id],
     )
-    .map_err(|e| {
-        tracing::error!(error = %e, "启用提示词版本失败");
-        "启用提示词版本失败".to_string()
-    })?;
-    tx.commit().map_err(|e| {
-        tracing::error!(error = %e, "提交事务失败");
-        "启用提示词版本失败".to_string()
-    })?;
+    .map_err(|e| format!("启用提示词版本失败: {}", brief_db_error(&e)))?;
+    tx.commit()
+        .map_err(|e| format!("提交事务失败: {}", brief_db_error(&e)))?;
     get(conn, v.id)
 }
 
@@ -770,7 +767,6 @@ mod tests {
     use super::*;
 
     use crate::infra::db::{conn, DbPool};
-    use crate::models::IpProfile;
 
     fn temp_pool() -> (tempfile::TempDir, DbPool) {
         let dir = tempfile::tempdir().expect("创建临时目录");
@@ -778,14 +774,13 @@ mod tests {
         (dir, pool)
     }
 
-    fn seed_ip(pool: &DbPool) -> IpProfile {
-        crate::domain::ip_profile::save(pool, &IpProfile {
-            name: "测试".into(),
-            domain: "技术".into(),
-            persona: "写技术长文的人".into(),
-            ..Default::default()
-        })
-        .expect("建人设")
+    /// 造一个人设，返回它的 id。
+    ///
+    /// **为什么走 `domain::test_support` 而不是生产函数 `ip_profile::save`**：
+    /// 生产路径将来一改（加校验、改字段），这个测试失败的原因就变成
+    /// 「人设保存失败」而不是「版本行为不对」——排错方向被带偏。
+    fn seed_ip(c: &DbConn) -> i64 {
+        crate::domain::test_support::insert_ip_profile(c).expect("插入人设")
     }
 
     #[test]
@@ -829,9 +824,9 @@ mod tests {
     #[test]
     fn a_new_version_is_not_active_by_default() {
         let (dir, pool) = temp_pool();
-        let ip = seed_ip(&pool);
         let c = conn(&pool).expect("取连接");
-        let v = create(&c, ip.id, "开头直接给结论", None).expect("新建");
+        let ip_id = seed_ip(&c);
+        let v = create(&c, ip_id, "开头直接给结论", None).expect("新建");
         assert!(!v.is_active);
         assert_eq!(v.version, "v1");
         assert!(v.created_at.is_some(), "创建时间应由数据库默认值填上");
@@ -841,9 +836,9 @@ mod tests {
     #[test]
     fn a_version_with_neither_body_nor_spec_is_refused() {
         let (dir, pool) = temp_pool();
-        let ip = seed_ip(&pool);
         let c = conn(&pool).expect("取连接");
-        let err = create(&c, ip.id, "   ", None).expect_err("应该报错");
+        let ip_id = seed_ip(&c);
+        let err = create(&c, ip_id, "   ", None).expect_err("应该报错");
         assert!(err.contains("提示词版本不能是空的"));
         drop(dir);
     }
@@ -851,18 +846,18 @@ mod tests {
     #[test]
     fn activating_a_version_deactivates_the_other_one() {
         let (dir, pool) = temp_pool();
-        let ip = seed_ip(&pool);
         let c = conn(&pool).expect("取连接");
-        let v1 = create(&c, ip.id, "第一条", None).expect("新建");
-        let v2 = create(&c, ip.id, "第二条", None).expect("新建");
+        let ip_id = seed_ip(&c);
+        let v1 = create(&c, ip_id, "第一条", None).expect("新建");
+        let v2 = create(&c, ip_id, "第二条", None).expect("新建");
 
         activate(&c, v1.id).expect("启用");
-        assert!(active(&c, ip.id).expect("读生效版本").expect("有生效版本").id == v1.id);
+        assert!(active(&c, ip_id).expect("读生效版本").expect("有生效版本").id == v1.id);
         assert!(!get(&c, v2.id).expect("读版本").is_active);
 
         // **切回旧版本就是回滚**
         activate(&c, v2.id).expect("启用");
-        assert!(active(&c, ip.id).expect("读生效版本").expect("有生效版本").id == v2.id);
+        assert!(active(&c, ip_id).expect("读生效版本").expect("有生效版本").id == v2.id);
         assert!(!get(&c, v1.id).expect("读版本").is_active);
         drop(dir);
     }
@@ -870,11 +865,11 @@ mod tests {
     #[test]
     fn activating_a_version_only_affects_its_own_profile() {
         let (dir, pool) = temp_pool();
-        let ip1 = seed_ip(&pool);
-        let ip2 = seed_ip(&pool);
         let c = conn(&pool).expect("取连接");
-        let a = create(&c, ip1.id, "甲的", None).expect("新建");
-        let b = create(&c, ip2.id, "乙的", None).expect("新建");
+        let ip1 = seed_ip(&c);
+        let ip2 = seed_ip(&c);
+        let a = create(&c, ip1, "甲的", None).expect("新建");
+        let b = create(&c, ip2, "乙的", None).expect("新建");
         activate(&c, a.id).expect("启用");
         // **甲已经生效了**——这时再启用乙，甲**不能**被带走。
         // **只断言「乙没生效」是抓不住 bug 的**（乙本来就没生效过）；
@@ -883,11 +878,11 @@ mod tests {
         assert!(get(&c, a.id).expect("读版本").is_active, "启用乙不该动到甲");
         assert!(get(&c, b.id).expect("读版本").is_active);
         assert_eq!(
-            active(&c, ip1.id).expect("读生效版本").expect("有生效版本").id,
+            active(&c, ip1).expect("读生效版本").expect("有生效版本").id,
             a.id
         );
         assert_eq!(
-            active(&c, ip2.id).expect("读生效版本").expect("有生效版本").id,
+            active(&c, ip2).expect("读生效版本").expect("有生效版本").id,
             b.id
         );
         drop(dir);
@@ -896,15 +891,99 @@ mod tests {
     #[test]
     fn a_version_with_a_broken_spec_cannot_be_activated() {
         let (dir, pool) = temp_pool();
-        let ip = seed_ip(&pool);
         let c = conn(&pool).expect("取连接");
-        let v = create(&c, ip.id, "指令", None).expect("新建");
+        let ip_id = seed_ip(&c);
+        let v = create(&c, ip_id, "指令", None).expect("新建");
         // **绕过 create 直接写坏参数**（模拟库里已有的坏行）。
         // **造数 SQL 归 `domain::test_support.rs`**——测试里不许直接写 SQL。
         crate::domain::test_support::set_prompt_version_spec(&c, v.id, "{坏掉的")
             .expect("写坏参数");
         let err = activate(&c, v.id).expect_err("应该报错");
         assert!(err.contains("提示词版本的参数格式不对"));
+        drop(dir);
+    }
+
+    #[test]
+    fn list_returns_the_versions_of_one_profile_in_creation_order() {
+        let (dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip1 = seed_ip(&c);
+        let ip2 = seed_ip(&c);
+        create(&c, ip1, "第一条", None).expect("新建");
+        create(&c, ip1, "第二条", None).expect("新建");
+        create(&c, ip1, "第三条", None).expect("新建");
+        create(&c, ip2, "别人设的", None).expect("新建");
+
+        let mine = list(&c, ip1).expect("读版本列表");
+        // **只含这个人设自己的版本**——别把别人设的也列进来。
+        assert_eq!(mine.len(), 3, "列表里不该有别人设的版本");
+        // **顺序是创建顺序**（列表按 id 升序，id 随创建递增）。
+        let names: Vec<&str> = mine.iter().map(|v| v.version.as_str()).collect();
+        assert_eq!(names, vec!["v1", "v2", "v3"]);
+        // **版本名按已有数量顺延**——这一条也顺手钉死。
+        let ids: Vec<i64> = mine.iter().map(|v| v.id).collect();
+        assert!(ids[0] < ids[1] && ids[1] < ids[2], "版本应按 id 升序");
+        drop(dir);
+    }
+
+    #[test]
+    fn a_profile_with_no_active_version_has_none() {
+        let (dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        create(&c, ip_id, "建了但不启用", None).expect("新建");
+        // **「没有生效版本」是正常状态，不是错误**——
+        // 文档明写 `active` 返回 `Ok(None)`。
+        assert!(
+            active(&c, ip_id).expect("读生效版本").is_none(),
+            "没人启用过就该是 None"
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn a_blank_spec_parses_into_an_empty_parameter_set() {
+        // **空白串 = 没给参数**，不是错误——
+        // 文档明写「空 / 没有这一列 → 空的 spec」。
+        let spec = parse_spec(Some("   ")).expect("解析");
+        assert!(spec.is_empty(), "空白 spec 不该解析出任何参数");
+    }
+
+    #[test]
+    fn a_version_with_a_broken_spec_is_never_written() {
+        let (dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        let err = create(&c, ip_id, "指令", Some("{坏掉的")).expect_err("应该报错");
+        assert!(err.contains("提示词版本的参数格式不对"));
+        // **参数坏了就不许落库**——库里不能留下一条永远启用不了的版本。
+        assert!(
+            list(&c, ip_id).expect("读版本列表").is_empty(),
+            "参数坏了不该写进库"
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn a_version_with_only_parameters_and_no_body_is_allowed() {
+        let (dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let ip_id = seed_ip(&c);
+        // **空 body 允许**：那种版本只改参数、不改指令。
+        let v = create(&c, ip_id, "  ", Some(r#"{"wordRange": "800 字"}"#)).expect("新建");
+        assert_eq!(v.body, "");
+        assert!(!v.is_active, "新建的版本默认不生效");
+        drop(dir);
+    }
+
+    #[test]
+    fn a_missing_version_says_so_in_chinese() {
+        let (dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let err = get(&c, 9999).expect_err("应该报错");
+        // **「查无此行」要说「不存在」**：数据库正忙时若也说「不存在」，
+        // 用户会以为自己的版本被删了——这两条文案必须分开。
+        assert!(err.contains("提示词版本不存在"), "文案不对: {err}");
         drop(dir);
     }
 }
@@ -971,7 +1050,7 @@ cd src-tauri && cargo test -j 1 prompt_version
 | 11 | `list_returns_the_versions_of_one_profile_in_creation_order` | `list` 里的 `ORDER BY id ASC` → `ORDER BY id DESC` |
 | 12 | `a_profile_with_no_active_version_has_none` | `active` 里的 `None => Ok(None)` → `None => Err("没有生效版本".to_string())` |
 | 13 | `a_blank_spec_parses_into_an_empty_parameter_set` | 删掉 `parse_spec` 里 `if trimmed.is_empty() { return Ok(PromptSpec::default()); }` 整块 |
-| 14 | `a_version_with_a_broken_spec_is_never_written` | 把 `create` 里的 `let parsed = parse_spec(spec)?;` **挪到 INSERT 之后**（先插后解析——库里会留下一条永远启用不了的版本） |
+| 14 | `a_version_with_a_broken_spec_is_never_written` | 把 `create` 里的 `let parsed = parse_spec(spec)?;` → `let parsed = parse_spec(spec).unwrap_or_default();`（**坏参数被静默吞掉，照样落库**） |
 | 15 | `a_version_with_only_parameters_and_no_body_is_allowed` | `create` 里的 `if body.is_empty() && parsed.is_empty()` → `body.is_empty() \|\| parsed.is_empty()` |
 | 16 | `a_missing_version_says_so_in_chinese` | 删掉 `get` 里 `rusqlite::Error::QueryReturnedNoRows => "提示词版本不存在".to_string()` 这一支（让「查无此行」也落进 `brief_db_error`，文案变成「记录不存在」） |
 
@@ -992,6 +1071,13 @@ cd src-tauri && cargo test -j 1 prompt_version
 
 **第 16 条是那道「必改」的回归钉子**：改完之后必须有一条用例
 明确说「查无此行时用户看到的是『提示词版本不存在』」。
+
+**第 14 条为什么不是「把 `parse_spec` 挪到 INSERT 之后」**：
+那一挪**编不过**——空检查 `body.is_empty() && parsed.is_empty()` 要用解析结果，
+挪走了就没有 `parsed` 可用了。**语义等价的单点变异**是
+`parse_spec(spec)?` → `parse_spec(spec).unwrap_or_default()`：
+坏参数被静默吞掉 → 空检查放行 → 照样落库，
+库里留下一条永远启用不了的版本——正是那条用例要挡的事。
 
 **「变异了但没被抓住」等于没做变异验证**——第 11–16 条就是为了把这六个洞堵上。
 
@@ -1025,6 +1111,34 @@ feat(domain): 提示词版本——spec 解析、版本 CRUD、激活与回滚
 - Modify: `src-tauri/src/domain/mod.rs`
 - Modify: `src-tauri/src/models.rs`（`FeedbackDigest.top_topics` / `bad_topics` 改成 `Option<Vec<String>>`）
 - Modify: `src-tauri/src/domain/test_support.rs`（加造发布数据与复盘摘要的函数）
+
+> **三条仓库约定（Task 2 的代码质量审查挑出来的，本任务一开始就照着做，
+> 免得再返工一轮）**：
+>
+> 1. **SQL 失败一律走 `infra::db::brief_db_error`**——
+>    仓库里**每一个**做 SQL 的 domain 模块都走它
+>    （`article.rs` 21 处、`comment.rs` 20 处、`source_config.rs` 15 处、
+>    `material.rs` 13 处、`ip_profile.rs` 13 处、`task_run.rs` 12 处、
+>    `publish_record.rs` 12 处）。它分得出「数据库正忙，请稍后重试」
+>    「引用的数据不存在或已被删除」「数据已存在（重复）」——
+>    自己造一句笼统的「统计复盘数据失败」等于把这些信息全丢了。
+>    **冒号是半角 + 一个空格**：`format!("统计复盘数据失败: {}", brief_db_error(&e))`。
+>    （**serde 的错误不走它**——它只吃 `rusqlite::Error`，
+>    `serde_json` 的失败保留一句干净的中文。）
+> 2. **「没有这一行」与「数据库出错」是两条文案**——
+>    照 `domain/ip_profile.rs:105-111` 的成例分开判：
+>    `QueryReturnedNoRows` → 「复盘摘要不存在」，
+>    其余 → `format!("读取复盘摘要失败: {}", brief_db_error(&e))`。
+>    混成一条的话，数据库正忙时用户会以为自己的复盘被删了。
+> 3. **`get_by_period` 与 `list` 的重复 SELECT 与行映射要抽出来**——
+>    一个 `const DIGEST_COLUMNS: &str` + 一个
+>    `fn row_to_digest(row: &rusqlite::Row<'_>) -> rusqlite::Result<FeedbackDigest>`，
+>    两处查询都用 `format!("SELECT {DIGEST_COLUMNS} FROM feedback_digest ...")`。
+>    列顺序改一次要改两处，少改一处就是「某个查询少读一列」的静默 bug。
+> 4. **测试造数走 `domain::test_support.rs`**——
+>    不调生产函数 `ip_profile::save` 造人设
+>    （那是生产路径，将来它一变，测试失败的原因就变成「人设保存失败」
+>    而不是「复盘行为不对」，排错方向被带偏）。
 
 - [ ] **Step 1：先改 `models.rs` 里的 `FeedbackDigest`**
 
@@ -1070,7 +1184,7 @@ use chrono::{Duration, Local, NaiveDate};
 use serde::Deserialize;
 
 use crate::domain::llm_json;
-use crate::infra::db::DbConn;
+use crate::infra::db::{brief_db_error, DbConn};
 use crate::infra::llm::LlmRequest;
 use crate::models::FeedbackDigest;
 
@@ -1145,6 +1259,27 @@ pub struct DigestStats {
     pub topics: Vec<(String, i64)>,
 }
 
+/// 复盘摘要的列。
+///
+/// **`get_by_period` 与 `list` 各查一遍同一组列**——
+/// 列顺序改一次要改两处，少改一处就是「某个查询少读一列」的静默 bug。
+const DIGEST_COLUMNS: &str =
+    "id, ip_id, period, summary, directives, top_topics, bad_topics, created_at";
+
+/// 把一行读成一条复盘摘要。
+fn row_to_digest(row: &rusqlite::Row<'_>) -> rusqlite::Result<FeedbackDigest> {
+    Ok(FeedbackDigest {
+        id: row.get("id")?,
+        ip_id: row.get("ip_id")?,
+        period: row.get("period")?,
+        summary: row.get("summary")?,
+        directives: row.get("directives")?,
+        top_topics: decode_topics(row.get("top_topics")?),
+        bad_topics: decode_topics(row.get("bad_topics")?),
+        created_at: row.get("created_at")?,
+    })
+}
+
 /// 统计周期内的发布数据与评论标签。
 ///
 /// **发布时间落在周期外的记录不计入**——`published_at` 是 `NULL` 的记录
@@ -1181,7 +1316,7 @@ pub fn collect_stats(
             )
             .map_err(|e| {
                 tracing::error!(error = %e, "准备统计发布数据失败");
-                "统计复盘数据失败".to_string()
+                format!("统计复盘数据失败: {}", brief_db_error(&e))
             })?;
         let row = stmt
             .query_row(rusqlite::params![ip_id, from, to], |r| {
@@ -1196,7 +1331,7 @@ pub fn collect_stats(
             })
             .map_err(|e| {
                 tracing::error!(error = %e, "统计发布数据失败");
-                "统计复盘数据失败".to_string()
+                format!("统计复盘数据失败: {}", brief_db_error(&e))
             })?;
         stats.published = row.0;
         stats.views = row.1;
@@ -1219,13 +1354,13 @@ pub fn collect_stats(
             )
             .map_err(|e| {
                 tracing::error!(error = %e, "准备统计评论条数失败");
-                "统计复盘数据失败".to_string()
+                format!("统计复盘数据失败: {}", brief_db_error(&e))
             })?;
         stats.comments = stmt
             .query_row(rusqlite::params![ip_id, from, to], |r| r.get::<_, i64>(0))
             .map_err(|e| {
                 tracing::error!(error = %e, "统计评论条数失败");
-                "统计复盘数据失败".to_string()
+                format!("统计复盘数据失败: {}", brief_db_error(&e))
             })?;
     }
 
@@ -1253,7 +1388,7 @@ fn label_distribution(
 ) -> Result<Vec<(String, i64)>, String> {
     let mut stmt = conn.prepare(sql).map_err(|e| {
         tracing::error!(error = %e, "准备统计标签分布失败");
-        "统计复盘数据失败".to_string()
+        format!("统计复盘数据失败: {}", brief_db_error(&e))
     })?;
     let rows = stmt
         .query_map(rusqlite::params![ip_id, from, to], |r| {
@@ -1261,13 +1396,13 @@ fn label_distribution(
         })
         .map_err(|e| {
             tracing::error!(error = %e, "统计标签分布失败");
-            "统计复盘数据失败".to_string()
+            format!("统计复盘数据失败: {}", brief_db_error(&e))
         })?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r.map_err(|e| {
             tracing::error!(error = %e, "读取标签分布的一行失败");
-            "统计复盘数据失败".to_string()
+            format!("统计复盘数据失败: {}", brief_db_error(&e))
         })?);
     }
     // **按条数从多到少**：模型先看到最常见的那种反馈。
@@ -1332,7 +1467,7 @@ fn top_articles(
         )
         .map_err(|e| {
             tracing::error!(error = %e, "准备查表现最好的文章失败");
-            "统计复盘数据失败".to_string()
+            format!("统计复盘数据失败: {}", brief_db_error(&e))
         })?;
     let mut rows = stmt
         .query_map(rusqlite::params![ip_id, from, to], |r| {
@@ -1345,13 +1480,13 @@ fn top_articles(
         })
         .map_err(|e| {
             tracing::error!(error = %e, "查表现最好的文章失败");
-            "统计复盘数据失败".to_string()
+            format!("统计复盘数据失败: {}", brief_db_error(&e))
         })?;
     let mut picked = Vec::new();
     for r in rows {
         picked.push(r.map_err(|e| {
             tracing::error!(error = %e, "读取表现最好的文章的一行失败");
-            "统计复盘数据失败".to_string()
+            format!("统计复盘数据失败: {}", brief_db_error(&e))
         })?);
     }
     if picked.is_empty() {
@@ -1371,7 +1506,7 @@ fn top_articles(
         )
         .map_err(|e| {
             tracing::error!(error = %e, "准备统计各文章评论数失败");
-            "统计复盘数据失败".to_string()
+            format!("统计复盘数据失败: {}", brief_db_error(&e))
         })?;
     let crows = cstmt
         .query_map(rusqlite::params![ip_id, from, to], |r| {
@@ -1379,13 +1514,13 @@ fn top_articles(
         })
         .map_err(|e| {
             tracing::error!(error = %e, "统计各文章评论数失败");
-            "统计复盘数据失败".to_string()
+            format!("统计复盘数据失败: {}", brief_db_error(&e))
         })?;
     let mut counts = Vec::new();
     for r in crows {
         counts.push(r.map_err(|e| {
             tracing::error!(error = %e, "读取各文章评论数的一行失败");
-            "统计复盘数据失败".to_string()
+            format!("统计复盘数据失败: {}", brief_db_error(&e))
         })?);
     }
 
@@ -1513,47 +1648,39 @@ pub fn save(
     )
     .map_err(|e| {
         tracing::error!(error = %e, "写入复盘摘要失败");
-        "写入复盘摘要失败".to_string()
+        format!("写入复盘摘要失败: {}", brief_db_error(&e))
     })?;
     get_by_period(conn, ip_id, period)
 }
 
 /// 读某个周期的那一条复盘。
+///
+/// **「没有这一行」与「数据库出错」是两条不同的文案**——
+/// 照 `domain/ip_profile.rs:105-111` 的成例：
+/// 前者是「这个周期还没复盘过」，后者是「数据库正忙」，
+/// 混成一条会把用户带偏。
 fn get_by_period(
     conn: &DbConn,
     ip_id: i64,
     period: &str,
 ) -> Result<FeedbackDigest, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, ip_id, period, summary, directives, top_topics, bad_topics, created_at
-             FROM feedback_digest WHERE ip_id = ?1 AND period = ?2",
-        )
-        .map_err(|e| {
-            tracing::error!(error = %e, "准备读取复盘摘要失败");
-            "读取复盘摘要失败".to_string()
-        })?;
+    let sql = format!(
+        "SELECT {DIGEST_COLUMNS} FROM feedback_digest WHERE ip_id = ?1 AND period = ?2"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| {
+        tracing::error!(error = %e, "准备读取复盘摘要失败");
+        format!("读取复盘摘要失败: {}", brief_db_error(&e))
+    })?;
     let mut rows = stmt
-        .query_map(rusqlite::params![ip_id, period], |row| {
-            Ok(FeedbackDigest {
-                id: row.get(0)?,
-                ip_id: row.get(1)?,
-                period: row.get(2)?,
-                summary: row.get(3)?,
-                directives: row.get(4)?,
-                top_topics: decode_topics(row.get(5)?),
-                bad_topics: decode_topics(row.get(6)?),
-                created_at: row.get(7)?,
-            })
-        })
+        .query_map(rusqlite::params![ip_id, period], row_to_digest)
         .map_err(|e| {
             tracing::error!(error = %e, "读取复盘摘要失败");
-            "读取复盘摘要失败".to_string()
+            format!("读取复盘摘要失败: {}", brief_db_error(&e))
         })?;
     match rows.next() {
         Some(row) => row.map_err(|e| {
             tracing::error!(error = %e, "读取复盘摘要的一行失败");
-            "读取复盘摘要失败".to_string()
+            format!("读取复盘摘要失败: {}", brief_db_error(&e))
         }),
         None => Err("复盘摘要不存在".to_string()),
     }
@@ -1582,37 +1709,25 @@ fn decode_topics(raw: Option<String>) -> Option<Vec<String>> {
 /// **按 `period` 排，不按 `created_at`**：`created_at` 是「这行第一次建的时间」，
 /// 重跑同一个周期时它不动——按它排的话，重跑过的旧周期会排到新周期后面去。
 pub fn list(conn: &DbConn, ip_id: i64, limit: i64) -> Result<Vec<FeedbackDigest>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, ip_id, period, summary, directives, top_topics, bad_topics, created_at
-             FROM feedback_digest WHERE ip_id = ?1 ORDER BY period DESC, id DESC LIMIT ?2",
-        )
-        .map_err(|e| {
-            tracing::error!(error = %e, "准备查询复盘摘要失败");
-            "读取复盘摘要失败".to_string()
-        })?;
+    let sql = format!(
+        "SELECT {DIGEST_COLUMNS} FROM feedback_digest
+         WHERE ip_id = ?1 ORDER BY period DESC, id DESC LIMIT ?2"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| {
+        tracing::error!(error = %e, "准备查询复盘摘要失败");
+        format!("读取复盘摘要失败: {}", brief_db_error(&e))
+    })?;
     let rows = stmt
-        .query_map(rusqlite::params![ip_id, limit], |row| {
-            Ok(FeedbackDigest {
-                id: row.get(0)?,
-                ip_id: row.get(1)?,
-                period: row.get(2)?,
-                summary: row.get(3)?,
-                directives: row.get(4)?,
-                top_topics: decode_topics(row.get(5)?),
-                bad_topics: decode_topics(row.get(6)?),
-                created_at: row.get(7)?,
-            })
-        })
+        .query_map(rusqlite::params![ip_id, limit], row_to_digest)
         .map_err(|e| {
             tracing::error!(error = %e, "查询复盘摘要失败");
-            "读取复盘摘要失败".to_string()
+            format!("读取复盘摘要失败: {}", brief_db_error(&e))
         })?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r.map_err(|e| {
             tracing::error!(error = %e, "读取复盘摘要的一行失败");
-            "读取复盘摘要失败".to_string()
+            format!("读取复盘摘要失败: {}", brief_db_error(&e))
         })?);
     }
     Ok(out)
@@ -1633,13 +1748,13 @@ pub fn latest_directives(conn: &DbConn, ip_id: i64) -> Result<Option<String>, St
         )
         .map_err(|e| {
             tracing::error!(error = %e, "准备查询最新反馈指令失败");
-            "读取复盘摘要失败".to_string()
+            format!("读取复盘摘要失败: {}", brief_db_error(&e))
         })?;
     let mut rows = stmt
         .query_map([ip_id], |row| row.get::<_, String>(0))
         .map_err(|e| {
             tracing::error!(error = %e, "查询最新反馈指令失败");
-            "读取复盘摘要失败".to_string()
+            format!("读取复盘摘要失败: {}", brief_db_error(&e))
         })?;
     match rows.next() {
         Some(row) => Ok(row.ok()),
@@ -1713,7 +1828,6 @@ mod tests {
     use super::*;
 
     use crate::infra::db::DbPool;
-    use crate::models::IpProfile;
 
     fn temp_pool() -> (tempfile::TempDir, DbPool) {
         let dir = tempfile::tempdir().expect("创建临时目录");
@@ -1721,14 +1835,14 @@ mod tests {
         (dir, pool)
     }
 
-    fn seed_ip(pool: &DbPool) -> IpProfile {
-        crate::domain::ip_profile::save(pool, &IpProfile {
-            name: "测试".into(),
-            domain: "技术".into(),
-            persona: "写技术长文的人".into(),
-            ..Default::default()
-        })
-        .expect("建人设")
+    /// 造一个测试人设，返回它的 id。
+    ///
+    /// **造数走 `domain::test_support.rs`**：不调生产函数
+    /// `ip_profile::save`——那是生产路径，将来它一变，
+    /// 这个测试失败的原因就变成「人设保存失败」而不是「复盘行为不对」。
+    fn seed_ip(pool: &DbPool) -> i64 {
+        let c = crate::infra::db::conn(pool).expect("取连接");
+        crate::domain::test_support::insert_ip_profile(&c).expect("插入人设")
     }
 
     /// 造一条「某天发布过、有一组平台数据」的文章。
@@ -1774,13 +1888,13 @@ mod tests {
     #[test]
     fn the_publish_data_inside_the_period_is_counted() {
         let (dir, pool) = temp_pool();
-        let ip = seed_ip(&pool);
+        let ip_id = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
-        seed_publish(&c, ip.id, "甲", "2026-12-20 10:00:00", 100, 10);
-        seed_publish(&c, ip.id, "乙", "2026-12-24 10:00:00", 50, 5);
-        seed_publish(&c, ip.id, "丙", "2026-12-10 10:00:00", 999, 99);
+        seed_publish(&c, ip_id, "甲", "2026-12-20 10:00:00", 100, 10);
+        seed_publish(&c, ip_id, "乙", "2026-12-24 10:00:00", 50, 5);
+        seed_publish(&c, ip_id, "丙", "2026-12-10 10:00:00", 999, 99);
 
-        let stats = collect_stats(&c, ip.id, period_of("2026-12-18~2026-12-24").0, period_of("2026-12-18~2026-12-24").1)
+        let stats = collect_stats(&c, ip_id, period_of("2026-12-18~2026-12-24").0, period_of("2026-12-18~2026-12-24").1)
             .expect("统计");
         assert_eq!(stats.published, 2, "周期外的那篇不该算进来");
         assert_eq!(stats.views, 150);
@@ -1793,12 +1907,12 @@ mod tests {
         // **按整串比较时 `2026-12-24 10:00:00 > '2026-12-24'`**，
         // 区间最后一天会被整段漏掉——这条钉住「按日期部分比较」。
         let (dir, pool) = temp_pool();
-        let ip = seed_ip(&pool);
+        let ip_id = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
-        seed_publish(&c, ip.id, "最后一天", "2026-12-24 23:59:59", 10, 1);
+        seed_publish(&c, ip_id, "最后一天", "2026-12-24 23:59:59", 10, 1);
 
         let (start, end) = period_of("2026-12-18~2026-12-24");
-        let stats = collect_stats(&c, ip.id, start, end).expect("统计");
+        let stats = collect_stats(&c, ip_id, start, end).expect("统计");
         assert_eq!(stats.published, 1, "最后一天那篇必须算进来");
         drop(dir);
     }
@@ -1806,14 +1920,14 @@ mod tests {
     #[test]
     fn a_record_without_a_publish_time_is_not_counted() {
         let (dir, pool) = temp_pool();
-        let ip = seed_ip(&pool);
+        let ip_id = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
-        let aid = crate::domain::test_support::insert_article(&c, ip.id, "不知道哪天发的", "正文")
+        let aid = crate::domain::test_support::insert_article(&c, ip_id, "不知道哪天发的", "正文")
             .expect("建文章");
         crate::domain::test_support::insert_publish_record(&c, aid, "zhihu").expect("建发布记录");
 
         let (start, end) = period_of("2026-12-18~2026-12-24");
-        let stats = collect_stats(&c, ip.id, start, end).expect("统计");
+        let stats = collect_stats(&c, ip_id, start, end).expect("统计");
         assert_eq!(stats.published, 0, "不知道哪天发的，不该算进任何一段周期");
         drop(dir);
     }
@@ -1821,14 +1935,14 @@ mod tests {
     #[test]
     fn the_comments_are_counted_by_their_publish_record() {
         let (dir, pool) = temp_pool();
-        let ip = seed_ip(&pool);
+        let ip_id = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
-        let rid = seed_publish(&c, ip.id, "甲", "2026-12-20 10:00:00", 100, 10);
+        let rid = seed_publish(&c, ip_id, "甲", "2026-12-20 10:00:00", 100, 10);
         crate::domain::test_support::insert_comment(&c, rid, "写得好", Some("positive"), Some("求更新"), Some("干货"))
             .expect("建评论");
 
         let (start, end) = period_of("2026-12-18~2026-12-24");
-        let stats = collect_stats(&c, ip.id, start, end).expect("统计");
+        let stats = collect_stats(&c, ip_id, start, end).expect("统计");
         assert_eq!(stats.comments, 1);
         assert_eq!(stats.sentiments, vec![("positive".to_string(), 1)]);
         assert_eq!(stats.intents, vec![("求更新".to_string(), 1)]);
@@ -1839,10 +1953,10 @@ mod tests {
     #[test]
     fn the_best_articles_are_totalled_per_article() {
         let (dir, pool) = temp_pool();
-        let ip = seed_ip(&pool);
+        let ip_id = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
         // 同一篇文章发在两个平台上：120 + 80 = 200。
-        let aid = crate::domain::test_support::insert_article(&c, ip.id, "两平台", "正文").expect("建文章");
+        let aid = crate::domain::test_support::insert_article(&c, ip_id, "两平台", "正文").expect("建文章");
         for (platform, views) in [("zhihu", 120), ("wechat", 80)] {
             let rid = crate::domain::test_support::insert_publish_record(&c, aid, platform).expect("建发布记录");
             crate::domain::test_support::set_publish_record_published_at(&c, rid, "2026-12-20 10:00:00")
@@ -1850,10 +1964,10 @@ mod tests {
             crate::domain::test_support::set_publish_record_metrics(&c, rid, views, 1, 0, 0, 0)
                 .expect("写平台数据");
         }
-        seed_publish(&c, ip.id, "单平台", "2026-12-20 10:00:00", 150, 1);
+        seed_publish(&c, ip_id, "单平台", "2026-12-20 10:00:00", 150, 1);
 
         let (start, end) = period_of("2026-12-18~2026-12-24");
-        let stats = collect_stats(&c, ip.id, start, end).expect("统计");
+        let stats = collect_stats(&c, ip_id, start, end).expect("统计");
         assert_eq!(stats.top_articles.len(), 2);
         assert_eq!(stats.top_articles[0].title, "两平台");
         assert_eq!(stats.top_articles[0].views, 200, "同一篇文章的多条发布记录要合计");
@@ -1881,7 +1995,7 @@ mod tests {
     #[test]
     fn a_digest_conclusion_can_be_stored_and_read_back() {
         let (dir, pool) = temp_pool();
-        let ip = seed_ip(&pool);
+        let ip_id = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
         let content = DigestContent {
             summary: "整体还行".into(),
@@ -1889,7 +2003,7 @@ mod tests {
             top_topics: vec!["反例".into()],
             bad_topics: vec!["口号".into()],
         };
-        let saved = save(&c, ip.id, "2026-12-18~2026-12-24", &content).expect("存");
+        let saved = save(&c, ip_id, "2026-12-18~2026-12-24", &content).expect("存");
         assert_eq!(saved.summary, "整体还行");
         assert_eq!(saved.top_topics, Some(vec!["反例".to_string()]));
         assert_eq!(saved.bad_topics, Some(vec!["口号".to_string()]));
@@ -1900,11 +2014,11 @@ mod tests {
     #[test]
     fn re_running_the_same_period_overwrites_the_row() {
         let (dir, pool) = temp_pool();
-        let ip = seed_ip(&pool);
+        let ip_id = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
         let first = save(
             &c,
-            ip.id,
+            ip_id,
             "2026-12-18~2026-12-24",
             &DigestContent {
                 summary: "第一版".into(),
@@ -1916,7 +2030,7 @@ mod tests {
         .expect("存");
         let second = save(
             &c,
-            ip.id,
+            ip_id,
             "2026-12-18~2026-12-24",
             &DigestContent {
                 summary: "第二版".into(),
@@ -1928,7 +2042,7 @@ mod tests {
         .expect("存");
         assert_eq!(first.id, second.id, "同一个周期重跑要落在同一行");
         assert_eq!(second.summary, "第二版");
-        let all = list(&c, ip.id, 10).expect("列");
+        let all = list(&c, ip_id, 10).expect("列");
         assert_eq!(all.len(), 1, "重跑不该多出一行");
         drop(dir);
     }
@@ -1936,12 +2050,12 @@ mod tests {
     #[test]
     fn the_list_is_ordered_by_period_descending() {
         let (dir, pool) = temp_pool();
-        let ip = seed_ip(&pool);
+        let ip_id = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
         for p in ["2026-12-01~2026-12-07", "2026-12-18~2026-12-24"] {
             save(
                 &c,
-                ip.id,
+                ip_id,
                 p,
                 &DigestContent {
                     summary: "结论".into(),
@@ -1952,7 +2066,7 @@ mod tests {
             )
             .expect("存");
         }
-        let all = list(&c, ip.id, 10).expect("列");
+        let all = list(&c, ip_id, 10).expect("列");
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].period, "2026-12-18~2026-12-24", "最近的周期要排在前面");
         drop(dir);
@@ -1961,16 +2075,16 @@ mod tests {
     #[test]
     fn the_latest_directives_come_from_the_most_recent_period() {
         let (dir, pool) = temp_pool();
-        let ip = seed_ip(&pool);
+        let ip_id = seed_ip(&pool);
         let c = crate::infra::db::conn(&pool).expect("取连接");
-        assert!(latest_directives(&c, ip.id).expect("读").is_none(), "没有复盘时是「没有」，不是错误");
+        assert!(latest_directives(&c, ip_id).expect("读").is_none(), "没有复盘时是「没有」，不是错误");
         for (p, d) in [
             ("2026-12-01~2026-12-07", "老指令"),
             ("2026-12-18~2026-12-24", "新指令"),
         ] {
             save(
                 &c,
-                ip.id,
+                ip_id,
                 p,
                 &DigestContent {
                     summary: "结论".into(),
@@ -1982,7 +2096,7 @@ mod tests {
             .expect("存");
         }
         assert_eq!(
-            latest_directives(&c, ip.id).expect("读").as_deref(),
+            latest_directives(&c, ip_id).expect("读").as_deref(),
             Some("新指令")
         );
         drop(dir);
@@ -2015,6 +2129,131 @@ mod tests {
         assert!(req.user.contains("positive：5 条"), "提示词要带上标签分布");
         assert!(req.user.contains("甲"), "提示词要带上表现最好的文章");
         assert!(req.user.contains("只输出一个 JSON 对象"), "提示词要说明输出格式");
+    }
+
+    #[test]
+    fn a_missing_digest_says_so_in_chinese() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let err = get_by_period(&c, ip_id, "2026-12-18~2026-12-24").expect_err("应该报错");
+        assert!(err.contains("复盘摘要不存在"), "实际: {err}");
+        drop(dir);
+    }
+
+    #[test]
+    fn a_digest_with_a_broken_topic_list_is_still_readable() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let id = crate::domain::test_support::insert_feedback_digest(
+            &c,
+            ip_id,
+            "2026-12-18~2026-12-24",
+            "结论",
+            "指令",
+        )
+        .expect("建复盘摘要");
+        crate::domain::test_support::set_feedback_digest_topics(&c, id, "{坏掉的")
+            .expect("写坏话题列表");
+        let d = get_by_period(&c, ip_id, "2026-12-18~2026-12-24").expect("读");
+        assert!(
+            d.top_topics.is_none(),
+            "话题列表坏了一列，不该让整条复盘摘要打不开"
+        );
+        assert_eq!(d.summary, "结论", "坏的是话题列表，不是整条摘要");
+        drop(dir);
+    }
+
+    #[test]
+    fn the_empty_items_in_a_topic_list_are_dropped() {
+        let raw = r#"{"summary": "整体还行", "directives": "多用反例", "topTopics": ["  反例  ", "   ", ""], "badTopics": []}"#;
+        let out = parse_content(raw).expect("解析");
+        assert_eq!(
+            out.top_topics,
+            vec!["反例".to_string()],
+            "空项与首尾空格都要清掉"
+        );
+    }
+
+    #[test]
+    fn the_label_distribution_is_ordered_by_count() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let rid = seed_publish(&c, ip_id, "甲", "2026-12-20 10:00:00", 100, 10);
+        crate::domain::test_support::insert_comment(
+            &c,
+            rid,
+            "第一条",
+            Some("positive"),
+            Some("求更新"),
+            Some("干货"),
+        )
+        .expect("建评论");
+        crate::domain::test_support::insert_comment(
+            &c,
+            rid,
+            "第二条",
+            Some("positive"),
+            Some("求更新"),
+            Some("干货"),
+        )
+        .expect("建评论");
+        crate::domain::test_support::insert_comment(
+            &c,
+            rid,
+            "第三条",
+            Some("negative"),
+            Some("求纠错"),
+            Some("吐槽"),
+        )
+        .expect("建评论");
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let stats = collect_stats(&c, ip_id, start, end).expect("统计");
+        assert_eq!(stats.sentiments.len(), 2);
+        assert_eq!(stats.sentiments[0].0, "positive", "条数多的要排在前面");
+        assert_eq!(stats.sentiments[0].1, 2);
+        assert_eq!(stats.sentiments[1].0, "negative");
+        drop(dir);
+    }
+
+    #[test]
+    fn a_digest_with_empty_directives_is_not_the_latest_one() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        save(
+            &c,
+            ip_id,
+            "2026-12-01~2026-12-07",
+            &DigestContent {
+                summary: "旧结论".into(),
+                directives: "老指令".into(),
+                top_topics: vec![],
+                bad_topics: vec![],
+            },
+        )
+        .expect("存");
+        save(
+            &c,
+            ip_id,
+            "2026-12-18~2026-12-24",
+            &DigestContent {
+                summary: "新结论".into(),
+                directives: "   ".into(),
+                top_topics: vec![],
+                bad_topics: vec![],
+            },
+        )
+        .expect("存");
+        assert_eq!(
+            latest_directives(&c, ip_id).expect("读").as_deref(),
+            Some("老指令"),
+            "空的反馈指令不该被当成「最新指令」"
+        );
+        drop(dir);
     }
 }
 ```
@@ -2086,6 +2325,23 @@ pub fn insert_feedback_digest(
     .map_err(|e| fail(&e, "插入测试复盘摘要失败"))?;
     Ok(conn.last_insert_rowid())
 }
+
+/// 给一条复盘摘要写话题列表（造「这一列是坏的」）。
+///
+/// **坏话题列表不该让整条摘要打不开**——那是模型生成的内容，
+/// 坏了一列就当它没有。
+pub fn set_feedback_digest_topics(
+    conn: &rusqlite::Connection,
+    id: i64,
+    topics: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE feedback_digest SET top_topics = ?1 WHERE id = ?2",
+        params![topics, id],
+    )
+    .map_err(|e| fail(&e, "改测试复盘摘要话题失败"))?;
+    Ok(())
+}
 ```
 
 - [ ] **Step 5：跑测试**
@@ -2095,9 +2351,9 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cd src-tauri && cargo test -j 1 feedback
 ```
 
-期望：14 条用例全绿。
+期望：19 条用例全绿。
 
-- [ ] **Step 6：变异验证（一条用例一处，共 14 处）**
+- [ ] **Step 6：变异验证（一条用例一处，共 19 处）**
 
 流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 feedback` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
@@ -2110,7 +2366,7 @@ cd src-tauri && cargo test -j 1 feedback
 | 3 | `the_publish_data_inside_the_period_is_counted` | 总量 SQL 里的 `COALESCE(SUM(pr.views), 0)` → `COALESCE(SUM(pr.likes), 0)` |
 | 4 | `an_article_on_the_last_day_of_the_period_is_not_missed` | 总量 SQL 里的 `substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3` → `pr.published_at BETWEEN ?2 AND ?3` |
 | 5 | `a_record_without_a_publish_time_is_not_counted` | 总量 SQL 里删掉 `AND pr.published_at IS NOT NULL` |
-| 6 | `the_comments_are_counted_by_their_publish_record` | `SENTIMENT_SQL` 里的 `c.sentiment` → `c.topic` |
+| 6 | `the_comments_are_counted_by_their_publish_record` | `SENTIMENT_SQL` 里的 `c.sentiment` → `c.intent`（两处都改：`SELECT` 与 `GROUP BY`） |
 | 7 | `the_best_articles_are_totalled_per_article` | `top_articles` 里的 `COALESCE(SUM(pr.views), 0)` → `MAX(pr.views)` |
 | 8 | `the_conclusion_given_by_the_model_is_parsed` | 删掉 `RawDigest` 上的 `#[serde(rename_all = "camelCase")]` |
 | 9 | `a_conclusion_without_the_essentials_is_refused` | `parse_content` 里的 `if summary.is_empty() || directives.is_empty()` → `if false` |
@@ -2119,6 +2375,11 @@ cd src-tauri && cargo test -j 1 feedback
 | 12 | `the_list_is_ordered_by_period_descending` | `list` 里的 `ORDER BY period DESC, id DESC` → `ORDER BY period ASC, id ASC` |
 | 13 | `the_latest_directives_come_from_the_most_recent_period` | `latest_directives` 里的 `ORDER BY period DESC, id DESC` → `ORDER BY period ASC, id ASC` |
 | 14 | `the_prompt_carries_the_figures` | `build_request` 里的 `"发布条数：{}\n"` → `"发布量：{}\n"` |
+| 15 | `a_missing_digest_says_so_in_chinese` | 删掉 `get_by_period` 里 `None => Err("复盘摘要不存在".to_string())` 这一支（让「没有这一行」也落进 `brief_db_error`，文案变成「记录不存在」） |
+| 16 | `a_digest_with_a_broken_topic_list_is_still_readable` | `decode_topics` 里的 `Ok(v) => Some(v)` → `Ok(v) => Some(Vec::new())` |
+| 17 | `the_empty_items_in_a_topic_list_are_dropped` | 删掉 `clean_list` 里的 `.filter(\|s\| !s.is_empty())` |
+| 18 | `the_label_distribution_is_ordered_by_count` | `label_distribution` 里的 `out.sort_by(\|a, b\| b.1.cmp(&a.1))` → `out.sort_by(\|a, b\| a.1.cmp(&b.1))` |
+| 19 | `a_digest_with_empty_directives_is_not_the_latest_one` | 删掉 `latest_directives` SQL 里的 `AND trim(directives) <> ''` |
 
 **第 3 条与第 4 条为什么不是同一处**：第 3 条钉「**周期外的记录不算进来**」，
 第 4 条钉「**周期最后一天算进来**」——两件不同的事，各有各的坑
@@ -2128,6 +2389,21 @@ cd src-tauri && cargo test -j 1 feedback
 一处是「列出来的顺序」，一处是「取到的指令是哪一条」。
 
 还原都用 `cp`（**不许 `cp -p`**），还原后 `cmp` 逐字节比对，再跑一遍确认全绿。
+
+**第 15–19 条为什么必须加**：写完第一版之后逐条核过，
+发现**有 5 处「改坏生产代码、14 条用例照样全绿」的洞**——
+也就是「断言了但抓不住」的存活变异：
+
+- `get_by_period` 的「没有这一行」与「数据库出错」两条文案没分开
+  （数据库正忙时用户以为自己的复盘被删了）；
+- `decode_topics` 的「坏了一列就当它没有」这个约定没钉住；
+- `clean_list` 的「空项与首尾空格都清掉」没钉住；
+- `label_distribution` 的「条数多的排前面」没钉住
+  （模型先看到最常见的那种反馈——顺序错了结论就歪了）；
+- `latest_directives` 的「空的反馈指令不算数」没钉住
+  （空白指令会被当成「最新指令」塞进下一轮提示词）。
+
+**「变异了但没被抓住」等于没做变异验证**——第 15–19 条就是为了把这五个洞堵上。
 
 - [ ] **Step 7：提交**
 
