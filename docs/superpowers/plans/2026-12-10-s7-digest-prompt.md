@@ -3163,9 +3163,9 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cd src-tauri && cargo test -j 1 feedback
 ```
 
-期望：38 条用例全绿。
+期望：41 条用例全绿。
 
-- [ ] **Step 6：变异验证（一条用例一处，共 50 处）**
+- [ ] **Step 6：变异验证（一条用例一处，共 57 处）**
 
 流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 feedback` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
@@ -3223,6 +3223,13 @@ cd src-tauri && cargo test -j 1 feedback
 | 48 | `a_period_with_a_short_year_is_refused` | `is_canonical_date` 里的 `year.len() == 4` → `year.len() <= 4` |
 | 49 | `a_period_with_a_short_month_or_day_is_refused` | `is_canonical_date` 里的 `month.len() == 2 && day.len() == 2` → `month.len() <= 2 && day.len() <= 2` |
 | 50 | `a_period_text_is_written_in_the_canonical_form` | `format_period` 里的 `format!("{start}~{end}")` → `format!("{start} ~ {end}")` |
+| 51 | `the_period_is_normalized_on_the_way_in_and_out` | `save` 里的 `let period = format_period(start, end);` → `let period = format_period(start, end).replace('~', " ~ ");`（**存进去的成了带空格的文本**，不是「删掉那两行」——删掉会让 `period` 变回 `&str`，`&period` 成了 `&&str`，编不过，测的是类型不是行为） |
+| 52 | `the_period_is_normalized_on_the_way_in_and_out` | `get_by_period` 里的 `let period = format_period(start, end);` → `let period = format_period(start, end).replace('~', " ~ ");`（**查的时候用的键跟存的不一样**） |
+| 53 | `a_period_with_spaces_around_the_dates_is_accepted` | `parse_period` 里的 `let from = from.trim();` → **删掉这一行** |
+| 54 | `a_period_with_spaces_around_the_dates_is_accepted` | `parse_period` 里的 `let to = to.trim();` → **删掉这一行** |
+| 55 | `two_articles_with_the_same_title_are_not_merged` | `top_articles` 里的 `GROUP BY a.id, a.title` → `GROUP BY a.title` |
+| 56 | `a_period_with_a_short_year_is_refused` | `is_canonical_date` 里的 `year.len() == 4` → `year.len() >= 3`（**第 48 条钉的是两位，三位没人盯**） |
+| 57 | `the_conclusion_given_by_the_model_is_parsed` | `parse_content` 里的 `let summary = parsed.summary.trim().to_string();` → `let summary = parsed.summary.clone();` |
 
 **第 34～50 条是哪来的**：
 
@@ -3416,10 +3423,13 @@ Rust 那边按文章去配对时只会拿到第一条的 1 条，断言里的 2 
 >    而默认周期是「最近 7 天含今天」，**起始日就是窗口第一天**：
 >    那一行改错了，窗口的第一天会整段消失。
 > 3. **「拆两条 SQL 是为了不让浏览量被 JOIN 放大」这个理由没人守**。
->    所有造了评论的用例里，**每条发布记录恰好挂 1 条评论**——
->    JOIN 不复制行，浏览量不变。
->    唯一一条「一条记录挂 3 条评论」的用例
->    （`the_label_distribution_is_ordered_by_count`）**一句 views 都没断言**。
+>    造了评论的用例里**有**挂 2~3 条评论的发布记录
+>    （`the_label_distribution_is_ordered_by_count` 那条挂了 3 条），
+>    但**没有一条断言过那些记录的阅读合计**——
+>    所以「把评论 JOIN 进主查询」算出来的浏览量没人看见。
+>    （**第五轮订正**：这里原来写的是「每条发布记录恰好挂 1 条评论」，
+>    那句话不成立——`the_label_distribution_is_ordered_by_count`
+>    给同一条记录挂了 3 条评论。）
 >
 > 外加两条 🟡：
 >
@@ -3885,6 +3895,262 @@ Rust 那边按文章去配对时只会拿到第一条的 1 条，断言里的 2 
 >     // **周期归一化**：写进提示词的与存进库的都用规范文本。
 >     let period = feedback::format_period(start, end);
 > ```
+
+**第五轮整改（代码质量审查挑出来的，写代码之前先改好）**：
+
+> **为什么要再开一轮**：代码质量审查独立挑出**一条假注释**与**四条存活变异**。
+> 第四轮补的是「周期的时间边界」，
+> 这一轮补的是**「归一化没人守」**与**「分组键少一列没人守」**——
+> 形状一模一样：**实现了，但没有任何一条用例会因为它坏掉而变红**。
+>
+> **一条假注释**（`a_record_with_many_comments_does_not_inflate_the_views` 开头）：
+> 原文写「旧用例里每条发布记录恰好挂 1 条评论」——
+> **这句是假的**：`the_label_distribution_is_ordered_by_count`
+> 给**同一条**发布记录挂了 **3 条**评论，
+> `the_label_distribution_breaks_ties_by_label` 挂了 **2 条**。
+> 结论没错，理由错了：**没有任何一条旧用例断言过那些记录的阅读合计**
+> （那两条只断言了标签分布，一条 views 都没碰），
+> 所以「把评论 JOIN 进主查询」算出来的浏览量没人看见。
+> （**第四轮整改说明里的第 3 条把这句话也写错了，一并订正。**）
+>
+> **四条存活变异**：
+>
+> 1. **`save` 里的周期归一化删掉** → 38 条用例**全绿**。
+> 2. **`get_by_period` 里的周期归一化删掉** → **全绿**。
+> 3. **`parse_period` 里的 `from.trim()` / `to.trim()` 删掉** → **全绿**。
+> 4. **`top_articles` 的 `GROUP BY a.id, a.title` → `GROUP BY a.title`** → **全绿**。
+>
+> **为什么全是绿的**：
+>
+> - 38 条用例里的周期字面量**全是规范文本**
+>   （`2026-12-18~2026-12-24` 那一串），
+>   归一化在这些用例里是**恒等变换**——删掉它，行为一模一样。
+>   而 `parse_period` **明确接受**两边的空格
+>   （`" 2026-12-18 ~ 2026-12-24 "` 现在能解析），
+>   所以归一化**是可观察的**——只是没人看。
+>   真删了 `save` 里的归一化还会出事：
+>   存的是 `" 2026-12-18 ~ 2026-12-24 "`，
+>   `save` 末尾自己用归一化后的键去读，**读不到自己刚写的那一行**
+>   ——`save` 明明 INSERT 成功了，却返回「复盘摘要不存在」。
+> - **没有任何一条用例造过同标题的两篇文章**：
+>   `top_articles` 的分组键少写一个 `a.id`，
+>   两篇同标题的文章会被并成一行，阅读数被加起来
+>   （100 + 50 → 150），「表现最好的文章」列表里凭空少一条。
+>
+> **第五轮要改的生产代码（照抄，注释也要抄）**：
+>
+> **① 订正那条假注释**（`a_record_with_many_comments_does_not_inflate_the_views` 开头三行，
+> 换成下面这四行——**只改注释，不改断言**）：
+>
+> ```rust
+>         // **「拆成两条 SQL 是为了不让浏览量被 JOIN 放大」这个理由得有人守**。
+>         // 旧用例里**确实有**挂 2~3 条评论的发布记录
+>         // （`the_label_distribution_is_ordered_by_count` 那条挂了 3 条），
+>         // 但**没有一条断言过那些记录的阅读合计**——
+>         // 所以「把评论 JOIN 进主查询」算出来的浏览量没人看见。
+>         // 这条用例挂 3 条评论**并且断言阅读是 100**：
+>         // JOIN 之后那条记录变成 3 行，阅读会翻成 300。
+> ```
+>
+> **② `save` 的函数文档写明「周期不合法直接报错、一条都不写」**
+> （第四轮起 `save` 不再只是「归一化」，它还会**拒绝**不合法的周期；
+> 函数文档一个字没提，行为变了文档没变）：
+>
+> ```rust
+> /// 把复盘结论写进库（**同一个周期重跑就覆盖**）。
+> ///
+> /// **周期先归一化**：调用方给的文本两边的空格会被去掉，
+> /// 存进库的是规范文本（`起始日~结束日`）。
+> /// **周期不合法就直接报错、一条都不写**——
+> /// 免得库里落下一条永远查不回来的摘要。
+> ///
+> /// **`created_at` 不动**：它是「这行第一次建的时间」，不是「最后一次复盘的时间」。
+> /// `feedback_digest` **没有 `updated_at` 列**——加一列要写迁移 006，
+> /// **本切片不做**（登记成推迟项）。
+> ```
+>
+> **③ 两条注释里的「五条 SQL」改成「七条 SQL」**
+> （**带日期条件的 SQL 一共七条**：总量、评论条数、三组标签
+> ——**那是三个独立常量**——各文章评论数、表现最好的文章；
+> 按「五条」去看会漏改三处）：
+>
+> ```rust
+>         // **给乙挂一条评论**：一条评论都不造的话，
+>         // 评论条数那条 SQL 与三组标签分布 SQL 的 `a.ip_id = ?1` 摘掉后
+>         // **一个字节都不会变**——跨人设隔离就只覆盖了 7 条 SQL 里的 2 条。
+> ```
+>
+> ```rust
+>         // **周期外的数据在每一条 SQL 上都要被排除**：
+>         // 总量、评论条数、三组标签（**三个独立常量**）、各文章评论数、表现最好的文章——
+>         // **七个 SQL 各有自己的日期条件**，少写一条就漏。
+>         // **旧用例只盯住了总量那一条**：它造了周期外的「丙」（阅读 999），
+>         // 却一句都没提 `top_articles`。
+> ```
+>
+> **第五轮新增与加强的用例**：
+>
+> | 用例 | 状态 | 钉住什么 |
+> |---|---|---|
+> | `the_period_is_normalized_on_the_way_in_and_out` | **新增** | `save` 与 `get_by_period` 的归一化（第 51、52 条） |
+> | `a_period_with_spaces_around_the_dates_is_accepted` | **新增** | `parse_period` 的两处 `trim()`（第 53、54 条） |
+> | `two_articles_with_the_same_title_are_not_merged` | **新增** | `GROUP BY a.id, a.title`（第 55 条） |
+> | `a_period_with_a_short_year_is_refused` | **加强** | 三位年份（第 56 条） |
+> | `the_conclusion_given_by_the_model_is_parsed` | **加强** | `summary.trim()`（第 57 条） |
+>
+> **新用例的完整代码（照抄）**：
+>
+> ```rust
+>     #[test]
+>     fn the_period_is_normalized_on_the_way_in_and_out() {
+>         // **归一化不是装饰**：存进去的与查出来的必须是同一份文本，
+>         // 否则同一段日期会落成两种写法——
+>         // 存的是「2026-12-18 ~ 2026-12-24」，
+>         // 查的是「2026-12-18~2026-12-24」，于是「刚复盘完却查不到」。
+>         // **喂带空格的周期**：`parse_period` 接受首尾空格，
+>         // 存进库的必须是规范文本。
+>         let (dir, pool) = temp_pool();
+>         let ip_id = seed_ip(&pool);
+>         let c = crate::infra::db::conn(&pool).expect("取连接");
+>         let content = DigestContent {
+>             summary: "整体还行".into(),
+>             directives: "多用反例".into(),
+>             top_topics: vec!["反例".into()],
+>             bad_topics: vec!["口号".into()],
+>         };
+>         let saved = save(&c, ip_id, " 2026-12-18 ~ 2026-12-24 ", &content).expect("存");
+>         assert_eq!(
+>             saved.period, "2026-12-18~2026-12-24",
+>             "存进去的必须是规范文本"
+>         );
+>         // **查的时候也要走同一套归一化**：调用方给的文本同样带空格，
+>         // 查到的是同一行。
+>         let read = get_by_period(&c, ip_id, " 2026-12-18 ~ 2026-12-24 ").expect("读");
+>         assert_eq!(read.id, saved.id, "查的时候也要走同一套归一化");
+>         assert_eq!(read.period, "2026-12-18~2026-12-24");
+>         drop(dir);
+>     }
+> ```
+>
+> ```rust
+>     #[test]
+>     fn a_period_with_spaces_around_the_dates_is_accepted() {
+>         // **周期文本的两边可以有空格**：`parse_period` 先整体 trim，
+>         // 再把 `~` 两边各 trim 一次——
+>         // 「 2026-12-18 ~ 2026-12-24 」这种写法不该被拒。
+>         let (start, end) = parse_period(" 2026-12-18 ~ 2026-12-24 ").expect("应该接受");
+>         assert_eq!(
+>             start,
+>             NaiveDate::from_ymd_opt(2026, 12, 18).expect("起始日"),
+>             "起始日"
+>         );
+>         assert_eq!(
+>             end,
+>             NaiveDate::from_ymd_opt(2026, 12, 24).expect("结束日"),
+>             "结束日"
+>         );
+>     }
+> ```
+>
+> ```rust
+>     #[test]
+>     fn two_articles_with_the_same_title_are_not_merged() {
+>         // **同标题的两篇文章是两篇文章**：标题会重复，id 不会。
+>         // `top_articles` 的 `GROUP BY a.id, a.title` 少写一个 `a.id`，
+>         // 两篇就被并成一行，阅读数被加起来——
+>         // 那是「表现最好的文章」列表里凭空少一条。
+>         let (dir, pool) = temp_pool();
+>         let ip_id = seed_ip(&pool);
+>         let c = crate::infra::db::conn(&pool).expect("取连接");
+>         // **同标题、不同阅读**：并成一条的话阅读会变成 150。
+>         seed_publish(&c, ip_id, "同一个标题", "2026-12-20 10:00:00", 100, 10);
+>         seed_publish(&c, ip_id, "同一个标题", "2026-12-20 10:00:00", 50, 5);
+>
+>         let (start, end) = period_of("2026-12-18~2026-12-24");
+>         let stats = collect_stats(&c, ip_id, start, end).expect("统计");
+>         assert_eq!(stats.published, 2, "两篇文章就是两条发布记录");
+>         assert_eq!(stats.top_articles.len(), 2, "同标题的两篇不能被并成一条");
+>         // **阅读要分开**：并成一条的话这里是 150。
+>         let mut views: Vec<i64> = stats.top_articles.iter().map(|a| a.views).collect();
+>         views.sort_unstable();
+>         assert_eq!(views, vec![50, 100], "同标题的两篇的阅读要分开算");
+>         drop(dir);
+>     }
+> ```
+>
+> **两条加强的用例（照抄替换）**：
+>
+> `a_period_with_a_short_year_is_refused`——**三位年份也没人钉**
+> （第 48 条只钉了「两位」）：
+>
+> ```rust
+>     #[test]
+>     fn a_period_with_a_short_year_is_refused() {
+>         // **两位**：chrono's `%Y` 照单全收，会被当成公元 26 年。
+>         let err = parse_period("2026-12-18~26-12-24").expect_err("应该报错");
+>         assert!(err.contains("结束日期不对"), "实际: {err}");
+>         // **三位**：同理，公元 126 年也是「存在的日子」。
+>         let err = parse_period("2026-12-18~126-12-24").expect_err("应该报错");
+>         assert!(err.contains("结束日期不对"), "实际: {err}");
+>     }
+> ```
+>
+> `the_conclusion_given_by_the_model_is_parsed`——**`summary` 的 `trim()` 没人钉**
+> （`directives` 的 trim 被「空就报错」那条间接钉住了，`summary` 没有）：
+>
+> ```rust
+>     #[test]
+>     fn the_conclusion_given_by_the_model_is_parsed() {
+>         let raw = "```json\n{\"summary\": \"  整体还行  \", \"directives\": \"多用反例\", \"topTopics\": [\"反例\"], \"badTopics\": []}\n```";
+>         let out = parse_content(raw).expect("解析");
+>         assert_eq!(out.summary, "整体还行", "摘要的首尾空格要去掉");
+>         assert_eq!(out.directives, "多用反例");
+>         assert_eq!(out.top_topics, vec!["反例".to_string()]);
+>         assert!(out.bad_topics.is_empty());
+>     }
+> ```
+>
+> **第五轮新增的变异（接在第 50 条后面，一共 7 条）**：
+>
+> | 序 | 钉住的用例 | 怎么改坏 |
+> |---|---|---|
+> | 51 | `the_period_is_normalized_on_the_way_in_and_out` | `save` 里的 `let period = format_period(start, end);` → `let period = format_period(start, end).replace('~', " ~ ");`（**存进去的成了带空格的文本**，`save` 末尾自己读回来就查不到） |
+> | 52 | `the_period_is_normalized_on_the_way_in_and_out` | `get_by_period` 里的 `let period = format_period(start, end);` → `let period = format_period(start, end).replace('~', " ~ ");`（**查的时候用的键跟存的不一样**） |
+> | 53 | `a_period_with_spaces_around_the_dates_is_accepted` | `parse_period` 里的 `let from = from.trim();` → **删掉这一行** |
+> | 54 | `a_period_with_spaces_around_the_dates_is_accepted` | `parse_period` 里的 `let to = to.trim();` → **删掉这一行** |
+> | 55 | `two_articles_with_the_same_title_are_not_merged` | `top_articles` 里的 `GROUP BY a.id, a.title` → `GROUP BY a.title` |
+> | 56 | `a_period_with_a_short_year_is_refused` | `is_canonical_date` 里的 `year.len() == 4` → `year.len() >= 3`（**第 48 条钉的是两位，三位没人盯**） |
+> | 57 | `the_conclusion_given_by_the_model_is_parsed` | `parse_content` 里的 `let summary = parsed.summary.trim().to_string();` → `let summary = parsed.summary.clone();` |
+>
+> **第 51、52 条为什么用 `.replace('~', " ~ ")` 而不是「删掉那两行」**：
+> 删掉那两行会让 `period` 从 `String` 变回 `&str`，
+> 后面 `&period` 就成了 `&&str`，**编不过**——
+> 那测的是「类型对不对」，不是「归一化有没有做」。
+> `.replace` 改的是**行为**（存进去的文本不是规范文本），
+> 类型不变，才是「归一化被改坏」的真变异。
+>
+> **用例从 38 条变 41 条，变异从 50 处变 57 处。**
+>
+> **第五轮推迟的（登记进切片的推迟项，不在本轮做）**：
+>
+> - 错误文案只说「年份四位，月份与日期各两位」，
+>   但分隔符写错（`2026/12/18`）时也报这一条——文案没覆盖分隔符。
+> - `build_request` 的「（无）」分支（空话题列表、空分布）没有用例。
+> - `AND pr.published_at IS NOT NULL` 只写在总量 SQL 里，
+>   另外六条没有——七处写法不一致，且这一句在语义上是冗余的
+>   （`substr(NULL, 1, 10)` 是 NULL，WHERE 本来就不收）。
+> - 两条旧用例与新用例重复
+>   （`the_publish_data_inside_the_period_is_counted` 的断言值与
+>   `the_data_outside_the_period_is_left_out` 一模一样；
+>   `an_article_on_the_last_day_of_the_period_is_not_missed` 的「最后一天」
+>   已被 `the_first_day_of_the_period_is_inside_it` 覆盖）。
+> - `collect_stats(&c, ip_id, period_of("...").0, period_of("...").1)`
+>   把 `period_of` 调了两次，与全文件其余二十多处写法不一致。
+> - `domain/ip_profile.rs:105-111` 的行号引用实际在 110-113 行。
+> - `label_distribution` 的文档说「列名要拼进 SQL，所以不许拿外部字符串往里塞」，
+>   但这个函数**不做任何拼接**——三个常量里的列名是写死的。
+> - 标签 SQL 的 `ORDER BY COUNT(*) DESC, c.xxx ASC` 去掉 `, c.xxx ASC` 之后
+>   SQLite 的输出顺序未指定，那条用例**可能照样绿**——没法确认。
 
 - [ ] **Step 7：提交**
 
