@@ -85,6 +85,13 @@ fn is_canonical_date(text: &str) -> bool {
 ///
 /// **日期必须定宽**（年份四位、月份与日期各两位）——
 /// 理由见 [`is_canonical_date`]。
+///
+/// **日期的两种坏法，文案要分开**：
+/// - **格式不对**（位宽不对，如 `2026-1-2`）→ 说「请写成 2026-12-18 这样的格式」；
+/// - **日子不存在**（位宽对、但那天不存在，如 `2026-02-30`）→ 说「不存在」。
+///
+/// **分成两句不是为了啰嗦**：共用一句的话，
+/// **把两条路的文案对调，用户就会收到「格式不对」去改一个格式没问题的日期**。
 pub fn parse_period(period: &str) -> Result<(NaiveDate, NaiveDate), String> {
     // **整体先 trim 一次**——其实**是冗余的**：`~` 两边各 trim 一次已经吃干净了，
     // 删掉它行为不变（等价变异，没有用例会红）。
@@ -102,9 +109,9 @@ pub fn parse_period(period: &str) -> Result<(NaiveDate, NaiveDate), String> {
         return Err("复盘周期的结束日期不对: 请写成 2026-12-24 这样的格式（年份四位，月份与日期各两位）".to_string());
     }
     let start = NaiveDate::parse_from_str(from, "%Y-%m-%d")
-        .map_err(|_| "复盘周期的起始日期不对: 请写成 2026-12-18 这样的格式".to_string())?;
+        .map_err(|_| format!("复盘周期的起始日期不存在: {from} 不是一个存在的日子"))?;
     let end = NaiveDate::parse_from_str(to, "%Y-%m-%d")
-        .map_err(|_| "复盘周期的结束日期不对: 请写成 2026-12-24 这样的格式".to_string())?;
+        .map_err(|_| format!("复盘周期的结束日期不存在: {to} 不是一个存在的日子"))?;
     if start > end {
         return Err("复盘周期的起始日期不能晚于结束日期".to_string());
     }
@@ -859,14 +866,16 @@ mod tests {
             bad_topics: vec!["口号".into()],
         };
         // **少了 `~`**：不是「起始日~结束日」的形状。
-        let err = save(&c, ip_id, "2026-12-18", &content).expect_err("周期不合法应该报错");
-        assert!(err.contains("复盘周期的格式不对"), "实际: {err}");
-        // **一条都不写**：库里还是空的。
+        let result = save(&c, ip_id, "2026-12-18", &content);
+        // **先验行为，再验文案**：行为坏掉时，
+        // 先看到的是「写进去了」这条，而不是被一句文案挡住。
         let all = list(&c, ip_id, Some(10)).expect("列复盘");
         assert!(
             all.is_empty(),
             "周期不合法时不该写进库，实际写进去了: {all:?}"
         );
+        let err = result.expect_err("周期不合法应该报错");
+        assert!(err.contains("复盘周期的格式不对"), "实际: {err}");
         drop(dir);
     }
 
@@ -1062,6 +1071,56 @@ mod tests {
     }
 
     #[test]
+    fn the_order_is_by_the_start_date_and_then_by_the_end_date() {
+        // **周期排序按 `period` 的字典序**：起始日先比，起始日一样时结束日再比。
+        //
+        // **两句话都要钉住**：模块文档写着
+        // 「结束日只在两段周期的起始日相同时才参与比较」——
+        // 「起始日不同时结束日不参与」与「起始日相同时结束日参与」是两句话，
+        // 只测一句的话，另一句没人管。
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        // **插入顺序是有意的**：D 先于 C 插入。
+        // D 与 C 的起始日一样、结束日不同——
+        // **只有真按结束日排，D 才在 C 前面**；
+        // 一旦排序退化成「只按起始日排」，并列时就会落成「后插入的在前」，
+        // 顺序反过来，本用例变红。
+        for p in [
+            "2026-12-01~2026-12-31", // 起始日最早，结束日最晚
+            "2026-12-02~2026-12-03", // 起始日比上面晚，结束日比上面早
+            "2026-12-10~2026-12-20", // 与下一条起始日相同，结束日更晚
+            "2026-12-10~2026-12-12", // 与上一条起始日相同，结束日更早
+        ] {
+            save(
+                &c,
+                ip_id,
+                p,
+                &DigestContent {
+                    summary: "结论".into(),
+                    directives: "指令".into(),
+                    top_topics: vec![],
+                    bad_topics: vec![],
+                },
+            )
+            .expect("存");
+        }
+        let all = list(&c, ip_id, Some(10)).expect("列");
+        let periods: Vec<&str> = all.iter().map(|d| d.period.as_str()).collect();
+        assert_eq!(
+            periods,
+            vec![
+                "2026-12-10~2026-12-20",
+                "2026-12-10~2026-12-12",
+                "2026-12-02~2026-12-03",
+                "2026-12-01~2026-12-31",
+            ],
+            "周期要按起始日降序；起始日相同时按结束日降序"
+        );
+        drop(dir);
+    }
+
+    #[test]
     fn the_latest_directives_come_from_the_most_recent_period() {
         let (dir, pool) = temp_pool();
         let ip_id = seed_ip(&pool);
@@ -1123,6 +1182,35 @@ mod tests {
         assert!(req.user.contains("positive：5 条"), "提示词要带上标签分布");
         assert!(req.user.contains("甲"), "提示词要带上表现最好的文章");
         assert!(req.user.contains("只输出一个 JSON 对象"), "提示词要说明输出格式");
+    }
+
+    #[test]
+    fn an_empty_stats_says_so_in_the_prompt() {
+        // **没有数据时，提示词里要明写「（无）」**。
+        //
+        // **空段不能就这么空着**：模型看到一段空白，
+        // 要么以为「数据漏查了」，要么自己编一个。
+        // **四个空段**（三个分布 + 一份阅读最高的几篇）都要写明「（无）」。
+        let stats = DigestStats {
+            published: 0,
+            views: 0,
+            likes: 0,
+            saves: 0,
+            shares: 0,
+            fans: 0,
+            comments: 0,
+            top_articles: vec![],
+            sentiments: vec![],
+            intents: vec![],
+            topics: vec![],
+        };
+        let req = build_request(&stats, "2026-12-18~2026-12-24", "m", 0.2, MAX_TOKENS);
+        assert!(
+            req.user.matches("- （无）").count() == 4,
+            "四个空段都要写明「（无）」，实际: {}",
+            req.user.matches("- （无）").count()
+        );
+        assert!(req.user.contains("发布条数：0"), "提示词要带上发布条数");
     }
 
     #[test]
@@ -1619,9 +1707,11 @@ mod tests {
 
     #[test]
     fn a_period_with_spaces_around_the_dates_is_accepted() {
-        // **周期文本的两边可以有空格**：`parse_period` 先整体 trim，
-        // 再把 `~` 两边各 trim 一次——
+        // **周期文本的两边可以有空格**：`parse_period` 把 `~` 两边各 trim 一次——
         // 「 2026-12-18 ~ 2026-12-24 」这种写法不该被拒。
+        //
+        // **承重的是内层那两次 trim**：`~` 两边各 trim 一次就已经吃干净了，
+        // **外层那次整体 trim 是冗余的**（删掉它行为不变）。
         let (start, end) = parse_period(" 2026-12-18 ~ 2026-12-24 ").expect("应该接受");
         assert_eq!(
             start,
@@ -1883,10 +1973,26 @@ mod tests {
         // 与 `2026/12/18` 那种（被位宽检查挡下的）**不是同一条路**。
         //
         // **二月没有三十号**。
+        //
+        // **两条路要有各自的文案**：位宽不对说的是「格式不对」，
+        // 日子不存在说的是「不存在」。
+        // **断言要能区分这两条路**——
+        // 共用一句的话，把两条路的文案对调，测试照样绿，
+        // 错话就说不出去了。
         let err = parse_period("2026-02-30~2026-03-05").expect_err("应该报错");
-        assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
+        assert!(err.contains("复盘周期的起始日期不存在"), "实际: {err}");
+        assert!(err.contains("2026-02-30"), "要指出用户写的那一天: {err}");
+        assert!(
+            !err.contains("起始日期不对"),
+            "日子不存在不该说「格式不对」: {err}"
+        );
         let err = parse_period("2026-01-01~2026-02-30").expect_err("应该报错");
-        assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
+        assert!(err.contains("复盘周期的结束日期不存在"), "实际: {err}");
+        assert!(err.contains("2026-02-30"), "要指出用户写的那一天: {err}");
+        assert!(
+            !err.contains("结束日期不对"),
+            "日子不存在不该说「格式不对」: {err}"
+        );
     }
 
     #[test]
