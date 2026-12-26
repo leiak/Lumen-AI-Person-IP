@@ -1341,6 +1341,9 @@ fn is_canonical_date(text: &str) -> bool {
 /// **日期必须定宽**（年份四位、月份与日期各两位）——
 /// 理由见 [`is_canonical_date`]。
 pub fn parse_period(period: &str) -> Result<(NaiveDate, NaiveDate), String> {
+    // **整体先 trim 一次**——其实**是冗余的**：`~` 两边各 trim 一次已经吃干净了，
+    // 删掉它行为不变（等价变异，没有用例会红）。
+    // 留着是因为「先去掉整体空白」这件事一眼看得见。
     let trimmed = period.trim();
     let Some((from, to)) = trimmed.split_once('~') else {
         return Err("复盘周期的格式不对: 请用「起始日~结束日」，例如 2026-12-18~2026-12-24".to_string());
@@ -2091,6 +2094,35 @@ mod tests {
         assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
         let err = parse_period("2026-12-24~2026-12-18").expect_err("应该报错");
         assert!(err.contains("不能晚于结束日期"), "实际: {err}");
+    }
+
+    #[test]
+    fn a_digest_with_an_invalid_period_is_not_written() {
+        // **周期不合法时，一条都不写**。
+        //
+        // **这是 `save` 的函数文档承诺**——文档说了就得有用例兜着：
+        // 周期坏掉时如果照样落库，库里会留下一条 `period` 是脏文本的摘要，
+        // 而 `get_by_period` 也要过 `parse_period`，
+        // **那条摘要永远查不回来**。
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let content = DigestContent {
+            summary: "整体还行".into(),
+            directives: "多用反例".into(),
+            top_topics: vec!["反例".into()],
+            bad_topics: vec!["口号".into()],
+        };
+        // **少了 `~`**：不是「起始日~结束日」的形状。
+        let err = save(&c, ip_id, "2026-12-18", &content).expect_err("周期不合法应该报错");
+        assert!(err.contains("复盘周期的格式不对"), "实际: {err}");
+        // **一条都不写**：库里还是空的。
+        let all = list(&c, ip_id, Some(10)).expect("列复盘");
+        assert!(
+            all.is_empty(),
+            "周期不合法时不该写进库，实际写进去了: {all:?}"
+        );
+        drop(dir);
     }
 
     #[test]
@@ -3097,6 +3129,22 @@ mod tests {
     }
 
     #[test]
+    fn a_period_with_a_nonexistent_date_is_refused() {
+        // **位宽对、但日子不存在**，也得拒。
+        //
+        // **`2026-02-30` 的位宽是合法的**（年四位、月两位、日两位），
+        // 所以 `is_canonical_date` 放它过关——
+        // 它走的是 **chrono 解析失败**那条路，
+        // 与 `2026/12/18` 那种（被位宽检查挡下的）**不是同一条路**。
+        //
+        // **二月没有三十号**。
+        let err = parse_period("2026-02-30~2026-03-05").expect_err("应该报错");
+        assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
+        let err = parse_period("2026-01-01~2026-02-30").expect_err("应该报错");
+        assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
+    }
+
+    #[test]
     fn a_period_with_a_short_month_or_day_is_refused() {
         // **月份与日期也必须定宽**：chrono's `%m` / `%d` 同样收 1 位。
         let err = parse_period("2026-1-2~2026-1-9").expect_err("应该报错");
@@ -3246,9 +3294,9 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cd src-tauri && cargo test -j 1 feedback
 ```
 
-期望：41 条用例全绿。
+期望：43 条用例全绿。
 
-- [ ] **Step 6：变异验证（一条用例一处，共 57 处）**
+- [ ] **Step 6：变异验证（一条用例一处，共 59 处）**
 
 流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 feedback` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
@@ -3313,6 +3361,8 @@ cd src-tauri && cargo test -j 1 feedback
 | 55 | `two_articles_with_the_same_title_are_not_merged` | `top_articles` 里的 `GROUP BY a.id, a.title` → `GROUP BY a.title` |
 | 56 | `a_period_with_a_short_year_is_refused` | `is_canonical_date` 里的 `year.len() == 4` → `year.len() >= 3`（**第 48 条钉的是两位，三位没人盯**） |
 | 57 | `the_conclusion_given_by_the_model_is_parsed` | `parse_content` 里的 `let summary = parsed.summary.trim().to_string();` → `let summary = parsed.summary.clone();` |
+| 58 | `a_digest_with_an_invalid_period_is_not_written` | `save` 里那两行——`// **周期先归一化**：存进去的必须是规范文本。` 下面紧跟的 `let (start, end) = parse_period(period)?;` → `let (start, end) = parse_period(period).unwrap_or((NaiveDate::MIN, NaiveDate::MIN));`（**只改 `save` 里的那一处**，`get_by_period` 里同形的那一行不许动） |
+| 59 | `a_period_with_a_nonexistent_date_is_refused` | `parse_period` 里 `let start = NaiveDate::parse_from_str(from, "%Y-%m-%d")` 后面那行 `.map_err(|_| "复盘周期的起始日期不对: 请写成 2026-12-18 这样的格式".to_string())?;` → `.unwrap_or_default();`（**`NaiveDate` 在 chrono 0.4 里实现了 `Default`，默认是 1970-01-01**；于是 `2026-02-30~2026-03-05` 变成「起始日 1970-01-01、结束日 2026-03-05」，**周期说得通**，本该报错的地方不报错） |
 
 **第 34～50 条是哪来的**：
 
@@ -4243,6 +4293,131 @@ Rust 那边按文章去配对时只会拿到第一条的 1 条，断言里的 2 
 >   但这个函数**不做任何拼接**——三个常量里的列名是写死的。
 > - 标签 SQL 的 `ORDER BY COUNT(*) DESC, c.xxx ASC` 去掉 `, c.xxx ASC` 之后
 >   SQLite 的输出顺序未指定，那条用例**可能照样绿**——没法确认。
+
+**第六轮整改（代码质量审查挑出来的最后两口，写代码之前先改好）**：
+
+> 第五轮补的是「周期的时间边界」，
+> 这一轮补的是**最后两个没人盯的口子**——
+> **生产代码的行为一个字都不许改**，只补两条用例与一句注释。
+>
+> **① `save` 的函数文档承诺「周期不合法就直接报错、一条都不写」，
+> 但一条用例都没钉住。**
+>
+> 那是第五轮新写的文档（`save` 从第四轮起就不只是「归一化」，它还会**拒绝**不合法的周期）。
+> 既有四十一条用例里 `save` 的九处调用**全部传合法周期**。
+>
+> **为什么这条重要**：周期坏掉时如果照样落库，
+> 库里会留下一条 `period` 是脏文本的摘要，
+> 而 `get_by_period` 也要过 `parse_period`——
+> **那条摘要永远查不回来**，正是那段文档要防的后果。
+>
+> **② `2026-02-30`（二月三十号）那条路没人走过。**
+>
+> `is_canonical_date` 的文档里点名了它
+> （「**只管定宽，不管「是不是个存在的日子」**：那件事交给 chrono 的解析」）。
+> 但 `2026-02-30` 的**位宽是合法的**（年四位、月两位、日两位），
+> 它走的是 **`NaiveDate::parse_from_str` 失败**那条路——
+> 与既有用例里的 `2026/12/18`（被**位宽检查**挡下的）**不是同一条路**，
+> 既有四十一条用例**一条都没走到那里**。
+
+> **第六轮要改的生产代码（照抄，注释也要抄）**：
+>
+> 把
+>
+> ```rust
+> pub fn parse_period(period: &str) -> Result<(NaiveDate, NaiveDate), String> {
+>     let trimmed = period.trim();
+> ```
+>
+> 改成
+>
+> ```rust
+> pub fn parse_period(period: &str) -> Result<(NaiveDate, NaiveDate), String> {
+>     // **整体先 trim 一次**——其实**是冗余的**：`~` 两边各 trim 一次已经吃干净了，
+>     // 删掉它行为不变（等价变异，没有用例会红）。
+>     // 留着是因为「先去掉整体空白」这件事一眼看得见。
+>     let trimmed = period.trim();
+> ```
+>
+> **不许删那一行**：它不是 bug，只是冗余。
+> **这一轮只补说明**——省得后人以为它是承重的。
+
+> **第六轮新增的用例**：
+>
+> | 用例 | 状态 | 钉住什么 |
+> |---|---|---|
+> | `a_digest_with_an_invalid_period_is_not_written` | **新增** | `save` 遇到不合法周期时**一条都不写**（第 58 条） |
+> | `a_period_with_a_nonexistent_date_is_refused` | **新增** | **chrono 解析失败那条路**（第 59 条） |
+>
+> **新用例的完整代码（照抄）**：
+>
+> ```rust
+>     #[test]
+>     fn a_digest_with_an_invalid_period_is_not_written() {
+>         // **周期不合法时，一条都不写**。
+>         //
+>         // **这是 `save` 的函数文档承诺**——文档说了就得有用例兜着：
+>         // 周期坏掉时如果照样落库，库里会留下一条 `period` 是脏文本的摘要，
+>         // 而 `get_by_period` 也要过 `parse_period`，
+>         // **那条摘要永远查不回来**。
+>         let (dir, pool) = temp_pool();
+>         let ip_id = seed_ip(&pool);
+>         let c = crate::infra::db::conn(&pool).expect("取连接");
+>         let content = DigestContent {
+>             summary: "整体还行".into(),
+>             directives: "多用反例".into(),
+>             top_topics: vec!["反例".into()],
+>             bad_topics: vec!["口号".into()],
+>         };
+>         // **少了 `~`**：不是「起始日~结束日」的形状。
+>         let err = save(&c, ip_id, "2026-12-18", &content).expect_err("周期不合法应该报错");
+>         assert!(err.contains("复盘周期的格式不对"), "实际: {err}");
+>         // **一条都不写**：库里还是空的。
+>         let all = list(&c, ip_id, Some(10)).expect("列复盘");
+>         assert!(
+>             all.is_empty(),
+>             "周期不合法时不该写进库，实际写进去了: {all:?}"
+>         );
+>         drop(dir);
+>     }
+> ```
+>
+> ```rust
+>     #[test]
+>     fn a_period_with_a_nonexistent_date_is_refused() {
+>         // **位宽对、但日子不存在**，也得拒。
+>         //
+>         // **`2026-02-30` 的位宽是合法的**（年四位、月两位、日两位），
+>         // 所以 `is_canonical_date` 放它过关——
+>         // 它走的是 **chrono 解析失败**那条路，
+>         // 与 `2026/12/18` 那种（被位宽检查挡下的）**不是同一条路**。
+>         //
+>         // **二月没有三十号**。
+>         let err = parse_period("2026-02-30~2026-03-05").expect_err("应该报错");
+>         assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
+>         let err = parse_period("2026-01-01~2026-02-30").expect_err("应该报错");
+>         assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
+>     }
+> ```
+>
+> **第六轮新增的变异（接在第 57 条后面，一共 2 条）**：
+>
+> | 序 | 钉住的用例 | 怎么改坏 |
+> |---|---|---|
+> | 58 | `a_digest_with_an_invalid_period_is_not_written` | `save` 里那两行——`// **周期先归一化**：存进去的必须是规范文本。` 下面紧跟的 `let (start, end) = parse_period(period)?;` → `let (start, end) = parse_period(period).unwrap_or((NaiveDate::MIN, NaiveDate::MIN));`（**只改 `save` 里的那一处**，`get_by_period` 里同形的那一行不许动） |
+> | 59 | `a_period_with_a_nonexistent_date_is_refused` | `parse_period` 里 `let start = NaiveDate::parse_from_str(from, "%Y-%m-%d")` 后面那行 `.map_err(\|_\| "复盘周期的起始日期不对: 请写成 2026-12-18 这样的格式".to_string())?;` → `.unwrap_or_default();`（**`NaiveDate` 在 chrono 0.4 里实现了 `Default`，默认是 1970-01-01**；`unwrap_or_default()` 之后 `2026-02-30~2026-03-05` 就变成「起始日 1970-01-01、结束日 2026-03-05」，**周期说得通**，于是本该报错的地方不报错） |
+>
+> **第 58 条为什么只改 `save` 不改 `get_by_period`**：
+> `parse_period(period)?` 这一行在 `save` 与 `get_by_period` 里**长得一模一样**——
+> 变异锚点必须唯一，所以要连着上面那行**不一样的注释**一起替换。
+> `get_by_period` 里那一处**不许动**：动了会连累别的用例，验的就不是这条了。
+>
+> **第 59 条为什么不用「改文案」**：
+> 那条用例要钉的是「**日子不存在时得被拒**」这个**行为**，不是某句文案。
+> 改文案只会证明「用例断言了这句话」，
+> 证明不了「坏日子会被挡住」。
+>
+> **用例从 41 条变 43 条，变异从 57 处变 59 处。**
 
 - [ ] **Step 7：提交**
 
