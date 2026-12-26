@@ -86,6 +86,9 @@ fn is_canonical_date(text: &str) -> bool {
 /// **日期必须定宽**（年份四位、月份与日期各两位）——
 /// 理由见 [`is_canonical_date`]。
 pub fn parse_period(period: &str) -> Result<(NaiveDate, NaiveDate), String> {
+    // **整体先 trim 一次**——其实**是冗余的**：`~` 两边各 trim 一次已经吃干净了，
+    // 删掉它行为不变（等价变异，没有用例会红）。
+    // 留着是因为「先去掉整体空白」这件事一眼看得见。
     let trimmed = period.trim();
     let Some((from, to)) = trimmed.split_once('~') else {
         return Err("复盘周期的格式不对: 请用「起始日~结束日」，例如 2026-12-18~2026-12-24".to_string());
@@ -836,6 +839,35 @@ mod tests {
         assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
         let err = parse_period("2026-12-24~2026-12-18").expect_err("应该报错");
         assert!(err.contains("不能晚于结束日期"), "实际: {err}");
+    }
+
+    #[test]
+    fn a_digest_with_an_invalid_period_is_not_written() {
+        // **周期不合法时，一条都不写**。
+        //
+        // **这是 `save` 的函数文档承诺**——文档说了就得有用例兜着：
+        // 周期坏掉时如果照样落库，库里会留下一条 `period` 是脏文本的摘要，
+        // 而 `get_by_period` 也要过 `parse_period`，
+        // **那条摘要永远查不回来**。
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let content = DigestContent {
+            summary: "整体还行".into(),
+            directives: "多用反例".into(),
+            top_topics: vec!["反例".into()],
+            bad_topics: vec!["口号".into()],
+        };
+        // **少了 `~`**：不是「起始日~结束日」的形状。
+        let err = save(&c, ip_id, "2026-12-18", &content).expect_err("周期不合法应该报错");
+        assert!(err.contains("复盘周期的格式不对"), "实际: {err}");
+        // **一条都不写**：库里还是空的。
+        let all = list(&c, ip_id, Some(10)).expect("列复盘");
+        assert!(
+            all.is_empty(),
+            "周期不合法时不该写进库，实际写进去了: {all:?}"
+        );
+        drop(dir);
     }
 
     #[test]
@@ -1838,6 +1870,22 @@ mod tests {
         assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
         // **三位**：公元 126 年也是「存在的日子」，同样得拒。
         let err = parse_period("2026-12-18~126-12-24").expect_err("应该报错");
+        assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
+    }
+
+    #[test]
+    fn a_period_with_a_nonexistent_date_is_refused() {
+        // **位宽对、但日子不存在**，也得拒。
+        //
+        // **`2026-02-30` 的位宽是合法的**（年四位、月两位、日两位），
+        // 所以 `is_canonical_date` 放它过关——
+        // 它走的是 **chrono 解析失败**那条路，
+        // 与 `2026/12/18` 那种（被位宽检查挡下的）**不是同一条路**。
+        //
+        // **二月没有三十号**。
+        let err = parse_period("2026-02-30~2026-03-05").expect_err("应该报错");
+        assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
+        let err = parse_period("2026-01-01~2026-02-30").expect_err("应该报错");
         assert!(err.contains("复盘周期的结束日期不对"), "实际: {err}");
     }
 
