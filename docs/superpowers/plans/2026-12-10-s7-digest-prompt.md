@@ -532,8 +532,8 @@ fix(domain): 抠 JSON 的公共件修掉围栏重叠时的 panic，并收紧剥�
 //! 提示词版本：一套**生效的写作指令**，可切换、可回滚。
 //!
 //! **版本里存两样东西**：
-//! - `body`：自然语言指令（**S7 Task 5 接线**——到本任务为止它**还没有**接进任何提示词，
-//!   `domain/prompt.rs` 的 `HISTORY_TEMPLATE` 仍然只有「上一周期反馈指令」那一行）；
+//! - `body`：自然语言指令（**S7 Task 5 已接线**——它进 `domain/prompt.rs` 的
+//!   `HISTORY_TEMPLATE` **第二行**「生效版本指令」）；
 //! - `spec`：结构化参数（字数区间、结构模板），**JSON 文本**。
 //!
 //! **`spec` 解析失败必须报错，不许静默退回默认值**——
@@ -4492,7 +4492,7 @@ pub async fn create_prompt_version(
 
 /// 启用一个提示词版本（同一个人设下，原来生效的那个自动失效）。
 ///
-/// **这就是「回滚」**：启用一个旧版本，下一批文章立刻回到那个写法。
+/// **这就是「回滚」**：启用一个旧版本，**它重新成为这个人设的生效版本**。
 #[tauri::command]
 pub async fn activate_prompt(
     state: tauri::State<'_, AppState>,
@@ -4582,9 +4582,16 @@ pub async fn build_digest(
     )
     .await?;
 
-    // **标记开始执行**：闸门数的是「今天开始执行过几次」——
-    // 少了这一步，这次调用就不计入今天的额度。
-    // **写失败只记日志、不上抛**：它不致命。
+    // **标记开始执行**：闸门数的是「今天**开始执行过**几次」——
+    // `task_run` 的 `started_at` 由这一步写入，**不写就不计数**。
+    // 少了这一步，复盘每次都白嫖一次配额（任务行停在「排队中」，
+    // `count_started_today` 看不见它）。
+    //
+    // **写失败只记日志、不上抛**：它不致命——
+    // 后面的 `write_task_result` 用的 `task_run::finish` 是无守卫的 UPDATE，
+    // 任务停在「排队中」也会被写成终态。
+    // **但额度会白送一次**：写失败意味着 `started_at` 没写上，
+    // 闸门数的是 `started_at`，这次调用就**不计入今天的额度**。
     if let Err(e) = mark_task_running(pool.clone(), task.id).await {
         tracing::error!(error = %e, "标记复盘任务开始执行失败");
     }
