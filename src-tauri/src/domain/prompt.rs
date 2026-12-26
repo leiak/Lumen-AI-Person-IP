@@ -22,10 +22,13 @@ pub struct PromptPreview {
 /// 拼装提示词时的可选输入。S1 大多是 `None`，
 /// S2/S3/S7 会陆续把素材摘要、反馈指令接进来。
 ///
-/// **没有 `prompt_version.spec` 字段**：S7 接提示词版本时再加。
-/// 现在放进来就得定死一个解析格式（哪一行是字数区间、哪一行是结构），
-/// 而那个格式一旦定错会**静默退回默认值**——用户改了提示词版本却看不到任何变化，
-/// 且没有任何测试会红。等 S7 真有生效版本时，连同格式与测试一起加。
+/// **S7 接上了提示词版本**：`version_body` 是生效版本的自然语言指令，
+/// `word_range` / `structure` 是生效版本给的结构化参数。
+///
+/// **版本参数的解析格式在 `domain::prompt_version` 里定死**
+/// （`{"wordRange": ..., "structure": ...}` 的 JSON），
+/// **解析失败在那里就报错**——不许静默退回默认值：
+/// 用户改了提示词版本却看不到任何变化，且没有任何测试会红。
 #[derive(Debug, Clone, Default)]
 pub struct PromptOptions<'a> {
     /// `feedback_digest.directives` —— 上一周期反馈指令
@@ -36,6 +39,12 @@ pub struct PromptOptions<'a> {
     ///
     /// 原样交给 `material_block`——边界与截断在那里做。
     pub material_summary: Option<&'a str>,
+    /// 生效版本的自然语言指令（接进 `[历史]` 段）。
+    pub version_body: Option<&'a str>,
+    /// 生效版本给的字数区间。`None` = 用 [`DEFAULT_WORD_RANGE`]。
+    pub word_range: Option<&'a str>,
+    /// 生效版本给的结构模板。`None` = 用 [`DEFAULT_STRUCTURE`]。
+    pub structure: Option<&'a str>,
 }
 
 /// 可空字段没填时的占位符。**不能留空、也不能写 "None"**——
@@ -60,7 +69,13 @@ const CONSTRAINT_TEMPLATE: &str = "\
 禁止编造数据与引用；只输出正文，禁止输出代码块。";
 
 /// 历史段模板。
-const HISTORY_TEMPLATE: &str = "[历史] 上一周期反馈指令：{directives}";
+///
+/// **两行**：第一行是**上一周期反馈指令**（复盘自动更新），
+/// 第二行是**生效版本指令**（手动切换、可回滚）。
+///
+/// **两行都是真的**：复盘给的是「这一周期的观察」，
+/// 版本给的是「当前生效的写法」——缺一不可。
+const HISTORY_TEMPLATE: &str = "[历史] 上一周期反馈指令：{directives}\n生效版本指令：{version_body}";
 
 /// 本次段模板。
 ///
@@ -104,6 +119,14 @@ pub const DEFAULT_STRUCTURE: &str = "标题 + 3-5 个小节 + 结尾互动段";
 
 /// 历史段在没有复盘摘要时的说明。
 const NO_DIGEST_HINT: &str = "暂无（这是第一次生成，还没有复盘反馈）";
+
+/// 历史段在没有生效版本时的说明。
+///
+/// **「没启用版本」与「版本里没写指令」是两件事**：
+/// 前者是「用户还没设过」，后者是「设了，但这一版没写自然语言指令」。
+/// 但两者的**结果**一样（历史段里没有版本指令），
+/// 所以给同一句说明——**分成两句只会让界面多一个说不清的选项**。
+const NO_VERSION_HINT: &str = "暂无（还没有启用提示词版本）";
 
 /// 本次段在没有选题时的说明。
 const NO_TOPIC_HINT: &str = "尚未选题（请到创作台点选素材）";
@@ -180,13 +203,26 @@ pub fn build(profile: &IpProfile, options: &PromptOptions<'_>) -> PromptPreview 
 
     let banned_topics = list_text(profile.banned_topics.as_deref(), "无");
     let banned_words = list_text(profile.banned_words.as_deref(), "无");
+    // **版本覆盖字数区间与结构**：生效版本给了就用版本给的。
+    //
+    // **默认值住在这里，不住 `domain::prompt_version`**——
+    // 那是「这套提示词长什么样」的地盘，两个地方各写一份默认值，
+    // 改了一处忘了另一处，用户看到的字数区间就会与质检的口径对不上。
+    let word_range = match options.word_range {
+        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => DEFAULT_WORD_RANGE.to_string(),
+    };
+    let structure = match options.structure {
+        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => DEFAULT_STRUCTURE.to_string(),
+    };
     let mut constraint = render(
         CONSTRAINT_TEMPLATE,
         &[
             ("banned_topics", &banned_topics),
             ("banned_words", &banned_words),
-            ("word_range", DEFAULT_WORD_RANGE),
-            ("structure", DEFAULT_STRUCTURE),
+            ("word_range", &word_range),
+            ("structure", &structure),
         ],
     );
 
@@ -209,7 +245,11 @@ pub fn build(profile: &IpProfile, options: &PromptOptions<'_>) -> PromptPreview 
     }
 
     let directives = fallback_text(options.directives, NO_DIGEST_HINT);
-    let history = render(HISTORY_TEMPLATE, &[("directives", &directives)]);
+    let version_body = fallback_text(options.version_body, NO_VERSION_HINT);
+    let history = render(
+        HISTORY_TEMPLATE,
+        &[("directives", &directives), ("version_body", &version_body)],
+    );
 
     let topic = fallback_text(options.topic, NO_TOPIC_HINT);
     let material = material_block(options.material_summary);
@@ -535,6 +575,7 @@ mod tests {
                 directives: Some("多用反例，少用口号"),
                 topic: Some("为什么我不推荐微服务"),
                 material_summary: Some("某公司拆分失败的复盘"),
+                ..Default::default()
             },
         );
         assert!(preview.history.contains("多用反例，少用口号"));
@@ -710,5 +751,61 @@ mod tests {
             "素材块必须从行首开始（引导语独占一行）：{}",
             preview.current
         );
+    }
+
+    /// **生效版本覆盖字数区间与结构**。
+    ///
+    /// **这是「版本真的起作用」的证据**：不改这里的话，
+    /// 版本存进库里也只是存着，生成出来的文章一模一样。
+    #[test]
+    fn the_active_version_overrides_the_word_range_and_structure() {
+        let preview = build(
+            &profile(),
+            &PromptOptions {
+                word_range: Some("800 字"),
+                structure: Some("只有开头"),
+                ..Default::default()
+            },
+        );
+        assert!(preview.constraint.contains("字数区间：800 字"), "约束段：{}", preview.constraint);
+        assert!(preview.constraint.contains("结构：只有开头"), "约束段：{}", preview.constraint);
+        // **默认值不该再出现**——出现了说明覆盖没生效。
+        assert!(!preview.constraint.contains(DEFAULT_WORD_RANGE), "约束段：{}", preview.constraint);
+        assert!(!preview.constraint.contains(DEFAULT_STRUCTURE), "约束段：{}", preview.constraint);
+    }
+
+    /// **没给版本参数时用默认值**（一个字都不许多）。
+    #[test]
+    fn without_a_version_the_defaults_are_used() {
+        let preview = build(&profile(), &PromptOptions::default());
+        assert!(preview.constraint.contains(DEFAULT_WORD_RANGE), "约束段：{}", preview.constraint);
+        assert!(preview.constraint.contains(DEFAULT_STRUCTURE), "约束段：{}", preview.constraint);
+    }
+
+    /// **生效版本的指令进历史段的第二行**。
+    ///
+    /// **第一行是复盘指令，第二行是版本指令**——两行都在，
+    /// 少了哪一行，用户都说不清「这一批为什么会这么写」。
+    #[test]
+    fn the_active_version_body_reaches_the_history_segment() {
+        let preview = build(
+            &profile(),
+            &PromptOptions {
+                version_body: Some("开头直接给结论"),
+                directives: Some("多用反例"),
+                ..Default::default()
+            },
+        );
+        assert!(preview.history.contains("多用反例"), "历史段：{}", preview.history);
+        assert!(preview.history.contains("生效版本指令：开头直接给结论"), "历史段：{}", preview.history);
+        // **两行**：反馈指令一行、版本指令一行。
+        assert_eq!(preview.history.lines().count(), 2, "历史段应该正好两行：{}", preview.history);
+    }
+
+    /// **没有生效版本时，历史段要说清楚是「还没启用」**。
+    #[test]
+    fn without_an_active_version_the_history_segment_says_so() {
+        let preview = build(&profile(), &PromptOptions::default());
+        assert!(preview.history.contains("还没有启用提示词版本"), "历史段：{}", preview.history);
     }
 }

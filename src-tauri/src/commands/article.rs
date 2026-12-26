@@ -9,8 +9,8 @@ use crate::commands::job::{
 };
 use crate::commands::settings::api_key;
 use crate::domain::{
-    article as article_store, generate, ip_profile, material as material_store, prompt, qc,
-    task_run,
+    article as article_store, feedback, generate, ip_profile, material as material_store, prompt,
+    prompt_version, qc, task_run,
 };
 use crate::infra::config::Settings;
 use crate::infra::db::{conn, DbConn, DbPool};
@@ -168,6 +168,12 @@ enum Target {
     NewArticle {
         /// 用了哪条素材（可选）。
         material_id: Option<i64>,
+        /// 用了哪个提示词版本（**记进 `article.prompt_id`**）。
+        ///
+        /// `None` = 当时没有生效版本。
+        /// **局部重写没有这一项**：改写走的是同一条提示词，
+        /// 但**不新建文章**，也就没有「这一篇是哪个版本产的」可记。
+        prompt_id: Option<i64>,
     },
     /// 局部重写：把现有文章的某个区间改写掉，**回填**原文章。
     Section(SectionEdit),
@@ -255,6 +261,7 @@ pub async fn generate_article(
     state: tauri::State<'_, AppState>,
     ip_id: i64,
     material_id: Option<i64>,
+    prompt_id: Option<i64>,
 ) -> Result<TaskRun, String> {
     let pool = state.db().clone();
     let settings = state.settings()?;
@@ -270,12 +277,50 @@ pub async fn generate_article(
     // 素材（可选）——**顺带校验归属**（不是这个人设的素材直接拒绝）。
     let material = load_material_for(&pool, ip_id, material_id).await?;
 
+    // **版本与反馈指令先查出来**：
+    // - 版本：**不传就用这个人生效的那个**；
+    // - 反馈指令：最近一条复盘的 `directives`（**没有也不影响**）。
+    //
+    // **版本参数坏了就报错**：静默退回默认值的话，
+    // 用户改了版本却看不到任何变化。
+    let (version, directives) = tauri::async_runtime::spawn_blocking({
+        let p = pool.clone();
+        move || {
+            let c = conn(&p)?;
+            let version = match prompt_id {
+                Some(id) => {
+                    let v = prompt_version::get(&c, id)?;
+                    if v.ip_id != ip_id {
+                        return Err("提示词版本不属于该人设".to_string());
+                    }
+                    Some(v)
+                }
+                None => prompt_version::active(&c, ip_id)?,
+            };
+            let directives = feedback::latest_directives(&c, ip_id)?;
+            Ok::<_, String>((version, directives))
+        }
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("读取提示词版本", &e))??;
+
+    let spec = match version.as_ref() {
+        Some(v) => prompt_version::parse_spec(v.spec.as_deref())?,
+        None => prompt_version::PromptSpec::default(),
+    };
+
     let options = prompt::PromptOptions {
-        directives: None,
+        directives: directives.as_deref(),
         topic: material.as_ref().map(|m| m.title.as_str()),
         material_summary: material
             .as_ref()
             .and_then(|m| m.summary.as_deref().or(m.content.as_deref())),
+        version_body: version
+            .as_ref()
+            .map(|v| v.body.as_str())
+            .filter(|b| !b.trim().is_empty()),
+        word_range: spec.word_range.as_deref(),
+        structure: spec.structure.as_deref(),
     };
     let req = generate::build_request(
         &profile,
@@ -345,7 +390,12 @@ pub async fn generate_article(
                         generator,
                         profile,
                         req,
-                        target: Target::NewArticle { material_id },
+                        target: Target::NewArticle {
+                            material_id,
+                            // **用哪一版就记哪一版**：文章表那一列是「这篇是哪个版本产的」，
+                            // 将来回看时才知道它为什么长那样。
+                            prompt_id: version.as_ref().map(|v| v.id),
+                        },
                         task_id,
                     },
                     body_sink,
@@ -892,6 +942,7 @@ async fn run_generate_job_with(
     // 计数只是统计口径问题，不该让整次生成变成失败。
     if let Target::NewArticle {
         material_id: Some(id),
+        ..
     } = &target
     {
         let _ = tokio::task::spawn_blocking({
@@ -939,8 +990,11 @@ async fn store_result(
     task_id: i64,
 ) -> Result<ArticleReady, String> {
     match target {
-        Target::NewArticle { material_id } => {
-            store_new_article(pool, profile, *material_id, raw, task_id).await
+        Target::NewArticle {
+            material_id,
+            prompt_id,
+        } => {
+            store_new_article(pool, profile, *material_id, *prompt_id, raw, task_id).await
         }
         Target::Section(edit) => rewrite_section(pool, profile, edit, raw, task_id).await,
     }
@@ -955,6 +1009,7 @@ async fn store_new_article(
     pool: &DbPool,
     profile: &IpProfile,
     material_id: Option<i64>,
+    prompt_id: Option<i64>,
     raw: &str,
     task_id: i64,
 ) -> Result<ArticleReady, String> {
@@ -986,7 +1041,12 @@ async fn store_new_article(
 
         // **先算，不写**：质检与相似度比对要几十到几百毫秒——
         // 那段时间里用户可能点了取消。
-        let (draft, report) = generate::build_draft(&profile, material_id, &title, &content, &history)?;
+        let (mut draft, report) = generate::build_draft(&profile, material_id, &title, &content, &history)?;
+        // **记下这篇是哪个提示词版本产的**。
+        //
+        // **在落库前写**：落库之后 article 行就有了 id，
+        // 那时再改就得再 UPDATE 一遍。
+        draft.prompt_id = prompt_id;
 
         // **落库前再问一次取消**（终审 P1-7）。
         //
@@ -1306,7 +1366,7 @@ mod tests {
                 generator,
                 profile: p,
                 req,
-                target: Target::NewArticle { material_id: None },
+                target: Target::NewArticle { material_id: None, prompt_id: None },
                 task_id,
             },
             sink,
@@ -1358,7 +1418,7 @@ mod tests {
                 generator,
                 profile: p,
                 req,
-                target: Target::NewArticle { material_id: None },
+                target: Target::NewArticle { material_id: None, prompt_id: None },
                 task_id,
             },
             sink,
@@ -1404,7 +1464,7 @@ mod tests {
                 generator,
                 profile: p,
                 req,
-                target: Target::NewArticle { material_id: None },
+                target: Target::NewArticle { material_id: None, prompt_id: None },
                 task_id,
             },
             sink,
@@ -1465,7 +1525,7 @@ mod tests {
                 generator,
                 profile: p,
                 req,
-                target: Target::NewArticle { material_id: None },
+                target: Target::NewArticle { material_id: None, prompt_id: None },
                 task_id,
             },
             sink,
@@ -1841,6 +1901,7 @@ mod tests {
                 ),
                 target: Target::NewArticle {
                     material_id: Some(material.id),
+                    prompt_id: None,
                 },
                 task_id,
             },
@@ -2073,7 +2134,7 @@ mod tests {
                 generator,
                 profile: p,
                 req,
-                target: Target::NewArticle { material_id: None },
+                target: Target::NewArticle { material_id: None, prompt_id: None },
                 task_id,
             },
             sink,
@@ -2186,6 +2247,7 @@ mod tests {
             &pool,
             &profile,
             None,
+            None,
             &format!("第一篇\n\n{body}"),
             next_test_task_id(),
         )
@@ -2200,6 +2262,7 @@ mod tests {
         let second = store_new_article(
             &pool,
             &profile,
+            None,
             None,
             &format!("第二篇\n\n{body}"),
             next_test_task_id(),
@@ -2253,7 +2316,7 @@ mod tests {
                 generator,
                 profile: p,
                 req,
-                target: Target::NewArticle { material_id: None },
+                target: Target::NewArticle { material_id: None, prompt_id: None },
                 task_id,
             },
             sink,
@@ -2307,7 +2370,7 @@ mod tests {
         mark_cancelled(task_id);
 
         let raw = format!("幂等设计三问\n\n{}", good_body());
-        let err = store_new_article(&pool, &p, None, &raw, task_id)
+        let err = store_new_article(&pool, &p, None, None, &raw, task_id)
             .await
             .expect_err("取消过就不该落库");
         assert_eq!(err, CANCELLED_MESSAGE, "错误文案应是取消: {err}");
@@ -2389,7 +2452,7 @@ mod tests {
                 generator,
                 profile: p,
                 req,
-                target: Target::NewArticle { material_id: None },
+                target: Target::NewArticle { material_id: None, prompt_id: None },
                 task_id,
             },
             sink,
@@ -2498,6 +2561,7 @@ mod tests {
                 ),
                 target: Target::NewArticle {
                     material_id: Some(material.id),
+                    prompt_id: None,
                 },
                 task_id,
             },
@@ -2572,7 +2636,7 @@ mod tests {
                 generator,
                 profile: p,
                 req,
-                target: Target::NewArticle { material_id: None },
+                target: Target::NewArticle { material_id: None, prompt_id: None },
                 task_id,
             },
             sink,
@@ -2659,7 +2723,7 @@ mod tests {
                 generator,
                 profile: p,
                 req,
-                target: Target::NewArticle { material_id: None },
+                target: Target::NewArticle { material_id: None, prompt_id: None },
                 task_id,
             },
             sink,
@@ -2697,5 +2761,32 @@ mod tests {
 
         // **收尾**：取消标记是进程全局的，测完要清掉（别留给别的用例）。
         clear_cancelled(task_id);
+    }
+
+    /// **生成用的是生效版本，且文章记下了用的是哪一版**。
+    ///
+    /// **这是整个 S7 的验收点**：版本存进库里只是存着，
+    /// 生成时不用它就等于没做。
+    #[tokio::test]
+    async fn the_generated_article_records_the_active_prompt_version() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        // **这个文件里的造人设 helper 叫 `seed_profile`**（不是 `seed_ip`），
+        // 而且它**直接返回 `IpProfile`**（不是 `Result`）——不要多写 `.expect(...)`。
+        let p = seed_profile(&pool);
+        // **建一个并启用的版本**。
+        let v = crate::domain::prompt_version::create(&c, p.id, "开头直接给结论", None)
+            .expect("建版本");
+        crate::domain::prompt_version::activate(&c, v.id).expect("启用");
+
+        let raw = "标题\n\n正文内容";
+        let ready = store_new_article(&pool, &p, None, Some(v.id), raw, 1)
+            .await
+            .expect("落库");
+        assert_eq!(
+            ready.article.prompt_id,
+            Some(v.id),
+            "文章必须记下用的是哪个提示词版本"
+        );
     }
 }

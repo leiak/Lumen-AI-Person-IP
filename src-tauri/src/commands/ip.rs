@@ -1,6 +1,7 @@
 use crate::domain::ip_profile;
 use crate::domain::prompt::{self, PromptOptions, PromptPreview};
-use crate::models::IpProfile;
+use crate::domain::prompt_version;
+use crate::models::{IpProfile, PromptVersion};
 use crate::state::AppState;
 
 /// 列出全部人设。
@@ -50,13 +51,26 @@ pub async fn save_ip_profile(
 pub fn preview_prompt(
     profile: IpProfile,
     directives: Option<String>,
+    version: Option<PromptVersion>,
 ) -> Result<PromptPreview, String> {
+    // **版本由前端传进来**：领域层的 `prompt::build` 是**纯函数**，
+    // 不碰数据库——这里也不查库。
+    //
+    // **参数坏了就报错**：静默退回默认值的话，
+    // 用户改了版本却看不到任何变化，且没有任何测试会红。
+    let spec = match version.as_ref() {
+        Some(v) => Some(prompt_version::parse_spec(v.spec.as_deref())?),
+        None => None,
+    };
     Ok(prompt::build(
         &profile,
         &PromptOptions {
             directives: directives.as_deref(),
             topic: None,
             material_summary: None,
+            version_body: version.as_ref().map(|v| v.body.as_str()),
+            word_range: spec.as_ref().and_then(|s| s.word_range.as_deref()),
+            structure: spec.as_ref().and_then(|s| s.structure.as_deref()),
         },
     ))
 }

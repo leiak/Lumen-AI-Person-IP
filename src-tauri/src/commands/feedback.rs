@@ -67,9 +67,16 @@ pub async fn build_digest(
     )
     .await?;
 
-    // **标记开始执行**：闸门数的是「今天开始执行过几次」——
-    // 少了这一步，这次调用就不计入今天的额度。
-    // **写失败只记日志、不上抛**：它不致命。
+    // **标记开始执行**：闸门数的是「今天**开始执行过**几次」——
+    // `task_run` 的 `started_at` 由这一步写入，**不写就不计数**。
+    // 少了这一步，复盘每次都白嫖一次配额（任务行停在「排队中」，
+    // `count_started_today` 看不见它）。
+    //
+    // **写失败只记日志、不上抛**：它不致命——
+    // 后面的 `write_task_result` 用的 `task_run::finish` 是无守卫的 UPDATE，
+    // 任务停在「排队中」也会被写成终态。
+    // **但额度会白送一次**：写失败意味着 `started_at` 没写上，
+    // 闸门数的是 `started_at`，这次调用就**不计入今天的额度**。
     if let Err(e) = mark_task_running(pool.clone(), task.id).await {
         tracing::error!(error = %e, "标记复盘任务开始执行失败");
     }

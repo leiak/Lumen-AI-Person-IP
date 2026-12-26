@@ -44,7 +44,7 @@ pub async fn create_prompt_version(
 
 /// 启用一个提示词版本（同一个人设下，原来生效的那个自动失效）。
 ///
-/// **这就是「回滚」**：启用一个旧版本，下一批文章立刻回到那个写法。
+/// **这就是「回滚」**：启用一个旧版本，**它重新成为这个人设的生效版本**。
 #[tauri::command]
 pub async fn activate_prompt(
     state: tauri::State<'_, AppState>,
