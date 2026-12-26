@@ -5,9 +5,11 @@
 /// 这样切 S1–S9 时分层不会腐化：查询语句有了唯一的落点。
 pub mod article;
 pub mod comment;
+pub mod feedback;
 pub mod ip;
 pub mod job;
 pub mod material;
+pub mod prompt;
 pub mod publish;
 pub mod rewrite;
 pub mod settings;
