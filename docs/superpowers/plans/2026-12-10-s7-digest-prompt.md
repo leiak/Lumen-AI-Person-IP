@@ -6199,6 +6199,390 @@ cargo test -j 1 --all-targets      # 退出码 0；用例 827 → 837 条
 cargo clippy --all-targets -j 1 -- -D warnings    # 退出码 0
 ```
 
+## Task 5 第三轮整改：一个数字不算字数区间；存草稿与局部重写也按文章那一版判
+
+> Task 5 第二轮整改（`dc8fb26`）**规格审查 ✅，代码质量复审 ❌**：
+> 1 条必须修 + 3 条建议 + 3 条可选。
+> 本轮做那 1 条必须修 + 4 条采纳的建议（另 2 条可选里挑了 2 条做，1 条不做）。
+> **不碰前端**（`src/**` 一行都不动）。
+>
+> **落地提交**：`c5d9c90`
+> `fix(prompt): 一个数字不算字数区间；存草稿与局部重写也按文章那一版判`
+> （5 个文件，+226 / -23；用例 839 → **843** 条；clippy 退出码 0）
+
+**Files:**
+- Modify: `src-tauri/src/domain/prompt.rs`
+- Modify: `src-tauri/src/domain/qc.rs`
+- Modify: `src-tauri/src/domain/generate.rs`
+- Modify: `src-tauri/src/commands/article.rs`
+- Modify: `src-tauri/src/models.rs`
+
+### 必须修的 1 条
+
+**① `effective_structure` 的注释说假话：「一处逻辑，两处用」不成立。**
+
+原注释：
+
+```rust
+/// **与 [`effective_word_range`] 同理**：一处逻辑，两处用。
+pub fn effective_structure(structure: Option<&str>) -> String {
+```
+
+**全仓 grep `effective_structure`，生产代码只有一处调用**：`build`（`domain/prompt.rs`）。
+**质检的结构判据是 `domain::qc::MIN_SECTIONS`**（≥3 小节 + 结尾互动段），
+**完全不读版本给的结构模板**——那是登记在 Task 10 的推迟项。
+
+所以「两处都走」「一处逻辑，两处用」这半句是**假的**；
+`effective_word_range` 那半句**是真的**（`build` + `qc::check` 两处都调）。
+**规则「注释必须说真话」被违反**，而且这是第二轮新引入的注释。
+
+### 采纳的 4 条建议
+
+| # | 建议 | 落地 |
+|---|---|---|
+| ② | `models.rs` 的 `words_ok` 文档只说「是否落区间内」，**没交代「区间未设定时按合格算」** | 只改文档，**不加字段**（加字段是改契约，登记为推迟项） |
+| ③ | `parse_word_range` 对「只给一个数字」的写法给出 `(N, N)`——**那是猜出来的区间** | 改成 `(0, 0)`＝「区间未设定」 |
+| ④ | 存草稿 / 局部重写这两条质检入口**一条用例都没有**（`save_draft` 是命令，单测调不了） | 抽 `quality_report` 共用函数 + 把 `save_draft` 拆成「命令 + `save_draft_inner`」 |
+| ⑤ | 第二轮那条用例的 task id 写的是字面量 `1`——**任务 id 必须唯一**（取消标记是进程全局的） | 换成现成的 `next_test_task_id()` |
+
+### 逐字改动
+
+#### 1. `domain/prompt.rs`：两句假注释改成真话
+
+**（1）`effective_structure` 的文档。**
+
+```rust
+/// **与 [`effective_word_range`] 同源，但目前只有提示词拼装（[`build`]）在用**——
+/// 质检的结构判据仍是 `domain::qc::MIN_SECTIONS`（≥3 小节 + 结尾互动段），
+/// **不跟着版本的结构模板走**：自由文本的结构没法机器判定
+/// （「版本自定义了结构模板时质检跟着判」是登记在 Task 10 的推迟项）。
+///
+/// 将来质检真要跟着判时，这里就是两处共用的那一份。
+```
+
+**（2）`build` 里那段注释。**
+
+```rust
+    //
+    // **字数区间两处都走 [`effective_word_range`]**：提示词与质检用的是同一份逻辑，
+    // 版本覆盖了区间，质检也跟着按那份判。
+    //
+    // **结构模板只有提示词这一处用 [`effective_structure]`**：
+    // 质检的结构判据是 `domain::qc::MIN_SECTIONS`，不跟着版本的结构模板走
+    // （自由文本的结构没法机器判定——推迟项）。
+```
+
+#### 2. `models.rs`：`words_ok` 的文档补上「没查过」那一档
+
+```rust
+    /// **字数是否落在这篇文章用的那一份字数区间内**。
+    ///
+    /// `words_ok` 曾经只存在于 `notes` 字符串里，前端拿不到可编程判定的结论，
+    /// 于是质检面板把字数那一行写死成「合格」——超区间时界面也在说绿话。
+    /// 现在它是一个真字段，前端直接读它判状态。
+    ///
+    /// **「用的那一份」**：提示词版本能覆盖字数区间，
+    /// 质检就按覆盖后的那份判（提示词要求多少，就按多少判）。
+    ///
+    /// **区间未设定时按「合格」算**：那时**根本没做字数检查**
+    /// （报告的 `notes` 里会写「字数区间未设定，未做字数检查」）。
+    /// **「没查过」与「查过了且合格」在这个字段上分不开**——
+    /// 与 `persona_ok` / `persona_checked` 的三档不同，字数这里只有两档。
+    /// （要补第三档就得加一个 `words_checked` 字段，那是改契约，登记为推迟项。）
+    pub words_ok: bool,
+```
+
+> **仓库自己在这件事上有范式**：`persona_ok` + `persona_checked` 两个字段，
+> 文档里明写「这两种『过』不是一回事」。`words_ok` 没有对应的 `words_checked`。
+
+#### 3. `domain/qc.rs`：一个数字**不算**字数区间
+
+**问题**：用户自填的字数区间**没有格式校验**，
+而 `parse_word_range` 对「只给一个数字」的写法给出 `(N, N)`：
+
+| 版本里写的 | `parse_word_range` | 报告写出的断言 |
+|---|---|---|
+| `1500 字` | `(1500, 1500)` | 「字数 1520 高于上限，区间是 **1500-1500** 字」 |
+| `1500 字以上` | `(1500, 1500)` | 同上 |
+
+**这是本轮要消灭的那种「对提示词要求的假断言」**：
+`(1500, 1500)` 是**猜出来的区间**——除了正好 1500 字以外**每一篇都被判成「高于上限」**，
+用户改不动（怎么写都不合格），界面却显示着一句自相矛盾的「区间是 1500-1500 字」。
+
+**`parse_word_range` 自己的文档早就写明了原则**：
+
+> 宁可不做字数检查，也不要用一个猜出来的区间把好稿子判成残缺。
+
+**`(N, N)` 恰恰就是「猜出来的区间」**。
+
+**修法**：**只给一个数字 → 当作「区间未设定」**（`(0, 0)`），
+报告就会明写「字数区间未设定，未做字数检查」——**那是真话**。
+
+```rust
+/// 从 `1200-2000 字` 里解析出 (下限, 上限)。
+///
+/// **解析不出来返回 (0, 0)**，由调用方当作「区间未知」处理——
+/// 宁可不做字数检查，也不要用一个猜出来的区间把好稿子判成残缺。
+///
+/// **只给一个数字也返回 (0, 0)**：`1500 字` / `1500 字以上` 说的**不是**「正好 1500 字」，
+/// 猜不出上下限。当成 `(1500, 1500)` 的话，**除了正好 1500 字以外每一篇都被判成「高于上限」**，
+/// 用户怎么写都不合格——而报告里还会写出一句自相矛盾的「区间是 1500-1500 字」。
+/// 与其猜错，不如不查（报告里会明写「未做字数检查」）。
+///
+/// **区间反了也返回 (0, 0)**：`(min..=max)` 是空区间时 `contains` 恒为 false，
+/// 于是每一篇文章都会被判成「低于下限」。
+pub fn parse_word_range(spec: &str) -> (i64, i64) {
+    let nums = digit_runs(spec);
+    let (min, max) = match nums.len() {
+        0 => (0, 0),
+        1 => (0, 0),
+        _ => (nums[0], nums[1]),
+    };
+    if min > max {
+        return (0, 0);
+    }
+    (min, max)
+}
+```
+
+**既有那条用例的断言要跟着改**（**不是删断言，是这条断言钉的判据变了**）：
+
+```rust
+    #[test]
+    fn word_range_is_parsed_from_the_prompt_spec() {
+        assert_eq!(parse_word_range("1200-2000 字"), (1200, 2000));
+        // **只给一个数字 = 猜不出区间** → 当作「未设定」，
+        // 不猜成 `(800, 800)`（那会让除了正好 800 字以外的每一篇都不合格）。
+        assert_eq!(parse_word_range("800 字"), (0, 0));
+        assert_eq!(parse_word_range("没有数字"), (0, 0));
+        // **区间反了当作「未设定」**：空区间会让 contains 恒为 false，
+        // 于是每一篇文章都被判成「低于下限」。
+        assert_eq!(parse_word_range("2000-1200 字"), (0, 0));
+    }
+```
+
+> **`the_default_word_range_is_parseable` 那条一个字都不许动**：
+> 默认区间是 `1200-2000 字`（两个数字），仍然解析成 `(1200, 2000)`。
+
+#### 4. `commands/article.rs`：质检报告抽成共用函数 + 两条入口补用例
+
+**（1）新增自由函数 `quality_report`。**
+
+```rust
+/// 给一篇文章算质检报告（**按它自己用的那一份版本**判字数区间）。
+///
+/// **存草稿与局部重写共用**：两处少一处，就有一处的「字数不合格」是假的。
+///
+/// **区间按文章的 `prompt_id` 反查**（见 [`word_range_of`]）：
+/// 文章是用哪一版产的，就按哪一版的区间判。
+fn quality_report(
+    conn: &DbConn,
+    profile: &IpProfile,
+    prompt_id: Option<i64>,
+    title: &str,
+    content: &str,
+    history: &[String],
+) -> Result<QualityReport, String> {
+    let word_range = word_range_of(conn, prompt_id)?;
+    Ok(qc::check(&qc::QcInput {
+        profile,
+        title,
+        content,
+        history,
+        word_range: word_range.as_deref(),
+    }))
+}
+```
+
+**`models` 的 import 要加上 `QualityReport`**：
+
+```rust
+use crate::models::{
+    Article, ArticleReady, IpProfile, Material, Progress, PromptVersion, QualityReport, StreamChunk,
+    TaskRun,
+};
+```
+
+**（2）`save_draft` 拆成「命令 + 内层函数」。**
+
+**为什么拆**：命令签名里带 `tauri::State<'_, AppState>`，
+**单测没法直接调**——于是这一条质检路径**一条用例都没有**。
+拆成 `save_draft_inner(pool: &DbPool, …)` 之后就能单测了
+（与本文件里 `rewrite_section` 的写法同形）。
+
+```rust
+/// 保存草稿。
+///
+/// **禁用词在这里二次校验并拒绝**：生成时只是**标红**（照常落库），
+/// 真正拦住的是保存这一步——「改之前存不进去」。
+#[tauri::command]
+pub async fn save_draft(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+    title: String,
+    content_md: String,
+) -> Result<Article, String> {
+    let pool = state.db().clone();
+    save_draft_inner(&pool, id, title, content_md).await
+}
+
+/// 保存草稿的正文（**命令体与测试共用**）。
+///
+/// **命令层只做一件事**：把 `State` 里的连接池取出来，
+/// 剩下的活儿都在这里——这样单测不用造 `AppHandle`。
+async fn save_draft_inner(
+    pool: &DbPool,
+    id: i64,
+    title: String,
+    content_md: String,
+) -> Result<Article, String> {
+    let pool = pool.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // …（原函数体，质检那三行换成调用 `quality_report`）
+    })
+    .await
+    .map_err(|e| crate::error::blocked_task_failed("保存草稿", &e))?
+}
+```
+
+**（3）`rewrite_section` 里的质检改成调用 `quality_report`。**
+
+```rust
+        let history = article_store::history_contents(&c, article.ip_id, article_id, 20)?;
+        // **按这篇文章用的那一份版本取字数区间**（理由同 `save_draft`）。
+        let report = quality_report(
+            &c,
+            &profile,
+            article.prompt_id,
+            &article.title,
+            &new_content,
+            &history,
+        )?;
+```
+
+**（4）`word_range_of` 的文档补一句「调用方保证」。**
+
+```rust
+///
+/// **不做归属校验**：`article.prompt_id` 是**这篇文章自己的**版本 id
+/// （写入前 `select_version` 已经校验过人设归属），这里按「调用方保证」处理。
+```
+
+#### 5. `domain/generate.rs`：`build_draft` 的文档补 `None` 的含义
+
+```rust
+///
+/// **字数区间从外面传进来**：质检要按「这篇文章用的那一份」判
+/// （提示词版本能覆盖区间），所以这里不能自己写死默认值。
+/// **`None` = 用默认区间**（`prompt::DEFAULT_WORD_RANGE`）。
+```
+
+#### 6. `commands/article.rs`：第二轮那条用例的 task id 别写字面量
+
+```rust
+        let ready = store_new_article(&pool, &p, None, Some(v.id), &raw, next_test_task_id())
+```
+
+**为什么**：**任务 id 必须唯一**——取消标记 `cancelled_tasks` 是**进程全局**的、按 task id 索引；
+撞号时别的测试插进去的取消标记会让本测试的作业提前收场，测试变 flaky。
+本文件里已有现成的 `next_test_task_id()`。
+
+### 新增用例（4 条）
+
+> **Rust 测试函数名一律英文 snake_case**。
+
+| # | 用例 | 位置 | 钉住什么 |
+|---|---|---|---|
+| 16 | `a_single_number_is_not_a_word_range` | `domain/qc.rs` | 只给一个数字**不是**区间（`1500 字` / `1500 字以上` → `(0, 0)`） |
+| 17 | `a_word_range_with_one_number_is_not_checked` | `domain/qc.rs` | 报告明写「未做字数检查」，且**不许**写出「区间是 1500-1500 字」 |
+| 18 | `the_report_of_a_saved_draft_uses_the_word_range_of_the_version_that_made_the_article` | `commands/article.rs` | **存草稿**这条质检入口按文章那一版的区间判 |
+| 19 | `the_report_of_a_rewritten_section_uses_the_word_range_of_the_version_that_made_the_article` | `commands/article.rs` | **局部重写**这条质检入口按文章那一版的区间判 |
+
+**第 17 条的断言里有三句**，第三句是补上去的：
+
+```rust
+        let r = check(&input_with_range(&p, &c, &[], Some("1500 字")));
+        assert!(
+            r.words_ok,
+            "区间未设定时按「合格」算（没查过，不是不合格），实际: {}",
+            r.words_ok
+        );
+        assert!(
+            r.notes.iter().any(|n| n.contains("未做字数检查")),
+            "报告里要明写没做字数检查，实际: {:?}",
+            r.notes
+        );
+        assert!(
+            !r.notes.iter().any(|n| n.contains("1500-1500")),
+            "不许写出「区间是 1500-1500 字」这种自相矛盾的断言，实际: {:?}",
+            r.notes
+        );
+```
+
+> **第 17 条为什么必须断言 `words_ok`**：
+> 「区间未设定时按合格算」这件事**也要钉住**，
+> 否则下面第 17 号变异（`true` → `false`）抓不住——那两条备注断言在这个变异下**不会红**。
+
+### 明确**不做**的事
+
+1. **不许加 `words_checked` 字段**（改契约，登记为推迟项）。
+2. **不许在 `domain::prompt_version::create` 里校验字数区间的写法**
+   （那是产品决定：哪些写法算合法，登记为推迟项）。
+3. **不许把 `select_version` / `word_range_of` 的参数名 `conn` 改成 `c`**（纯风格）。
+4. **不许碰前端**（`src/**` 一行都不动）。
+5. **不许改 `001_init.sql`、不许加迁移**。
+6. **不许 `#[allow]`**（仓库里一条都没有）。
+7. **不许跑 `cargo fmt`**（仓库当前不是 rustfmt 干净的，跑了会改花一堆无关文件）。
+8. **不许改 `parse_word_range` 之外的地方**（`digit_runs` 一个字都不许动）。
+
+### 变异验证（**硬门禁**）
+
+流程与前几轮相同（`cp` 备份 → 改坏 → **确认 `Compiling ip-desk v0.1.0`** →
+确认那一条红 → `cp` 还原（**当前 mtime**，不许 `cp -p` / `shutil.copy2`）→
+`cmp` 逐字节比对 → 重跑确认全绿）。**不许删断言让测试变绿**。
+
+| # | 目标用例 | 变异（改坏生产代码） | 预期红在哪 |
+|---|------|----------------------|-----------|
+| 16 | `a_single_number_is_not_a_word_range` | `parse_word_range` 的 `1 => (0, 0)` 改回 `1 => (nums[0], nums[0])` | 三条断言里前两条红 |
+| 17 | `a_word_range_with_one_number_is_not_checked` | `qc::check` 里 `let words_ok = if min <= 0 \|\| max <= 0 { true }` → `false`（区间未设定也算不合格） | **`words_ok` 那条**（另两条备注断言在这个变异下**不会红**） |
+| 18 | `the_report_of_a_saved_draft_uses_the_word_range_of_the_version_that_made_the_article` | `save_draft_inner` 里 `quality_report(&c, &profile, article.prompt_id, …)` → `quality_report(&c, &profile, None, …)` | 备注里写的是默认区间，不是「5-10 字」 |
+| 19 | `the_report_of_a_rewritten_section_uses_the_word_range_of_the_version_that_made_the_article` | `rewrite_section` 里 `quality_report(&c, &profile, article.prompt_id, …)` → `quality_report(&c, &profile, None, …)` | 同上 |
+
+> **第 18、19 条为什么值得单独看**：它们只红在**备注那条断言**上——
+> `words_ok` 那条**不红**（正文在 1200-2000 之下，本来就是 `false`，
+> 换成默认区间还是 `false`）。
+> **两条断言一起写才抓得住「区间被换成默认」这种变异**——只写 `words_ok` 那条，用例就是**假绿**。
+
+### 门禁
+
+```bash
+cargo test -j 1 --all-targets      # 退出码 0；用例 839 → 843 条
+cargo clippy --all-targets -j 1 -- -D warnings    # 退出码 0
+```
+
+### 实测结果（**控制者亲跑**）
+
+> **这一轮的实现者中途被 API 配额打断**（429），代码改动与规格逐字一致，
+> 但**门禁与变异验证是控制者接手跑的**——记录如下。
+
+| # | 变异 | 变红的用例 | 还原 |
+|---|---|---|---|
+| 16 | `1 => (0, 0)` 改回 `1 => (nums[0], nums[0])` | **3 条**：`a_single_number_is_not_a_word_range`（目标）、`a_word_range_with_one_number_is_not_checked`、**既有的** `word_range_is_parsed_from_the_prompt_spec` | `cp` + `cmp` 逐字节一致；`domain::qc::tests` 28 条全绿 |
+| 17 | `words_ok` 的 `true` → `false` | **1 条**：`a_word_range_with_one_number_is_not_checked`（目标） | `cp` + `cmp` 一致；28 条全绿 |
+| 18 | `save_draft_inner` 的 `article.prompt_id` → `None` | **1 条**：`the_report_of_a_saved_draft_uses_the_word_range_of_the_version_that_made_the_article`（目标） | `cp` + `cmp` 一致；`commands::article::tests` 37 条全绿 |
+| 19 | `rewrite_section` 的 `article.prompt_id` → `None` | **1 条**：`the_report_of_a_rewritten_section_uses_the_word_range_of_the_version_that_made_the_article`（目标） | `cp` + `cmp` 一致；全仓 843 条全绿 |
+
+> **第 16 条红三条不是「变异改宽了」**：
+> 它把生产行为改回「猜区间」，于是**既有那条用例**（断言已被改成 `(0, 0)`）也跟着红——
+> **那正是它该红的**（那条断言钉的就是「只给一个数字不算区间」）。
+>
+> **第 17 条只红一条，而且红在 `words_ok` 那句断言上**——
+> 另两句备注断言（「有『未做字数检查』」「没有『1500-1500』」）在这个变异下**不会红**。
+> **这正是规格里要求补 `assert!(r.words_ok, …)` 的原因**：不补就是假绿。
+>
+> **每次变异都确认了 cargo 输出里有 `Compiling ip-desk v0.1.0`**，
+> 还原一律用 `cp`（当前 mtime，**不是** `cp -p`），还原后 `cmp` 逐字节比对 + 重跑确认全绿。
+
 ## Task 6：IPC 契约测试
 
 **Files:**
