@@ -6769,6 +6769,16 @@ cargo clippy --all-targets -j 1 -- -D warnings    # 退出码 0
 **Files:**
 - Create: `src-tauri/tests/prompt_commands.rs`
 
+> **落地提交**：`16f2bc1`
+> `test(ipc): 提示词版本与复盘的命令契约`
+> （1 个文件；用例 **843 → 854** 条；clippy 退出码 0）
+>
+> **实现时与增补规格有出入的两处**，已在下面 Step 3 的说明里记下：
+> 1. 第 11 条用例查的是**参数键表**（`tauri::command_metadata!`）而不是发真的 invoke——
+>    因为 `AppHandle<Wry>` 没有实现 `CommandArg<'_, MockRuntime>`；
+> 2. 增补规格给的第 11 个变异（`prompt_id` → `prompt_id_`）**是空变异**
+>    （尾部下划线被 heck 丢掉，键名不变），真漂移换成了 `prompt_version_id`。
+
 **这一步钉的是「命令名与参数键不得漂移」**：
 前端传 snake_case 会得到 "missing required key"，而那是**运行期**才炸，编译期看不出来。
 
@@ -6790,7 +6800,7 @@ cargo clippy --all-targets -j 1 -- -D warnings    # 退出码 0
 //! **不许在本文件里写裸 SQL**：造数走 `domain::test_support` 的函数
 //! （`src-tauri/tests/no_raw_sql.rs` 会扫这个文件）。
 
-use ip_desk_lib::commands::{feedback, ip, prompt};
+use ip_desk_lib::commands::{article, feedback, ip, prompt};
 use ip_desk_lib::domain::test_support;
 use ip_desk_lib::infra::config::SettingsStore;
 use ip_desk_lib::infra::db;
@@ -7059,6 +7069,36 @@ fn listing_the_digests_takes_the_ip_id_key() {
     assert_eq!(arr[0]["period"].as_str(), Some("2026-12-18~2026-12-24"));
     assert_eq!(arr[0]["directives"].as_str(), Some("多用反例"));
 }
+
+/// **`generate_article` 的 `promptId` 键名不许漂移**。
+///
+/// **为什么这条特别**：别的键漂移会报 "missing required key"，
+/// 而 `prompt_id` 是 `Option<i64>`——**缺失的 Option 键就是 `None`**，
+/// 键名漂移**不会报错，只会静默变成「没传版本」**。
+/// 前端单测（mock 掉 invoke）与后端单测（直接调函数）都还是绿的，
+/// 只有真机上用户「选了版本却没用上」。
+///
+/// **这条为什么查的是「参数键表」而不是发一条 invoke**：
+/// `generate_article` 的第一个参数是 `tauri::AppHandle`，
+/// 而 **`AppHandle<Wry>` 没有实现 `CommandArg<'_, MockRuntime>`**
+/// （`tests/article_commands.rs` 的开头写着同一件事）——
+/// 它注册进 mock 的 `generate_handler!` 会**编译不过**。
+/// 所以这条用例查 tauri 自己从**生产函数签名**里算出来的那张参数键表
+/// （`tauri::command_metadata!`）：键名一漂移，这张表就变，本用例立刻变红。
+#[test]
+fn the_prompt_id_key_of_generate_article_does_not_drift() {
+    let meta = tauri::command_metadata!(article::generate_article);
+    let keys = meta.arguments;
+
+    assert!(
+        keys.contains(&"promptId"),
+        "前端发的 promptId 必须在参数键表里，实际：{keys:?}"
+    );
+    assert!(
+        !keys.contains(&"prompt_id"),
+        "参数键表里不该出现 snake_case 的 prompt_id，实际：{keys:?}"
+    );
+}
 ```
 
 - [ ] **Step 2：跑测试**
@@ -7068,9 +7108,9 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cd src-tauri && cargo test -j 1 --test prompt_commands
 ```
 
-期望：10 条用例全绿。
+期望：11 条用例全绿。
 
-- [ ] **Step 3：变异验证（一条用例一处，共 10 处）**
+- [ ] **Step 3：变异验证（一条用例一处，共 11 处）**
 
 流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 --test prompt_commands` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
@@ -7088,6 +7128,24 @@ cd src-tauri && cargo test -j 1 --test prompt_commands
 | 8 | `a_digest_without_publish_records_says_so_in_chinese` | `commands/feedback.rs` 里「没有发布记录」那句报错文案改掉 |
 | 9 | `a_digest_with_a_malformed_period_says_so_in_chinese` | `domain/feedback.rs` 里 `parse_period` 的「复盘周期的格式不对」那句文案改掉 |
 | 10 | `listing_the_digests_takes_the_ip_id_key` | `commands/feedback.rs` 里 `list_digests` 的 `#[tauri::command]` → `#[tauri::command(rename_all = "snake_case")]` |
+| 11 | `the_prompt_id_key_of_generate_article_does_not_drift` | `commands/article.rs` 里 `generate_article` 的参数 `prompt_id` 改名成 `prompt_version_id`（**函数体里的用处一起改**，否则编译不过）——键从 `promptId` 变成 `promptVersionId` |
+
+**第 11 处为什么不能用增补规格原来写的那个变异**：
+增补规格让把 `prompt_id` 改名成 `prompt_id_`——**那个变异根本不会让键名变**。
+`heck::to_lower_camel_case` 按非字母数字切词，**尾部下划线产生一个空词、被丢掉**，
+所以 `prompt_id_` 仍然是 `promptId`，测试**照样绿**——**那不是变异，是没改坏**。
+真漂移得改成 `prompt_version_id`（键变成 `promptVersionId`），用例立刻变红。
+
+> **这本身也是一条「变异验证」要记住的教训**：
+> 改坏之后**必须看到目标用例变红**，否则说明这次变异**没生效**，得换一个。
+
+**第 11 条用例查的是「参数键表」而不是发一条 invoke**：
+`generate_article` 的第一个参数是 `tauri::AppHandle`，
+而 **`AppHandle<Wry>` 没有实现 `CommandArg<'_, MockRuntime>`**——
+它注册进 mock 的 `generate_handler!` 会**编译报错**（E0277），
+仓库自己在 `src-tauri/tests/article_commands.rs` 的开头就写着同一件事。
+所以这条用例改查 tauri 从**生产函数签名**里算出来的那张参数键表
+（`tauri::command_metadata!`）：键名一漂移，这张表就变，用例立刻变红。
 
 **第 1 处为什么不能改成「把 `ip_id: i64` 改成 `ip_id: String`」**：那会**编译不过**
 （`prompt_version::create` 要的是 `i64`）——编译错误不是变异验证，
@@ -8599,6 +8657,7 @@ cd /d/work-ai/0401-lumen-Person-IP && pnpm dev
 | 用户自填的**字数区间写法没校验** | 只给一个数字（如「1500 字」「1500 字以上」）时 `parse_word_range` 猜不出上下限 → 当作「区间未设定」，质检**不做字数检查**（宁可不做，也不拿猜出来的 `(1500, 1500)` 把好稿子判成残缺、还写出「区间是 1500-1500 字」这种自相矛盾的断言）。要在**建版本时**校验写法并给格式示例，得先定死「哪些写法算合法」——那是产品决定 |
 | 版本命名 `v{count+1}` **不是原子的** | 两个人设同时建版本时可能算出同一个序号（先查数量再插入，中间有缝）。本切片没做版本改名，也没有唯一约束 |
 | `ip_id` 不存在时**报「没有发布记录」** | 复盘命令查不到这个人设时说的是「这段时间里没有发布记录」——**人设不存在**与**没有发布记录**是两种事，现在混成了一句 |
+| `generate_article` / `regenerate_section` **没有做成 `R: Runtime` 泛型命令** | 它们的第一个参数是 `tauri::AppHandle`（即 `AppHandle<Wry>`），而 **`AppHandle<Wry>` 没有实现 `CommandArg<'_, MockRuntime>`**——注册进 mock 的 `generate_handler!` 会编译报错（E0277）。所以 Task 6 的 IPC 契约测试**只能查 `tauri::command_metadata!` 算出来的参数键表**，发不出真的 invoke。改成 `pub async fn generate_article<R: Runtime>(app: tauri::AppHandle<R>, …)` 就能发真的 invoke，但那是**生产代码改动**（还要看 `tauri::command` 对泛型参数的支持），本切片不做——登记为独立一件事 |
 
 - [ ] **Step 6：写收尾报告**
 
