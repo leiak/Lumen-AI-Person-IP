@@ -36,7 +36,7 @@
 | 提示词**怎么接生效版本** | `[约束]` 段的**字数区间**与**结构**由生效版本的 `spec` 覆盖；`[历史]` 段在「上一周期反馈指令」**下面多一行**「生效版本指令：{body}」。**四段不变**——S1 的人设页预览是四段，不能因为 S7 变成五段 |
 | `[历史]` 段的**两行**分别是什么 | 第一行「上一周期反馈指令」= **最近一条复盘**的 `directives`（**自动**更新，复盘一跑下一批就变）；第二行「生效版本指令」= **生效版本**的 `body`（**手动**切换，可回滚）。**两行都是真的**：复盘给的是「这一周期的观察」，版本给的是「当前生效的写法」 |
 | 生成时用哪一版 | `generate_article` 的入参多一个 `prompt_id`（可选）。**不传就用该人设的生效版本**；传了就用那一版（校验它属于该人设）。用哪一版**记进 `article.prompt_id`** |
-| 生成路径要不要改签名 | **不改** `build_draft` / `store_generated` 的签名（那两个有 8 处测试在调）。改成在命令层拿到 `draft` 之后**直接写 `draft.prompt_id`**，再插库 |
+| 生成路径要不要改签名 | **`store_generated` 不改**（有 8 处测试在调）；**`build_draft` 多一个 `word_range: Option<&str>` 参数**（质检要按「这篇文章用的那一份」判，区间不能写死在里面）。**返回值不变**（还是 `(Article, QualityReport)`），`draft.prompt_id` **仍然在命令层写**（落库前写），再插库 |
 | `preview_prompt` 怎么办 | 命令**多收一个 `version` 参数**（整个 `PromptVersion` 对象），`domain::prompt::build` 仍然是**纯函数**（不碰数据库）。前端把生效版本传进去——人设页的预览因此能显示「生效版本指令」那一行 |
 | 前端放在哪 | **设置页**（设计文档 §7.1 明写「`/settings`：……**提示词版本管理与切换**」）。复盘摘要也放设置页——它与版本是一件事的两半（复盘产出指令，版本承载指令） |
 | 设置页怎么知道是哪个人设 | 用 `src/stores/ip.ts` 的 `currentId`（全局「当前选中的人设」）。挂载时 `await ip.loadIps()` + `await ip.ensureSelected()`，与素材库页、发布管理页**同一口径** |
@@ -5723,6 +5723,263 @@ git add src-tauri/src/domain/prompt.rs src-tauri/src/commands/ip.rs src-tauri/sr
 
 ```
 feat(prompt): 生成链路接生效版本——参数覆盖、版本指令与版本留痕
+```
+
+## Task 5 第二轮整改：质检按「提示词实际要求的那一份」判
+
+> Task 5（`e6a55d6`）**规格审查 ✅，代码质量审查 ❌**：
+> 3 条必须修 + 6 条建议（**采纳 4 条**，2 条推迟）。
+> 本轮只做那 3 条必须修 + 4 条采纳的建议。**不碰前端**（`src/**` 一行都不动）。
+>
+> **落地提交**：`dc8fb26`
+> `fix(prompt): 质检按「提示词实际要求的那一份」判字数区间；选版本逻辑抽出来能测了`
+> （5 个文件，+314 / -32；用例 827 → **837** 条；clippy 退出码 0）
+
+**Files:**
+- Modify: `src-tauri/src/domain/prompt.rs`
+- Modify: `src-tauri/src/domain/qc.rs`
+- Modify: `src-tauri/src/domain/generate.rs`
+- Modify: `src-tauri/src/commands/article.rs`
+- Modify: `src-tauri/src/models.rs`
+
+### 必须修的 3 条
+
+**① 质检的字数区间必须按「提示词实际要求的那一份」判。**
+
+质检备注里的「字数 3500 高于上限，区间是 1200-2000 字」是一句
+**对提示词要求的断言**。提示词版本能覆盖字数区间
+（`domain::prompt_version::PromptSpec.word_range`），版本覆盖之后，
+质检还拿 `prompt::DEFAULT_WORD_RANGE` 判 → **这句话是假的**，
+`QualityReport.words_ok`（前端「字数」那一行的绿/黄）也是按错的区间算的。
+
+> **为什么按文章的 `prompt_id` 反查，而不是把区间一路传下去**：
+> 文章是用**哪一版**产的，就该按**哪一版**的区间判。
+> 反查只有一个来源（`prompt_version` 表那一行），
+> 不必给 `Target` / `store_new_article` 加参数（那会波及十来个测试调用点），
+> 也不会出现「提示词用一份、质检用另一份」的缝。
+
+**② `commands/article.rs` 里那句假注释。**
+
+原注释说「局部重写走的是同一条提示词」——**是假的**：
+局部重写走的是 `REWRITE_SYSTEM`（只把选中那一段给模型），
+**既不经过提示词版本、也不走整篇生成的那条路**。
+
+**③ 版本选择逻辑抽成可测的函数，并补用例。**
+
+选版本（不传 id 用生效版本 / 传 id 用那一版 / 别人人设的版本要报错）
+原来埋在 `generate_article` 的 `spawn_blocking` 闭包里 —— **测不到**。
+
+### 逐字改动
+
+#### 1. `domain/prompt.rs`：把「生效区间」的取值抽成两个公开函数
+
+**（1）在 `DEFAULT_STRUCTURE` 之后新增：**
+
+```rust
+/// 生效的字数区间。
+///
+/// **一处逻辑，两处用**：提示词拼装（[`build`]）与质检（`domain::qc`）都调它。
+/// 两边各写一份的话，改了一处忘了另一处，
+/// 质检就会拿默认区间去判一篇按别的区间写出来的文章——
+/// 用户看到的「字数不合格」是假的。
+///
+/// **空白当作「没给」**：给了一串空白与没给是同一件事。
+pub fn effective_word_range(word_range: Option<&str>) -> String {
+    match word_range {
+        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => DEFAULT_WORD_RANGE.to_string(),
+    }
+}
+
+/// 生效的结构模板。
+///
+/// **与 [`effective_word_range`] 同理**：一处逻辑，两处用。
+pub fn effective_structure(structure: Option<&str>) -> String {
+    match structure {
+        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => DEFAULT_STRUCTURE.to_string(),
+    }
+}
+```
+
+**（2）`build` 里那两段 `match` 换成调用：**
+
+```rust
+    let word_range = effective_word_range(options.word_range);
+    let structure = effective_structure(options.structure);
+```
+
+**（3）`PromptOptions` 的文档补「空白当作「没给」」**，
+`PromptPreview.history` 的文档改成「**两行**：上一周期反馈指令 + 生效版本指令」。
+
+#### 2. `domain/qc.rs`：`QcInput` 多一个字段，`check` 按它判
+
+```rust
+    /// **这篇文章用的那一份字数区间**。
+    ///
+    /// `None` = 用默认区间（[`prompt::DEFAULT_WORD_RANGE`]）。
+    ///
+    /// **为什么要传进来**：质检报告里的「区间是 x-y 字」是一句
+    /// **对提示词要求的断言**——提示词要求的是哪一份，就该按哪一份判。
+    /// 提示词版本能覆盖字数区间，不传的话质检永远拿默认区间判，
+    /// 用户看到的「字数不合格」是假的。
+    pub word_range: Option<&'a str>,
+```
+
+```rust
+    // 2) 字数区间
+    //
+    // **按「这篇文章用的那一份」判**：提示词版本覆盖了区间就按覆盖后的判
+    // （提示词要求多少，质检就按多少判）。
+    let (min, max) = parse_word_range(&prompt::effective_word_range(input.word_range));
+```
+
+#### 3. `domain/generate.rs`：`build_draft` 多一个参数，往下传
+
+```rust
+pub fn build_draft(
+    profile: &IpProfile,
+    material_id: Option<i64>,
+    title: &str,
+    content: &str,
+    history: &[String],
+    word_range: Option<&str>,
+) -> Result<(Article, QualityReport), String> {
+```
+
+`store_generated` 的**签名不变**，里面传 `None`：
+
+```rust
+    // **没有版本**：这条路径只在测试里用（生产走 `build_draft` + `article_store::insert`），
+    // 没有「提示词版本」的概念，字数区间按默认的判。
+    let (draft, report) = build_draft(profile, material_id, title, content, history, None)?;
+```
+
+#### 4. `commands/article.rs`：两个新自由函数 + 三条质检路径
+
+```rust
+/// 选出这次生成要用哪一版提示词。
+///
+/// **不传 id 就用这个人生效的那一版**；没有生效版本 → `None`（**不是错误**）。
+/// **传了 id 就用那一版**，但**必须是这个人设的**——
+/// 别人人设的版本要报错，不许拿它去生成。
+///
+/// **抽成自由函数是为了能单测**：命令要 `AppHandle`，测不了。
+fn select_version(
+    conn: &DbConn,
+    ip_id: i64,
+    prompt_id: Option<i64>,
+) -> Result<Option<PromptVersion>, String> {
+    match prompt_id {
+        Some(id) => {
+            let v = prompt_version::get(conn, id)?;
+            if v.ip_id != ip_id {
+                return Err("提示词版本不属于该人设".to_string());
+            }
+            Ok(Some(v))
+        }
+        None => Ok(prompt_version::active(conn, ip_id)?),
+    }
+}
+
+/// 取一篇文章**实际用的**字数区间。
+///
+/// **为什么按文章的 `prompt_id` 取**：质检报告里的「区间是 x-y 字」
+/// 是一句**对提示词要求的断言**——文章是用哪一版产的，
+/// 就该按哪一版的区间判，不然用户看到的是一句假话。
+///
+/// **文章没有 `prompt_id`（S7 之前生成的）→ `None`**：
+/// 那时候只有默认区间，按默认的判。
+///
+/// **版本读不出来就报错**：宁可让用户看见「版本读不到」，
+/// 也不要拿默认区间去判一篇按别的区间写出来的文章。
+fn word_range_of(conn: &DbConn, prompt_id: Option<i64>) -> Result<Option<String>, String> {
+    let Some(id) = prompt_id else {
+        return Ok(None);
+    };
+    let v = prompt_version::get(conn, id)?;
+    let spec = prompt_version::parse_spec(v.spec.as_deref())?;
+    Ok(spec.word_range)
+}
+```
+
+**三条质检入口都用它**：`store_new_article`（生成落库）、
+`save_draft`（存草稿）、`rewrite_section`（局部重写）——
+每一处都是 `let word_range = word_range_of(&c, …prompt_id…)?;` 再传进 `qc::QcInput`。
+
+**另外两处**：`generate_article` 里的版本选择换成 `select_version(&c, ip_id, prompt_id)?`；
+`version_body` 去掉多余的 `.filter(|b| !b.trim().is_empty())`
+（**空白与「没给」是同一件事**，`domain::prompt` 的 `fallback_text` 会兜底，
+`commands::ip::preview_prompt` 走的也是同一条路）。
+
+**`Target::NewArticle` 的假注释订正**：
+
+```rust
+        /// **局部重写没有这一项**：改写走的是**另一条提示词**
+        /// （`REWRITE_SYSTEM`，只把选中那一段给模型），
+        /// 既不经过版本、也不新建文章，
+        /// 就没有「这一篇是哪个版本产的」可记。
+```
+
+#### 5. `models.rs`：`QualityReport.words_ok` 的文档说真话
+
+```rust
+    /// **字数是否落在这篇文章用的那一份字数区间内**。
+    ///
+    /// `words_ok` 曾经只存在于 `notes` 字符串里，前端拿不到可编程判定的结论，
+    /// 于是质检面板把字数那一行写死成「合格」——超区间时界面也在说绿话。
+    /// 现在它是一个真字段，前端直接读它判状态。
+    ///
+    /// **「用的那一份」**：提示词版本能覆盖字数区间，
+    /// 质检就按覆盖后的那份判（提示词要求多少，就按多少判）。
+    pub words_ok: bool,
+```
+
+### 新增用例（10 条）
+
+| # | 用例 | 住在哪 | 钉住什么 |
+|---|---|---|---|
+| 6 | `a_version_word_range_wins_over_the_default` | `domain::prompt.rs` | 版本给的区间压过默认值（空白也去掉） |
+| 7 | `a_blank_word_range_falls_back_to_the_default` | `domain::prompt.rs` | **空白当作「没给」** |
+| 8 | `a_version_structure_wins_over_the_default` | `domain::prompt.rs` | 版本给的结构压过默认值 |
+| 9 | `the_word_range_being_checked_is_the_one_that_was_given` | `domain/qc.rs` | 质检按**给的那一份**判 |
+| 10 | `without_a_word_range_the_default_one_is_used` | `domain/qc.rs` | 不给区间就用默认那一份 |
+| 11 | `without_an_id_the_active_version_is_selected` | `commands/article.rs` | 不传 id 用生效版本 |
+| 12 | `without_an_active_version_nothing_is_selected` | `commands/article.rs` | 没有生效版本**不算错**（`None`） |
+| 13 | `a_version_of_another_profile_is_refused` | `commands/article.rs` | 别人人设的版本要报错 |
+| 14 | `the_word_range_of_an_article_comes_from_its_version` | `commands/article.rs` | 文章的区间按**它自己那版**取 |
+| 15 | `the_report_uses_the_word_range_of_the_version_that_made_the_article` | `commands/article.rs` | 整条链：版本参数 → `prompt_id` → 质检用的区间 |
+
+### 变异验证（一条用例一处，共 10 处；接 Task 5 原表的 1-5，本任务共 **15 处**）
+
+流程与 Task 5 原表相同（`cp` 备份 → 改坏 → **确认 `Compiling ip-desk v0.1.0`** →
+确认那一条红 → `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿）。
+**不许删断言让测试变绿**。
+
+| # | 目标用例 | 变异 |
+|---|---|---|
+| 6 | `a_version_word_range_wins_over_the_default` | `effective_word_range` 的 `Some` 分支改成 `_ => DEFAULT_WORD_RANGE.to_string()`（总是给默认） |
+| 7 | `a_blank_word_range_falls_back_to_the_default` | `effective_word_range` 的守卫改成 `Some(v) if !v.is_empty()`（空白不再算「没给」） |
+| 8 | `a_version_structure_wins_over_the_default` | `effective_structure` 的 `Some` 分支改成 `_ => DEFAULT_STRUCTURE.to_string()` |
+| 9 | `the_word_range_being_checked_is_the_one_that_was_given` | `qc::check` 里改成 `parse_word_range(prompt::DEFAULT_WORD_RANGE)`（忽略给的那一份） |
+| 10 | `without_a_word_range_the_default_one_is_used` | `qc::check` 里改成 `parse_word_range("0-0 字")`（区间永远「未设定」） |
+| 11 | `without_an_id_the_active_version_is_selected` | `select_version` 的 `None` 分支改成 `None => Ok(None)`（不再取生效版本） |
+| 12 | `without_an_active_version_nothing_is_selected` | `select_version` 的 `None` 分支改成 `None => Err("没有生效版本".to_string())` |
+| 13 | `a_version_of_another_profile_is_refused` | 删掉 `select_version` 里 `if v.ip_id != ip_id { return Err(...) }` 那一段 |
+| 14 | `the_word_range_of_an_article_comes_from_its_version` | `word_range_of` 里改成 `Ok(None)`（永远说「没有自定义区间」） |
+| 15 | `the_report_uses_the_word_range_of_the_version_that_made_the_article` | `store_new_article` 里 `generate::build_draft(...)` 的最后一个参数改成 `None` |
+
+> **第 15 条为什么值得单独看**：它只红在**备注那条断言**上，
+> `words_ok` 那条**不红**（53 字的正文在 1200-2000 之下，本来就是 `false`，
+> 换成默认区间还是 `false`）。
+> **两条断言一起写才抓得住「区间被换成默认」这种变异**——
+> 只写 `words_ok` 那条，用例就是**假绿**。
+
+### 门禁
+
+```bash
+cargo test -j 1 --all-targets      # 退出码 0；用例 827 → 837 条
+cargo clippy --all-targets -j 1 -- -D warnings    # 退出码 0
 ```
 
 ## Task 6：IPC 契约测试
