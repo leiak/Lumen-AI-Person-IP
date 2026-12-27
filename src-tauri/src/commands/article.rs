@@ -2876,7 +2876,7 @@ mod tests {
         prompt_version::activate(&c, v.id).expect("启用");
 
         let raw = "标题\n\n正文内容";
-        let ready = store_new_article(&pool, &p, None, Some(v.id), raw, 1)
+        let ready = store_new_article(&pool, &p, None, Some(v.id), raw, next_test_task_id())
             .await
             .expect("落库");
         assert_eq!(
@@ -3012,13 +3012,16 @@ mod tests {
             .await
             .expect("落库");
 
-        // **存一个明显超出 5-10 字的正文**：默认区间（1200-2000 字）判不出差别，
-        // 只有「按文章那一版的区间判」才会写出「区间是 5-10 字」。
+        // **存一份与生成时不同的正文**：
+        // 生成时落库的是 `split_title_content` 切出来的**正文部分**（不含标题），
+        // 这里存的是「标题 + 空行 + 正文」——**字数不一样**。
+        // 报告里那个字数就能区分「存草稿时重算了一遍」与「沿用了生成时那份备注」。
+        let content = format!("标题\n\n{}", good_body());
         let saved = save_draft_inner(
             &pool,
             ready.article.id,
             "标题".to_string(),
-            format!("标题\n\n{}", good_body()),
+            content.clone(),
         )
         .await
         .expect("存草稿");
@@ -3026,6 +3029,13 @@ mod tests {
         assert!(
             note.contains("区间是 5-10 字"),
             "存草稿的质检报告要按文章那一版的区间判，实际: {note}"
+        );
+        // **报告里的字数要跟着刚存的正文走**：
+        // 沿用生成时那份备注的话，这里会是生成时的字数（正文部分，不含标题）。
+        let words = qc::count_words(&content);
+        assert!(
+            note.contains(&format!("字数 {words} 高于上限，区间是 5-10 字")),
+            "存草稿时要重算一遍质检：报告里的字数要跟着刚存的正文走（{words} 字），实际: {note}"
         );
     }
 
