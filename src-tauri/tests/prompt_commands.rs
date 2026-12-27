@@ -1,9 +1,14 @@
-//! 提示词版本与复盘命令的 IPC 契约：**命令名与参数键不得漂移**。
+//! 提示词版本、复盘与提示词预览命令的 IPC 契约：**命令名与参数键不得漂移**。
 //!
 //! 后端 Rust 侧写的是 `ip_id`，但 tauri-macros 默认
 //! `argument_case = ArgumentCase::Camel`——前端必须发 `ipId`。
-//! 传 snake_case 会得到 "missing required key"，而那是**运行期**才炸，
-//! 编译期看不出来。
+//!
+//! **必填参数**传 snake_case 会得到 "missing required key"，
+//! 而那是**运行期**才炸，编译期看不出来。
+//!
+//! **`Option` 形参不一样**：键名漂移**不会报错**，只会静默当成「没传」
+//! （本文件的 `spec` / `version` / `directives` / `period` / `limit` 都是这种）。
+//! 最后一条用例查的就是这一类。
 //!
 //! **写法参照 `src-tauri/tests/comment_commands.rs`**：用 Tauri 的 mock runtime
 //! **真的把命令调起来**，看它收不收这个键。
@@ -71,6 +76,9 @@ fn invoke(app: &tauri::App<MockRuntime>, cmd: &str, body: Value) -> Result<Value
 }
 
 /// 一个能用的 `IpProfile` 请求体（键名是 camelCase）。
+///
+/// **内容是随意的**：`preview_prompt` 是纯函数、**不查库**（见 `commands/ip.rs`），
+/// 所以这里只需要一个能反序列化的形状；**字段名**才是这条用例要钉的东西。
 fn profile_json(ip_id: i64) -> Value {
     json!({
         "id": ip_id,
@@ -93,7 +101,7 @@ fn profile_json(ip_id: i64) -> Value {
 
 /// 错误文案里有没有「missing required key」。
 fn is_missing_key(err: &Value) -> bool {
-    err.as_str().map(|s| s.contains("missing required key")).unwrap_or(false)
+    err.to_string().contains("missing required key")
 }
 
 #[test]
@@ -128,6 +136,8 @@ fn a_snake_case_key_is_refused_with_a_missing_key_error() {
     assert!(is_missing_key(&err), "实际错误：{err}");
 }
 
+/// **启用命令的键是 `id`**——它本来就是 camelCase，
+/// 这条钉的是「形参没被改名」，不是 camelCase 转换本身。
 #[test]
 fn activating_a_version_takes_the_id_key() {
     let dir = tempfile::tempdir().expect("建临时目录");
@@ -158,9 +168,21 @@ fn listing_the_versions_takes_the_ip_id_key() {
     )
     .expect("建版本");
 
+    // **再种一个人设**：只有一个人设时，「列表里有一条」断不了 `ip_id` 真进了 `WHERE`。
+    let conn = db::conn(app.state::<AppState>().db()).expect("取连接");
+    let other = test_support::insert_ip_profile_with(&conn, "别人", "技术", "人设").expect("插人设");
+    invoke(
+        &app,
+        "create_prompt_version",
+        json!({ "ipId": other, "body": "别人家的版本", "spec": null }),
+    )
+    .expect("建版本");
+    drop(conn);
+
     let list = invoke(&app, "list_prompt_versions", json!({ "ipId": ip_id })).expect("列版本");
     let arr = list.as_array().expect("应是数组");
-    assert_eq!(arr.len(), 1);
+    assert_eq!(arr.len(), 1, "列表里不该有别人人设的版本");
+    assert_eq!(arr[0]["ipId"].as_i64(), Some(ip_id), "回来的版本要属于问的那个人设");
 }
 
 #[test]
@@ -239,11 +261,7 @@ fn a_digest_without_publish_records_says_so_in_chinese() {
     let msg = err.as_str().unwrap_or_default();
     assert!(
         msg.contains("没有发布记录"),
-        "实际错误：{msg}"
-    );
-    assert!(
-        !msg.contains("missing required key"),
-        "这不是参数键的问题，实际错误：{msg}"
+        "报错的应该是「没有发布记录」，不是参数键的问题，实际错误：{msg}"
     );
 }
 
@@ -268,7 +286,7 @@ fn listing_the_digests_takes_the_ip_id_key() {
     let dir = tempfile::tempdir().expect("建临时目录");
     let (app, ip_id) = mock_app(dir.path());
 
-    let conn = db::conn(&app.state::<AppState>().db().clone()).expect("取连接");
+    let conn = db::conn(app.state::<AppState>().db()).expect("取连接");
     test_support::insert_feedback_digest(&conn, ip_id, "2026-12-18~2026-12-24", "整体还行", "多用反例")
         .expect("插复盘摘要");
     drop(conn);
@@ -281,13 +299,14 @@ fn listing_the_digests_takes_the_ip_id_key() {
     assert_eq!(arr[0]["directives"].as_str(), Some("多用反例"));
 }
 
-/// **`generate_article` 的 `promptId` 键名不许漂移**。
+/// **`generate_article` 的 `promptId` 与 `materialId` 键名不许漂移**。
 ///
-/// **为什么这条特别**：别的键漂移会报 "missing required key"，
-/// 而 `prompt_id` 是 `Option<i64>`——**缺失的 Option 键就是 `None`**，
-/// 键名漂移**不会报错，只会静默变成「没传版本」**。
+/// **为什么这条特别**：**必填**键漂移会报 "missing required key"，
+/// 而 `prompt_id` 与 `material_id` 都是 `Option<i64>`——
+/// **缺失的 Option 键就是 `None`**，
+/// 键名漂移**不会报错，只会静默变成「没传版本 / 没传素材」**。
 /// 前端单测（mock 掉 invoke）与后端单测（直接调函数）都还是绿的，
-/// 只有真机上用户「选了版本却没用上」。
+/// 只有真机上用户「选了版本/素材却没用上」。
 ///
 /// **这条为什么查的是「参数键表」而不是发一条 invoke**：
 /// `generate_article` 的第一个参数是 `tauri::AppHandle`，
@@ -297,16 +316,22 @@ fn listing_the_digests_takes_the_ip_id_key() {
 /// 所以这条用例查 tauri 自己从**生产函数签名**里算出来的那张参数键表
 /// （`tauri::command_metadata!`）：键名一漂移，这张表就变，本用例立刻变红。
 #[test]
-fn the_prompt_id_key_of_generate_article_does_not_drift() {
+fn the_optional_keys_of_generate_article_do_not_drift() {
     let meta = tauri::command_metadata!(article::generate_article);
     let keys = meta.arguments;
 
-    assert!(
-        keys.contains(&"promptId"),
-        "前端发的 promptId 必须在参数键表里，实际：{keys:?}"
-    );
-    assert!(
-        !keys.contains(&"prompt_id"),
-        "参数键表里不该出现 snake_case 的 prompt_id，实际：{keys:?}"
-    );
+    // **`prompt_id` 与 `material_id` 都是 `Option`**：
+    // 键名漂移**不会报错**，只会静默变成「没传」——
+    // 前端单测（mock 掉 invoke）与后端单测（直接调函数）都还是绿的，
+    // 只有真机上用户「选了版本/素材却没用上」。
+    for (camel, snake) in [("promptId", "prompt_id"), ("materialId", "material_id")] {
+        assert!(
+            keys.contains(&camel),
+            "前端发的 {camel} 必须在参数键表里，实际：{keys:?}"
+        );
+        assert!(
+            !keys.contains(&snake),
+            "参数键表里不该出现 snake_case 的 {snake}，实际：{keys:?}"
+        );
+    }
 }
