@@ -14,6 +14,15 @@ pub struct QcInput<'a> {
     pub content: &'a str,
     /// 历史正文，用来比相似度。
     pub history: &'a [String],
+    /// **这篇文章用的那一份字数区间**。
+    ///
+    /// `None` = 用默认区间（[`prompt::DEFAULT_WORD_RANGE`]）。
+    ///
+    /// **为什么要传进来**：质检报告里的「区间是 x-y 字」是一句
+    /// **对提示词要求的断言**——提示词要求的是哪一份，就该按哪一份判。
+    /// 提示词版本能覆盖字数区间，不传的话质检永远拿默认区间判，
+    /// 用户看到的「字数不合格」是假的。
+    pub word_range: Option<&'a str>,
 }
 
 /// 最少几个小节才算「结构完整」。
@@ -206,7 +215,10 @@ pub fn check(input: &QcInput<'_>) -> QualityReport {
     }
 
     // 2) 字数区间
-    let (min, max) = parse_word_range(prompt::DEFAULT_WORD_RANGE);
+    //
+    // **按「这篇文章用的那一份」判**：提示词版本覆盖了区间就按覆盖后的判
+    // （提示词要求多少，质检就按多少判）。
+    let (min, max) = parse_word_range(&prompt::effective_word_range(input.word_range));
     let words_ok = if min <= 0 || max <= 0 {
         true
     } else {
@@ -327,11 +339,22 @@ mod tests {
     }
 
     fn input<'a>(p: &'a IpProfile, content: &'a str, history: &'a [String]) -> QcInput<'a> {
+        input_with_range(p, content, history, None)
+    }
+
+    /// **带字数区间的质检输入**：区间不给就是「用默认那一份」。
+    fn input_with_range<'a>(
+        p: &'a IpProfile,
+        content: &'a str,
+        history: &'a [String],
+        word_range: Option<&'a str>,
+    ) -> QcInput<'a> {
         QcInput {
             profile: p,
             title: "标题",
             content,
             history,
+            word_range,
         }
     }
 
@@ -355,6 +378,39 @@ mod tests {
             parse_word_range(prompt::DEFAULT_WORD_RANGE),
             (1200, 2000),
             "提示词里的字数区间必须能解析出上下限"
+        );
+    }
+
+    /// **质检按「给的那一份」字数区间判**。
+    ///
+    /// 提示词版本能覆盖字数区间，质检还拿默认区间判的话，
+    /// 用户看到的「字数不合格」是假的。
+    #[test]
+    fn the_word_range_being_checked_is_the_one_that_was_given() {
+        let p = profile();
+        let c = good_content();
+        // **正文约 50 字，给一个 5-10 字的小区间**：必然超出上限。
+        let r = check(&input_with_range(&p, &c, &[], Some("5-10 字")));
+        assert!(!r.words_ok, "超出给定区间就不该判合格");
+        assert!(
+            r.notes.iter().any(|n| n.contains("区间是 5-10 字")),
+            "备注里要写明用的是哪一份区间，实际: {:?}",
+            r.notes
+        );
+    }
+
+    /// **不给区间就用默认那一份**。
+    #[test]
+    fn without_a_word_range_the_default_one_is_used() {
+        let p = profile();
+        let c = good_content();
+        let r = check(&input(&p, &c, &[]));
+        // **默认区间是 1200-2000 字**：这几十字的正文远在区间之下。
+        assert!(!r.words_ok, "默认区间是 1200-2000 字，这么短的正文不该判合格");
+        assert!(
+            r.notes.iter().any(|n| n.contains("区间是 1200-2000 字")),
+            "备注里要写明用的是默认区间，实际: {:?}",
+            r.notes
         );
     }
 

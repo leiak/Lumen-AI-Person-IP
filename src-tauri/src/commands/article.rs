@@ -16,7 +16,7 @@ use crate::infra::config::Settings;
 use crate::infra::db::{conn, DbConn, DbPool};
 use crate::infra::llm::{ChunkSink, LlmRequest, OpenAiCompatClient, TextGenerator};
 use crate::models::{
-    Article, ArticleReady, IpProfile, Material, Progress, StreamChunk, TaskRun,
+    Article, ArticleReady, IpProfile, Material, Progress, PromptVersion, StreamChunk, TaskRun,
 };
 use crate::state::AppState;
 
@@ -171,8 +171,10 @@ enum Target {
         /// 用了哪个提示词版本（**记进 `article.prompt_id`**）。
         ///
         /// `None` = 当时没有生效版本。
-        /// **局部重写没有这一项**：改写走的是同一条提示词，
-        /// 但**不新建文章**，也就没有「这一篇是哪个版本产的」可记。
+        /// **局部重写没有这一项**：改写走的是**另一条提示词**
+        /// （`REWRITE_SYSTEM`，只把选中那一段给模型），
+        /// 既不经过版本、也不新建文章，
+        /// 就没有「这一篇是哪个版本产的」可记。
         prompt_id: Option<i64>,
     },
     /// 局部重写：把现有文章的某个区间改写掉，**回填**原文章。
@@ -252,6 +254,50 @@ async fn load_material_for(
     Ok(Some(material))
 }
 
+/// 选出这次生成要用哪一版提示词。
+///
+/// **不传 id 就用这个人生效的那一版**；没有生效版本 → `None`（**不是错误**）。
+/// **传了 id 就用那一版**，但**必须是这个人设的**——
+/// 别人人设的版本要报错，不许拿它去生成。
+///
+/// **抽成自由函数是为了能单测**：命令要 `AppHandle`，测不了。
+fn select_version(
+    conn: &DbConn,
+    ip_id: i64,
+    prompt_id: Option<i64>,
+) -> Result<Option<PromptVersion>, String> {
+    match prompt_id {
+        Some(id) => {
+            let v = prompt_version::get(conn, id)?;
+            if v.ip_id != ip_id {
+                return Err("提示词版本不属于该人设".to_string());
+            }
+            Ok(Some(v))
+        }
+        None => Ok(prompt_version::active(conn, ip_id)?),
+    }
+}
+
+/// 取一篇文章**实际用的**字数区间。
+///
+/// **为什么按文章的 `prompt_id` 取**：质检报告里的「区间是 x-y 字」
+/// 是一句**对提示词要求的断言**——文章是用哪一版产的，
+/// 就该按哪一版的区间判，不然用户看到的是一句假话。
+///
+/// **文章没有 `prompt_id`（S7 之前生成的）→ `None`**：
+/// 那时候只有默认区间，按默认的判。
+///
+/// **版本读不出来就报错**：宁可让用户看见「版本读不到」，
+/// 也不要拿默认区间去判一篇按别的区间写出来的文章。
+fn word_range_of(conn: &DbConn, prompt_id: Option<i64>) -> Result<Option<String>, String> {
+    let Some(id) = prompt_id else {
+        return Ok(None);
+    };
+    let v = prompt_version::get(conn, id)?;
+    let spec = prompt_version::parse_spec(v.spec.as_deref())?;
+    Ok(spec.word_range)
+}
+
 /// 发起一次生成。**立刻返回**任务记录，实际生成在后台跑。
 ///
 /// **单日调用闸门在这里**：超限直接拒绝，**一个请求都不发**。
@@ -287,16 +333,7 @@ pub async fn generate_article(
         let p = pool.clone();
         move || {
             let c = conn(&p)?;
-            let version = match prompt_id {
-                Some(id) => {
-                    let v = prompt_version::get(&c, id)?;
-                    if v.ip_id != ip_id {
-                        return Err("提示词版本不属于该人设".to_string());
-                    }
-                    Some(v)
-                }
-                None => prompt_version::active(&c, ip_id)?,
-            };
+            let version = select_version(&c, ip_id, prompt_id)?;
             let directives = feedback::latest_directives(&c, ip_id)?;
             Ok::<_, String>((version, directives))
         }
@@ -315,10 +352,10 @@ pub async fn generate_article(
         material_summary: material
             .as_ref()
             .and_then(|m| m.summary.as_deref().or(m.content.as_deref())),
-        version_body: version
-            .as_ref()
-            .map(|v| v.body.as_str())
-            .filter(|b| !b.trim().is_empty()),
+        // **空白与「没给」是同一件事**：`domain::prompt` 的 `fallback_text`
+        // 会把空白当「没给」处理，所以这里**不用**再过滤一次
+        // （`commands::ip::preview_prompt` 走的也是同一条路）。
+        version_body: version.as_ref().map(|v| v.body.as_str()),
         word_range: spec.word_range.as_deref(),
         structure: spec.structure.as_deref(),
     };
@@ -683,11 +720,16 @@ pub async fn save_draft(
         }
 
         let history = article_store::history_contents(&c, article.ip_id, id, 20)?;
+        // **按这篇文章用的那一份版本取字数区间**：
+        // 质检报告里的「区间是 x-y 字」是对提示词要求的断言，
+        // 文章是用哪一版产的，就按哪一版的区间判。
+        let word_range = word_range_of(&c, article.prompt_id)?;
         let report = qc::check(&qc::QcInput {
             profile: &profile,
             title: &title,
             content: &content_md,
             history: &history,
+            word_range: word_range.as_deref(),
         });
         let note = serde_json::to_string(&report).map_err(|e| {
             tracing::error!(error = %e, "序列化质检报告失败");
@@ -1039,9 +1081,18 @@ async fn store_new_article(
         // **历史正文**用来比相似度：新文章不能跟旧文章长得一模一样。
         let history = article_store::history_contents(&c, profile.id, 0, 20)?;
 
+        // **按这篇文章用的那一份版本取字数区间**（理由同 `save_draft`）。
+        let word_range = word_range_of(&c, prompt_id)?;
         // **先算，不写**：质检与相似度比对要几十到几百毫秒——
         // 那段时间里用户可能点了取消。
-        let (mut draft, report) = generate::build_draft(&profile, material_id, &title, &content, &history)?;
+        let (mut draft, report) = generate::build_draft(
+            &profile,
+            material_id,
+            &title,
+            &content,
+            &history,
+            word_range.as_deref(),
+        )?;
         // **记下这篇是哪个提示词版本产的**。
         //
         // **在落库前写**：落库之后 article 行就有了 id，
@@ -1124,11 +1175,14 @@ async fn rewrite_section(
 
         // **改完要重新质检**：字数、结构、相似度都可能变了。
         let history = article_store::history_contents(&c, article.ip_id, article_id, 20)?;
+        // **按这篇文章用的那一份版本取字数区间**（理由同 `save_draft`）。
+        let word_range = word_range_of(&c, article.prompt_id)?;
         let report = qc::check(&qc::QcInput {
             profile: &profile,
             title: &article.title,
             content: &new_content,
             history: &history,
+            word_range: word_range.as_deref(),
         });
         let note = serde_json::to_string(&report).map_err(|e| {
             tracing::error!(error = %e, "序列化质检报告失败");
@@ -2775,9 +2829,9 @@ mod tests {
         // 而且它**直接返回 `IpProfile`**（不是 `Result`）——不要多写 `.expect(...)`。
         let p = seed_profile(&pool);
         // **建一个并启用的版本**。
-        let v = crate::domain::prompt_version::create(&c, p.id, "开头直接给结论", None)
+        let v = prompt_version::create(&c, p.id, "开头直接给结论", None)
             .expect("建版本");
-        crate::domain::prompt_version::activate(&c, v.id).expect("启用");
+        prompt_version::activate(&c, v.id).expect("启用");
 
         let raw = "标题\n\n正文内容";
         let ready = store_new_article(&pool, &p, None, Some(v.id), raw, 1)
@@ -2787,6 +2841,109 @@ mod tests {
             ready.article.prompt_id,
             Some(v.id),
             "文章必须记下用的是哪个提示词版本"
+        );
+    }
+
+    /// **不传 id 就用这个人生效的那一版**。
+    #[test]
+    fn without_an_id_the_active_version_is_selected() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let p = seed_profile(&pool);
+        let v = prompt_version::create(&c, p.id, "开头直接给结论", None).expect("建版本");
+        prompt_version::activate(&c, v.id).expect("启用");
+
+        let got = select_version(&c, p.id, None).expect("选版本");
+        assert_eq!(
+            got.map(|x| x.id),
+            Some(v.id),
+            "不传 id 时选中的就是生效的那一版"
+        );
+    }
+
+    /// **没有生效版本不算错**：返回 `None`。
+    #[test]
+    fn without_an_active_version_nothing_is_selected() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let p = seed_profile(&pool);
+
+        let got = select_version(&c, p.id, None).expect("选版本");
+        assert_eq!(
+            got.map(|x| x.id),
+            None,
+            "没有生效版本时是「没有」，不是错误"
+        );
+    }
+
+    /// **别人人设的版本要报错**：不许拿它去生成。
+    #[test]
+    fn a_version_of_another_profile_is_refused() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let p = seed_profile(&pool);
+        let other = seed_profile(&pool);
+        let v = prompt_version::create(&c, other.id, "开头直接给结论", None).expect("建版本");
+
+        let err = select_version(&c, p.id, Some(v.id)).expect_err("别人人设的版本要报错");
+        assert!(err.contains("提示词版本不属于该人设"), "实际: {err}");
+    }
+
+    /// **文章用的字数区间按版本参数取**。
+    #[test]
+    fn the_word_range_of_an_article_comes_from_its_version() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let p = seed_profile(&pool);
+        let v = prompt_version::create(
+            &c,
+            p.id,
+            "开头直接给结论",
+            Some(r#"{"wordRange":"5-10 字"}"#),
+        )
+        .expect("建版本");
+
+        assert_eq!(
+            word_range_of(&c, Some(v.id)).expect("取字数区间").as_deref(),
+            Some("5-10 字"),
+            "版本参数里的字数区间要能被读出来"
+        );
+        assert_eq!(
+            word_range_of(&c, None).expect("取字数区间"),
+            None,
+            "没有版本就没有自定义区间"
+        );
+    }
+
+    /// **质检报告按「这篇用的那一份」字数区间判**。
+    ///
+    /// 整条链：版本参数 → 文章的 `prompt_id` → 质检用的区间。
+    #[tokio::test]
+    async fn the_report_uses_the_word_range_of_the_version_that_made_the_article() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let p = seed_profile(&pool);
+        let v = prompt_version::create(
+            &c,
+            p.id,
+            "开头直接给结论",
+            Some(r#"{"wordRange":"5-10 字"}"#),
+        )
+        .expect("建版本");
+        prompt_version::activate(&c, v.id).expect("启用");
+
+        let raw = format!("标题\n\n{}", good_body());
+        let ready = store_new_article(&pool, &p, None, Some(v.id), &raw, 1)
+            .await
+            .expect("落库");
+        assert!(
+            !ready.report.words_ok,
+            "正文远超出 5-10 字，不该判合格"
+        );
+        assert!(
+            ready.report.notes.iter().any(|n| n.contains("区间是 5-10 字")),
+            "备注里要写明用的是哪一份区间，实际: {:?}",
+            ready.report.notes
         );
     }
 }

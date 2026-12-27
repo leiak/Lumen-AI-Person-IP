@@ -11,7 +11,7 @@ pub struct PromptPreview {
     /// [约束] 禁用话题与词表、字数区间、结构模板、禁止编造；
     /// 用户自定义了结尾标志词时还会多一行「结尾互动段标志词」
     pub constraint: String,
-    /// [历史] 上一周期反馈指令
+    /// [历史] **两行**：上一周期反馈指令 + 生效版本指令
     pub history: String,
     /// [本次] 选题 + 素材块（带边界）+ 输出格式要求
     pub current: String,
@@ -29,6 +29,10 @@ pub struct PromptPreview {
 /// （`{"wordRange": ..., "structure": ...}` 的 JSON），
 /// **解析失败在那里就报错**——不许静默退回默认值：
 /// 用户改了提示词版本却看不到任何变化，且没有任何测试会红。
+///
+/// **空白当作「没给」**：`version_body` / `word_range` / `structure`
+/// 给了一串空白，与没给是同一件事
+/// （`fallback_text` / [`effective_word_range`] / [`effective_structure`] 会兜底）。
 #[derive(Debug, Clone, Default)]
 pub struct PromptOptions<'a> {
     /// `feedback_digest.directives` —— 上一周期反馈指令
@@ -116,6 +120,31 @@ pub const DEFAULT_WORD_RANGE: &str = "1200-2000 字";
 
 /// 默认结构模板。S7 接提示词版本后由生效版本覆盖。
 pub const DEFAULT_STRUCTURE: &str = "标题 + 3-5 个小节 + 结尾互动段";
+
+/// 生效的字数区间。
+///
+/// **一处逻辑，两处用**：提示词拼装（[`build`]）与质检（`domain::qc`）都调它。
+/// 两边各写一份的话，改了一处忘了另一处，
+/// 质检就会拿默认区间去判一篇按别的区间写出来的文章——
+/// 用户看到的「字数不合格」是假的。
+///
+/// **空白当作「没给」**：给了一串空白与没给是同一件事。
+pub fn effective_word_range(word_range: Option<&str>) -> String {
+    match word_range {
+        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => DEFAULT_WORD_RANGE.to_string(),
+    }
+}
+
+/// 生效的结构模板。
+///
+/// **与 [`effective_word_range`] 同理**：一处逻辑，两处用。
+pub fn effective_structure(structure: Option<&str>) -> String {
+    match structure {
+        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => DEFAULT_STRUCTURE.to_string(),
+    }
+}
 
 /// 历史段在没有复盘摘要时的说明。
 const NO_DIGEST_HINT: &str = "暂无（这是第一次生成，还没有复盘反馈）";
@@ -208,14 +237,11 @@ pub fn build(profile: &IpProfile, options: &PromptOptions<'_>) -> PromptPreview 
     // **默认值住在这里，不住 `domain::prompt_version`**——
     // 那是「这套提示词长什么样」的地盘，两个地方各写一份默认值，
     // 改了一处忘了另一处，用户看到的字数区间就会与质检的口径对不上。
-    let word_range = match options.word_range {
-        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
-        _ => DEFAULT_WORD_RANGE.to_string(),
-    };
-    let structure = match options.structure {
-        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
-        _ => DEFAULT_STRUCTURE.to_string(),
-    };
+    //
+    // **两处都走 [`effective_word_range`] / [`effective_structure]`**：
+    // 提示词与质检用的是同一份逻辑，版本覆盖了区间，质检也跟着按那份判。
+    let word_range = effective_word_range(options.word_range);
+    let structure = effective_structure(options.structure);
     let mut constraint = render(
         CONSTRAINT_TEMPLATE,
         &[
@@ -772,6 +798,39 @@ mod tests {
         // **默认值不该再出现**——出现了说明覆盖没生效。
         assert!(!preview.constraint.contains(DEFAULT_WORD_RANGE), "约束段：{}", preview.constraint);
         assert!(!preview.constraint.contains(DEFAULT_STRUCTURE), "约束段：{}", preview.constraint);
+    }
+
+    /// **生效版本给的字数区间压过默认值**。
+    #[test]
+    fn a_version_word_range_wins_over_the_default() {
+        assert_eq!(
+            effective_word_range(Some("  800-1500 字  ")),
+            "800-1500 字",
+            "版本给了就用版本给的（顺便把两边的空白去掉）"
+        );
+        assert_eq!(
+            effective_word_range(None),
+            DEFAULT_WORD_RANGE,
+            "没给就用默认的"
+        );
+    }
+
+    /// **空白当作「没给」**：给了一串空白与没给是同一件事。
+    #[test]
+    fn a_blank_word_range_falls_back_to_the_default() {
+        assert_eq!(effective_word_range(Some("   ")), DEFAULT_WORD_RANGE);
+        assert_eq!(effective_structure(Some("\n\t")), DEFAULT_STRUCTURE);
+    }
+
+    /// **生效版本给的结构模板压过默认值**。
+    #[test]
+    fn a_version_structure_wins_over_the_default() {
+        assert_eq!(
+            effective_structure(Some("标题 + 2 个小节 + 结尾互动段")),
+            "标题 + 2 个小节 + 结尾互动段",
+            "版本给了就用版本给的"
+        );
+        assert_eq!(effective_structure(None), DEFAULT_STRUCTURE);
     }
 
     /// **没给版本参数时用默认值**（一个字都不许多）。

@@ -333,18 +333,23 @@ pub fn split_title_content(raw: &str) -> (String, String) {
 ///    「没比过」时是 `None`——省略这一列会存成 `0.0`（列默认值），
 ///    「没比过」与「打了 0 分」就混成了一件事。
 /// 4. **不写 `created_at` / `updated_at`**：两列由数据库默认值填充。
+///
+/// **字数区间从外面传进来**：质检要按「这篇文章用的那一份」判
+/// （提示词版本能覆盖区间），所以这里不能自己写死默认值。
 pub fn build_draft(
     profile: &IpProfile,
     material_id: Option<i64>,
     title: &str,
     content: &str,
     history: &[String],
+    word_range: Option<&str>,
 ) -> Result<(Article, QualityReport), String> {
     let report = qc::check(&qc::QcInput {
         profile,
         title,
         content,
         history,
+        word_range,
     });
     let note = serde_json::to_string(&report).map_err(|e| {
         tracing::error!(error = %e, "序列化质检报告失败");
@@ -383,7 +388,9 @@ pub fn store_generated(
     content: &str,
     history: &[String],
 ) -> Result<(Article, QualityReport), String> {
-    let (draft, report) = build_draft(profile, material_id, title, content, history)?;
+    // **没有版本**：这条路径只在测试里用（生产走 `build_draft` + `article_store::insert`），
+    // 没有「提示词版本」的概念，字数区间按默认的判。
+    let (draft, report) = build_draft(profile, material_id, title, content, history, None)?;
     let stored = article_store::insert(conn, &draft)?;
     Ok((stored, report))
 }
