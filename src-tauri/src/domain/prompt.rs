@@ -138,7 +138,12 @@ pub fn effective_word_range(word_range: Option<&str>) -> String {
 
 /// 生效的结构模板。
 ///
-/// **与 [`effective_word_range`] 同理**：一处逻辑，两处用。
+/// **与 [`effective_word_range`] 同源，但目前只有提示词拼装（[`build`]）在用**——
+/// 质检的结构判据仍是 `domain::qc::MIN_SECTIONS`（≥3 小节 + 结尾互动段），
+/// **不跟着版本的结构模板走**：自由文本的结构没法机器判定
+/// （「版本自定义了结构模板时质检跟着判」是登记在 Task 10 的推迟项）。
+///
+/// 将来质检真要跟着判时，这里就是两处共用的那一份。
 pub fn effective_structure(structure: Option<&str>) -> String {
     match structure {
         Some(v) if !v.trim().is_empty() => v.trim().to_string(),
@@ -238,8 +243,12 @@ pub fn build(profile: &IpProfile, options: &PromptOptions<'_>) -> PromptPreview 
     // 那是「这套提示词长什么样」的地盘，两个地方各写一份默认值，
     // 改了一处忘了另一处，用户看到的字数区间就会与质检的口径对不上。
     //
-    // **两处都走 [`effective_word_range`] / [`effective_structure]`**：
-    // 提示词与质检用的是同一份逻辑，版本覆盖了区间，质检也跟着按那份判。
+    // **字数区间两处都走 [`effective_word_range`]**：提示词与质检用的是同一份逻辑，
+    // 版本覆盖了区间，质检也跟着按那份判。
+    //
+    // **结构模板只有提示词这一处用 [`effective_structure]`**：
+    // 质检的结构判据是 `domain::qc::MIN_SECTIONS`，不跟着版本的结构模板走
+    // （自由文本的结构没法机器判定——推迟项）。
     let word_range = effective_word_range(options.word_range);
     let structure = effective_structure(options.structure);
     let mut constraint = render(

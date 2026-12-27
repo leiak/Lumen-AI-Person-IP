@@ -336,6 +336,7 @@ pub fn split_title_content(raw: &str) -> (String, String) {
 ///
 /// **字数区间从外面传进来**：质检要按「这篇文章用的那一份」判
 /// （提示词版本能覆盖区间），所以这里不能自己写死默认值。
+/// **`None` = 用默认区间**（`prompt::DEFAULT_WORD_RANGE`）。
 pub fn build_draft(
     profile: &IpProfile,
     material_id: Option<i64>,

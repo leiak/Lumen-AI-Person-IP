@@ -16,7 +16,8 @@ use crate::infra::config::Settings;
 use crate::infra::db::{conn, DbConn, DbPool};
 use crate::infra::llm::{ChunkSink, LlmRequest, OpenAiCompatClient, TextGenerator};
 use crate::models::{
-    Article, ArticleReady, IpProfile, Material, Progress, PromptVersion, StreamChunk, TaskRun,
+    Article, ArticleReady, IpProfile, Material, Progress, PromptVersion, QualityReport, StreamChunk,
+    TaskRun,
 };
 use crate::state::AppState;
 
@@ -289,6 +290,9 @@ fn select_version(
 ///
 /// **版本读不出来就报错**：宁可让用户看见「版本读不到」，
 /// 也不要拿默认区间去判一篇按别的区间写出来的文章。
+///
+/// **不做归属校验**：`article.prompt_id` 是**这篇文章自己的**版本 id
+/// （写入前 `select_version` 已经校验过人设归属），这里按「调用方保证」处理。
 fn word_range_of(conn: &DbConn, prompt_id: Option<i64>) -> Result<Option<String>, String> {
     let Some(id) = prompt_id else {
         return Ok(None);
@@ -296,6 +300,30 @@ fn word_range_of(conn: &DbConn, prompt_id: Option<i64>) -> Result<Option<String>
     let v = prompt_version::get(conn, id)?;
     let spec = prompt_version::parse_spec(v.spec.as_deref())?;
     Ok(spec.word_range)
+}
+
+/// 给一篇文章算质检报告（**按它自己用的那一份版本**判字数区间）。
+///
+/// **存草稿与局部重写共用**：两处少一处，就有一处的「字数不合格」是假的。
+///
+/// **区间按文章的 `prompt_id` 反查**（见 [`word_range_of`]）：
+/// 文章是用哪一版产的，就按哪一版的区间判。
+fn quality_report(
+    conn: &DbConn,
+    profile: &IpProfile,
+    prompt_id: Option<i64>,
+    title: &str,
+    content: &str,
+    history: &[String],
+) -> Result<QualityReport, String> {
+    let word_range = word_range_of(conn, prompt_id)?;
+    Ok(qc::check(&qc::QcInput {
+        profile,
+        title,
+        content,
+        history,
+        word_range: word_range.as_deref(),
+    }))
 }
 
 /// 发起一次生成。**立刻返回**任务记录，实际生成在后台跑。
@@ -708,6 +736,20 @@ pub async fn save_draft(
     content_md: String,
 ) -> Result<Article, String> {
     let pool = state.db().clone();
+    save_draft_inner(&pool, id, title, content_md).await
+}
+
+/// 保存草稿的正文（**命令体与测试共用**）。
+///
+/// **命令层只做一件事**：把 `State` 里的连接池取出来，
+/// 剩下的活儿都在这里——这样单测不用造 `AppHandle`。
+async fn save_draft_inner(
+    pool: &DbPool,
+    id: i64,
+    title: String,
+    content_md: String,
+) -> Result<Article, String> {
+    let pool = pool.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let c = conn(&pool)?;
         let article = article_store::get(&c, id)?;
@@ -723,14 +765,14 @@ pub async fn save_draft(
         // **按这篇文章用的那一份版本取字数区间**：
         // 质检报告里的「区间是 x-y 字」是对提示词要求的断言，
         // 文章是用哪一版产的，就按哪一版的区间判。
-        let word_range = word_range_of(&c, article.prompt_id)?;
-        let report = qc::check(&qc::QcInput {
-            profile: &profile,
-            title: &title,
-            content: &content_md,
-            history: &history,
-            word_range: word_range.as_deref(),
-        });
+        let report = quality_report(
+            &c,
+            &profile,
+            article.prompt_id,
+            &title,
+            &content_md,
+            &history,
+        )?;
         let note = serde_json::to_string(&report).map_err(|e| {
             tracing::error!(error = %e, "序列化质检报告失败");
             "序列化质检报告失败".to_string()
@@ -1176,14 +1218,14 @@ async fn rewrite_section(
         // **改完要重新质检**：字数、结构、相似度都可能变了。
         let history = article_store::history_contents(&c, article.ip_id, article_id, 20)?;
         // **按这篇文章用的那一份版本取字数区间**（理由同 `save_draft`）。
-        let word_range = word_range_of(&c, article.prompt_id)?;
-        let report = qc::check(&qc::QcInput {
-            profile: &profile,
-            title: &article.title,
-            content: &new_content,
-            history: &history,
-            word_range: word_range.as_deref(),
-        });
+        let report = quality_report(
+            &c,
+            &profile,
+            article.prompt_id,
+            &article.title,
+            &new_content,
+            &history,
+        )?;
         let note = serde_json::to_string(&report).map_err(|e| {
             tracing::error!(error = %e, "序列化质检报告失败");
             "序列化质检报告失败".to_string()
@@ -2933,7 +2975,7 @@ mod tests {
         prompt_version::activate(&c, v.id).expect("启用");
 
         let raw = format!("标题\n\n{}", good_body());
-        let ready = store_new_article(&pool, &p, None, Some(v.id), &raw, 1)
+        let ready = store_new_article(&pool, &p, None, Some(v.id), &raw, next_test_task_id())
             .await
             .expect("落库");
         assert!(
@@ -2943,6 +2985,102 @@ mod tests {
         assert!(
             ready.report.notes.iter().any(|n| n.contains("区间是 5-10 字")),
             "备注里要写明用的是哪一份区间，实际: {:?}",
+            ready.report.notes
+        );
+    }
+
+    /// **存草稿时按「这篇文章用的那一份」版本判字数区间**。
+    ///
+    /// **为什么这条要有**：存草稿是**另一条**质检入口——
+    /// 少接一次，用户在这里看到的「字数不合格」就是假的。
+    #[tokio::test]
+    async fn the_report_of_a_saved_draft_uses_the_word_range_of_the_version_that_made_the_article() {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let p = seed_profile(&pool);
+        let v = prompt_version::create(
+            &c,
+            p.id,
+            "开头直接给结论",
+            Some(r#"{"wordRange":"5-10 字"}"#),
+        )
+        .expect("建版本");
+        prompt_version::activate(&c, v.id).expect("启用");
+
+        let raw = format!("标题\n\n{}", good_body());
+        let ready = store_new_article(&pool, &p, None, Some(v.id), &raw, next_test_task_id())
+            .await
+            .expect("落库");
+
+        // **存一个明显超出 5-10 字的正文**：默认区间（1200-2000 字）判不出差别，
+        // 只有「按文章那一版的区间判」才会写出「区间是 5-10 字」。
+        let saved = save_draft_inner(
+            &pool,
+            ready.article.id,
+            "标题".to_string(),
+            format!("标题\n\n{}", good_body()),
+        )
+        .await
+        .expect("存草稿");
+        let note = saved.quality_note.unwrap_or_default();
+        assert!(
+            note.contains("区间是 5-10 字"),
+            "存草稿的质检报告要按文章那一版的区间判，实际: {note}"
+        );
+    }
+
+    /// **局部重写时按「这篇文章用的那一份」版本判字数区间**。
+    ///
+    /// **为什么这条要有**：局部重写是**第三条**质检入口——
+    /// 少接一次，用户在这里看到的「字数不合格」就是假的。
+    #[tokio::test]
+    async fn the_report_of_a_rewritten_section_uses_the_word_range_of_the_version_that_made_the_article()
+    {
+        let (_dir, pool) = temp_pool();
+        let c = conn(&pool).expect("取连接");
+        let p = seed_profile(&pool);
+        let v = prompt_version::create(
+            &c,
+            p.id,
+            "开头直接给结论",
+            Some(r#"{"wordRange":"5-10 字"}"#),
+        )
+        .expect("建版本");
+        prompt_version::activate(&c, v.id).expect("启用");
+
+        // **这篇文章是用那一版产的**：`prompt_id` 记在文章行上。
+        let article = article_store::insert(
+            &c,
+            &Article {
+                ip_id: p.id,
+                prompt_id: Some(v.id),
+                title: "标题".into(),
+                content_md: "第一段原文\n第二段原文".into(),
+                content_words: 8,
+                ..Default::default()
+            },
+        )
+        .expect("写入文章");
+
+        // **命令阶段算出来的选区**（UTF-16 下标 0..5 → 「第一段原文」）。
+        let ready = rewrite_section(
+            &pool,
+            &p,
+            &SectionEdit {
+                article_id: article.id,
+                start: 0,
+                end: 5,
+                selected: "第一段原文".to_string(),
+            },
+            "改写后的内容",
+            next_test_task_id(),
+        )
+        .await
+        .expect("局部重写");
+
+        assert!(
+            ready.report.notes.iter().any(|n| n.contains("区间是 5-10 字")),
+            "局部重写的质检报告要按文章那一版的区间判，实际: {:?}",
             ready.report.notes
         );
     }
