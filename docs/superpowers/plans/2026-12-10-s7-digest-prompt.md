@@ -1316,13 +1316,21 @@ pub fn default_period() -> String {
     format!("{start}~{end}")
 }
 
-/// 判断一段日期文本是不是**定宽**的 `YYYY-MM-DD`。
+/// 判断一段日期文本是不是**定宽**的 `YYYY-MM-DD`，且**每一段都是 ASCII 数字**。
 ///
 /// **为什么要自己校验**：chrono 的 `%Y-%m-%d` **照单全收 1~4 位**——
 /// `26-12-20` 会被当成公元 26 年，`2026-1-2` 也能过。
 /// 周期文本是**排序键**，定宽不成立的话字典序就不是时间序。
 ///
-/// **只管定宽，不管「是不是个存在的日子」**：
+/// **为什么还要查「是不是数字」（不只是位宽）**：
+/// 位宽查的是**字节数**，而一个汉字占 3 个字节——「：6」正好 4 个字节，
+/// 能混过位宽检查，一路走到「回显用户输入」那条路，
+/// 错误消息里就带进了全角冒号（**一条消息两种冒号**，违反仓库规矩）。
+/// 换个带换行的输入（「2026-1\n-18」里的 `"1\n"` 正好 2 个字节），
+/// 消息里还会带进裸换行。
+/// **「ABCD-EF-GH」过得了位宽，但它压根不是日期。**
+///
+/// **只管定宽与数字，不管「是不是个存在的日子」**：
 /// 那件事交给 chrono 的解析（`2026-02-30` 解析失败就报错）。
 fn is_canonical_date(text: &str) -> bool {
     let Some((year, rest)) = text.split_once('-') else {
@@ -1331,7 +1339,14 @@ fn is_canonical_date(text: &str) -> bool {
     let Some((month, day)) = rest.split_once('-') else {
         return false;
     };
-    year.len() == 4 && month.len() == 2 && day.len() == 2
+    is_ascii_digits(year, 4) && is_ascii_digits(month, 2) && is_ascii_digits(day, 2)
+}
+
+/// 一段文本是不是**正好 `n` 个 ASCII 数字**。
+///
+/// **用字节数就够**：全是 ASCII 数字时，字节数与字符数相等。
+fn is_ascii_digits(text: &str, n: usize) -> bool {
+    text.len() == n && text.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// 解析周期文本，返回（起始日，结束日）。
@@ -1342,8 +1357,9 @@ fn is_canonical_date(text: &str) -> bool {
 /// 理由见 [`is_canonical_date`]。
 ///
 /// **日期的两种坏法，文案要分开**：
-/// - **格式不对**（位宽不对，如 `2026-1-2`）→ 说「请写成 2026-12-18 这样的格式」；
-/// - **日子不存在**（位宽对、但那天不存在，如 `2026-02-30`）→ 说「不存在」。
+/// - **格式不对**（位宽不对，或某一段不是数字，如 `2026-1-2`、`：6-12-18`）
+///   → 说「请写成 2026-12-18 这样的格式」；
+/// - **日子不存在**（写法对、但那天不存在，如 `2026-02-30`）→ 说「不存在」。
 ///
 /// **分成两句不是为了啰嗦**：共用一句的话，
 /// **把两条路的文案对调，用户就会收到「格式不对」去改一个格式没问题的日期**。
@@ -1358,10 +1374,10 @@ pub fn parse_period(period: &str) -> Result<(NaiveDate, NaiveDate), String> {
     let from = from.trim();
     let to = to.trim();
     if !is_canonical_date(from) {
-        return Err("复盘周期的起始日期不对: 请写成 2026-12-18 这样的格式（年份四位，月份与日期各两位）".to_string());
+        return Err("复盘周期的起始日期不对: 请写成 2026-12-18 这样的格式（年份四位，月份与日期各两位，且全是数字）".to_string());
     }
     if !is_canonical_date(to) {
-        return Err("复盘周期的结束日期不对: 请写成 2026-12-24 这样的格式（年份四位，月份与日期各两位）".to_string());
+        return Err("复盘周期的结束日期不对: 请写成 2026-12-24 这样的格式（年份四位，月份与日期各两位，且全是数字）".to_string());
     }
     let start = NaiveDate::parse_from_str(from, "%Y-%m-%d")
         .map_err(|_| format!("复盘周期的起始日期不存在: {from} 不是一个存在的日子"))?;
@@ -3250,6 +3266,74 @@ mod tests {
         );
     }
 
+    /// **日期里的每一段都必须是 ASCII 数字**。
+    ///
+    /// **为什么**：位宽查的是**字节数**，一个汉字占 3 个字节——
+    /// 「：6」正好 4 个字节，能混过位宽检查，一路走到「回显用户输入」那条路，
+    /// 错误消息里就带进了全角冒号（**一条消息两种冒号**），
+    /// 换个带换行的输入还会把消息搅乱。
+    #[test]
+    fn a_date_with_non_digit_characters_is_refused() {
+        // **全角冒号**：三个字节的「：」加一个「6」，正好四个字节，过得了位宽。
+        let err = parse_period("：6-12-18~2026-12-24").expect_err("应该报错");
+        assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
+        assert!(!err.contains('：'), "错误消息里不许出现全角冒号: {err}");
+        // **换行**：「1\n」正好两个字节，也过得了位宽。
+        let err = parse_period("2026-1\n-18~2026-12-24").expect_err("应该报错");
+        assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
+        assert!(!err.contains('\n'), "错误消息里不许出现换行: {err}");
+        // **压根不是日期**：四段位宽全对，但一个数字都没有。
+        let err = parse_period("ABCD-EF-GH~2026-12-24").expect_err("应该报错");
+        assert!(err.contains("复盘周期的起始日期不对"), "实际: {err}");
+        assert!(!err.contains('：'), "错误消息里不许出现全角冒号: {err}");
+    }
+
+    /// **本模块里由用户输入与模型输出驱动的错误文案，一律不许用全角冒号**。
+    ///
+    /// **为什么这条重要**：全角「：」与半角「:」混用时，
+    /// 用户看不出哪句是结论、哪句是补充。
+    /// 仓库里 `domain/qc.rs`、`domain/publish_record.rs`、
+    /// `domain/comment_fetch.rs` 都有护栏在守这条，**本模块原先没有**——
+    /// 第七轮把用户输入回显进消息时，全角冒号就是这么漏过去的。
+    ///
+    /// **覆盖范围**：`parse_period` 的六条分支（周期格式、起始日、结束日、
+    /// 起始日不存在、结束日不存在、起始日晚于结束日）
+    /// 与 `parse_content` 的四条分支。
+    /// **数据库那几条不在这里**——它们是固定模板拼 `brief_db_error` 的结果，
+    /// 那份文案在 `infra/db.rs` 自己的用例里守。
+    #[test]
+    fn the_error_messages_do_not_use_the_full_width_colon() {
+        let mut messages: Vec<String> = Vec::new();
+
+        // **周期格式不对**（少了 `~`）。
+        messages.push(parse_period("2026-12-18").expect_err("周期格式不对"));
+        // **起始日不对**（位宽不对）。
+        messages.push(parse_period("26-12-18~2026-12-24").expect_err("起始日不对"));
+        // **结束日不对**（位宽不对）。
+        messages.push(parse_period("2026-12-18~2026-12-4").expect_err("结束日不对"));
+        // **起始日不存在**（写法对、那天不存在）。
+        messages.push(parse_period("2026-02-30~2026-03-05").expect_err("起始日不存在"));
+        // **结束日不存在**。
+        messages.push(parse_period("2026-01-01~2026-02-30").expect_err("结束日不存在"));
+        // **起始日晚于结束日**。
+        messages.push(parse_period("2026-12-25~2026-12-24").expect_err("起始日晚于结束日"));
+
+        // **模型那头的四条分支**（`parse_content`）。
+        // **第三条走的是「不是一份复盘结论」**：得**字段类型不对**（`summary` 是数字）
+        // 才走那一条——**多出来的字段是宽容的**（`RawDigest` 每一项都有默认值，
+        // 少一个字段只会被填成空串，走的是第四条）。
+        messages.push(parse_content("这不是 JSON").expect_err("没有可解析的结果"));
+        messages.push(parse_content(r#"{"summary": }"#).expect_err("不是合法 JSON"));
+        messages.push(parse_content(r#"{"summary": 123}"#).expect_err("不是复盘结论"));
+        messages.push(
+            parse_content(r#"{"summary": "", "directives": ""}"#).expect_err("没有可用结论"),
+        );
+
+        for msg in &messages {
+            assert!(!msg.contains('：'), "错误文案不该用全角冒号，实际: {msg}");
+        }
+    }
+
     #[test]
     fn a_period_with_a_short_month_or_day_is_refused() {
         // **月份与日期也必须定宽**：chrono's `%m` / `%d` 同样收 1 位。
@@ -3400,9 +3484,9 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cd src-tauri && cargo test -j 1 feedback
 ```
 
-期望：45 条用例全绿。
+期望：47 条用例全绿。
 
-- [ ] **Step 6：变异验证（一条用例一处，共 64 处）**
+- [ ] **Step 6：变异验证（一条用例一处，共 66 处）**
 
 流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 feedback` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
@@ -4787,6 +4871,139 @@ Rust 那边按文章去配对时只会拿到第一条的 1 条，断言里的 2 
 > **照第六轮那段文字去改会找不到锚点**。
 >
 > **用例从 43 条变 45 条，变异从 59 处变 64 处。**
+
+**第八轮整改（第七轮实现者自己报出来的硬约束违反，必须修）**：
+
+> 第七轮整改（`10c01a8`）把「日期格式不对」与「日子不存在」分成两句话，**方向是对的**——
+> 但它引入了一个**新的硬约束违反**，**第七轮的实现者自己报了出来**：
+>
+> 新文案把**用户输入原样回显**进了错误消息：
+>
+> ```rust
+> .map_err(|_| format!("复盘周期的起始日期不存在: {from} 不是一个存在的日子"))?;
+> ```
+>
+> 而 `from` 是**未经净化的用户输入**。实测：
+>
+> - 输入 `：6-12-18~2026-12-24` → 消息是
+>   `复盘周期的起始日期不存在: ：6-12-18 不是一个存在的日子`
+>   ——**一条消息里同时出现半角冒号和全角冒号**，
+>   违反仓库规矩「一条消息里不许两种冒号并存」；
+> - 输入 `2026-1\n-18~2026-12-24` → 消息里带**裸换行**。
+>
+> **根因**：`is_canonical_date` **只查位宽**（`year.len() == 4 && month.len() == 2 && day.len() == 2`），
+> 而 `len()` 查的是**字节数**——一个汉字占 3 个字节，「：6」正好 4 个字节，
+> 于是它能混过位宽检查，一路走到「回显用户输入」那条路。
+> 「2026-1\n-18」同理（`"1\n"` 正好 2 个字节）。
+>
+> **所以本轮治根**：位宽之外，**每一段还必须是 ASCII 数字**。
+> 这样非数字的输入压根走不到回显那条路，回显里只可能有数字与连字符。
+>
+> **顺带补上护栏**：`domain/qc.rs`、`domain/publish_record.rs`、
+> `domain/comment_fetch.rs` 都有「本模块的错误文案不许用全角冒号」的护栏用例，
+> **`domain/feedback.rs` 没有**——第七轮那个洞就是这么漏过去的。本轮补上。
+>
+> **落地提交**：`411cef6`
+> `fix(domain): 复盘——日期每一段都必须是数字，别把全角冒号带进错误消息`
+> （一个文件，+91 / -7；`domain::feedback::tests` 45 → **47** 条；仓库总数 837 → **839** 条）
+
+**（1）`is_canonical_date` 加「必须是 ASCII 数字」。**
+
+```rust
+/// 判断一段日期文本是不是**定宽**的 `YYYY-MM-DD`，且**每一段都是 ASCII 数字**。
+///
+/// **为什么要自己校验**：chrono 的 `%Y-%m-%d` **照单全收 1~4 位**——
+/// `26-12-20` 会被当成公元 26 年，`2026-1-2` 也能过。
+/// 周期文本是**排序键**，定宽不成立的话字典序就不是时间序。
+///
+/// **为什么还要查「是不是数字」（不只是位宽）**：
+/// 位宽查的是**字节数**，而一个汉字占 3 个字节——「：6」正好 4 个字节，
+/// 能混过位宽检查，一路走到「回显用户输入」那条路，
+/// 错误消息里就带进了全角冒号（**一条消息两种冒号**，违反仓库规矩）。
+/// 换个带换行的输入（「2026-1\n-18」里的 `"1\n"` 正好 2 个字节），
+/// 消息里还会带进裸换行。
+/// **「ABCD-EF-GH」过得了位宽，但它压根不是日期。**
+///
+/// **只管定宽与数字，不管「是不是个存在的日子」**：
+/// 那件事交给 chrono 的解析（`2026-02-30` 解析失败就报错）。
+fn is_canonical_date(text: &str) -> bool {
+    let Some((year, rest)) = text.split_once('-') else {
+        return false;
+    };
+    let Some((month, day)) = rest.split_once('-') else {
+        return false;
+    };
+    is_ascii_digits(year, 4) && is_ascii_digits(month, 2) && is_ascii_digits(day, 2)
+}
+
+/// 一段文本是不是**正好 `n` 个 ASCII 数字**。
+///
+/// **用字节数就够**：全是 ASCII 数字时，字节数与字符数相等。
+fn is_ascii_digits(text: &str, n: usize) -> bool {
+    text.len() == n && text.bytes().all(|b| b.is_ascii_digit())
+}
+```
+
+**（2）两条「格式不对」文案补上「且全是数字」。**
+
+判据变了，文案必须说真话——用户填的是「：6-12-18」，
+只说「年份四位、月份与日期各两位」，他数了字节还是数不明白。
+
+```rust
+    if !is_canonical_date(from) {
+        return Err("复盘周期的起始日期不对: 请写成 2026-12-18 这样的格式（年份四位，月份与日期各两位，且全是数字）".to_string());
+    }
+    if !is_canonical_date(to) {
+        return Err("复盘周期的结束日期不对: 请写成 2026-12-24 这样的格式（年份四位，月份与日期各两位，且全是数字）".to_string());
+    }
+```
+
+**（3）`parse_period` 的文档订正。**
+
+```rust
+/// **日期的两种坏法，文案要分开**：
+/// - **格式不对**（位宽不对，或某一段不是数字，如 `2026-1-2`、`：6-12-18`）
+///   → 说「请写成 2026-12-18 这样的格式」；
+/// - **日子不存在**（写法对、但那天不存在，如 `2026-02-30`）→ 说「不存在」。
+```
+
+**（4）新增用例（2 条）。**
+
+| 用例 | 状态 | 钉住什么 |
+|---|---|---|
+| `a_date_with_non_digit_characters_is_refused` | **新增** | 每一段都必须是 ASCII 数字（全角冒号、换行、非数字都要被拒，且消息里不许带全角冒号与换行） |
+| `the_error_messages_do_not_use_the_full_width_colon` | **新增** | 本模块由用户输入与模型输出驱动的错误文案**一律不许用全角冒号**（`parse_period` 六条分支 + `parse_content` 四条分支） |
+
+> **护栏用例覆盖的十条分支**：
+> `parse_period` 的六条——周期格式不对、起始日不对、结束日不对、
+> 起始日不存在、结束日不存在、起始日晚于结束日；
+> `parse_content` 的四条——没有可解析的结果、不是合法 JSON、不是复盘结论、没有可用结论。
+>
+> **实现时发现的一处事实订正**（规格里写错了，实现者照事实改了）：
+> `parse_content` 的第三条（「不是一份复盘结论」）**用 `{"别的字段": 1}` 走不到**——
+> `RawDigest` 每一项都有 `#[serde(default)]` 且**没有** `deny_unknown_fields`，
+> 多余的字段被忽略、`summary` / `directives` 被填成空串 → 落到**第四条**。
+> **第三条要用 `{"summary": 123}`**（字段类型不对 = 不是复盘结论的形状）。
+> 四条分支要**逐条对应、一条不漏**。
+
+**（5）变异验证（接第六、七轮的 64 处，本轮是 **65-66**）。**
+
+| # | 目标用例 | 变异 |
+|---|---|---|
+| 65 | `a_date_with_non_digit_characters_is_refused` | `is_ascii_digits` 里 `text.bytes().all(\|b\| b.is_ascii_digit())` → `true`（**只留位宽、不要数字**） |
+| 66 | `the_error_messages_do_not_use_the_full_width_colon` | `parse_period` 里「起始日期不对」那条文案改成 `复盘周期的起始日期不对：请写成 2026-12-18 这样的格式`（**冒号换成全角**） |
+
+> **第 65 条的预期**：三条输入**都会**变红，
+> 但**只有这一条新用例**应该红（既有的用例不受影响——
+> 它们的输入全是数字，位宽那条路的判据没变）。
+> **实际上只会看到第一条输入变红**：`assert!` 一 panic 就中止本用例，
+> 后两条输入根本没跑到——**这不是「变异改宽了」**，报告里要写清楚。
+>
+> **第 66 条的预期**：护栏那条断言红，
+> **并且 `a_date_with_non_digit_characters_is_refused` 也跟着红**
+> ——后者对**同一条消息**也断言 `!contains('：')`。既有用例仍然一条不红。
+
+> **用例从 45 条变 47 条，变异从 64 处变 66 处。**
 
 - [ ] **Step 7：提交**
 
