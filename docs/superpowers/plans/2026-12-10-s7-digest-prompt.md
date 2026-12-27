@@ -6769,9 +6769,9 @@ cargo clippy --all-targets -j 1 -- -D warnings    # 退出码 0
 **Files:**
 - Create: `src-tauri/tests/prompt_commands.rs`
 
-> **落地提交**：`16f2bc1`
-> `test(ipc): 提示词版本与复盘的命令契约`
-> （1 个文件；用例 **843 → 854** 条；clippy 退出码 0）
+> **落地提交**：
+> - `16f2bc1` `test(ipc): 提示词版本与复盘的命令契约`（1 个文件；用例 **843 → 854** 条；clippy 退出码 0）
+> - `e66b085` `test(ipc): 补上 Option 键的漂移守卫与列表过滤的断言`（1 个文件；用例仍是 **854** 条——本轮只改已有用例，不加新的；clippy 退出码 0）
 >
 > **实现时与增补规格有出入的两处**，已在下面 Step 3 的说明里记下：
 > 1. 第 11 条用例查的是**参数键表**（`tauri::command_metadata!`）而不是发真的 invoke——
@@ -6787,12 +6787,17 @@ cargo clippy --all-targets -j 1 -- -D warnings    # 退出码 0
 创建 `src-tauri/tests/prompt_commands.rs`：
 
 ```rust
-//! 提示词版本与复盘命令的 IPC 契约：**命令名与参数键不得漂移**。
+//! 提示词版本、复盘与提示词预览命令的 IPC 契约：**命令名与参数键不得漂移**。
 //!
 //! 后端 Rust 侧写的是 `ip_id`，但 tauri-macros 默认
 //! `argument_case = ArgumentCase::Camel`——前端必须发 `ipId`。
-//! 传 snake_case 会得到 "missing required key"，而那是**运行期**才炸，
-//! 编译期看不出来。
+//!
+//! **必填参数**传 snake_case 会得到 "missing required key"，
+//! 而那是**运行期**才炸，编译期看不出来。
+//!
+//! **`Option` 形参不一样**：键名漂移**不会报错**，只会静默当成「没传」
+//! （本文件的 `spec` / `version` / `directives` / `period` / `limit` 都是这种）。
+//! 最后一条用例查的就是这一类。
 //!
 //! **写法参照 `src-tauri/tests/comment_commands.rs`**：用 Tauri 的 mock runtime
 //! **真的把命令调起来**，看它收不收这个键。
@@ -6860,6 +6865,9 @@ fn invoke(app: &tauri::App<MockRuntime>, cmd: &str, body: Value) -> Result<Value
 }
 
 /// 一个能用的 `IpProfile` 请求体（键名是 camelCase）。
+///
+/// **内容是随意的**：`preview_prompt` 是纯函数、**不查库**（见 `commands/ip.rs`），
+/// 所以这里只需要一个能反序列化的形状；**字段名**才是这条用例要钉的东西。
 fn profile_json(ip_id: i64) -> Value {
     json!({
         "id": ip_id,
@@ -6882,7 +6890,7 @@ fn profile_json(ip_id: i64) -> Value {
 
 /// 错误文案里有没有「missing required key」。
 fn is_missing_key(err: &Value) -> bool {
-    err.as_str().map(|s| s.contains("missing required key")).unwrap_or(false)
+    err.to_string().contains("missing required key")
 }
 
 #[test]
@@ -6917,6 +6925,8 @@ fn a_snake_case_key_is_refused_with_a_missing_key_error() {
     assert!(is_missing_key(&err), "实际错误：{err}");
 }
 
+/// **启用命令的键是 `id`**——它本来就是 camelCase，
+/// 这条钉的是「形参没被改名」，不是 camelCase 转换本身。
 #[test]
 fn activating_a_version_takes_the_id_key() {
     let dir = tempfile::tempdir().expect("建临时目录");
@@ -6947,9 +6957,21 @@ fn listing_the_versions_takes_the_ip_id_key() {
     )
     .expect("建版本");
 
+    // **再种一个人设**：只有一个人设时，「列表里有一条」断不了 `ip_id` 真进了 `WHERE`。
+    let conn = db::conn(app.state::<AppState>().db()).expect("取连接");
+    let other = test_support::insert_ip_profile_with(&conn, "别人", "技术", "人设").expect("插人设");
+    invoke(
+        &app,
+        "create_prompt_version",
+        json!({ "ipId": other, "body": "别人家的版本", "spec": null }),
+    )
+    .expect("建版本");
+    drop(conn);
+
     let list = invoke(&app, "list_prompt_versions", json!({ "ipId": ip_id })).expect("列版本");
     let arr = list.as_array().expect("应是数组");
-    assert_eq!(arr.len(), 1);
+    assert_eq!(arr.len(), 1, "列表里不该有别人人设的版本");
+    assert_eq!(arr[0]["ipId"].as_i64(), Some(ip_id), "回来的版本要属于问的那个人设");
 }
 
 #[test]
@@ -7028,11 +7050,7 @@ fn a_digest_without_publish_records_says_so_in_chinese() {
     let msg = err.as_str().unwrap_or_default();
     assert!(
         msg.contains("没有发布记录"),
-        "实际错误：{msg}"
-    );
-    assert!(
-        !msg.contains("missing required key"),
-        "这不是参数键的问题，实际错误：{msg}"
+        "报错的应该是「没有发布记录」，不是参数键的问题，实际错误：{msg}"
     );
 }
 
@@ -7057,7 +7075,7 @@ fn listing_the_digests_takes_the_ip_id_key() {
     let dir = tempfile::tempdir().expect("建临时目录");
     let (app, ip_id) = mock_app(dir.path());
 
-    let conn = db::conn(&app.state::<AppState>().db().clone()).expect("取连接");
+    let conn = db::conn(app.state::<AppState>().db()).expect("取连接");
     test_support::insert_feedback_digest(&conn, ip_id, "2026-12-18~2026-12-24", "整体还行", "多用反例")
         .expect("插复盘摘要");
     drop(conn);
@@ -7070,13 +7088,14 @@ fn listing_the_digests_takes_the_ip_id_key() {
     assert_eq!(arr[0]["directives"].as_str(), Some("多用反例"));
 }
 
-/// **`generate_article` 的 `promptId` 键名不许漂移**。
+/// **`generate_article` 的 `promptId` 与 `materialId` 键名不许漂移**。
 ///
-/// **为什么这条特别**：别的键漂移会报 "missing required key"，
-/// 而 `prompt_id` 是 `Option<i64>`——**缺失的 Option 键就是 `None`**，
-/// 键名漂移**不会报错，只会静默变成「没传版本」**。
+/// **为什么这条特别**：**必填**键漂移会报 "missing required key"，
+/// 而 `prompt_id` 与 `material_id` 都是 `Option<i64>`——
+/// **缺失的 Option 键就是 `None`**，
+/// 键名漂移**不会报错，只会静默变成「没传版本 / 没传素材」**。
 /// 前端单测（mock 掉 invoke）与后端单测（直接调函数）都还是绿的，
-/// 只有真机上用户「选了版本却没用上」。
+/// 只有真机上用户「选了版本/素材却没用上」。
 ///
 /// **这条为什么查的是「参数键表」而不是发一条 invoke**：
 /// `generate_article` 的第一个参数是 `tauri::AppHandle`，
@@ -7086,18 +7105,24 @@ fn listing_the_digests_takes_the_ip_id_key() {
 /// 所以这条用例查 tauri 自己从**生产函数签名**里算出来的那张参数键表
 /// （`tauri::command_metadata!`）：键名一漂移，这张表就变，本用例立刻变红。
 #[test]
-fn the_prompt_id_key_of_generate_article_does_not_drift() {
+fn the_optional_keys_of_generate_article_do_not_drift() {
     let meta = tauri::command_metadata!(article::generate_article);
     let keys = meta.arguments;
 
-    assert!(
-        keys.contains(&"promptId"),
-        "前端发的 promptId 必须在参数键表里，实际：{keys:?}"
-    );
-    assert!(
-        !keys.contains(&"prompt_id"),
-        "参数键表里不该出现 snake_case 的 prompt_id，实际：{keys:?}"
-    );
+    // **`prompt_id` 与 `material_id` 都是 `Option`**：
+    // 键名漂移**不会报错**，只会静默变成「没传」——
+    // 前端单测（mock 掉 invoke）与后端单测（直接调函数）都还是绿的，
+    // 只有真机上用户「选了版本/素材却没用上」。
+    for (camel, snake) in [("promptId", "prompt_id"), ("materialId", "material_id")] {
+        assert!(
+            keys.contains(&camel),
+            "前端发的 {camel} 必须在参数键表里，实际：{keys:?}"
+        );
+        assert!(
+            !keys.contains(&snake),
+            "参数键表里不该出现 snake_case 的 {snake}，实际：{keys:?}"
+        );
+    }
 }
 ```
 
@@ -7110,7 +7135,7 @@ cd src-tauri && cargo test -j 1 --test prompt_commands
 
 期望：11 条用例全绿。
 
-- [ ] **Step 3：变异验证（一条用例一处，共 11 处）**
+- [ ] **Step 3：变异验证（一条用例一处，共 13 处）**
 
 流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 --test prompt_commands` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
@@ -7128,7 +7153,16 @@ cd src-tauri && cargo test -j 1 --test prompt_commands
 | 8 | `a_digest_without_publish_records_says_so_in_chinese` | `commands/feedback.rs` 里「没有发布记录」那句报错文案改掉 |
 | 9 | `a_digest_with_a_malformed_period_says_so_in_chinese` | `domain/feedback.rs` 里 `parse_period` 的「复盘周期的格式不对」那句文案改掉 |
 | 10 | `listing_the_digests_takes_the_ip_id_key` | `commands/feedback.rs` 里 `list_digests` 的 `#[tauri::command]` → `#[tauri::command(rename_all = "snake_case")]` |
-| 11 | `the_prompt_id_key_of_generate_article_does_not_drift` | `commands/article.rs` 里 `generate_article` 的参数 `prompt_id` 改名成 `prompt_version_id`（**函数体里的用处一起改**，否则编译不过）——键从 `promptId` 变成 `promptVersionId` |
+| 11 | `the_optional_keys_of_generate_article_do_not_drift` | `commands/article.rs` 里 `generate_article` 的参数 `prompt_id` 改名成 `prompt_version_id`（**函数体里的用处一起改**，否则编译不过）——键从 `promptId` 变成 `promptVersionId` |
+| 12 | `the_optional_keys_of_generate_article_do_not_drift` | `commands/article.rs` 里 `generate_article` 的参数 `material_id` 改名成 `material_ref`（**函数体里的用处一起改**）——键从 `materialId` 变成 `materialRef` |
+| 13 | `listing_the_versions_takes_the_ip_id_key` | `domain/prompt_version.rs` 里 `list` 的 `WHERE ip_id = ?1` 这个条件**删掉**（列表不再按人设过滤） |
+
+**代码质量审查之后为什么多出第 12、13 两条**：
+
+| 新增 | 为什么要有 |
+|---|---|
+| 12 | `generate_article` 的 **`material_id` 也是 `Option<i64>`**——键名漂移同样**静默**（前端选的素材被丢掉）。原来那条用例只钉了 `promptId`，`materialId` **一个字都没钉** |
+| 13 | 「列表里只有一条」这条断言**加强过**：原来只种**一个人设**，把 `WHERE ip_id = ?1` 删掉它**照样绿**——**加强之后**才真的钉得住 `ip_id` 进了 `WHERE`，所以要配一条对应的变异 |
 
 **第 11 处为什么不能用增补规格原来写的那个变异**：
 增补规格让把 `prompt_id` 改名成 `prompt_id_`——**那个变异根本不会让键名变**。
