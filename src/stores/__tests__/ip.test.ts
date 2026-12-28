@@ -123,7 +123,11 @@ describe('ip store', () => {
     try {
       ;(store as unknown as { activeVersion: unknown }).activeVersion = { id: 999 }
     } catch {
-      // 严格模式下是 TypeError：拒掉了就是拒掉了。
+      // **兜底**：按现在这一层（Vue 3.5 的 getter-only computed 带
+      // `__v_isReadonly = true`）**赋值不会抛异常**——
+      // 写入走 reactive 的 set trap，dev 下 warn 一条就 `return true`，
+      // 赋值被**静默丢弃**（实测：`threw = NO`，值没变）。
+      // 这个 catch 只是**防将来哪一层改成抛异常**。
     }
     expect(store.activeVersion?.id).toBe(1)
   })

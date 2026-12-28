@@ -184,6 +184,66 @@ describe('feedback store', () => {
     expect(store.loading, '读完就不该再转圈').toBe(false)
   })
 
+  /**
+   * **读之前不能说「还没有复盘」。**
+   *
+   * 第一次请求回来之前，界面只**知道「还没读」**——
+   * 说「还没有复盘」是在断言「从来没有过复盘」。
+   * （先例：`src/stores/publish.ts` 与 `src/stores/comment.ts` 的 `loaded`。）
+   */
+  it('读之前 loaded 是 false', () => {
+    const store = useFeedbackStore()
+    expect(store.loaded, '还没读就不能说「读过了」').toBe(false)
+  })
+
+  it('读成功之后 loaded 是 true', async () => {
+    listMock.mockResolvedValue([digest(1, '2026-12-18~2026-12-24', '新指令')])
+    const store = useFeedbackStore()
+    await store.load(1)
+    expect(store.loaded, '问过了就该说「读过了」').toBe(true)
+  })
+
+  /**
+   * **读失败之后也算问过了。**
+   *
+   * 问过了，只是没拿到答案——那是 `failed` 负责说的话，
+   * 不是「还没有复盘」。
+   */
+  it('读失败之后 loaded 也是 true', async () => {
+    listMock.mockRejectedValue(new Error('boom'))
+    const store = useFeedbackStore()
+    await store.load(1)
+    expect(store.failed).toBe(true)
+    expect(store.loaded, '问过了就是问过了，哪怕没拿到答案').toBe(true)
+  })
+
+  /**
+   * **被别的请求顶掉之后也算问过了。**
+   *
+   * 被顶掉的那次读**确实问过了**，只是答案被丢弃了——
+   * 「问过了」与「拿到答案了」是两件事。
+   */
+  it('被别的请求顶掉之后 loaded 也是 true', async () => {
+    let releaseFirst: (v: unknown) => void = () => {}
+    let releaseSecond: (v: unknown) => void = () => {}
+    listMock
+      .mockImplementationOnce(() => new Promise((r) => { releaseFirst = r }))
+      .mockImplementationOnce(() => new Promise((r) => { releaseSecond = r }))
+    const store = useFeedbackStore()
+    const p1 = store.load(1)
+    // 第二个请求把第一个顶掉了。
+    const p2 = store.load(2)
+
+    // **被顶掉的那个先回来**：它的答案被丢弃了，但**问过了**。
+    releaseFirst([digest(1, '2026-12-18~2026-12-24', '老指令')])
+    await p1
+    expect(store.loaded, '被顶掉的那次读也是问过了').toBe(true)
+
+    releaseSecond([digest(2, '2026-12-18~2026-12-24', '新指令', 2)])
+    await p2
+    expect(store.loaded).toBe(true)
+  })
+
   it('跑复盘时 building 是 true，跑完是 false', async () => {
     let release: (v: unknown) => void = () => {}
     buildMock.mockImplementationOnce(() => new Promise((r) => { release = r }))

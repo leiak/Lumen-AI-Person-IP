@@ -273,6 +273,66 @@ describe('prompt store', () => {
     expect(store.loading, '读完就不该再转圈').toBe(false)
   })
 
+  /**
+   * **读之前不能说「还没有版本」。**
+   *
+   * 第一次请求回来之前，界面只**知道「还没读」**——
+   * 说「还没有版本」是在断言「从来没有过版本」。
+   * （先例：`src/stores/publish.ts` 与 `src/stores/comment.ts` 的 `loaded`。）
+   */
+  it('读之前 loaded 是 false', () => {
+    const store = usePromptStore()
+    expect(store.loaded, '还没读就不能说「读过了」').toBe(false)
+  })
+
+  it('读成功之后 loaded 是 true', async () => {
+    listMock.mockResolvedValue([version(1, false)])
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    expect(store.loaded, '问过了就该说「读过了」').toBe(true)
+  })
+
+  /**
+   * **读失败之后也算问过了。**
+   *
+   * 问过了，只是没拿到答案——那是 `failed` 负责说的话，
+   * 不是「还没有版本」。
+   */
+  it('读失败之后 loaded 也是 true', async () => {
+    listMock.mockRejectedValue(new Error('boom'))
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    expect(store.failed).toBe(true)
+    expect(store.loaded, '问过了就是问过了，哪怕没拿到答案').toBe(true)
+  })
+
+  /**
+   * **被别的请求顶掉之后也算问过了。**
+   *
+   * 被顶掉的那次读**确实问过了**，只是答案被丢弃了——
+   * 「问过了」与「拿到答案了」是两件事。
+   */
+  it('被别的请求顶掉之后 loaded 也是 true', async () => {
+    let releaseFirst: (v: unknown) => void = () => {}
+    let releaseSecond: (v: unknown) => void = () => {}
+    listMock
+      .mockImplementationOnce(() => new Promise((r) => { releaseFirst = r }))
+      .mockImplementationOnce(() => new Promise((r) => { releaseSecond = r }))
+    const store = usePromptStore()
+    const p1 = store.loadVersions(1)
+    // 第二个请求把第一个顶掉了。
+    const p2 = store.loadVersions(2)
+
+    // **被顶掉的那个先回来**：它的答案被丢弃了，但**问过了**。
+    releaseFirst([version(1, false)])
+    await p1
+    expect(store.loaded, '被顶掉的那次读也是问过了').toBe(true)
+
+    releaseSecond([version(2, false, 2)])
+    await p2
+    expect(store.loaded).toBe(true)
+  })
+
   it('新建失败时列表不变', async () => {
     listMock.mockResolvedValue([version(1, false)])
     const store = usePromptStore()
@@ -319,11 +379,42 @@ describe('prompt store', () => {
     const ok = await store.createVersion(1, '开头直接给结论', null)
     expect(ok).toBe(true)
     expect(store.versions).toHaveLength(1)
+    // **新建完就不该再转圈**：被作废的读不会收 `loading`（序号已落后），
+    // 只有 `createVersion` 自己收。
+    expect(store.loading, '新建完就不该再转圈').toBe(false)
 
     // 读请求这时才回来（它发出去的时候，这个版本还不存在）。
     release([])
     await p
     expect(store.versions, '新建的版本不该被在途的读请求覆盖掉').toHaveLength(1)
+    expect(store.loading, '被作废的读回来后也不该再转圈').toBe(false)
+  })
+
+  /**
+   * **新建版本之后，转圈必须停。**
+   *
+   * `createVersion` 把在途读的序号作废之后，那些被作废的读的 `finally` 里
+   * `if (seq === versionsSeq)` **不成立** → 它们**不会**收 `loading`。
+   * **只有 `createVersion` 里那一行会收**——
+   * 它是「转圈永远停不下来」的**唯一防线**，
+   * 而它原先**一次都没被测过**（删掉它，别的用例照样全绿）。
+   */
+  it('新建版本后 loading 停转圈（哪怕还有被作废的读在飞）', async () => {
+    let release: (v: unknown) => void = () => {}
+    listMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    const store = usePromptStore()
+    const p = store.loadVersions(1)
+    expect(store.loading, '读还在飞就要转圈').toBe(true)
+
+    createMock.mockResolvedValue(version(1, false, 1))
+    await store.createVersion(1, '开头直接给结论', null)
+    expect(store.loading, '新建完就不该再转圈').toBe(false)
+
+    // **被作废的读这时才回来**：它的 `finally` 收不了 `loading`
+    // （序号已经落后）——所以 `loading` 只能是 `createVersion` 收的那个值。
+    release([])
+    await p
+    expect(store.loading, '被作废的读回来后也不该再转圈').toBe(false)
   })
 
   it('启用失败时生效状态不变', async () => {
@@ -391,5 +482,23 @@ describe('prompt store', () => {
     const store = usePromptStore()
     await store.loadVersions(1)
     expect(store.viewedIpId).toBe(1)
+  })
+
+  /**
+   * **没先读就激活：列表归属落到那个版本的人设上。**
+   *
+   * 界面可以直接点「启用」——那时**还没读过任何人设的版本**，
+   * 列表**还没有归属**。这一支（`viewedIpId` 为 `null` 时
+   * 用这次激活的版本）是**活代码**：
+   * 少了它，激活会「成功」却什么都不落到界面上。
+   */
+  it('没先读就 activate：列表归属落到那个版本的人设上', async () => {
+    activateMock.mockResolvedValue({ ...version(2, true, 2) })
+    const store = usePromptStore()
+    const ok = await store.activate(2)
+    expect(ok, '后端确实激活了').toBe(true)
+    expect(store.viewedIpId, '列表该归属到刚激活的那个版本的人设上').toBe(2)
+    expect(store.versions.map((v) => v.id), '那一行该进列表').toEqual([2])
+    expect(store.activeVersion?.id, '而且它是生效的').toBe(2)
   })
 })

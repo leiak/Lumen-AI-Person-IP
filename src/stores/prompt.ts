@@ -17,6 +17,17 @@ export const usePromptStore = defineStore('prompt', () => {
   /** 正在读。 */
   const loading = ref(false)
   /**
+   * **已经问过了**（成功、失败、被别的请求顶掉都算）。
+   *
+   * **用来区分「还没读」与「读了是空的」**：
+   * 界面在第一次请求回来之前说「还没有版本」，
+   * 那是在断言「从来没有过版本」。
+   *
+   * （先例：`src/stores/publish.ts` 的 `loaded`、
+   *   `src/stores/comment.ts` 的 `loaded`。）
+   */
+  const loaded = ref(false)
+  /**
    * **界面上正在看的人设 id。**
    *
    * **版本是每个人设各自的空间**：把甲的版本带到乙上，
@@ -63,11 +74,26 @@ export const usePromptStore = defineStore('prompt', () => {
       // 不能挂到新人设的界面上——那等于在说「乙读失败了」，
       // 而乙**还没读**。（新请求失败时会自己把它置真。）
       failed.value = false
+      // **`loaded` 不复位**（与 `src/stores/publish.ts` 的 `load` 同一口径）：
+      // 紧接着就有一次读在飞，那次读会把它置真。
+      // 复位它**也不多给信息**——「正在读取…」是 `loading` 负责说的。
     }
     const seq = ++versionsSeq
     loading.value = true
     try {
       const list = await withToast(listPromptVersions(ipId), '读取提示词版本')
+      // **问过了**（成功、失败、被顶掉都算）：
+      // 界面据此说「正在读取…」还是「还没有版本」。
+      //
+      // **为什么「被顶掉」也算**：这一条说的是「**问过了**」，
+      // 不是「拿到答案了」——顶掉的那次读**确实问过了**，
+      // 只是答案被丢弃了。
+      //
+      // **这里与 `src/stores/publish.ts` 的 `loaded` 口径不同**
+      // （那边是在 `seq` 检查**之后**才置的，被顶掉就不置）：
+      // **不是笔误**，是两边回答的问题不同——
+      // 本条回答「**问过没有**」，`seq` 检查回答「**这个答案还有效吗**」。
+      loaded.value = true
       // **被顶掉了**：别人发起了更新的请求，我的响应作废——
       // 这时返回 `null`，**不要**把 store 上（此刻是别人的）数据当成自己的。
       if (seq !== versionsSeq) return null
@@ -107,6 +133,15 @@ export const usePromptStore = defineStore('prompt', () => {
     versions.value = [...versions.value, created]
     // **作废在途的读请求**：那个请求是在**这个版本还不存在**的时候发出去的，
     // 它的响应会把整份列表覆盖掉，刚新建的版本就凭空消失了。
+    //
+    // **代价**：被作废的那次读**带回来的其它行也一起丢了**——
+    // 本地列表会变成「旧列表 + 新建这一条」，
+    // 要等下一次读才补得齐（界面上就是**少了几行旧版本**）。
+    // **全程没有任何报错**：界面看上去一切正常，只是少了几行。
+    //
+    // **窗口很窄**：新建版本要先打字，那次首次读通常早完了，
+    // 所以这条代价在正常使用下几乎遇不到——
+    // 但它**确实存在**（读很慢、用户手快的时候）。
     versionsSeq += 1
     // 被作废的那个请求回来时也不会收 `loading`（它的序号已经落后），
     // 所以这里自己收掉。
@@ -125,7 +160,10 @@ export const usePromptStore = defineStore('prompt', () => {
     // **归属校验**：列表是「正在看的那个人设」的空间。
     // 激活了别人人设的版本，却把**当前列表的每一行**都置失效——
     // 界面显示「暂无生效版本」，而库里其实有生效版本。
-    // （列表还没归属任何人时，就以这次激活的版本为准。）
+    //
+    // **列表还没归属任何人时**（还没读过任何人设的版本，
+    // 界面直接点了「启用」）：就以**这次激活的版本**为准——
+    // 那一次激活既然成功了，列表就该落到那个人设名下。
     if (viewedIpId.value === null) viewedIpId.value = activated.ipId
     // **返回 `true` 是对的**：后端**确实**激活了，只是那不属于当前列表。
     if (activated.ipId !== viewedIpId.value) return true
@@ -145,7 +183,7 @@ export const usePromptStore = defineStore('prompt', () => {
   }
 
   return {
-    versions, failed, loading, viewedIpId, activeVersion,
+    versions, failed, loading, loaded, viewedIpId, activeVersion,
     loadVersions, createVersion, activate,
   }
 })

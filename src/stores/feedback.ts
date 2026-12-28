@@ -11,6 +11,17 @@ export const useFeedbackStore = defineStore('feedback', () => {
   const failed = ref(false)
   /** 正在读。 */
   const loading = ref(false)
+  /**
+   * **已经问过了**（成功、失败、被别的请求顶掉都算）。
+   *
+   * **用来区分「还没读」与「读了是空的」**：
+   * 界面在第一次请求回来之前说「还没有复盘」，
+   * 那是在断言「从来没有过复盘」。
+   *
+   * （先例：`src/stores/publish.ts` 的 `loaded`、
+   *   `src/stores/comment.ts` 的 `loaded`。）
+   */
+  const loaded = ref(false)
   /** 正在跑一次复盘。 */
   const building = ref(false)
   /**
@@ -63,11 +74,26 @@ export const useFeedbackStore = defineStore('feedback', () => {
       // 不能挂到新人设的界面上——那等于在说「乙读失败了」，
       // 而乙**还没读**。（新请求失败时会自己把它置真。）
       failed.value = false
+      // **`loaded` 不复位**（与 `src/stores/publish.ts` 的 `load` 同一口径）：
+      // 紧接着就有一次读在飞，那次读会把它置真。
+      // 复位它**也不多给信息**——「正在读取…」是 `loading` 负责说的。
     }
     const seq = ++digestsSeq
     loading.value = true
     try {
       const list = await withToast(listDigests(ipId), '读取复盘摘要')
+      // **问过了**（成功、失败、被顶掉都算）：
+      // 界面据此说「正在读取…」还是「还没有复盘」。
+      //
+      // **为什么「被顶掉」也算**：这一条说的是「**问过了**」，
+      // 不是「拿到答案了」——顶掉的那次读**确实问过了**，
+      // 只是答案被丢弃了。
+      //
+      // **这里与 `src/stores/publish.ts` 的 `loaded` 口径不同**
+      // （那边是在 `seq` 检查**之后**才置的，被顶掉就不置）：
+      // **不是笔误**，是两边回答的问题不同——
+      // 本条回答「**问过没有**」，`seq` 检查回答「**这个答案还有效吗**」。
+      loaded.value = true
       // **被顶掉了**：别人发起了更新的请求，我的响应作废——
       // 这时返回 `null`，**不要**把 store 上（此刻是别人的）数据当成自己的。
       if (seq !== digestsSeq) return null
@@ -107,7 +133,7 @@ export const useFeedbackStore = defineStore('feedback', () => {
   }
 
   return {
-    digests, failed, loading, building, viewedIpId, latest, latestDirectives,
+    digests, failed, loading, loaded, building, viewedIpId, latest, latestDirectives,
     load, build,
   }
 })
