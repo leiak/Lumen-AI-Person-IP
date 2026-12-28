@@ -8444,7 +8444,12 @@ async function onBuildDigest() {
 
 /** 新建一个提示词版本。 */
 const versionBody = ref('')
-/** 新建版本的参数（字数区间）。空 = 用默认的。 */
+/**
+ * 新建版本的参数（字数区间）。空 = 用默认的。
+ *
+ * **要写成「下限-上限」**：只给一个数字（`1500 字`）后端**猜不出上下限**，
+ * 当作「区间没写清」，质检**不做字数检查**。
+ */
 const versionWordRange = ref('')
 /** 新建版本的参数（结构模板）。空 = 用默认的。 */
 const versionStructure = ref('')
@@ -8575,7 +8580,7 @@ onMounted(async () => {
           <n-space align="center">
             <n-input
               v-model:value="versionWordRange"
-              placeholder="字数区间（留空用默认）"
+              placeholder="字数区间（例 1200-2000，留空用默认）"
               style="max-width: 200px"
             />
             <n-input
