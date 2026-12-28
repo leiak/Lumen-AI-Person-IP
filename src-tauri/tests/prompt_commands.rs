@@ -7,11 +7,13 @@
 //! 而那是**运行期**才炸，编译期看不出来。
 //!
 //! **`Option` 形参不一样**：键名漂移**不会报错**，只会静默当成「没传」
-//! （本文件的 `spec` / `version` / `directives` / `period` / `limit` 都是这种）。
-//! 最后两条用例查的就是这一类。
+//! （本文件的 `spec` / `version` / `directives` / `period` / `limit` /
+//! `materialId` / `promptId` 都是这种）。最后两条用例查的就是这一类。
 //!
 //! **写法参照 `src-tauri/tests/comment_commands.rs`**：用 Tauri 的 mock runtime
 //! **真的把命令调起来**，看它收不收这个键。
+//! （最后两条用例是例外：它们只查**参数键表**、不真调——一条因为命令带
+//! `AppHandle` 进不了 mock 的 handler，一条因为查键表比真调更省事也更精确。）
 //!
 //! **不许在本文件里写裸 SQL**：造数走 `domain::test_support` 的函数
 //! （`src-tauri/tests/no_raw_sql.rs` 会扫这个文件）。
@@ -342,13 +344,15 @@ fn the_optional_keys_of_generate_article_do_not_drift() {
 /// 前端单测（mock 掉 invoke）与后端单测（直接调函数）都还是绿的，
 /// 只有真机上用户「填了却没用上」。
 ///
-/// **这四个命令没有 `AppHandle` 参数**，所以参数键表可以直接查
-/// （手法与上面那条一样）。
+/// **这四个命令本来就能进 mock 的 `generate_handler!`**（没有 `AppHandle`
+/// 那种限制），查键表只是**更省事、更精确**——手法与上面那条一样。
 ///
 /// **下面每一组断言钉的是「键名不许被改名」**：这几个键都是**单个单词**，
 /// camelCase 与 snake_case **长得一模一样**——
 /// 所以只断「键表里必须有这么一个键」；
-/// 「不该出现 snake_case」那种断法对单词键是**恒真**的假断言，不写。
+/// 「不该出现 snake_case」那种断法对单词键是**恒假**的假断言——单词键的
+/// snake 与 camel **是同一个字符串**，写上去就跟上面的正断言自相矛盾、
+/// 测试永远红——所以不写。
 #[test]
 fn the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift() {
     // **`preview_prompt` 的版本与指令**。
