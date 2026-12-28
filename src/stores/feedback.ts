@@ -59,6 +59,10 @@ export const useFeedbackStore = defineStore('feedback', () => {
       // **换人设立刻清空列表**：清空要**趁在请求之前**——
       // 请求失败时列表不会更新，旧行会一直赖着，那正是本条要防的错位。
       digests.value = []
+      // **`failed` 也一起复位**：上一个人设读失败留下的标记，
+      // 不能挂到新人设的界面上——那等于在说「乙读失败了」，
+      // 而乙**还没读**。（新请求失败时会自己把它置真。）
+      failed.value = false
     }
     const seq = ++digestsSeq
     loading.value = true
@@ -89,12 +93,21 @@ export const useFeedbackStore = defineStore('feedback', () => {
    */
   async function build(ipId: number, period: string | null): Promise<boolean> {
     building.value = true
-    const created = await withToast(buildDigest(ipId, period), '生成复盘摘要')
-    building.value = false
-    if (!created) return false
-    await load(ipId)
-    return true
+    try {
+      const created = await withToast(buildDigest(ipId, period), '生成复盘摘要')
+      if (!created) return false
+      // **重读也归在 `building` 里**：重读期间按钮要一直转圈、一直禁用——
+      // 不然用户能再点一次，而复盘**每次都要过一次日额度闸门**，
+      // 多点一次就是多烧一次额度。
+      await load(ipId)
+      return true
+    } finally {
+      building.value = false
+    }
   }
 
-  return { digests, failed, loading, building, latest, latestDirectives, load, build }
+  return {
+    digests, failed, loading, building, viewedIpId, latest, latestDirectives,
+    load, build,
+  }
 })

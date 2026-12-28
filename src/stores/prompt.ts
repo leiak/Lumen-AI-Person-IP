@@ -59,6 +59,10 @@ export const usePromptStore = defineStore('prompt', () => {
       // **换人设立刻清空列表**：清空要**趁在请求之前**——
       // 请求失败时列表不会更新，旧行会一直赖着，那正是本条要防的错位。
       versions.value = []
+      // **`failed` 也一起复位**：上一个人设读失败留下的标记，
+      // 不能挂到新人设的界面上——那等于在说「乙读失败了」，
+      // 而乙**还没读**。（新请求失败时会自己把它置真。）
+      failed.value = false
     }
     const seq = ++versionsSeq
     loading.value = true
@@ -84,6 +88,10 @@ export const usePromptStore = defineStore('prompt', () => {
   /**
    * 新建一个版本。**不自动启用**——
    * 启用是另一件事（`activate`），由人决定。
+   *
+   * **返回 `true` 只说明「后端建成了」**——
+   * **不保证**它出现在当前列表里：列表是**正在看的那个人设**的空间，
+   * 给别的人设建版本时不会塞进来（塞进来就是串了）。
    */
   async function createVersion(ipId: number, body: string, spec: string | null): Promise<boolean> {
     const created = await withToast(createPromptVersion(ipId, body, spec), '新建提示词版本')
@@ -97,6 +105,12 @@ export const usePromptStore = defineStore('prompt', () => {
     // **把新建的塞回列表**：省掉一次读请求，
     // 用户新建完就能在列表里看到它。
     versions.value = [...versions.value, created]
+    // **作废在途的读请求**：那个请求是在**这个版本还不存在**的时候发出去的，
+    // 它的响应会把整份列表覆盖掉，刚新建的版本就凭空消失了。
+    versionsSeq += 1
+    // 被作废的那个请求回来时也不会收 `loading`（它的序号已经落后），
+    // 所以这里自己收掉。
+    loading.value = false
     return true
   }
 
@@ -108,6 +122,13 @@ export const usePromptStore = defineStore('prompt', () => {
   async function activate(id: number): Promise<boolean> {
     const activated = await withToast(activatePrompt(id), '启用提示词版本')
     if (!activated) return false
+    // **归属校验**：列表是「正在看的那个人设」的空间。
+    // 激活了别人人设的版本，却把**当前列表的每一行**都置失效——
+    // 界面显示「暂无生效版本」，而库里其实有生效版本。
+    // （列表还没归属任何人时，就以这次激活的版本为准。）
+    if (viewedIpId.value === null) viewedIpId.value = activated.ipId
+    // **返回 `true` 是对的**：后端**确实**激活了，只是那不属于当前列表。
+    if (activated.ipId !== viewedIpId.value) return true
     // **列表里没有那一行就把它补进去**：列表可能还没加载，
     // 只 `map` 的话本地会变成「一个生效的都没有」，
     // 界面显示「暂无生效版本」——**而后端确实有一个生效版本**。
@@ -123,5 +144,8 @@ export const usePromptStore = defineStore('prompt', () => {
     return true
   }
 
-  return { versions, failed, loading, activeVersion, loadVersions, createVersion, activate }
+  return {
+    versions, failed, loading, viewedIpId, activeVersion,
+    loadVersions, createVersion, activate,
+  }
 })

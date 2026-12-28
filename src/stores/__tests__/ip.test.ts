@@ -97,6 +97,37 @@ describe('ip store', () => {
     )
   })
 
+  /**
+   * **生效版本是只读的，写不进去。**
+   *
+   * `activeVersion` 与 `latestDirectives` 是 computed：
+   * 改它们只能走 `setPromptContext()`。页面若能直接赋值，
+   * 「两个一起设」的约定就被绕过了。
+   */
+  it('生效版本是只读的，写不进去', () => {
+    const store = useIpStore()
+    store.setPromptContext(
+      {
+        id: 1,
+        ipId: 1,
+        version: 'v1',
+        body: '开头直接给结论',
+        spec: null,
+        isActive: true,
+        createdAt: null,
+      },
+      '多用反例',
+    )
+    // **写不进去**：Pinia 把 computed 暴露成 getter，
+    // 赋值被 Vue 的 reactive 层拒掉（dev 下会有一条警告）。
+    try {
+      ;(store as unknown as { activeVersion: unknown }).activeVersion = { id: 999 }
+    } catch {
+      // 严格模式下是 TypeError：拒掉了就是拒掉了。
+    }
+    expect(store.activeVersion?.id).toBe(1)
+  })
+
   it('保存成功后用落库返回的那份覆盖草稿', async () => {
     saveMock.mockResolvedValue({ id: 7, name: '老王', createdAt: '2026-01-01 00:00:00', updatedAt: '2026-01-01 00:00:00' })
     listMock.mockResolvedValue([])

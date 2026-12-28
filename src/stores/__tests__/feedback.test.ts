@@ -23,11 +23,16 @@ vi.mock('../../api/client', () => ({
 
 import { useFeedbackStore } from '../feedback'
 
-/** 造一条复盘摘要。 */
-function digest(id: number, period: string, directives: string) {
+/**
+ * 造一条复盘摘要。
+ *
+ * **`ipId` 是参数**：复盘属于某一个人设，把 `ipId` 硬编码成 1，
+ * 那些「归属」相关的代码在测试里就成了死代码。
+ */
+function digest(id: number, period: string, directives: string, ipId = 1) {
   return {
     id,
-    ipId: 1,
+    ipId,
     period,
     summary: '整体还行',
     directives,
@@ -112,7 +117,7 @@ describe('feedback store', () => {
     const p = store.load(2)
     expect(store.digests, '换人设后旧复盘的行不该还赖着').toEqual([])
 
-    release([digest(2, '2026-12-18~2026-12-24', '别人的指令')])
+    release([digest(2, '2026-12-18~2026-12-24', '别人的指令', 2)])
     await p
     expect(store.digests).toHaveLength(1)
   })
@@ -129,7 +134,7 @@ describe('feedback store', () => {
     const store = useFeedbackStore()
     const p1 = store.load(1)
 
-    listMock.mockResolvedValue([digest(2, '2026-12-18~2026-12-24', '新指令')])
+    listMock.mockResolvedValue([digest(2, '2026-12-18~2026-12-24', '新指令', 2)])
     await store.load(2)
     expect(store.latestDirectives).toBe('新指令')
 
@@ -139,6 +144,33 @@ describe('feedback store', () => {
     expect(store.latestDirectives, '旧请求的结果不该覆盖新的').toBe('新指令')
     // **被顶掉的请求返回 null**：不要把 store 上（此刻是别人的）数据当成自己的。
     expect(r1, '被顶掉的请求不该返回别人的数据').toBeNull()
+  })
+
+  /**
+   * **旧请求先回来时，转圈不能停。**
+   *
+   * 这条防的是**另一个顺序**：旧请求先回来、新的还在飞。
+   * 那时若把 `loading` 收掉，界面上的转圈就消失了，
+   * 而请求其实还在跑——用户以为读完了，列表却是空的。
+   */
+  it('旧请求先回来时 loading 仍是 true', async () => {
+    let releaseFirst: (v: unknown) => void = () => {}
+    let releaseSecond: (v: unknown) => void = () => {}
+    listMock
+      .mockImplementationOnce(() => new Promise((r) => { releaseFirst = r }))
+      .mockImplementationOnce(() => new Promise((r) => { releaseSecond = r }))
+    const store = useFeedbackStore()
+    const p1 = store.load(1)
+    const p2 = store.load(2)
+
+    // **第一个请求先回来**：第二个还在飞，转圈不能停。
+    releaseFirst([digest(1, '2026-12-01~2026-12-07', '老指令')])
+    await p1
+    expect(store.loading, '还有一个请求在飞就不该停转圈').toBe(true)
+
+    releaseSecond([digest(2, '2026-12-18~2026-12-24', '新指令', 2)])
+    await p2
+    expect(store.loading, '都回来了才停转圈').toBe(false)
   })
 
   it('读复盘时 loading 是 true，读完是 false', async () => {
@@ -165,6 +197,30 @@ describe('feedback store', () => {
   })
 
   /**
+   * **重读期间 `building` 仍要是 true。**
+   *
+   * Task 9 的模板是 `:loading="feedbackStore.building"` /
+   * `:disabled="feedbackStore.building"`——重读期间按钮要一直转圈、一直禁用，
+   * 不然用户能再点一次，而复盘**每次都要过一次日额度闸门**，
+   * 多点一次就是多烧一次额度。
+   */
+  it('重读期间 building 仍是 true', async () => {
+    let release: (v: unknown) => void = () => {}
+    listMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    buildMock.mockResolvedValue(digest(1, '2026-12-18~2026-12-24', '新指令'))
+    const store = useFeedbackStore()
+    const p = store.build(1, null)
+    // 等到重读请求真的发出去了。
+    await new Promise((r) => setTimeout(r, 0))
+    expect(listMock, '重读请求该发出去了').toHaveBeenCalled()
+    expect(store.building, '重读期间按钮要一直转圈、一直禁用').toBe(true)
+
+    release([])
+    await p
+    expect(store.building, '全跑完才停转圈').toBe(false)
+  })
+
+  /**
    * **读失败之后再读成功要清掉 failed。**
    *
    * 上一次失败不代表现在还失败——否则界面会一直停在「读取失败」上。
@@ -182,6 +238,29 @@ describe('feedback store', () => {
   })
 
   /**
+   * **换人设时 `failed` 要复位。**
+   *
+   * 上一个人设读失败留下的标记，不能挂到新人设的界面上——
+   * 那等于在说「乙读失败了」，而乙**还没读**。
+   */
+  it('换人设时 failed 复位', async () => {
+    listMock.mockRejectedValue(new Error('boom'))
+    const store = useFeedbackStore()
+    await store.load(1)
+    expect(store.failed).toBe(true)
+
+    let release: (v: unknown) => void = () => {}
+    listMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    const p = store.load(2)
+    // **新请求还没回来**：这时就不该再挂着上一个人设的失败。
+    expect(store.failed, '换人设后不该还挂着上一个人设的失败').toBe(false)
+
+    release([digest(2, '2026-12-18~2026-12-24', '别人的指令', 2)])
+    await p
+    expect(store.failed).toBe(false)
+  })
+
+  /**
    * **load 返回「这个人设」的反馈指令。**
    *
    * 返回值的口径是「我这次要的」，与共享状态无关——
@@ -193,5 +272,12 @@ describe('feedback store', () => {
     const store = useFeedbackStore()
     const directives = await store.load(1)
     expect(directives).toBe('新指令')
+  })
+
+  it('viewedIpId 记着这份列表属于谁', async () => {
+    listMock.mockResolvedValue([digest(1, '2026-12-18~2026-12-24', '新指令')])
+    const store = useFeedbackStore()
+    await store.load(1)
+    expect(store.viewedIpId).toBe(1)
   })
 })

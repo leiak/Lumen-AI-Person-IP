@@ -31,11 +31,16 @@ vi.mock('../../api/client', () => ({
 
 import { usePromptStore } from '../prompt'
 
-/** 造一个版本。 */
-function version(id: number, active: boolean) {
+/**
+ * 造一个版本。
+ *
+ * **`ipId` 是参数**：版本属于某一个人设，把 `ipId` 硬编码成 1，
+ * 那些「归属校验」的代码在测试里就成了死代码——删掉也不会有任何用例变红。
+ */
+function version(id: number, active: boolean, ipId = 1) {
   return {
     id,
-    ipId: 1,
+    ipId,
     version: `v${id}`,
     body: `第 ${id} 版`,
     spec: null,
@@ -140,7 +145,7 @@ describe('prompt store', () => {
     const p = store.loadVersions(2)
     expect(store.versions, '换人设后旧版本的行不该还赖着').toEqual([])
 
-    release([version(2, false)])
+    release([version(2, false, 2)])
     await p
     expect(store.versions).toHaveLength(1)
   })
@@ -157,7 +162,7 @@ describe('prompt store', () => {
     const store = usePromptStore()
     const p1 = store.loadVersions(1)
 
-    listMock.mockResolvedValue([version(2, false)])
+    listMock.mockResolvedValue([version(2, false, 2)])
     await store.loadVersions(2)
     expect(store.versions[0].id).toBe(2)
 
@@ -167,6 +172,33 @@ describe('prompt store', () => {
     expect(store.versions[0].id, '旧请求的结果不该覆盖新的').toBe(2)
     // **被顶掉的请求返回 null**：不要把 store 上（此刻是别人的）数据当成自己的。
     expect(r1, '被顶掉的请求不该返回别人的数据').toBeNull()
+  })
+
+  /**
+   * **旧请求先回来时，转圈不能停。**
+   *
+   * 这条防的是**另一个顺序**：旧请求先回来、新的还在飞。
+   * 那时若把 `loading` 收掉，界面上的转圈就消失了，
+   * 而请求其实还在跑——用户以为读完了，列表却是空的。
+   */
+  it('旧请求先回来时 loading 仍是 true', async () => {
+    let releaseFirst: (v: unknown) => void = () => {}
+    let releaseSecond: (v: unknown) => void = () => {}
+    listMock
+      .mockImplementationOnce(() => new Promise((r) => { releaseFirst = r }))
+      .mockImplementationOnce(() => new Promise((r) => { releaseSecond = r }))
+    const store = usePromptStore()
+    const p1 = store.loadVersions(1)
+    const p2 = store.loadVersions(2)
+
+    // **第一个请求先回来**：第二个还在飞，转圈不能停。
+    releaseFirst([version(1, false)])
+    await p1
+    expect(store.loading, '还有一个请求在飞就不该停转圈').toBe(true)
+
+    releaseSecond([version(2, false, 2)])
+    await p2
+    expect(store.loading, '都回来了才停转圈').toBe(false)
   })
 
   /**
@@ -207,6 +239,29 @@ describe('prompt store', () => {
     expect(store.versions).toHaveLength(1)
   })
 
+  /**
+   * **换人设时 `failed` 要复位。**
+   *
+   * 上一个人设读失败留下的标记，不能挂到新人设的界面上——
+   * 那等于在说「乙读失败了」，而乙**还没读**。
+   */
+  it('换人设时 failed 复位', async () => {
+    listMock.mockRejectedValue(new Error('boom'))
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    expect(store.failed).toBe(true)
+
+    let release: (v: unknown) => void = () => {}
+    listMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    const p = store.loadVersions(2)
+    // **新请求还没回来**：这时就不该再挂着上一个人设的失败。
+    expect(store.failed, '换人设后不该还挂着上一个人设的失败').toBe(false)
+
+    release([version(2, false, 2)])
+    await p
+    expect(store.failed).toBe(false)
+  })
+
   it('读版本时 loading 是 true，读完是 false', async () => {
     let release: (v: unknown) => void = () => {}
     listMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
@@ -226,6 +281,49 @@ describe('prompt store', () => {
     const ok = await store.createVersion(1, '开头直接给结论', null)
     expect(ok).toBe(false)
     expect(store.versions, '新建失败不该动列表').toHaveLength(1)
+  })
+
+  /**
+   * **列表属于甲时，给乙建版本不进列表。**
+   *
+   * 列表是**正在看的那个人设**的空间：把乙的版本塞进甲的列表，
+   * 界面上就是「甲的名下摆着乙的版本」。
+   * 但**后端确实建成了**，所以返回的仍然是 `true`。
+   */
+  it('列表属于甲时给乙建版本不进列表', async () => {
+    listMock.mockResolvedValue([version(1, false, 1)])
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    expect(store.viewedIpId).toBe(1)
+
+    createMock.mockResolvedValue(version(2, false, 2))
+    const ok = await store.createVersion(2, '开头直接给结论', null)
+    expect(ok, '后端确实建成了').toBe(true)
+    expect(store.versions, '别人空间的版本不该塞进来').toHaveLength(1)
+    expect(store.versions[0].id).toBe(1)
+  })
+
+  /**
+   * **新建版本要作废在途的读请求。**
+   *
+   * 那个读请求是在**这个版本还不存在**的时候发出去的，
+   * 它的响应会把整份列表覆盖掉，刚新建的版本就凭空消失了。
+   */
+  it('新建版本作废在途的读请求', async () => {
+    let release: (v: unknown) => void = () => {}
+    listMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    const store = usePromptStore()
+    const p = store.loadVersions(1)
+
+    createMock.mockResolvedValue(version(1, false, 1))
+    const ok = await store.createVersion(1, '开头直接给结论', null)
+    expect(ok).toBe(true)
+    expect(store.versions).toHaveLength(1)
+
+    // 读请求这时才回来（它发出去的时候，这个版本还不存在）。
+    release([])
+    await p
+    expect(store.versions, '新建的版本不该被在途的读请求覆盖掉').toHaveLength(1)
   })
 
   it('启用失败时生效状态不变', async () => {
@@ -258,6 +356,23 @@ describe('prompt store', () => {
   })
 
   /**
+   * **激活别人人设的版本，不该动当前列表。**
+   *
+   * 否则会把**当前列表的每一行**都置成失效——
+   * 界面显示「暂无生效版本」，而库里其实有生效版本。
+   */
+  it('激活别人人设的版本不影响当前列表', async () => {
+    listMock.mockResolvedValue([version(1, true, 1)])
+    const store = usePromptStore()
+    await store.loadVersions(1)
+
+    activateMock.mockResolvedValue({ ...version(2, true, 2) })
+    const ok = await store.activate(2)
+    expect(ok, '后端确实激活了').toBe(true)
+    expect(store.activeVersion?.id, '当前列表的生效状态不该被改').toBe(1)
+  })
+
+  /**
    * **loadVersions 返回「这个人设」的生效版本。**
    *
    * 返回值的口径是「我这次要的」，与共享状态无关——
@@ -269,5 +384,12 @@ describe('prompt store', () => {
     const store = usePromptStore()
     const v = await store.loadVersions(1)
     expect(v?.id).toBe(2)
+  })
+
+  it('viewedIpId 记着这份列表属于谁', async () => {
+    listMock.mockResolvedValue([version(1, false, 1)])
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    expect(store.viewedIpId).toBe(1)
   })
 })

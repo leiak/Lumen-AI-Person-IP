@@ -96,8 +96,9 @@ export const useIpStore = defineStore('ip', () => {
    * 直接 import 会取到 prompt store 里**另一个人设**的版本。
    * 页面递过来，才能保证版本与**正在编辑的那份草稿**是同一个人的。
    *
-   * （真要互调，只能在 **action 里**调 `usePromptStore()`；
-   * **不能**在 setup 体里**互相**实例化——那会无限递归。）
+   * （真要互调，就在 **action 里**调 `usePromptStore()`；
+   * **别在 setup 体里读它的 state**——Pinia 是**先注册 store、后跑 setup**，
+   * 那一刻对方的 state 还没挂上，读到的是 `undefined`，而且不报错。）
    *
    * **只读**：改它只能走 `setPromptContext()`——所以对外只给读，不给写。
    */
