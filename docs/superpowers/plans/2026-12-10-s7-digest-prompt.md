@@ -7369,13 +7369,13 @@ export const listPromptVersions = (ipId: number) =>
  *
  * `spec` 是**版本参数**的 JSON 文本（形如
  * `{"wordRange": "1500 字", "structure": "标题 + 4 个小节"}`）。
- * 传 `null` 表示「这一版不改参数，用默认的」。
+ * 传 `null` 表示「这一版不改参数，用默认的」，**不传也行**（等价于 `null`）。
  *
  * **参数名是 camelCase**：后端 Rust 侧写的是 `ip_id`，
  * 但 tauri-macros 默认 `argument_case = ArgumentCase::Camel`。
  */
-export const createPromptVersion = (ipId: number, body: string, spec: string | null) =>
-  invokeApi<PromptVersion>('create_prompt_version', { ipId, body, spec })
+export const createPromptVersion = (ipId: number, body: string, spec?: string | null) =>
+  invokeApi<PromptVersion>('create_prompt_version', { ipId, body, spec: spec ?? null })
 
 /**
  * 启用一个提示词版本（同一个人设下，原来生效的那个自动失效）。
@@ -7507,7 +7507,7 @@ import type { IpProfile, PromptPreview, PromptVersion } from '../types/models'
 创建 `src/api/__tests__/prompt.test.ts`：
 
 ```ts
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }))
 
@@ -7524,6 +7524,11 @@ vi.mock('naive-ui', () => ({
 import { activatePrompt, createPromptVersion, listPromptVersions } from '../prompt'
 
 describe('prompt api', () => {
+  beforeEach(() => {
+    // **先重置 mock**：否则上一条用例的调用会混进这一条的断言里。
+    invokeMock.mockReset()
+  })
+
   it('list_prompt_versions 把 ipId 放进具名参数', async () => {
     invokeMock.mockResolvedValue([])
     await listPromptVersions(7)
@@ -7550,10 +7555,45 @@ describe('prompt api', () => {
     })
   })
 
+  /**
+   * **省略 `spec` 也发 `null`**：参数对象每次都一样，
+   * 后端拿到的永远是「有 `spec` 键」，不是「键时有时无」。
+   */
+  it('create_prompt_version 不传 spec 时也发 null', async () => {
+    invokeMock.mockResolvedValue({ id: 1 })
+    await createPromptVersion(7, '开头直接给结论')
+    expect(invokeMock).toHaveBeenCalledWith('create_prompt_version', {
+      ipId: 7,
+      body: '开头直接给结论',
+      spec: null,
+    })
+  })
+
   it('activate_prompt 把 id 放进具名参数', async () => {
     invokeMock.mockResolvedValue({ id: 1 })
     await activatePrompt(3)
     expect(invokeMock).toHaveBeenCalledWith('activate_prompt', { id: 3 })
+  })
+
+  /**
+   * **返回值原样透传**：封装不许吞掉后端的结果，
+   * 也不许把它换成别的东西。
+   */
+  it('invoke 的返回值原样透传给调用方', async () => {
+    const versions = [
+      {
+        id: 1,
+        ipId: 7,
+        version: 'v1',
+        body: '开头直接给结论',
+        spec: null,
+        isActive: true,
+        createdAt: null,
+      },
+    ]
+    invokeMock.mockResolvedValue(versions)
+    const list = await listPromptVersions(7)
+    expect(list).toEqual(versions)
   })
 })
 ```
@@ -7563,7 +7603,7 @@ describe('prompt api', () => {
 创建 `src/api/__tests__/feedback.test.ts`：
 
 ```ts
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }))
 
@@ -7578,6 +7618,11 @@ vi.mock('naive-ui', () => ({
 import { buildDigest, listDigests } from '../feedback'
 
 describe('feedback api', () => {
+  beforeEach(() => {
+    // **先重置 mock**：否则上一条用例的调用会混进这一条的断言里。
+    invokeMock.mockReset()
+  })
+
   it('build_digest 把 ipId 放进具名参数', async () => {
     invokeMock.mockResolvedValue({ id: 1 })
     await buildDigest(7)
@@ -7604,6 +7649,26 @@ describe('feedback api', () => {
     await listDigests(7)
     expect(invokeMock).toHaveBeenCalledWith('list_digests', { ipId: 7, limit: null })
   })
+
+  /**
+   * **返回值原样透传**：封装不许吞掉后端的结果，
+   * 也不许把它换成别的东西。
+   */
+  it('invoke 的返回值原样透传给调用方', async () => {
+    const digest = {
+      id: 1,
+      ipId: 7,
+      period: '2026-12-18~2026-12-24',
+      summary: '整体还行',
+      directives: '新指令',
+      topTopics: ['反例'],
+      badTopics: [],
+      createdAt: null,
+    }
+    invokeMock.mockResolvedValue(digest)
+    const got = await buildDigest(7)
+    expect(got).toEqual(digest)
+  })
 })
 ```
 
@@ -7613,8 +7678,11 @@ describe('feedback api', () => {
 cd /d/work-ai/0401-lumen-Person-IP && pnpm vitest run src/api
 ```
 
-期望：新增的 9 条用例（prompt 4 条 + feedback 4 条 + ip 1 条）全绿，
+期望：新增的 12 条用例（prompt 6 条 + feedback 5 条 + ip 1 条）全绿，
 **既有的 ip 用例一条不许红**。
+
+> **整改轮次又加了 3 条**：prompt 的「返回值原样透传」与「省略 `spec` 也发 `null`」、
+> feedback 的「返回值原样透传」。
 
 - [ ] **Step 9：跑类型检查**
 
@@ -7624,7 +7692,10 @@ cd /d/work-ai/0401-lumen-Person-IP && pnpm exec vue-tsc --noEmit
 
 期望：**退出码 0**。
 
-- [ ] **Step 10：变异验证（一条用例一处，共 10 处）**
+- [ ] **Step 10：变异验证（一条用例一处，共 13 处）**
+
+> **共 13 处**：整改轮次把第 2/3 处的写法跟着改了（`createPromptVersion` 的实现变了），
+> 又新增了第 11/12/13 处（新加的三条用例）。
 
 流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `pnpm exec vitest run src/api` → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
@@ -7633,8 +7704,8 @@ cd /d/work-ai/0401-lumen-Person-IP && pnpm exec vue-tsc --noEmit
 | # | 目标用例 | 变异 |
 |---|---|---|
 | 1 | `list_prompt_versions 把 ipId 放进具名参数` | `src/api/prompt.ts` 里命令名 `'list_prompt_versions'` → `'list_prompt_version'` |
-| 2 | `create_prompt_version 把 body 与 spec 一起传过去` | `src/api/prompt.ts` 里 `createPromptVersion` 的参数对象删掉 `spec` |
-| 3 | `create_prompt_version 不给 spec 时传 null` | `src/api/prompt.ts` 里 `createPromptVersion` 的 `spec` → `spec ?? ''` |
+| 2 | `create_prompt_version 把 body 与 spec 一起传过去` | `src/api/prompt.ts` 里 `createPromptVersion` 的参数对象删掉 `spec: spec ?? null` |
+| 3 | `create_prompt_version 不给 spec 时传 null` | `src/api/prompt.ts` 里 `createPromptVersion` 的 `spec: spec ?? null` → `spec: spec ?? ''` |
 | 4 | `activate_prompt 把 id 放进具名参数` | `src/api/prompt.ts` 里 `activatePrompt` 的 `{ id }` → `{ versionId: id }` |
 | 5 | `build_digest 把 ipId 放进具名参数` | `src/api/feedback.ts` 里 `buildDigest` 的 `period ?? null` → `period ?? undefined` |
 | 6 | `build_digest 带周期时把周期传过去` | `src/api/feedback.ts` 里 `buildDigest` 的 `period: period ?? null` → `period: null` |
@@ -7642,6 +7713,9 @@ cd /d/work-ai/0401-lumen-Person-IP && pnpm exec vue-tsc --noEmit
 | 8 | `list_digests 不给 limit 时传 null` | `src/api/feedback.ts` 里 `listDigests` 的 `limit ?? null` → `limit ?? undefined` |
 | 9 | `preview_prompt 把表单当前状态与版本一起传过去` | `src/api/ip.ts` 里 `previewPrompt` 的 `directives ?? null` → `directives: undefined` |
 | 10 | `preview_prompt 不传版本与指令时给 null` | `src/api/ip.ts` 里 `previewPrompt` 的 `version ?? null` → `version: undefined` |
+| 11 | `create_prompt_version 不传 spec 时也发 null` | `src/api/prompt.ts` 里 `createPromptVersion` 的 `spec: spec ?? null` → `spec: spec ?? undefined` |
+| 12 | `invoke 的返回值原样透传给调用方`（prompt） | `src/api/prompt.ts` 里 `listPromptVersions` 的返回值被吞成空数组：`invokeApi<PromptVersion[]>('list_prompt_versions', { ipId }).then(() => [])` |
+| 13 | `invoke 的返回值原样透传给调用方`（feedback） | `src/api/feedback.ts` 里 `buildDigest` 的返回值被吞成 `null`：`invokeApi<FeedbackDigest>('build_digest', { ipId, period: period ?? null }).then(() => null)` |
 
 **第 5 条与第 6 条为什么不是同一处**：第 5 条钉「**不传周期时给 `null` 而不是 `undefined`**」
 （`null` 与 `undefined` 在 `toHaveBeenCalledWith` 里**不相等**），
@@ -7649,6 +7723,13 @@ cd /d/work-ai/0401-lumen-Person-IP && pnpm exec vue-tsc --noEmit
 
 **第 9 条与第 10 条为什么盯的是两个键**：一个是 `directives`，
 一个是 `version`——**两行都在**，少了哪一行，用户都说不清「预览里少了什么」。
+
+**第 13 条为什么盯 `buildDigest` 而不是 `listDigests`**：feedback 那条护栏用例
+**走的就是 `buildDigest`**——变异必须落在**护栏真正走到的函数**上，
+目标用例才会红。（第一版写成 `listDigests`，实测**目标用例根本不红**。
+这**不是**护栏的缺陷：仓库里同类的护栏**一个文件只盖一个代表性函数**——
+`src/api/publish.ts` 有三个导出，`src/api/__tests__/publish.test.ts` 的护栏
+也只盖了 `listPublishRecords` 一个。跟仓库惯例对齐即可。）
 
 - [ ] **Step 11：提交**
 
@@ -7661,6 +7742,19 @@ git add src/api/prompt.ts src/api/feedback.ts src/api/ip.ts src/api/__tests__/pr
 ```
 feat(web): 提示词版本与复盘的前端接口与类型
 ```
+
+### 落地提交
+
+| 提交 | 内容 |
+|---|---|
+| `9b55756` | Task 7 实现：4 个 Create 文件 + 2 个 Modify 文件 + `src/types/models.ts` |
+| `f446709` | 整改轮次：返回值透传护栏、`spec` 改可选、注释订正、类型标注 |
+
+**门禁**：`src/api` 用例 **52 -> 64** 条；全前端 **263 -> 266** 条，全绿；
+`pnpm exec vue-tsc --noEmit` 退出码 **0**。
+
+**变异**：**13 处**，逐处「改坏 -> 目标用例变红 -> `cp` 还原 -> `cmp` 逐字节一致 -> 重跑全绿」。
+日志：`src-tauri/.mut/t7_mutations.log`。
 
 ---
 
