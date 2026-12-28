@@ -7431,7 +7431,8 @@ export const previewPrompt = (profile: IpProfile) =>
  * 预览四段提示词。入参是表单当前状态，可以还没保存。
  *
  * 后端的 `directives` 与 `version` 都是 `Option<...>`——Tauri v2 对缺失的
- * `Option` 键直接给 `None`，所以这里**不传**也不会报错。
+ * `Option` 键直接给 `None`，所以**不传**与**传 `null`**是一回事。
+ * 这里统一传 `null`，让参数对象的**键**每次都在。
  *
  * **`version` 传的是整个版本对象**（不是 id）：后端的
  * `domain::prompt::build` 是**纯函数**、不碰数据库，
@@ -7474,7 +7475,7 @@ import type { IpProfile, PromptPreview, PromptVersion } from '../types/models'
 ```ts
   it('preview_prompt 把表单当前状态与版本一起传过去', async () => {
     invokeMock.mockResolvedValue({ system: 's' })
-    const version = {
+    const version: PromptVersion = {
       id: 3,
       ipId: 1,
       version: 'v1',
@@ -7501,6 +7502,26 @@ import type { IpProfile, PromptPreview, PromptVersion } from '../types/models'
     })
   })
 ```
+
+并且在 `describe('ip api', …)` 的**第一行**加上
+
+```ts
+  beforeEach(() => {
+    // **先重置 mock**：否则上一条用例的调用会混进这一条的断言里。
+    invokeMock.mockReset()
+  })
+```
+
+顶部的 import 也补上 `beforeEach`：
+
+```ts
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+```
+
+**为什么要加**：这条文件里有**两条断言打在同一个命令名 `preview_prompt` 上**，
+靠载荷差异区分——将来加一条载荷与现有某条相同的用例，
+就会被上一条已发生的调用满足（**假绿**）。
+`src/api/__tests__/prompt.test.ts` 与 `feedback.test.ts` 已经这么写了，这里对齐。
 
 - [ ] **Step 6：写 `src/api/__tests__/prompt.test.ts`**
 
@@ -7749,12 +7770,24 @@ feat(web): 提示词版本与复盘的前端接口与类型
 |---|---|
 | `9b55756` | Task 7 实现：4 个 Create 文件 + 2 个 Modify 文件 + `src/types/models.ts` |
 | `f446709` | 整改轮次：返回值透传护栏、`spec` 改可选、注释订正、类型标注 |
+| `93b3f15` | 第三轮：`ip.test.ts` 补 `beforeEach` + `ip.ts` 注释精确化 |
 
 **门禁**：`src/api` 用例 **52 -> 64** 条；全前端 **263 -> 266** 条，全绿；
 `pnpm exec vue-tsc --noEmit` 退出码 **0**。
 
 **变异**：**13 处**，逐处「改坏 -> 目标用例变红 -> `cp` 还原 -> `cmp` 逐字节一致 -> 重跑全绿」。
 日志：`src-tauri/.mut/t7_mutations.log`。
+
+> **第三轮（`93b3f15`）没有新用例**——只是给 `ip.test.ts` 加了 `beforeEach`，
+> 而第 9/10 处变异的正是 `src/api/ip.ts`（被 `ip.test.ts` 的用例走到），
+> 所以**重跑了这两处**：变异时 `Tests 2 failed | 62 passed (64)`，
+> 还原后 `Tests 64 passed (64)`，`cmp` 逐字节一致。
+
+> **第 13 处为什么落在 `buildDigest` 而不是 `listDigests`**：
+> 变异必须打在**护栏真正走到的函数**上，目标用例才会红。
+> feedback 那条护栏走的是 `buildDigest`——照字面改 `listDigests` 时目标用例**根本不红**。
+> 这**不是**护栏的缺陷：仓库里同类护栏**一个文件只盖一个代表性函数**
+> （`publish.ts` 三个导出，`publish.test.ts` 的护栏只盖 `listPublishRecords`）。
 
 ---
 
