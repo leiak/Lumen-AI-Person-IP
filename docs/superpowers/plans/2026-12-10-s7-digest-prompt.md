@@ -10138,6 +10138,11 @@ cd src-tauri && cargo clippy --all-targets -j 1 -- -D warnings > /tmp/clippy.log
 
 期望：`exit=0`。
 
+> **会看到一条 manifest 警告**：`warning: unused dependency 'tokio-cron-scheduler'`。
+> **那是 cargo 的 manifest lint，不是 rustc 的 lint**——**不走 `-- -D warnings`**，
+> 所以**退出码仍是 0**，**不挡门禁**。它是 S4 留下的（S7 没碰 `Cargo.toml`），
+> 已登记进 Step 5 的推迟项表。
+
 - [ ] **Step 2：前端门禁**
 
 ```bash
@@ -10204,6 +10209,7 @@ cd /d/work-ai/0401-lumen-Person-IP && pnpm dev
 | `ip_id` 不存在时**报「没有发布记录」** | 复盘命令查不到这个人设时说的是「这段时间里没有发布记录」——**人设不存在**与**没有发布记录**是两种事，现在混成了一句 |
 | `tools/sync_plan_code.py` **在「块首行对不上」时会静默跳过** | 它只在「代码块首行 == 仓库文件首行」时才替换或比对，首行对不上就 `continue`——`--check` 照样打印「全部一致」、退出码 0，**块其实是旧的**。Task 6 第二轮就踩过这个坑（`94ebbf4` 那次提交声称同步过，其实没同步）。本切片只**绕过去了**（把块首行改成仓库的首行再同步，再用 `verify_create_block.py` 逐字比对），**没改脚本本身**——改它要动 `tools/`，不在本切片范围 |
 | `generate_article` / `regenerate_section` **没有做成 `R: Runtime` 泛型命令** | 它们的第一个参数是 `tauri::AppHandle`（即 `AppHandle<Wry>`），而 **`AppHandle<Wry>` 没有实现 `CommandArg<'_, MockRuntime>`**——注册进 mock 的 `generate_handler!` 会编译报错（E0277）。所以 Task 6 的 IPC 契约测试**只能查 `tauri::command_metadata!` 算出来的参数键表**，发不出真的 invoke。改成 `pub async fn generate_article<R: Runtime>(app: tauri::AppHandle<R>, …)` 就能发真的 invoke，但那是**生产代码改动**（还要看 `tauri::command` 对泛型参数的支持），本切片不做——登记为独立一件事 |
+| `tokio-cron-scheduler` **是个没用的依赖** | S4（`2586815`）加进来的，**全仓库一处都没用**（`src-tauri/src` 与 `src-tauri/tests` 里搜不到 `cron`）。`cargo clippy --all-targets -j 1 -- -D warnings` 会报一条 manifest 警告「unused dependency `tokio-cron-scheduler`」——但那是 **cargo 的 manifest lint，不是 rustc 的 lint**，**不走 `-- -D warnings`**，所以**退出码仍是 0**，**不挡门禁**。删它要动 `Cargo.toml` 与 `Cargo.lock`、触发整仓重编，**不在本切片范围** |
 
 - [ ] **Step 6：写收尾报告**
 
