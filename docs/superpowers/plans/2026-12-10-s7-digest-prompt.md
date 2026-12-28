@@ -6772,6 +6772,12 @@ cargo clippy --all-targets -j 1 -- -D warnings    # 退出码 0
 > **落地提交**：
 > - `16f2bc1` `test(ipc): 提示词版本与复盘的命令契约`（1 个文件；用例 **843 → 854** 条；clippy 退出码 0）
 > - `e66b085` `test(ipc): 补上 Option 键的漂移守卫与列表过滤的断言`（1 个文件；用例仍是 **854** 条——本轮只改已有用例，不加新的；clippy 退出码 0）
+> - `31b5edf` `test(ipc): 补上另外四个命令的 Option 键守卫`（1 个文件；用例 **854 → 855** 条——本轮加了 1 条新用例；clippy 退出码 0）
+>
+> **第二轮整改的门禁与 17 处变异是控制者亲跑的**：
+> 实现者改完代码后**被 429 打断**（`已达到 Token Plan 用量上限`），
+> 门禁、变异、还原、提交由控制者接手做完。
+> 变异日志在 `src-tauri/.mut/t6r2_mutations.log`。
 >
 > **实现时与增补规格有出入的两处**，已在下面 Step 3 的说明里记下：
 > 1. 第 11 条用例查的是**参数键表**（`tauri::command_metadata!`）而不是发真的 invoke——
@@ -7133,9 +7139,9 @@ export PATH="/d/VSBuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
 cd src-tauri && cargo test -j 1 --test prompt_commands
 ```
 
-期望：11 条用例全绿。
+期望：12 条用例全绿。
 
-- [ ] **Step 3：变异验证（一条用例一处，共 13 处）**
+- [ ] **Step 3：变异验证（一条用例一处，共 17 处）**
 
 流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 --test prompt_commands` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
@@ -7155,7 +7161,11 @@ cd src-tauri && cargo test -j 1 --test prompt_commands
 | 10 | `listing_the_digests_takes_the_ip_id_key` | `commands/feedback.rs` 里 `list_digests` 的 `#[tauri::command]` → `#[tauri::command(rename_all = "snake_case")]` |
 | 11 | `the_optional_keys_of_generate_article_do_not_drift` | `commands/article.rs` 里 `generate_article` 的参数 `prompt_id` 改名成 `prompt_version_id`（**函数体里的用处一起改**，否则编译不过）——键从 `promptId` 变成 `promptVersionId` |
 | 12 | `the_optional_keys_of_generate_article_do_not_drift` | `commands/article.rs` 里 `generate_article` 的参数 `material_id` 改名成 `material_ref`（**函数体里的用处一起改**）——键从 `materialId` 变成 `materialRef` |
-| 13 | `listing_the_versions_takes_the_ip_id_key` | `domain/prompt_version.rs` 里 `list` 的 `WHERE ip_id = ?1` 这个条件**删掉**（列表不再按人设过滤） |
+| 13 | `listing_the_versions_takes_the_ip_id_key` | `domain/prompt_version.rs` 里 `list` 的 SQL 里的 `WHERE ip_id = ?1` 这个条件**删掉**（列表不再按人设过滤；`params![ip_id]` 留着不影响效果——SQL 里已经没有那个占位符了） |
+| 14 | `the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift` | `commands/ip.rs` 里 `preview_prompt` 的参数 `version` 改名成 `prompt_version`、**同时** `directives` 改名成 `feedback_directives`（**函数体里的用处一起改**）——键从 `version` / `directives` 变成 `promptVersion` / `feedbackDirectives` |
+| 15 | `the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift` | `commands/prompt.rs` 里 `create_prompt_version` 的参数 `spec` 改名成 `spec_text`（**函数体里的用处一起改**）——键从 `spec` 变成 `specText` |
+| 16 | `the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift` | `commands/feedback.rs` 里 `build_digest` 的参数 `period` 改名成 `period_text`（**函数体里的用处一起改**）——键从 `period` 变成 `periodText` |
+| 17 | `the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift` | `commands/feedback.rs` 里 `list_digests` 的参数 `limit` 改名成 `max_rows`（**函数体里的用处一起改**）——键从 `limit` 变成 `maxRows` |
 
 **代码质量审查之后为什么多出第 12、13 两条**：
 
@@ -7163,6 +7173,15 @@ cd src-tauri && cargo test -j 1 --test prompt_commands
 |---|---|
 | 12 | `generate_article` 的 **`material_id` 也是 `Option<i64>`**——键名漂移同样**静默**（前端选的素材被丢掉）。原来那条用例只钉了 `promptId`，`materialId` **一个字都没钉** |
 | 13 | 「列表里只有一条」这条断言**加强过**：原来只种**一个人设**，把 `WHERE ip_id = ?1` 删掉它**照样绿**——**加强之后**才真的钉得住 `ip_id` 进了 `WHERE`，所以要配一条对应的变异 |
+
+**代码质量复审之后为什么多出第 14～17 条**：
+
+复审指出：文件头点名的 5 个 `Option` 形参（`spec` / `version` / `directives` / `period` / `limit`）
+**一个守卫都没有**，而紧接着一句「最后一条用例查的就是这一类」很容易被读成「它们被覆盖了」。
+这五个键漂移**全是静默**的，而且**前端 Task 7 发的正是这几个键**——
+所以补了一条 `the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift`，
+用 `tauri::command_metadata!` 查这四个命令的参数键表，把它们全钉住，
+并为每一个配一条变异（14～17）。
 
 **第 11 处为什么不能用增补规格原来写的那个变异**：
 增补规格让把 `prompt_id` 改名成 `prompt_id_`——**那个变异根本不会让键名变**。
