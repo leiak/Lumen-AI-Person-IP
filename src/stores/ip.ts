@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { getIpProfile, listIps, saveIpProfile, previewPrompt } from '../api/ip'
 import { withToast } from '../api/client'
-import type { IpProfile, PromptPreview } from '../types/models'
+import type { IpProfile, PromptPreview, PromptVersion } from '../types/models'
 
 /** 空白人设草稿。新建时用这个。 */
 export function emptyProfile(): IpProfile {
@@ -79,6 +79,21 @@ export const useIpStore = defineStore('ip', () => {
   const isDraftingNew = computed(() => draftingNew.value)
   /** 四段提示词预览 */
   const preview = ref<PromptPreview | null>(null)
+  /**
+   * 当前生效的提示词版本。
+   *
+   * **由页面塞进来**，不由这个 store 去查——
+   * 提示词版本住在 `stores/prompt.ts` 里，而 `stores/ip.ts` **不 import 它**：
+   * 两个 store 互相 import 会绕成一圈，Pinia 初始化顺序一旦变就会炸。
+   * 页面把两者都拿到手，再调 `setPromptContext` 递给这里。
+   */
+  const activeVersion = ref<PromptVersion | null>(null)
+  /**
+   * 最近一条复盘的反馈指令。
+   *
+   * 同上：由页面塞进来。
+   */
+  const latestDirectives = ref<string | null>(null)
 
   let timer: ReturnType<typeof setTimeout> | null = null
 
@@ -200,9 +215,17 @@ export const useIpStore = defineStore('ip', () => {
     }, PREVIEW_DEBOUNCE_MS)
   }
 
-  /** 立即刷新预览。 */
+  /**
+   * 立即刷新预览。
+   *
+   * **带上生效版本与反馈指令**：不带上，预览里就看不到它们的效果——
+   * 用户改了版本，界面上的四段提示词却一点没变。
+   */
   async function refreshPreview(): Promise<void> {
-    const p = await withToast(previewPrompt(draft.value), '生成提示词预览')
+    const p = await withToast(
+      previewPrompt(draft.value, latestDirectives.value, activeVersion.value),
+      '生成提示词预览',
+    )
     if (p) preview.value = p
   }
 
@@ -212,6 +235,18 @@ export const useIpStore = defineStore('ip', () => {
       clearTimeout(timer)
       timer = null
     }
+  }
+
+  /**
+   * 把「生效版本」与「反馈指令」递给这个 store。
+   *
+   * **预览要用它们**：提示词的四段里有两段是它们给的——
+   * `[约束]` 段用版本的字数区间与结构，`[历史]` 段用版本的指令与复盘的指令。
+   * 不递给它，预览里就永远看不到版本与反馈的效果。
+   */
+  function setPromptContext(version: PromptVersion | null, directives: string | null): void {
+    activeVersion.value = version
+    latestDirectives.value = directives
   }
 
   /**
@@ -244,8 +279,9 @@ export const useIpStore = defineStore('ip', () => {
 
   return {
     ips, draft, currentId, preview, isDraftingNew, failed,
+    activeVersion, latestDirectives,
     loadIps, select, view, ensureSelected, createNew, save,
     schedulePreview, refreshPreview, cancelPreview,
-    fieldValue, setField,
+    fieldValue, setField, setPromptContext,
   }
 })

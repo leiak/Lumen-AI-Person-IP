@@ -63,7 +63,38 @@ describe('ip store', () => {
     const store = useIpStore()
     store.draft.name = '老王'
     await store.refreshPreview()
-    expect(previewMock).toHaveBeenCalledWith(expect.objectContaining({ name: '老王' }))
+    expect(previewMock).toHaveBeenCalledWith(
+      expect.objectContaining({ name: '老王' }),
+      null,
+      null,
+    )
+  })
+
+  /**
+   * **预览要带上生效版本与反馈指令。**
+   *
+   * 不带的话，用户改了提示词版本，界面上的四段提示词却一点没变——
+   * 「版本真的起作用」在界面上就无从验证。
+   */
+  it('预览带上生效版本与反馈指令', async () => {
+    previewMock.mockResolvedValue({ system: 's', constraint: 'c', history: 'h', current: 'c2', full: 'f' })
+    const store = useIpStore()
+    const version = {
+      id: 3,
+      ipId: 1,
+      version: 'v1',
+      body: '开头直接给结论',
+      spec: null,
+      isActive: true,
+      createdAt: null,
+    }
+    store.setPromptContext(version, '多用反例')
+    await store.refreshPreview()
+    expect(previewMock).toHaveBeenCalledWith(
+      expect.anything(),
+      '多用反例',
+      version,
+    )
   })
 
   it('保存成功后用落库返回的那份覆盖草稿', async () => {
