@@ -7832,7 +7832,10 @@ export const usePromptStore = defineStore('prompt', () => {
    * 那是在断言「从来没有过版本」。
    *
    * （先例：`src/stores/publish.ts` 的 `loaded`、
-   *   `src/stores/comment.ts` 的 `loaded`。）
+   *   `src/stores/comment.ts` 的 `loaded`。
+   *   两个先例都在 `seq` 检查**之后**才置真；
+   *   复位口径不一样：`publish.ts` **不复位**（只有 `clear()` 才复位），
+   *   `comment.ts` **换记录时复位**。这里跟的是 `publish.ts`：**不复位**。）
    */
   const loaded = ref(false)
   /**
@@ -7882,9 +7885,21 @@ export const usePromptStore = defineStore('prompt', () => {
       // 不能挂到新人设的界面上——那等于在说「乙读失败了」，
       // 而乙**还没读**。（新请求失败时会自己把它置真。）
       failed.value = false
-      // **`loaded` 不复位**（与 `src/stores/publish.ts` 的 `load` 同一口径）：
+      // **`loaded` 不复位**（跟 `src/stores/publish.ts` 的 `load` 一样**不复位**）：
       // 紧接着就有一次读在飞，那次读会把它置真。
       // 复位它**也不多给信息**——「正在读取…」是 `loading` 负责说的。
+      //
+      // **正因为不复位，`loaded` 是「store 级」的**：
+      // 它回答的是「这个 store 问过没有」，不是「这个人设问过没有」。
+      //
+      // **界面那套四档顺序**（照 `src/pages/Publish.vue` 的先例）是
+      // `loading` → `failed` → `!loaded` → 空：
+      // **它靠 `loading` 排在最前才说不错话**——
+      // 换人设之后那一次读还在飞，界面显示的是「正在读取…」，
+      // 够不着 `!loaded` 那一档。
+      // **前提是界面先判 `loading`**——
+      // 将来哪个 view 先判 `!loaded`，那个窗口就会显示「还没有版本」。
+      // （**新建版本把那次读作废时会破例**，见 `createVersion`。）
     }
     const seq = ++versionsSeq
     loading.value = true
@@ -7897,7 +7912,7 @@ export const usePromptStore = defineStore('prompt', () => {
       // 不是「拿到答案了」——顶掉的那次读**确实问过了**，
       // 只是答案被丢弃了。
       //
-      // **这里与 `src/stores/publish.ts` 的 `loaded` 口径不同**
+      // **这一条的置真时机**与 `src/stores/publish.ts` 的 `loaded` 不同
       // （那边是在 `seq` 检查**之后**才置的，被顶掉就不置）：
       // **不是笔误**，是两边回答的问题不同——
       // 本条回答「**问过没有**」，`seq` 检查回答「**这个答案还有效吗**」。
@@ -7954,6 +7969,16 @@ export const usePromptStore = defineStore('prompt', () => {
     // 被作废的那个请求回来时也不会收 `loading`（它的序号已经落后），
     // 所以这里自己收掉。
     loading.value = false
+    // **收掉 `loading` 的这一刻有一个窗口**：
+    // `loaded` 还没置真（被作废的那次读要等它自己回来才置），
+    // `loading` 已经是 `false`——
+    // **`loading` 不再挡着四档顺序**了（`failed` 为真时会先停在 `failed` 那一档）。
+    // 落到 `!loaded` 那一档时，**那一档说的是「正在读取…」**
+    // （照 `src/pages/Publish.vue` 的先例），
+    // 而**确实还有一个读在飞**（被作废的那次），所以不算说错话。
+    // 何况**按 `src/pages/Publish.vue` 的先例**，
+    // 空状态那套文案只在列表为空时才显示——
+    // 而列表里已经有刚新建的那一条。
     return true
   }
 
@@ -8023,7 +8048,10 @@ export const useFeedbackStore = defineStore('feedback', () => {
    * 那是在断言「从来没有过复盘」。
    *
    * （先例：`src/stores/publish.ts` 的 `loaded`、
-   *   `src/stores/comment.ts` 的 `loaded`。）
+   *   `src/stores/comment.ts` 的 `loaded`。
+   *   两个先例都在 `seq` 检查**之后**才置真；
+   *   复位口径不一样：`publish.ts` **不复位**（只有 `clear()` 才复位），
+   *   `comment.ts` **换记录时复位**。这里跟的是 `publish.ts`：**不复位**。）
    */
   const loaded = ref(false)
   /** 正在跑一次复盘。 */
@@ -8078,9 +8106,22 @@ export const useFeedbackStore = defineStore('feedback', () => {
       // 不能挂到新人设的界面上——那等于在说「乙读失败了」，
       // 而乙**还没读**。（新请求失败时会自己把它置真。）
       failed.value = false
-      // **`loaded` 不复位**（与 `src/stores/publish.ts` 的 `load` 同一口径）：
+      // **`loaded` 不复位**（跟 `src/stores/publish.ts` 的 `load` 一样**不复位**）：
       // 紧接着就有一次读在飞，那次读会把它置真。
       // 复位它**也不多给信息**——「正在读取…」是 `loading` 负责说的。
+      //
+      // **正因为不复位，`loaded` 是「store 级」的**：
+      // 它回答的是「这个 store 问过没有」，不是「这个人设问过没有」。
+      //
+      // **界面那套四档顺序**（照 `src/pages/Publish.vue` 的先例）是
+      // `loading` → `failed` → `!loaded` → 空：
+      // **它靠 `loading` 排在最前才说不错话**——
+      // 换人设之后那一次读还在飞，界面显示的是「正在读取…」，
+      // 够不着 `!loaded` 那一档。
+      // **前提是界面先判 `loading`**——
+      // 将来哪个 view 先判 `!loaded`，那个窗口就会显示「还没有复盘」。
+      // （**feedback 这边没有破例**：这个 store 里只有读自己的 `finally`
+      // 会收 `loading`，不会有人在读还在飞的时候提前收掉它。）
     }
     const seq = ++digestsSeq
     loading.value = true
@@ -8093,7 +8134,7 @@ export const useFeedbackStore = defineStore('feedback', () => {
       // 不是「拿到答案了」——顶掉的那次读**确实问过了**，
       // 只是答案被丢弃了。
       //
-      // **这里与 `src/stores/publish.ts` 的 `loaded` 口径不同**
+      // **这一条的置真时机**与 `src/stores/publish.ts` 的 `loaded` 不同
       // （那边是在 `seq` 检查**之后**才置的，被顶掉就不置）：
       // **不是笔误**，是两边回答的问题不同——
       // 本条回答「**问过没有**」，`seq` 检查回答「**这个答案还有效吗**」。
@@ -9582,6 +9623,39 @@ Task 9 的设置页要显示「还没有版本」「还没有复盘」——
 界面按四档顺序会落到 `!loaded` 那一档，显示「正在读取…」。
 所以「够不着 `!loaded` 那一档」这句**要自己推一遍再写**，写窄一点没关系，
 **留一句假话不行**。
+
+**第五轮的落地结果**（提交 `0ba47e8`，只动 `src/stores/prompt.ts` 与 `src/stores/feedback.ts`）：
+
+| 项 | 结果 |
+|---|---|
+| 改动 | 只改注释：两个文件各 4 处（docblock、`loadVersions`/`load` 的换人设支、置真时机那句、`createVersion` 的窗口说明） |
+| diff 复核 | `git show -U0` 过滤掉 `//` / `*` / `/*` 开头的行后**结果为空** ⇒ **没有一行可执行代码被动过** |
+| 门禁 | `vue-tsc` 退出码 **0**、`vitest` **19 文件 / 315 条全绿**（控制器自己复跑过） |
+
+**实现者**推翻了我派活时给的文案**（推演对了，控制器复核过）**：
+我给的「够不着 `!loaded` 那一档」**在 `createVersion` 那个窗口里不成立**——
+`versionsSeq += 1` **在** `loading.value = false` **之前**，
+所以那个窗口里 `loading` 已被收掉、`loaded` 还没置真，四档顺序**会落到 `!loaded` 那一档**。
+
+**它没有照抄，而是改成**：完整的窗口说明**放在 `createVersion` 那一支**
+（机制在那儿），`loadVersions` 里只留一句指针
+「新建版本把那次读作废时会破例，见 `createVersion`」——**同一件事不在两处说两遍**。
+
+**它认为界面并没有说错话**，理由是：那一档的字面文案是「正在读取…」
+（照 `src/pages/Publish.vue` 的先例，`Publish.vue:141-144`），
+而且**确实还有一个读在飞**（被作废的那次）。
+
+**控制器复核过这个论证的前提**：
+- `src/pages/Publish.vue` 的四档顺序确实是 `loading` → `failed` → `!loaded` → 空，
+  `!loaded` 那一档的字面文案是「正在读取发布记录…」/「正在读取…」——**不是**「还没有记录」；
+- Task 9 要加的两张卡（复盘摘要、提示词版本）**那一档的文案也是「正在读取…」**，
+  所以这个结论**对 Task 9 同样成立**；
+- `feedback.ts` **没有**这个破例（那个 store 里 `loading.value = false` 只出现在 `load` 的 `finally`），
+  所以两个文件的注释**不是照抄**，一个带破例指针、一个明说「这边没有破例」。
+
+**这一轮的教训（值得记）**：控制器派活时给的文案**自己也可能是错的**。
+「宁可写窄，不许留假话」这条要求是对的，但**光靠它不够**——
+得让实现者**自己推一遍**，它推出来的东西比控制器给的更准。
 
 ---
 
