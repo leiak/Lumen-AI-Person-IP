@@ -6773,11 +6773,24 @@ cargo clippy --all-targets -j 1 -- -D warnings    # 退出码 0
 > - `16f2bc1` `test(ipc): 提示词版本与复盘的命令契约`（1 个文件；用例 **843 → 854** 条；clippy 退出码 0）
 > - `e66b085` `test(ipc): 补上 Option 键的漂移守卫与列表过滤的断言`（1 个文件；用例仍是 **854** 条——本轮只改已有用例，不加新的；clippy 退出码 0）
 > - `31b5edf` `test(ipc): 补上另外四个命令的 Option 键守卫`（1 个文件；用例 **854 → 855** 条——本轮加了 1 条新用例；clippy 退出码 0）
+> - `5d1c5c2` `test(ipc): 订正文档注释里的三处说法，并把预览命令的守卫拆细`（1 个文件；用例仍是 **855** 条——本轮只改文档注释与变异表，不加新用例；clippy 退出码 0）
 >
 > **第二轮整改的门禁与 17 处变异是控制者亲跑的**：
 > 实现者改完代码后**被 429 打断**（`已达到 Token Plan 用量上限`），
 > 门禁、变异、还原、提交由控制者接手做完。
 > 变异日志在 `src-tauri/.mut/t6r2_mutations.log`。
+>
+> **第三轮整改（复审后）也是控制者亲跑的**：
+> 本轮把第 14 处变异拆成两处（`version` 与 `directives` 各一处），
+> 变异处数 **17 → 18**。日志在 `src-tauri/.mut/t6r3_mutations.log`。
+>
+> **订正一处（计划书自己也不能说假话）**：
+> 提交 `94ebbf4` 的说明里写了「同步 Create: 块」——
+> **那次同步其实被静默跳过了**：`sync_plan_code.py` 只在
+> 「代码块首行 == 仓库文件首行」时才替换或比对，首行对不上就 `continue`，
+> `--check` 照样打印「全部一致」、退出码 0，**块其实还是旧的**。
+> 第三轮把块首行对齐后重新同步，并用 `src-tauri/.mut/verify_create_block.py`
+> **逐字比对**确认过。
 >
 > **实现时与增补规格有出入的两处**，已在下面 Step 3 的说明里记下：
 > 1. 第 11 条用例查的是**参数键表**（`tauri::command_metadata!`）而不是发真的 invoke——
@@ -6793,7 +6806,7 @@ cargo clippy --all-targets -j 1 -- -D warnings    # 退出码 0
 创建 `src-tauri/tests/prompt_commands.rs`：
 
 ```rust
-//! 提示词版本、复盘与提示词预览命令的 IPC 契约：**命令名与参数键不得漂移**。
+//! 提示词版本、复盘、提示词预览与文章生成命令的 IPC 契约：**命令名与参数键不得漂移**。
 //!
 //! 后端 Rust 侧写的是 `ip_id`，但 tauri-macros 默认
 //! `argument_case = ArgumentCase::Camel`——前端必须发 `ipId`。
@@ -6802,11 +6815,13 @@ cargo clippy --all-targets -j 1 -- -D warnings    # 退出码 0
 //! 而那是**运行期**才炸，编译期看不出来。
 //!
 //! **`Option` 形参不一样**：键名漂移**不会报错**，只会静默当成「没传」
-//! （本文件的 `spec` / `version` / `directives` / `period` / `limit` 都是这种）。
-//! 最后一条用例查的就是这一类。
+//! （本文件的 `spec` / `version` / `directives` / `period` / `limit` /
+//! `materialId` / `promptId` 都是这种）。最后两条用例查的就是这一类。
 //!
 //! **写法参照 `src-tauri/tests/comment_commands.rs`**：用 Tauri 的 mock runtime
 //! **真的把命令调起来**，看它收不收这个键。
+//! （最后两条用例是例外：它们只查**参数键表**、不真调——一条因为命令带
+//! `AppHandle` 进不了 mock 的 handler，一条因为查键表比真调更省事也更精确。）
 //!
 //! **不许在本文件里写裸 SQL**：造数走 `domain::test_support` 的函数
 //! （`src-tauri/tests/no_raw_sql.rs` 会扫这个文件）。
@@ -6873,7 +6888,10 @@ fn invoke(app: &tauri::App<MockRuntime>, cmd: &str, body: Value) -> Result<Value
 /// 一个能用的 `IpProfile` 请求体（键名是 camelCase）。
 ///
 /// **内容是随意的**：`preview_prompt` 是纯函数、**不查库**（见 `commands/ip.rs`），
-/// 所以这里只需要一个能反序列化的形状；**字段名**才是这条用例要钉的东西。
+/// 所以这里只需要一个能反序列化的形状。
+/// **要钉的只是 `profile` 这个参数键**（漂移了会报 missing required key）；
+/// **里面那些字段名并没有被钉住**：`IpProfile` 没有 `deny_unknown_fields`，
+/// 字段名写错会被 serde 静默丢掉，这条用例照样绿。
 fn profile_json(ip_id: i64) -> Value {
     json!({
         "id": ip_id,
@@ -6965,7 +6983,7 @@ fn listing_the_versions_takes_the_ip_id_key() {
 
     // **再种一个人设**：只有一个人设时，「列表里有一条」断不了 `ip_id` 真进了 `WHERE`。
     let conn = db::conn(app.state::<AppState>().db()).expect("取连接");
-    let other = test_support::insert_ip_profile_with(&conn, "别人", "技术", "人设").expect("插人设");
+    let other = test_support::insert_ip_profile_with(&conn, "别人", "生活", "普通人").expect("插人设");
     invoke(
         &app,
         "create_prompt_version",
@@ -7115,10 +7133,7 @@ fn the_optional_keys_of_generate_article_do_not_drift() {
     let meta = tauri::command_metadata!(article::generate_article);
     let keys = meta.arguments;
 
-    // **`prompt_id` 与 `material_id` 都是 `Option`**：
-    // 键名漂移**不会报错**，只会静默变成「没传」——
-    // 前端单测（mock 掉 invoke）与后端单测（直接调函数）都还是绿的，
-    // 只有真机上用户「选了版本/素材却没用上」。
+    // `prompt_id` 与 `material_id` 都是 `Option`：漂移是静默的，详见上面的文档注释。
     for (camel, snake) in [("promptId", "prompt_id"), ("materialId", "material_id")] {
         assert!(
             keys.contains(&camel),
@@ -7129,6 +7144,54 @@ fn the_optional_keys_of_generate_article_do_not_drift() {
             "参数键表里不该出现 snake_case 的 {snake}，实际：{keys:?}"
         );
     }
+}
+
+/// **另外四个命令的 `Option` 键也不许漂移**。
+///
+/// **为什么它们同样要紧**：键名漂移**不会报错**，只会静默当成「没传」——
+/// 前端单测（mock 掉 invoke）与后端单测（直接调函数）都还是绿的，
+/// 只有真机上用户「填了却没用上」。
+///
+/// **这四个命令本来就能进 mock 的 `generate_handler!`**（没有 `AppHandle`
+/// 那种限制），查键表只是**更省事、更精确**——手法与上面那条一样。
+///
+/// **下面每一组断言钉的是「键名不许被改名」**：这几个键都是**单个单词**，
+/// camelCase 与 snake_case **长得一模一样**——
+/// 所以只断「键表里必须有这么一个键」；
+/// 「不该出现 snake_case」那种断法对单词键是**恒假**的假断言——单词键的
+/// snake 与 camel **是同一个字符串**，写上去就跟上面的正断言自相矛盾、
+/// 测试永远红——所以不写。
+#[test]
+fn the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift() {
+    // **`preview_prompt` 的版本与指令**。
+    let preview = tauri::command_metadata!(ip::preview_prompt).arguments;
+    for key in ["version", "directives"] {
+        assert!(
+            preview.contains(&key),
+            "前端发的 {key} 必须在 preview_prompt 的参数键表里，实际：{preview:?}"
+        );
+    }
+
+    // **`create_prompt_version` 的版本参数**。
+    let create = tauri::command_metadata!(prompt::create_prompt_version).arguments;
+    assert!(
+        create.contains(&"spec"),
+        "前端发的 spec 必须在 create_prompt_version 的参数键表里，实际：{create:?}"
+    );
+
+    // **`build_digest` 的复盘周期**。
+    let digest = tauri::command_metadata!(feedback::build_digest).arguments;
+    assert!(
+        digest.contains(&"period"),
+        "前端发的 period 必须在 build_digest 的参数键表里，实际：{digest:?}"
+    );
+
+    // **`list_digests` 的条数上限**。
+    let list = tauri::command_metadata!(feedback::list_digests).arguments;
+    assert!(
+        list.contains(&"limit"),
+        "前端发的 limit 必须在 list_digests 的参数键表里，实际：{list:?}"
+    );
 }
 ```
 
@@ -7141,7 +7204,7 @@ cd src-tauri && cargo test -j 1 --test prompt_commands
 
 期望：12 条用例全绿。
 
-- [ ] **Step 3：变异验证（一条用例一处，共 17 处）**
+- [ ] **Step 3：变异验证（一条用例一处，共 18 处）**
 
 流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `cargo test -j 1 --test prompt_commands` → **确认 cargo 输出里出现 `Compiling ip-desk v0.1.0`** → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
@@ -7162,10 +7225,11 @@ cd src-tauri && cargo test -j 1 --test prompt_commands
 | 11 | `the_optional_keys_of_generate_article_do_not_drift` | `commands/article.rs` 里 `generate_article` 的参数 `prompt_id` 改名成 `prompt_version_id`（**函数体里的用处一起改**，否则编译不过）——键从 `promptId` 变成 `promptVersionId` |
 | 12 | `the_optional_keys_of_generate_article_do_not_drift` | `commands/article.rs` 里 `generate_article` 的参数 `material_id` 改名成 `material_ref`（**函数体里的用处一起改**）——键从 `materialId` 变成 `materialRef` |
 | 13 | `listing_the_versions_takes_the_ip_id_key` | `domain/prompt_version.rs` 里 `list` 的 SQL 里的 `WHERE ip_id = ?1` 这个条件**删掉**（列表不再按人设过滤；`params![ip_id]` 留着不影响效果——SQL 里已经没有那个占位符了） |
-| 14 | `the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift` | `commands/ip.rs` 里 `preview_prompt` 的参数 `version` 改名成 `prompt_version`、**同时** `directives` 改名成 `feedback_directives`（**函数体里的用处一起改**）——键从 `version` / `directives` 变成 `promptVersion` / `feedbackDirectives` |
-| 15 | `the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift` | `commands/prompt.rs` 里 `create_prompt_version` 的参数 `spec` 改名成 `spec_text`（**函数体里的用处一起改**）——键从 `spec` 变成 `specText` |
-| 16 | `the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift` | `commands/feedback.rs` 里 `build_digest` 的参数 `period` 改名成 `period_text`（**函数体里的用处一起改**）——键从 `period` 变成 `periodText` |
-| 17 | `the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift` | `commands/feedback.rs` 里 `list_digests` 的参数 `limit` 改名成 `max_rows`（**函数体里的用处一起改**）——键从 `limit` 变成 `maxRows` |
+| 14 | `the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift` | `commands/ip.rs` 里 `preview_prompt` 的参数 `version` 改名成 `version_id`（**函数体里的用处一起改**）——键从 `version` 变成 `versionId` |
+| 15 | `the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift` | `commands/ip.rs` 里 `preview_prompt` 的参数 `directives` 改名成 `extra_directives`（**函数体里的用处一起改**）——键从 `directives` 变成 `extraDirectives` |
+| 16 | `the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift` | `commands/prompt.rs` 里 `create_prompt_version` 的参数 `spec` 改名成 `spec_text`（**函数体里的用处一起改**）——键从 `spec` 变成 `specText` |
+| 17 | `the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift` | `commands/feedback.rs` 里 `build_digest` 的参数 `period` 改名成 `period_text`（**函数体里的用处一起改**）——键从 `period` 变成 `periodText` |
+| 18 | `the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift` | `commands/feedback.rs` 里 `list_digests` 的参数 `limit` 改名成 `max_rows`（**函数体里的用处一起改**）——键从 `limit` 变成 `maxRows` |
 
 **代码质量审查之后为什么多出第 12、13 两条**：
 
@@ -7174,14 +7238,21 @@ cd src-tauri && cargo test -j 1 --test prompt_commands
 | 12 | `generate_article` 的 **`material_id` 也是 `Option<i64>`**——键名漂移同样**静默**（前端选的素材被丢掉）。原来那条用例只钉了 `promptId`，`materialId` **一个字都没钉** |
 | 13 | 「列表里只有一条」这条断言**加强过**：原来只种**一个人设**，把 `WHERE ip_id = ?1` 删掉它**照样绿**——**加强之后**才真的钉得住 `ip_id` 进了 `WHERE`，所以要配一条对应的变异 |
 
-**代码质量复审之后为什么多出第 14～17 条**：
+**代码质量复审之后为什么多出第 14～18 条**：
 
 复审指出：文件头点名的 5 个 `Option` 形参（`spec` / `version` / `directives` / `period` / `limit`）
 **一个守卫都没有**，而紧接着一句「最后一条用例查的就是这一类」很容易被读成「它们被覆盖了」。
 这五个键漂移**全是静默**的，而且**前端 Task 7 发的正是这几个键**——
 所以补了一条 `the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift`，
 用 `tauri::command_metadata!` 查这四个命令的参数键表，把它们全钉住，
-并为每一个配一条变异（14～17）。
+并为每一个配一条变异（14～18）。
+
+**第 14 处为什么拆成两处**：
+原来第 14 处把 `version` 与 `directives` **一起改**，
+一处变异只能证明「这两个键**之中至少有一个**漂了就会被抓住」——
+**没漂的那一个并没有被单独证明**。
+拆成两处（14 只改 `version`、15 只改 `directives`）之后，
+**每个键各有一处专属的变异**，这才是「一个键一处」。
 
 **第 11 处为什么不能用增补规格原来写的那个变异**：
 增补规格让把 `prompt_id` 改名成 `prompt_id_`——**那个变异根本不会让键名变**。
@@ -8710,6 +8781,7 @@ cd /d/work-ai/0401-lumen-Person-IP && pnpm dev
 | 用户自填的**字数区间写法没校验** | 只给一个数字（如「1500 字」「1500 字以上」）时 `parse_word_range` 猜不出上下限 → 当作「区间未设定」，质检**不做字数检查**（宁可不做，也不拿猜出来的 `(1500, 1500)` 把好稿子判成残缺、还写出「区间是 1500-1500 字」这种自相矛盾的断言）。要在**建版本时**校验写法并给格式示例，得先定死「哪些写法算合法」——那是产品决定 |
 | 版本命名 `v{count+1}` **不是原子的** | 两个人设同时建版本时可能算出同一个序号（先查数量再插入，中间有缝）。本切片没做版本改名，也没有唯一约束 |
 | `ip_id` 不存在时**报「没有发布记录」** | 复盘命令查不到这个人设时说的是「这段时间里没有发布记录」——**人设不存在**与**没有发布记录**是两种事，现在混成了一句 |
+| `tools/sync_plan_code.py` **在「块首行对不上」时会静默跳过** | 它只在「代码块首行 == 仓库文件首行」时才替换或比对，首行对不上就 `continue`——`--check` 照样打印「全部一致」、退出码 0，**块其实是旧的**。Task 6 第二轮就踩过这个坑（`94ebbf4` 那次提交声称同步过，其实没同步）。本切片只**绕过去了**（把块首行改成仓库的首行再同步，再用 `verify_create_block.py` 逐字比对），**没改脚本本身**——改它要动 `tools/`，不在本切片范围 |
 | `generate_article` / `regenerate_section` **没有做成 `R: Runtime` 泛型命令** | 它们的第一个参数是 `tauri::AppHandle`（即 `AppHandle<Wry>`），而 **`AppHandle<Wry>` 没有实现 `CommandArg<'_, MockRuntime>`**——注册进 mock 的 `generate_handler!` 会编译报错（E0277）。所以 Task 6 的 IPC 契约测试**只能查 `tauri::command_metadata!` 算出来的参数键表**，发不出真的 invoke。改成 `pub async fn generate_article<R: Runtime>(app: tauri::AppHandle<R>, …)` 就能发真的 invoke，但那是**生产代码改动**（还要看 `tauri::command` 对泛型参数的支持），本切片不做——登记为独立一件事 |
 
 - [ ] **Step 6：写收尾报告**
