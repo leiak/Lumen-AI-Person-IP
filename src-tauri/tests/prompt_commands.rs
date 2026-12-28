@@ -1,4 +1,4 @@
-//! 提示词版本、复盘与提示词预览命令的 IPC 契约：**命令名与参数键不得漂移**。
+//! 提示词版本、复盘、提示词预览与文章生成命令的 IPC 契约：**命令名与参数键不得漂移**。
 //!
 //! 后端 Rust 侧写的是 `ip_id`，但 tauri-macros 默认
 //! `argument_case = ArgumentCase::Camel`——前端必须发 `ipId`。
@@ -8,7 +8,7 @@
 //!
 //! **`Option` 形参不一样**：键名漂移**不会报错**，只会静默当成「没传」
 //! （本文件的 `spec` / `version` / `directives` / `period` / `limit` 都是这种）。
-//! 最后一条用例查的就是这一类。
+//! 最后两条用例查的就是这一类。
 //!
 //! **写法参照 `src-tauri/tests/comment_commands.rs`**：用 Tauri 的 mock runtime
 //! **真的把命令调起来**，看它收不收这个键。
@@ -78,7 +78,10 @@ fn invoke(app: &tauri::App<MockRuntime>, cmd: &str, body: Value) -> Result<Value
 /// 一个能用的 `IpProfile` 请求体（键名是 camelCase）。
 ///
 /// **内容是随意的**：`preview_prompt` 是纯函数、**不查库**（见 `commands/ip.rs`），
-/// 所以这里只需要一个能反序列化的形状；**字段名**才是这条用例要钉的东西。
+/// 所以这里只需要一个能反序列化的形状。
+/// **要钉的只是 `profile` 这个参数键**（漂移了会报 missing required key）；
+/// **里面那些字段名并没有被钉住**：`IpProfile` 没有 `deny_unknown_fields`，
+/// 字段名写错会被 serde 静默丢掉，这条用例照样绿。
 fn profile_json(ip_id: i64) -> Value {
     json!({
         "id": ip_id,
@@ -170,7 +173,7 @@ fn listing_the_versions_takes_the_ip_id_key() {
 
     // **再种一个人设**：只有一个人设时，「列表里有一条」断不了 `ip_id` 真进了 `WHERE`。
     let conn = db::conn(app.state::<AppState>().db()).expect("取连接");
-    let other = test_support::insert_ip_profile_with(&conn, "别人", "技术", "人设").expect("插人设");
+    let other = test_support::insert_ip_profile_with(&conn, "别人", "生活", "普通人").expect("插人设");
     invoke(
         &app,
         "create_prompt_version",
@@ -320,10 +323,7 @@ fn the_optional_keys_of_generate_article_do_not_drift() {
     let meta = tauri::command_metadata!(article::generate_article);
     let keys = meta.arguments;
 
-    // **`prompt_id` 与 `material_id` 都是 `Option`**：
-    // 键名漂移**不会报错**，只会静默变成「没传」——
-    // 前端单测（mock 掉 invoke）与后端单测（直接调函数）都还是绿的，
-    // 只有真机上用户「选了版本/素材却没用上」。
+    // `prompt_id` 与 `material_id` 都是 `Option`：漂移是静默的，详见上面的文档注释。
     for (camel, snake) in [("promptId", "prompt_id"), ("materialId", "material_id")] {
         assert!(
             keys.contains(&camel),
@@ -334,4 +334,50 @@ fn the_optional_keys_of_generate_article_do_not_drift() {
             "参数键表里不该出现 snake_case 的 {snake}，实际：{keys:?}"
         );
     }
+}
+
+/// **另外四个命令的 `Option` 键也不许漂移**。
+///
+/// **为什么它们同样要紧**：键名漂移**不会报错**，只会静默当成「没传」——
+/// 前端单测（mock 掉 invoke）与后端单测（直接调函数）都还是绿的，
+/// 只有真机上用户「填了却没用上」。
+///
+/// **这四个命令没有 `AppHandle` 参数**，所以参数键表可以直接查
+/// （手法与上面那条一样）。
+///
+/// **下面每一组断言钉的是「键名不许被改名」**：这几个键都是**单个单词**，
+/// camelCase 与 snake_case **长得一模一样**——
+/// 所以只断「键表里必须有这么一个键」；
+/// 「不该出现 snake_case」那种断法对单词键是**恒真**的假断言，不写。
+#[test]
+fn the_optional_keys_of_the_prompt_and_feedback_commands_do_not_drift() {
+    // **`preview_prompt` 的版本与指令**。
+    let preview = tauri::command_metadata!(ip::preview_prompt).arguments;
+    for key in ["version", "directives"] {
+        assert!(
+            preview.contains(&key),
+            "前端发的 {key} 必须在 preview_prompt 的参数键表里，实际：{preview:?}"
+        );
+    }
+
+    // **`create_prompt_version` 的版本参数**。
+    let create = tauri::command_metadata!(prompt::create_prompt_version).arguments;
+    assert!(
+        create.contains(&"spec"),
+        "前端发的 spec 必须在 create_prompt_version 的参数键表里，实际：{create:?}"
+    );
+
+    // **`build_digest` 的复盘周期**。
+    let digest = tauri::command_metadata!(feedback::build_digest).arguments;
+    assert!(
+        digest.contains(&"period"),
+        "前端发的 period 必须在 build_digest 的参数键表里，实际：{digest:?}"
+    );
+
+    // **`list_digests` 的条数上限**。
+    let list = tauri::command_metadata!(feedback::list_digests).arguments;
+    assert!(
+        list.contains(&"limit"),
+        "前端发的 limit 必须在 list_digests 的参数键表里，实际：{list:?}"
+    );
 }
