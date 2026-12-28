@@ -7824,6 +7824,21 @@ export const usePromptStore = defineStore('prompt', () => {
   const failed = ref(false)
   /** 正在读。 */
   const loading = ref(false)
+  /**
+   * **界面上正在看的人设 id。**
+   *
+   * **版本是每个人设各自的空间**：把甲的版本带到乙上，
+   * 界面上就是「乙的名下摆着甲的版本」。
+   */
+  const viewedIpId = ref<number | null>(null)
+
+  /**
+   * **在途请求的序号**。
+   *
+   * 用途与 `src/stores/material.ts` 的 `materialsSeq` 一样：
+   * 只有最后一次请求能写列表、才能收掉 `loading`。
+   */
+  let versionsSeq = 0
 
   /**
    * 当前生效的版本。
@@ -7836,16 +7851,41 @@ export const usePromptStore = defineStore('prompt', () => {
     () => versions.value.find((v) => v.isActive) ?? null,
   )
 
-  /** 读这个人设下的所有版本。 */
-  async function loadVersions(ipId: number): Promise<void> {
+  /**
+   * 读这个人设下的所有版本。
+   *
+   * **返回这个人设的生效版本**（读失败、或被别的请求顶掉时给 `null`）：
+   * 返回值的口径是「**我这次要的**」，与共享状态无关——
+   * `await` 之后、页面去读 store 上的字段之前，
+   * 另一个页面的请求可能刚好落地，那时 store 上的 `activeVersion` 已经是别人的了。
+   */
+  async function loadVersions(ipId: number): Promise<PromptVersion | null> {
+    // **换人设就换版本空间**：版本是每个人设各自的，
+    // 把甲的版本带到乙上，界面上就是「乙的名下摆着甲的版本」。
+    if (viewedIpId.value !== ipId) {
+      viewedIpId.value = ipId
+      // **换人设立刻清空列表**：清空要**趁在请求之前**——
+      // 请求失败时列表不会更新，旧行会一直赖着，那正是本条要防的错位。
+      versions.value = []
+    }
+    const seq = ++versionsSeq
     loading.value = true
-    const list = await withToast(listPromptVersions(ipId), '读取提示词版本')
-    loading.value = false
-    if (list) {
+    try {
+      const list = await withToast(listPromptVersions(ipId), '读取提示词版本')
+      // **被顶掉了**：别人发起了更新的请求，我的响应作废——
+      // 这时返回 `null`，**不要**把 store 上（此刻是别人的）数据当成自己的。
+      if (seq !== versionsSeq) return null
+      if (!list) {
+        failed.value = true
+        return null
+      }
       versions.value = list
       failed.value = false
-    } else {
-      failed.value = true
+      return activeVersion.value
+    } finally {
+      // 只有最后一次请求结束时才把 loading 收掉，
+      // 否则第二个请求还在飞、转圈却已经消失。
+      if (seq === versionsSeq) loading.value = false
     }
   }
 
@@ -7856,6 +7896,12 @@ export const usePromptStore = defineStore('prompt', () => {
   async function createVersion(ipId: number, body: string, spec: string | null): Promise<boolean> {
     const created = await withToast(createPromptVersion(ipId, body, spec), '新建提示词版本')
     if (!created) return false
+    // **塞回列表前先核对归属**：列表是**正在看的那个人设**的空间，
+    // 把别人空间的版本塞进来，界面上就串了。
+    // （`viewedIpId` 为 null = 还没读过任何人设的版本，
+    // 这时以**这次请求的 ipId** 为准。）
+    if (viewedIpId.value === null) viewedIpId.value = ipId
+    if (viewedIpId.value !== ipId || created.ipId !== ipId) return true
     // **把新建的塞回列表**：省掉一次读请求，
     // 用户新建完就能在列表里看到它。
     versions.value = [...versions.value, created]
@@ -7870,10 +7916,15 @@ export const usePromptStore = defineStore('prompt', () => {
   async function activate(id: number): Promise<boolean> {
     const activated = await withToast(activatePrompt(id), '启用提示词版本')
     if (!activated) return false
+    // **列表里没有那一行就把它补进去**：列表可能还没加载，
+    // 只 `map` 的话本地会变成「一个生效的都没有」，
+    // 界面显示「暂无生效版本」——**而后端确实有一个生效版本**。
+    const known = versions.value.some((v) => v.id === activated.id)
+    const rows = known ? versions.value : [...versions.value, activated]
     // **就地改那一行的 `isActive`**：后端已经把旧的那一个置失效了，
     // 但前端手里的旧行还写着「生效」——不改它的话，
     // 界面会同时显示两个「生效中」。
-    versions.value = versions.value.map((v) => ({
+    versions.value = rows.map((v) => ({
       ...v,
       isActive: v.id === activated.id,
     }))
@@ -7904,6 +7955,21 @@ export const useFeedbackStore = defineStore('feedback', () => {
   const loading = ref(false)
   /** 正在跑一次复盘。 */
   const building = ref(false)
+  /**
+   * **界面上正在看的人设 id。**
+   *
+   * **复盘是每个人设各自的空间**：把甲的复盘带到乙上，
+   * 界面上就是「乙的名下摆着甲的复盘」。
+   */
+  const viewedIpId = ref<number | null>(null)
+
+  /**
+   * **在途请求的序号**。
+   *
+   * 用途与 `src/stores/material.ts` 的 `materialsSeq` 一样：
+   * 只有最后一次请求能写列表、才能收掉 `loading`。
+   */
+  let digestsSeq = 0
 
   /**
    * 最近一条复盘。
@@ -7919,16 +7985,41 @@ export const useFeedbackStore = defineStore('feedback', () => {
    */
   const latestDirectives = computed<string | null>(() => latest.value?.directives ?? null)
 
-  /** 读这个人设下的复盘摘要。 */
-  async function load(ipId: number): Promise<void> {
+  /**
+   * 读这个人设下的复盘摘要。
+   *
+   * **返回这个人设的反馈指令**（读失败、或被别的请求顶掉时给 `null`）：
+   * 返回值的口径是「**我这次要的**」，与共享状态无关——
+   * `await` 之后、页面去读 store 上的字段之前，
+   * 另一个页面的请求可能刚好落地，那时 store 上的指令已经是别人的了。
+   */
+  async function load(ipId: number): Promise<string | null> {
+    // **换人设就换复盘空间**：复盘是每个人设各自的，
+    // 把甲的复盘带到乙上，界面上就是「乙的名下摆着甲的复盘」。
+    if (viewedIpId.value !== ipId) {
+      viewedIpId.value = ipId
+      // **换人设立刻清空列表**：清空要**趁在请求之前**——
+      // 请求失败时列表不会更新，旧行会一直赖着，那正是本条要防的错位。
+      digests.value = []
+    }
+    const seq = ++digestsSeq
     loading.value = true
-    const list = await withToast(listDigests(ipId), '读取复盘摘要')
-    loading.value = false
-    if (list) {
+    try {
+      const list = await withToast(listDigests(ipId), '读取复盘摘要')
+      // **被顶掉了**：别人发起了更新的请求，我的响应作废——
+      // 这时返回 `null`，**不要**把 store 上（此刻是别人的）数据当成自己的。
+      if (seq !== digestsSeq) return null
+      if (!list) {
+        failed.value = true
+        return null
+      }
       digests.value = list
       failed.value = false
-    } else {
-      failed.value = true
+      return latestDirectives.value
+    } finally {
+      // 只有最后一次请求结束时才把 loading 收掉，
+      // 否则第二个请求还在飞、转圈却已经消失。
+      if (seq === digestsSeq) loading.value = false
     }
   }
 
@@ -7961,26 +8052,40 @@ import type { IpProfile, PromptPreview, PromptVersion } from '../types/models'
 
 （把原来那行 `import type { IpProfile, PromptPreview } from '../types/models'` 改掉。）
 
-**(b) 加两个 ref 与一个 setter**：
+**(b) 加两个内部 ref、两个只读出口与一个 setter**：
 
 在 `const preview = ref<PromptPreview | null>(null)` 后面加：
 
 ```ts
+  /** 页面递过来的生效版本（内部）。 */
+  const contextVersion = ref<PromptVersion | null>(null)
+  /** 页面递过来的反馈指令（内部）。 */
+  const contextDirectives = ref<string | null>(null)
   /**
    * 当前生效的提示词版本。
    *
    * **由页面塞进来**，不由这个 store 去查——
-   * 提示词版本住在 `stores/prompt.ts` 里，而 `stores/ip.ts` **不 import 它**：
-   * 两个 store 互相 import 会绕成一圈，Pinia 初始化顺序一旦变就会炸。
-   * 页面把两者都拿到手，再调 `setPromptContext` 递给这里。
+   * 版本状态归 `stores/prompt.ts` 管，`ip.ts` 只保存**快照**：
+   * 页面把两个 store 都拿到手、再调 `setPromptContext` 递过来。
+   *
+   * **为什么不直接 import `stores/prompt.ts`**：版本属于**某一个人设**，
+   * 而人设页正在编辑的**草稿**未必是「当前选中的人设」——
+   * `stores/ip.ts` 的 `view()` 只改 `currentId`、不动草稿，两者会分叉。
+   * 直接 import 会取到 prompt store 里**另一个人设**的版本。
+   * 页面递过来，才能保证版本与**正在编辑的那份草稿**是同一个人的。
+   *
+   * （真要互调，只能在 **action 里**调 `usePromptStore()`；
+   * **不能**在 setup 体里**互相**实例化——那会无限递归。）
+   *
+   * **只读**：改它只能走 `setPromptContext()`——所以对外只给读，不给写。
    */
-  const activeVersion = ref<PromptVersion | null>(null)
+  const activeVersion = computed(() => contextVersion.value)
   /**
    * 最近一条复盘的反馈指令。
    *
    * 同上：由页面塞进来。
    */
-  const latestDirectives = ref<string | null>(null)
+  const latestDirectives = computed(() => contextDirectives.value)
 ```
 
 在 `fieldValue` 之前加：
@@ -7992,10 +8097,13 @@ import type { IpProfile, PromptPreview, PromptVersion } from '../types/models'
    * **预览要用它们**：提示词的四段里有两段是它们给的——
    * `[约束]` 段用版本的字数区间与结构，`[历史]` 段用版本的指令与复盘的指令。
    * 不递给它，预览里就永远看不到版本与反馈的效果。
+   *
+   * **调用方要自己重排一次预览**（`schedulePreview()`）——
+   * 这里只存值，不排预览。
    */
   function setPromptContext(version: PromptVersion | null, directives: string | null): void {
-    activeVersion.value = version
-    latestDirectives.value = directives
+    contextVersion.value = version
+    contextDirectives.value = directives
   }
 ```
 
@@ -8145,11 +8253,15 @@ describe('prompt store', () => {
 
   it('新建版本后列表里就有它了', async () => {
     listMock.mockResolvedValue([])
-    createMock.mockResolvedValue(version(1, false))
+    const created = version(1, false)
+    createMock.mockResolvedValue(created)
     const store = usePromptStore()
     const ok = await store.createVersion(1, '开头直接给结论', null)
     expect(ok).toBe(true)
     expect(store.versions).toHaveLength(1)
+    // **追加进去的「就是」新建的那一条**：只断言长度的话，
+    // 追加错对象（别的 id、别的正文）都抓不住。
+    expect(store.versions[0], '追加进去的就是新建的那一条').toEqual(created)
     expect(store.activeVersion, '新建的版本不自动生效').toBeNull()
   })
 
@@ -8175,6 +8287,157 @@ describe('prompt store', () => {
     await store.activate(2)
     expect(store.activeVersion?.id).toBe(2)
     expect(store.versions.filter((v) => v.isActive)).toHaveLength(1)
+  })
+
+  /**
+   * **换人设立刻清空版本列表。**
+   *
+   * 版本是每个人设各自的空间：甲的版本赖在乙的列表里，
+   * 界面上就是「乙的名下摆着甲的版本」。
+   * 清空必须**趁在请求之前**——请求失败时列表不会更新，
+   * 旧行会一直赖着。
+   */
+  it('换人设立刻清空版本列表', async () => {
+    listMock.mockResolvedValue([version(1, false)])
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    expect(store.versions).toHaveLength(1)
+
+    // **第二个请求还没回来**，列表就已经空了。
+    let release: (v: unknown) => void = () => {}
+    listMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    const p = store.loadVersions(2)
+    expect(store.versions, '换人设后旧版本的行不该还赖着').toEqual([])
+
+    release([version(2, false)])
+    await p
+    expect(store.versions).toHaveLength(1)
+  })
+
+  /**
+   * **慢的旧请求回来不覆盖新请求的结果。**
+   *
+   * 连点两个人设时两个请求都在飞，先发的可能后到。
+   * 不看序号的话，界面上的版本列表会是**上一次那个人设的**。
+   */
+  it('慢的旧请求回来不覆盖新请求的结果', async () => {
+    let releaseFirst: (v: unknown) => void = () => {}
+    listMock.mockImplementationOnce(() => new Promise((r) => { releaseFirst = r }))
+    const store = usePromptStore()
+    const p1 = store.loadVersions(1)
+
+    listMock.mockResolvedValue([version(2, false)])
+    await store.loadVersions(2)
+    expect(store.versions[0].id).toBe(2)
+
+    // 旧请求这时才回来。
+    releaseFirst([version(1, false)])
+    const r1 = await p1
+    expect(store.versions[0].id, '旧请求的结果不该覆盖新的').toBe(2)
+    // **被顶掉的请求返回 null**：不要把 store 上（此刻是别人的）数据当成自己的。
+    expect(r1, '被顶掉的请求不该返回别人的数据').toBeNull()
+  })
+
+  /**
+   * **读失败时列表保持原样。**
+   *
+   * 读失败时把列表清掉，用户会以为「版本都没了」，
+   * 而真相只是这一次刷新失败（与 `src/stores/task.ts` 同一做法）。
+   */
+  it('读版本失败时列表保持原样', async () => {
+    // **列表里带一个生效版本**：读失败时若把「生效版本」当返回值吐出来，
+    // 页面就会拿一个**旧人设的**版本去生成文章。
+    listMock.mockResolvedValue([version(1, true)])
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    expect(store.versions).toHaveLength(1)
+
+    listMock.mockRejectedValue(new Error('boom'))
+    const r = await store.loadVersions(1)
+    expect(store.failed).toBe(true)
+    expect(store.versions, '读失败不该把旧列表清掉').toHaveLength(1)
+    expect(r, '读失败时返回 null').toBeNull()
+  })
+
+  /**
+   * **读失败之后再读成功要清掉 failed。**
+   *
+   * 上一次失败不代表现在还失败——否则界面会一直停在「读取失败」上。
+   */
+  it('读失败之后再读成功要清掉 failed', async () => {
+    listMock.mockRejectedValue(new Error('boom'))
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    expect(store.failed).toBe(true)
+
+    listMock.mockResolvedValue([version(1, false)])
+    await store.loadVersions(1)
+    expect(store.failed).toBe(false)
+    expect(store.versions).toHaveLength(1)
+  })
+
+  it('读版本时 loading 是 true，读完是 false', async () => {
+    let release: (v: unknown) => void = () => {}
+    listMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    const store = usePromptStore()
+    const p = store.loadVersions(1)
+    expect(store.loading, '读的时候要转圈').toBe(true)
+    release([version(1, false)])
+    await p
+    expect(store.loading, '读完就不该再转圈').toBe(false)
+  })
+
+  it('新建失败时列表不变', async () => {
+    listMock.mockResolvedValue([version(1, false)])
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    createMock.mockRejectedValue(new Error('boom'))
+    const ok = await store.createVersion(1, '开头直接给结论', null)
+    expect(ok).toBe(false)
+    expect(store.versions, '新建失败不该动列表').toHaveLength(1)
+  })
+
+  it('启用失败时生效状态不变', async () => {
+    listMock.mockResolvedValue([version(1, true), version(2, false)])
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    activateMock.mockRejectedValue(new Error('boom'))
+    const ok = await store.activate(2)
+    expect(ok).toBe(false)
+    expect(store.activeVersion?.id, '启用失败不该改生效状态').toBe(1)
+    expect(store.versions.filter((v) => v.isActive)).toHaveLength(1)
+  })
+
+  /**
+   * **列表里没有那一行时，启用它也能生效。**
+   *
+   * 列表可能还没加载、或那一行属于别人设：只 `map` 的话本地会变成
+   * 「一个生效的都没有」，界面显示「暂无生效版本」——
+   * **而后端确实有一个生效版本**。
+   */
+  it('列表里没有那一行时启用它也能生效', async () => {
+    listMock.mockResolvedValue([version(1, false)])
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    activateMock.mockResolvedValue({ ...version(2, true) })
+    const ok = await store.activate(2)
+    expect(ok).toBe(true)
+    expect(store.activeVersion?.id).toBe(2)
+    expect(store.versions.filter((v) => v.isActive)).toHaveLength(1)
+  })
+
+  /**
+   * **loadVersions 返回「这个人设」的生效版本。**
+   *
+   * 返回值的口径是「我这次要的」，与共享状态无关——
+   * `await` 之后、页面去读 store 上的字段之前，
+   * 另一个页面的请求可能刚好落地，那时 store 上的 `activeVersion` 已经是别人的了。
+   */
+  it('loadVersions 返回这个人设的生效版本', async () => {
+    listMock.mockResolvedValue([version(1, false), version(2, true)])
+    const store = usePromptStore()
+    const v = await store.loadVersions(1)
+    expect(v?.id).toBe(2)
   })
 })
 ```
@@ -8257,13 +8520,19 @@ describe('feedback store', () => {
   })
 
   it('跑完复盘要重读列表', async () => {
-    listMock.mockResolvedValue([])
+    // **重读回来的就是新内容**：库里那一行被覆盖了。
+    listMock.mockResolvedValueOnce([digest(1, '2026-12-18~2026-12-24', '新指令')])
     buildMock.mockResolvedValue(digest(1, '2026-12-18~2026-12-24', '新指令'))
     const store = useFeedbackStore()
     const ok = await store.build(1, null)
     expect(ok).toBe(true)
     // **重读**：同一个周期重跑是覆盖，库里还是那一行但内容换了。
     expect(listMock).toHaveBeenCalledTimes(1)
+    // **重读用的是同一个人设**：读别人的人设就串了。
+    expect(listMock).toHaveBeenCalledWith(1)
+    // **重读之后 store 里的数据真的换掉了**。
+    expect(store.digests).toHaveLength(1)
+    expect(store.latestDirectives).toBe('新指令')
   })
 
   it('复盘失败时返回 false', async () => {
@@ -8271,6 +8540,108 @@ describe('feedback store', () => {
     const store = useFeedbackStore()
     const ok = await store.build(1, null)
     expect(ok).toBe(false)
+  })
+
+  /**
+   * **换人设立刻清空复盘列表。**
+   *
+   * 复盘是每个人设各自的空间：甲的复盘赖在乙的列表里，
+   * 界面上就是「乙的名下摆着甲的复盘」。
+   * 清空必须**趁在请求之前**——请求失败时列表不会更新，旧行会一直赖着。
+   */
+  it('换人设立刻清空复盘列表', async () => {
+    listMock.mockResolvedValue([digest(1, '2026-12-18~2026-12-24', '新指令')])
+    const store = useFeedbackStore()
+    await store.load(1)
+    expect(store.digests).toHaveLength(1)
+
+    // **第二个请求还没回来**，列表就已经空了。
+    let release: (v: unknown) => void = () => {}
+    listMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    const p = store.load(2)
+    expect(store.digests, '换人设后旧复盘的行不该还赖着').toEqual([])
+
+    release([digest(2, '2026-12-18~2026-12-24', '别人的指令')])
+    await p
+    expect(store.digests).toHaveLength(1)
+  })
+
+  /**
+   * **慢的旧请求回来不覆盖新请求的结果。**
+   *
+   * 连点两个人设时两个请求都在飞，先发的可能后到。
+   * 不看序号的话，界面上的复盘会是**上一次那个人设的**。
+   */
+  it('慢的旧请求回来不覆盖新请求的结果', async () => {
+    let releaseFirst: (v: unknown) => void = () => {}
+    listMock.mockImplementationOnce(() => new Promise((r) => { releaseFirst = r }))
+    const store = useFeedbackStore()
+    const p1 = store.load(1)
+
+    listMock.mockResolvedValue([digest(2, '2026-12-18~2026-12-24', '新指令')])
+    await store.load(2)
+    expect(store.latestDirectives).toBe('新指令')
+
+    // 旧请求这时才回来。
+    releaseFirst([digest(1, '2026-12-01~2026-12-07', '老指令')])
+    const r1 = await p1
+    expect(store.latestDirectives, '旧请求的结果不该覆盖新的').toBe('新指令')
+    // **被顶掉的请求返回 null**：不要把 store 上（此刻是别人的）数据当成自己的。
+    expect(r1, '被顶掉的请求不该返回别人的数据').toBeNull()
+  })
+
+  it('读复盘时 loading 是 true，读完是 false', async () => {
+    let release: (v: unknown) => void = () => {}
+    listMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    const store = useFeedbackStore()
+    const p = store.load(1)
+    expect(store.loading, '读的时候要转圈').toBe(true)
+    release([digest(1, '2026-12-18~2026-12-24', '新指令')])
+    await p
+    expect(store.loading, '读完就不该再转圈').toBe(false)
+  })
+
+  it('跑复盘时 building 是 true，跑完是 false', async () => {
+    let release: (v: unknown) => void = () => {}
+    buildMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    listMock.mockResolvedValue([])
+    const store = useFeedbackStore()
+    const p = store.build(1, null)
+    expect(store.building, '跑复盘的时候要转圈').toBe(true)
+    release(digest(1, '2026-12-18~2026-12-24', '新指令'))
+    await p
+    expect(store.building, '跑完就不该再转圈').toBe(false)
+  })
+
+  /**
+   * **读失败之后再读成功要清掉 failed。**
+   *
+   * 上一次失败不代表现在还失败——否则界面会一直停在「读取失败」上。
+   */
+  it('读失败之后再读成功要清掉 failed', async () => {
+    listMock.mockRejectedValue(new Error('boom'))
+    const store = useFeedbackStore()
+    await store.load(1)
+    expect(store.failed).toBe(true)
+
+    listMock.mockResolvedValue([digest(1, '2026-12-18~2026-12-24', '新指令')])
+    await store.load(1)
+    expect(store.failed).toBe(false)
+    expect(store.digests).toHaveLength(1)
+  })
+
+  /**
+   * **load 返回「这个人设」的反馈指令。**
+   *
+   * 返回值的口径是「我这次要的」，与共享状态无关——
+   * `await` 之后、页面去读 store 上的字段之前，
+   * 另一个页面的请求可能刚好落地，那时 store 上的指令已经是别人的了。
+   */
+  it('load 返回这个人设的反馈指令', async () => {
+    listMock.mockResolvedValue([digest(1, '2026-12-18~2026-12-24', '新指令')])
+    const store = useFeedbackStore()
+    const directives = await store.load(1)
+    expect(directives).toBe('新指令')
   })
 })
 ```
@@ -8348,6 +8719,10 @@ cd /d/work-ai/0401-lumen-Person-IP && pnpm vitest run src/stores
 期望：新增的 13 条用例（prompt 7 条 + feedback 5 条 + ip 1 条）全绿，
 **既有的 ip 用例一条不许红**。
 
+> **整改轮次后的实际数**：`src/stores` **9 文件 / 228 条**全绿
+> （第一轮 213 → 整改后 228，净增 15 条：prompt 7→16、feedback 5→11，
+> ip 2 条未动）。全前端 **19 文件 / 294 条**。
+
 - [ ] **Step 8：跑类型检查**
 
 ```bash
@@ -8356,7 +8731,7 @@ cd /d/work-ai/0401-lumen-Person-IP && pnpm exec vue-tsc --noEmit
 
 期望：**退出码 0**。
 
-- [ ] **Step 9：变异验证（一条用例一处，共 13 处）**
+- [ ] **Step 9：变异验证（一条用例一处，第一轮 13 处 + 整改 18 处 = 共 31 处）**
 
 流程固定：把生产文件 `cp` 到 `src-tauri/.mut/`（**`cp`，不许 `cp -p`**）→ 改坏 → 跑 `pnpm exec vitest run src/stores` → 确认**指定的那条用例变红** → 用 `cp` 还原（**当前 mtime**）→ `cmp` 逐字节比对 → 重跑确认全绿。
 
@@ -8377,6 +8752,39 @@ cd /d/work-ai/0401-lumen-Person-IP && pnpm exec vue-tsc --noEmit
 | 11 | `跑完复盘要重读列表` | `src/stores/feedback.ts` 里 `build` 的 `await load(ipId)` 删掉 |
 | 12 | `复盘失败时返回 false` | `src/stores/feedback.ts` 里 `build` 的 `if (!created) return false` → `if (!created) return true` |
 | 13 | `预览带上生效版本与反馈指令` | `src/stores/ip.ts` 里 `previewPrompt(draft.value, latestDirectives.value, activeVersion.value)` → `previewPrompt(draft.value, null, null)` |
+
+**整改轮次新增的 18 处**（14–31）：第一轮那 13 处**原样重跑**，
+外加每条新用例一处。**一条变异打红好几条用例是允许的**
+（说明它们依赖同一段代码），但日志里要写清**哪几条一起红了**。
+
+| # | 目标用例 | 变异 |
+|---|---|---|
+| 14 | `换人设立刻清空版本列表` | `src/stores/prompt.ts` 里 `loadVersions` 的 `viewedIpId.value !== ipId` → `=== ipId` |
+| 15 | `慢的旧请求回来不覆盖新请求的结果` | `src/stores/prompt.ts` 里 `loadVersions` 的 `if (seq !== versionsSeq) return null` 删掉 |
+| 16 | `读版本失败时列表保持原样` | `src/stores/prompt.ts` 里 `loadVersions` 的失败分支加 `versions.value = []` |
+| 17 | `读版本失败时列表保持原样` | `src/stores/prompt.ts` 里 `loadVersions` 的失败分支 `return null` → `return activeVersion.value` |
+| 18 | `读失败之后再读成功要清掉 failed` | `src/stores/prompt.ts` 里 `loadVersions` 成功分支的 `failed.value = false` → `failed.value = failed.value` |
+| 19 | `读版本时 loading 是 true，读完是 false` | `src/stores/prompt.ts` 里 `loadVersions` 的 `loading.value = true` 删掉 |
+| 20 | `新建失败时列表不变` | `src/stores/prompt.ts` 里 `createVersion` 的失败分支加 `versions.value = []` |
+| 21 | `启用失败时生效状态不变` | `src/stores/prompt.ts` 里 `activate` 的失败分支把全部 `isActive` 置 false |
+| 22 | `列表里没有那一行时启用它也能生效` | `src/stores/prompt.ts` 里 `activate` 的「补进缺失那一行」删掉 |
+| 23 | `loadVersions 返回这个人设的生效版本` | `src/stores/prompt.ts` 里 `loadVersions` 的 `return activeVersion.value` → `return null` |
+| 24 | `新建版本后列表里就有它了` | `src/stores/prompt.ts` 里 `createVersion` 追加 `{ ...created, body: '别的' }` |
+| 25 | `换人设立刻清空复盘列表` | `src/stores/feedback.ts` 里 `load` 的 `viewedIpId.value !== ipId` → `=== ipId` |
+| 26 | `慢的旧请求回来不覆盖新请求的结果` | `src/stores/feedback.ts` 里 `load` 的 `if (seq !== digestsSeq) return null` 删掉 |
+| 27 | `读复盘时 loading 是 true，读完是 false` | `src/stores/feedback.ts` 里 `load` 的 `loading.value = true` 删掉 |
+| 28 | `跑复盘时 building 是 true，跑完是 false` | `src/stores/feedback.ts` 里 `build` 的 `building.value = true` 删掉 |
+| 29 | `读失败之后再读成功要清掉 failed` | `src/stores/feedback.ts` 里 `load` 成功分支的 `failed.value = false` → `failed.value = failed.value` |
+| 30 | `load 返回这个人设的反馈指令` | `src/stores/feedback.ts` 里 `load` 的 `return latestDirectives.value` → `return null` |
+| 31 | `跑完复盘要重读列表` | `src/stores/feedback.ts` 里 `build` 的 `await load(ipId)` → `await load(999)` |
+
+**第 17 条为什么要有**：失败时「吐出一个旧版本」比「列表没清空」更隐蔽——
+界面上的预览还在用**上一个生效版本**，用户以为没生效，其实是读失败了。
+那条用例的 fixture 必须**带一个生效版本**（`version(1, true)`），
+否则「返回 `activeVersion.value`」与「返回 `null`」的结果一样，变异打不红。
+
+**第 24、31 条为什么要有**：原来那两条用例只断言了**长度**与**调用次数**——
+追加错对象、把重读写成另一个人设，都不会被逮住。
 
 **第 3、4 条为什么都动 `activeVersion`**：那两个用例问的是同一个问题的两面——
 「**哪个是生效的**」与「**没有生效的时给什么**」。
@@ -8401,6 +8809,85 @@ feat(web): 提示词版本与复盘的 store
 
 ---
 
+## Task 8 整改轮次（代码质量审查的「必须改」）
+
+**规格审查 ✅ 通过**；**代码质量审查 ❌ 有两条「必须改」**：
+注释说了假话（Pinia「初始化顺序一变就炸」是假的），
+以及两个新 store **既没有在途保护、也不记「这份列表属于谁」**。
+
+### 落地提交
+
+| 轮次 | 提交 | 内容 |
+|---|---|---|
+| 第一轮 | `e46793c` | `feat(web): 提示词版本与复盘的 store` |
+| 整改 | `8673147` | `fix(web): 给版本与复盘的 store 补上在途保护与列表归属` |
+
+### 改了什么
+
+**`src/stores/ip.ts`**
+
+- **必须改 1**：注释里的假话换成真话——
+  「单向 import 构成环」与「Pinia 初始化顺序一变就会炸」**两条都不成立**
+  （Pinia 的 store 是懒创建的，在 **action 里**调 `useOtherStore()` 是官方写法；
+  真正会炸的是**在 setup 体里互相实例化**）。
+  真正的不 import 理由是：**版本属于某一个人设**，而人设页正在编辑的**草稿**
+  未必是「当前选中的人设」——`view()` 只改 `currentId`、不动草稿，两者会分叉。
+- **建议改 3**：`activeVersion` / `latestDirectives` 改成**只读出口**
+  （内部 `contextVersion` / `contextDirectives` 两个 ref，
+  对外只给 `computed`，写入口只有 `setPromptContext`）——
+  与同文件 `isDraftingNew` 的形状一致。
+- **建议改 4**：`setPromptContext` 的注释补一句「**调用方要自己重排一次预览**」。
+
+**`src/stores/prompt.ts` / `src/stores/feedback.ts`**
+
+- **必须改 2**：照 `src/stores/material.ts` 的 `materialsSeq` + `viewedIpId` 形状，
+  两个 store 各加**在途序号**与**列表归属**：
+  换人设**趁在请求之前**清空列表；只有最后一次请求能写列表、才能收 `loading`。
+- `loadVersions(ipId)` 改返回 **`Promise<PromptVersion | null>`**，
+  `load(ipId)` 改返回 **`Promise<string | null>`**——
+  返回值的口径是「**我这次要的**」，与共享状态无关。
+  三个页面共用同一个 store 单例，而「当前人设」在**人设页**是 `store.draft.id`、
+  在**设置页与创作台**是 `ipStore.currentId`，两者会分叉；
+  `await` 之后、页面回头读 store 字段之前，别页面的请求可能刚好落地。
+- **建议改 5**：`activate()` 在本地列表里没有那一行时把它**插进去**。
+
+### 门禁
+
+| 门禁 | 结果 |
+|---|---|
+| `pnpm vitest run src/stores` | 9 文件 / **228 条**全绿（213 → 228） |
+| `pnpm exec vue-tsc --noEmit` | **退出码 0** |
+| `pnpm vitest run`（全前端） | 19 文件 / **294 条**全绿（279 → 294） |
+
+### 变异
+
+**31 处**（第一轮 13 处**原样重跑** + 整改 18 处），
+全部：目标用例变红 ✔ / `cmp` 逐字节一致 ✔ / 还原后重跑全绿 ✔。
+
+日志：`src-tauri/.mut/t8_mutations.log`（**追加**，两轮都在里面）。
+
+控制者**独立复跑**了两条关键变异（不采信实现者的报告）：
+
+| 变异 | 目标用例 | 结果 |
+|---|---|---|
+| `viewedIpId.value !== ipId` → `=== ipId` | `换人设立刻清空版本列表` | 红，且**只红这一条** |
+| `if (seq !== digestsSeq) return null` 删掉 | `慢的旧请求回来不覆盖新请求的结果` | 红，且**只红这一条** |
+
+（另加一条**反极性**变异 `=== digestsSeq` → 打红 7 条，含目标用例。）
+
+### 没让改的三条（理由留档，免得又被提出来）
+
+- `build()` 在「构建成功、随后重读失败」时仍返回 `true`——
+  `build` 的返回值说的是「复盘**生成**成功没有」；
+  重读失败是**读**失败（`failed` 如实置真，`withToast` 也已弹红条）。两者不该合成一个布尔。
+- `createVersion` 成功后不清 `failed`——
+  `failed` 的口径是「上一次**读**失败」，新建成功不是读（与 `stores/task.ts` 一致）。
+- `createVersion(ipId, body, spec: string | null)` 的 `spec` 不改成可选——
+  store 层与 api 层的口径可以不同；调用方会显式传。
+
+
+---
+
 ## Task 9：三个页面
 
 **Files:**
@@ -8410,6 +8897,25 @@ feat(web): 提示词版本与复盘的 store
 
 **这一步是「看得见」的部分**：版本与复盘不是藏在库里，
 用户得能在界面上建、启用、看结论。
+
+**Task 8 的 store 契约（三个页面都要按这个用）**：
+
+| 成员 | 形状 | 口径 |
+|---|---|---|
+| `promptStore.loadVersions(ipId)` | `Promise<PromptVersion \| null>` | 返回**这个人设**的生效版本；读失败、被别的请求顶掉、或压根没有生效版本时给 `null` |
+| `feedbackStore.load(ipId)` | `Promise<string \| null>` | 返回**这个人设**最近一条复盘的反馈指令；失败或被顶掉时给 `null` |
+| `promptStore.versions` | `PromptVersion[]` | 当前人设的版本列表（**共享状态**，属于 `loadVersions` 最后一次成功读取的那个 `ipId`） |
+| `promptStore.activeVersion` | `PromptVersion \| null` | 当前人设的生效版本（**共享状态**） |
+| `promptStore.failed` / `feedbackStore.failed` | `boolean` | 上一次**读**失败 |
+| `promptStore.loading` / `feedbackStore.loading` | `boolean` | 正在读 |
+| `feedbackStore.building` | `boolean` | 正在跑复盘 |
+| `ipStore.activeVersion` / `ipStore.latestDirectives` | **只读** | 人设页递过来的**快照**，预览真正用的就是这个 |
+
+**为什么 `loadVersions` / `load` 要「返回」数据**：三个页面共用**同一个** store 单例，
+而「当前人设」在**人设页**是 `store.draft.id`、在**设置页与创作台**是 `ipStore.currentId`——
+`ipStore.view()` 只改 `currentId`、**不动草稿**，两者会**分叉**。
+共享字段（`versions` / `activeVersion`）只保证「**最后一次读的那个 ipId**」，
+所以**要谁的版本，就用谁那次读的返回值**，别回头读共享字段。
 
 - [ ] **Step 1：改 `src/pages/IpProfile.vue`——预览要用生效版本**
 
@@ -8435,6 +8941,11 @@ const feedbackStore = useFeedbackStore()
  *
  * **预览要用它们**：`[约束]` 段用版本的字数区间与结构，
  * `[历史]` 段用版本的指令与复盘的指令。
+ *
+ * **用返回值，不要回头读 store 上的字段**：
+ * `await` 之后、读字段之前，别页面的请求可能刚好落地——
+ * 那时 store 上的版本已经是**另一个人设**的了。
+ * 返回值的口径是「**我这次要的**」，与共享状态无关。
  */
 async function loadPromptContext() {
   const ipId = store.draft.id
@@ -8442,8 +8953,11 @@ async function loadPromptContext() {
     store.setPromptContext(null, null)
     return
   }
-  await Promise.all([promptStore.loadVersions(ipId), feedbackStore.load(ipId)])
-  store.setPromptContext(promptStore.activeVersion, feedbackStore.latestDirectives)
+  const [version, directives] = await Promise.all([
+    promptStore.loadVersions(ipId),
+    feedbackStore.load(ipId),
+  ])
+  store.setPromptContext(version, directives)
   // **重排一次预览**：版本变了，预览的四段也要跟着变。
   store.schedulePreview()
 }
@@ -8503,8 +9017,8 @@ watch(() => store.draft.id, () => store.schedulePreview())
 ```html
     <n-card title="提示词实时预览（四段）" :bordered="false">
       <template #header-extra>
-        <n-text v-if="promptStore.activeVersion" depth="3" style="font-size: 12px">
-          生效版本：{{ promptStore.activeVersion.version }}
+        <n-text v-if="store.activeVersion" depth="3" style="font-size: 12px">
+          生效版本：{{ store.activeVersion.version }}
         </n-text>
         <n-text v-else depth="3" style="font-size: 12px">生效版本：暂无</n-text>
       </template>
@@ -8551,8 +9065,6 @@ const feedbackStore = useFeedbackStore()
  * 复盘周期。**空 = 最近 7 天**（后端自己算）。
  */
 const digestPeriod = ref('')
-/** 正在跑复盘。 */
-const digestRunning = ref(false)
 
 /** 跑一次复盘。 */
 async function onBuildDigest() {
@@ -8561,12 +9073,9 @@ async function onBuildDigest() {
     toastError('先在「人设配置」里选中一个人设')
     return
   }
-  digestRunning.value = true
-  try {
-    await feedbackStore.build(ipId, digestPeriod.value.trim() || null)
-  } finally {
-    digestRunning.value = false
-  }
+  // **转圈状态用 store 上的 `building`**：页面不再自己维护一份。
+  // 两份状态迟早会有一份是旧的——按钮还在转圈，而请求早就结束了。
+  await feedbackStore.build(ipId, digestPeriod.value.trim() || null)
 }
 
 /** 新建一个提示词版本。 */
@@ -8647,6 +9156,7 @@ onMounted(async () => {
       <n-space align="center">
         <n-text strong>复盘摘要</n-text>
         <n-tag v-if="feedbackStore.failed" type="warning" size="small">读取失败</n-tag>
+        <n-text v-else-if="feedbackStore.loading" depth="3" size="small">读取中</n-text>
         <n-text v-else-if="!feedbackStore.latest" depth="3" size="small">还没有复盘</n-text>
       </n-space>
       <n-text depth="3">
@@ -8658,9 +9168,9 @@ onMounted(async () => {
           v-model:value="digestPeriod"
           placeholder="周期，例：2026-12-18~2026-12-24（留空 = 最近 7 天）"
           style="max-width: 320px"
-          :disabled="digestRunning"
+          :disabled="feedbackStore.building"
         />
-        <n-button type="primary" :loading="digestRunning" @click="onBuildDigest">生成复盘</n-button>
+        <n-button type="primary" :loading="feedbackStore.building" @click="onBuildDigest">生成复盘</n-button>
       </n-space>
       <n-card v-if="feedbackStore.latest" size="small" :bordered="true">
         <n-space vertical size="small">
@@ -8690,6 +9200,7 @@ onMounted(async () => {
       <n-space align="center">
         <n-text strong>提示词版本</n-text>
         <n-tag v-if="promptStore.failed" type="warning" size="small">读取失败</n-tag>
+        <n-text v-else-if="promptStore.loading" depth="3" size="small">读取中</n-text>
         <n-text v-else-if="!promptStore.versions.length" depth="3" size="small">还没有版本</n-text>
       </n-space>
       <n-text depth="3">
