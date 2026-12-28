@@ -13,7 +13,7 @@ vi.mock('naive-ui', () => ({
 }))
 
 import { getIpProfile, listIps, previewPrompt, saveIpProfile } from '../ip'
-import type { IpProfile } from '../../types/models'
+import type { IpProfile, PromptVersion } from '../../types/models'
 
 /** 完整的人设草稿。键名与 `src/stores/ip.ts::emptyProfile()` 逐字一致。 */
 const DRAFT: IpProfile = {
@@ -55,7 +55,7 @@ describe('ip api', () => {
 
   it('preview_prompt 把表单当前状态与版本一起传过去', async () => {
     invokeMock.mockResolvedValue({ system: 's' })
-    const version = {
+    const version: PromptVersion = {
       id: 3,
       ipId: 1,
       version: 'v1',

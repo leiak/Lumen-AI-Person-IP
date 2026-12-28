@@ -16,7 +16,8 @@ export const saveIpProfile = (profile: IpProfile) =>
  * 预览四段提示词。入参是表单当前状态，可以还没保存。
  *
  * 后端的 `directives` 与 `version` 都是 `Option<...>`——Tauri v2 对缺失的
- * `Option` 键直接给 `None`，所以这里**不传**也不会报错。
+ * `Option` 键直接给 `None`，所以**不传**与**传 `null`**是一回事。
+ * 这里统一传 `null`，让参数对象**每次都一样**。
  *
  * **`version` 传的是整个版本对象**（不是 id）：后端的
  * `domain::prompt::build` 是**纯函数**、不碰数据库，

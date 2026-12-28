@@ -13,13 +13,13 @@ export const listPromptVersions = (ipId: number) =>
  *
  * `spec` 是**版本参数**的 JSON 文本（形如
  * `{"wordRange": "1500 字", "structure": "标题 + 4 个小节"}`）。
- * 传 `null` 表示「这一版不改参数，用默认的」。
+ * 传 `null` 表示「这一版不改参数，用默认的」，**不传也行**（等价于 `null`）。
  *
  * **参数名是 camelCase**：后端 Rust 侧写的是 `ip_id`，
  * 但 tauri-macros 默认 `argument_case = ArgumentCase::Camel`。
  */
-export const createPromptVersion = (ipId: number, body: string, spec: string | null) =>
-  invokeApi<PromptVersion>('create_prompt_version', { ipId, body, spec })
+export const createPromptVersion = (ipId: number, body: string, spec?: string | null) =>
+  invokeApi<PromptVersion>('create_prompt_version', { ipId, body, spec: spec ?? null })
 
 /**
  * 启用一个提示词版本（同一个人设下，原来生效的那个自动失效）。
