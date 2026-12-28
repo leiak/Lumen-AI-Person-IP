@@ -19,7 +19,10 @@ export const useFeedbackStore = defineStore('feedback', () => {
    * 那是在断言「从来没有过复盘」。
    *
    * （先例：`src/stores/publish.ts` 的 `loaded`、
-   *   `src/stores/comment.ts` 的 `loaded`。）
+   *   `src/stores/comment.ts` 的 `loaded`。
+   *   两个先例都在 `seq` 检查**之后**才置真；
+   *   复位口径不一样：`publish.ts` **不复位**（只有 `clear()` 才复位），
+   *   `comment.ts` **换记录时复位**。这里跟的是 `publish.ts`：**不复位**。）
    */
   const loaded = ref(false)
   /** 正在跑一次复盘。 */
@@ -74,9 +77,22 @@ export const useFeedbackStore = defineStore('feedback', () => {
       // 不能挂到新人设的界面上——那等于在说「乙读失败了」，
       // 而乙**还没读**。（新请求失败时会自己把它置真。）
       failed.value = false
-      // **`loaded` 不复位**（与 `src/stores/publish.ts` 的 `load` 同一口径）：
+      // **`loaded` 不复位**（跟 `src/stores/publish.ts` 的 `load` 一样**不复位**）：
       // 紧接着就有一次读在飞，那次读会把它置真。
       // 复位它**也不多给信息**——「正在读取…」是 `loading` 负责说的。
+      //
+      // **正因为不复位，`loaded` 是「store 级」的**：
+      // 它回答的是「这个 store 问过没有」，不是「这个人设问过没有」。
+      //
+      // **界面那套四档顺序**（照 `src/pages/Publish.vue` 的先例）是
+      // `loading` → `failed` → `!loaded` → 空：
+      // **它靠 `loading` 排在最前才说不错话**——
+      // 换人设之后那一次读还在飞，界面显示的是「正在读取…」，
+      // 够不着 `!loaded` 那一档。
+      // **前提是界面先判 `loading`**——
+      // 将来哪个 view 先判 `!loaded`，那个窗口就会显示「还没有复盘」。
+      // （**feedback 这边没有破例**：这个 store 里只有读自己的 `finally`
+      // 会收 `loading`，不会有人在读还在飞的时候提前收掉它。）
     }
     const seq = ++digestsSeq
     loading.value = true
@@ -89,7 +105,7 @@ export const useFeedbackStore = defineStore('feedback', () => {
       // 不是「拿到答案了」——顶掉的那次读**确实问过了**，
       // 只是答案被丢弃了。
       //
-      // **这里与 `src/stores/publish.ts` 的 `loaded` 口径不同**
+      // **这一条的置真时机**与 `src/stores/publish.ts` 的 `loaded` 不同
       // （那边是在 `seq` 检查**之后**才置的，被顶掉就不置）：
       // **不是笔误**，是两边回答的问题不同——
       // 本条回答「**问过没有**」，`seq` 检查回答「**这个答案还有效吗**」。
