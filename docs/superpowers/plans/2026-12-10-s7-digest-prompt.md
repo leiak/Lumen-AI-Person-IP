@@ -10057,6 +10057,30 @@ git add src/pages/Settings.vue src/pages/IpProfile.vue src/pages/Studio.vue
 feat(web): 设置页加复盘摘要与提示词版本，人设页与创作台接生效版本
 ```
 
+### 控制者预跑过类型检查（实现者照抄**不会**撞上类型错误）
+
+控制器把上面三段代码（`Settings.vue` 的脚本 + 模板、`IpProfile.vue` 的脚本 + 模板、
+`Studio.vue` 的 `computed` + 模板）**原样抄进三个探针组件**，
+在**隔离的 tsconfig** 里跑 `vue-tsc --noEmit`：
+
+```bash
+pnpm exec vue-tsc --noEmit -p src-tauri/.mut/probe/tsconfig.json
+```
+
+结果：**退出码 0**（`src-tauri/.mut/probe/Probe.vue` / `Probe2.vue` / `Probe3.vue`）。
+
+**第一次跑是红的**，值得记：探针里只写了 `v-if="feedbackStore.latest.topTopics?.length"`
+那一段，**没有外层的 `v-if="feedbackStore.latest"`**，于是报
+`'feedbackStore.value.latest' is possibly 'null'`（4 处）。
+
+**教训**：`FeedbackDigest.topTopics` / `badTopics` 是 `string[] | null`
+（`src/types/models.ts:325/327`，**全模型里唯二的 nullable 数组**），
+模板里 `v-for` 遍历它们**要靠外层 `v-if="feedbackStore.latest"` 把 `latest` 收窄**——
+**那个 `v-if` 不能省**。省了它，`vue-tsc` 会拦下。
+
+（另外记一句：**别拿印象当事实**——控制器原以为 Volar 的槽内容收窄不住，
+实测**收得住**：`n-card` 的 `v-if` 能一路传到插槽里的 `v-for`。）
+
 ---
 
 ## Task 10：验收
