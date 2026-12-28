@@ -9179,6 +9179,96 @@ feat(web): 提示词版本与复盘的 store
 - `createVersion(ipId, body, spec: string | null)` 的 `spec` 不改成可选——
   store 层与 api 层的口径可以不同；调用方会显式传。
 
+### 第四轮改了什么（第三轮复审：✅ 通过，0 必须改、4 条建议改）
+
+第三轮复审的结论是**通过**——上一轮的 9 条（1 必须改 + 8 建议改）它逐条核实都修好了，
+还顺带把「`activate` 的归属校验到底拦不拦得住别人人设的版本」查清了
+（结论：拦得住，后端 `prompt_version::activate` 只清**该版本自己那个人设**的旧版本，
+返回的也是**该版本自己**那一行 ⇒ `activated.ipId` 恒等于那个版本的主人）。
+
+它提的 4 条建议改，控制器判定后**全部采纳**：
+
+| # | 改了什么 | 为什么 |
+|---|---|---|
+| 1 | 给 `createVersion` 里那句 `loading.value = false` **补上用例与变异** | 这行是「转圈永远停不下来」的**唯一防线**——序号 bump 之后，那些被作废的读的 `finally` 都不会收 `loading`（`seq === versionsSeq` 不成立），只有这里收。而它**一次都没被测过**：删掉它，239 条用例照样全绿，界面上「读取中」会永远转下去 |
+| 2 | `createVersion` 里 seq bump 的**代价**写进注释 | 现在只说了「不 bump 会怎样」，没说「bump 之后代价是什么」：**被作废的那次读带回来的其它行也一起丢了**（本地列表 = 旧列表 + 新建这一条），要等下一次读才补得齐 |
+| 3 | `ip.test.ts` 里那句「严格模式下是 TypeError」**改掉** | 它是**假话**：Vue 3.5 的 getter-only computed 带 `__v_isReadonly = true`（`node_modules/.pnpm/@vue+reactivity@3.5.47/node_modules/@vue/reactivity/dist/reactivity.cjs.js:1759`），写入走 reactive 的 set trap（`:1102-1110`）→ **warn 一条后 `return true`**，**不抛异常**，赋值被静默丢弃 |
+| 4 | 补「**没先读就 `activate`**」的用例 | `activate` 里 `if (viewedIpId.value === null) viewedIpId.value = activated.ipId` 那一支在测试里是**死代码**（四条用例都先 `loadVersions(1)`），删掉不会红 |
+
+> 第 3 条控制器**自己写了探针实测**（`src-tauri/.mut/readonly_probe.mjs`）：
+> `threw = NO`、`after id = 1`，dev 下只多一条
+> `Set operation on key "activeVersion" failed: target is readonly.`。
+> **别拿印象当事实**——这条教训第三轮已经吃过一次亏（那句「会无限递归」）。
+
+**另外补一条控制者自己发现的（复审没提，但仓库里有先例）**：
+
+**prompt / feedback 两个 store 缺 `loaded`**。
+`src/stores/publish.ts:33-40` 与 `src/stores/comment.ts:32-36` **都有**这个 ref，
+注释写得很清楚：
+
+> **用来区分「还没读」与「读了是空的」**：
+> 界面在第一次请求回来之前说「还没有发布记录」，
+> 那是在断言「从来没有过发布记录」。
+
+Task 9 的设置页要显示「还没有版本」「还没有复盘」——
+**第一次读回来之前**就显示这两句，就是**拿「不知道」说成「没有」**。
+（`publish.ts` 的空状态文案也是这个顺序：`loading` → `failed` → `!loaded` → 真空。）
+
+所以两个 store 各加一个 `loaded`：
+
+```ts
+  /**
+   * **已经问过了**（成功、失败、被别的请求顶掉都算）。
+   *
+   * **用来区分「还没读」与「读了是空的」**：
+   * 界面在第一次请求回来之前说「还没有版本」，
+   * 那是在断言「从来没有过版本」。
+   *
+   * （先例：`src/stores/publish.ts` 的 `loaded`、
+   *   `src/stores/comment.ts` 的 `loaded`。）
+   */
+  const loaded = ref(false)
+```
+
+`loadVersions` / `load` 里，**紧跟在 `await` 后面**置真：
+
+```ts
+      const list = await withToast(listPromptVersions(ipId), '读取提示词版本')
+      // **问过了**（成功、失败、被顶掉都算）：
+      // 界面据此说「正在读取…」还是「还没有版本」。
+      loaded.value = true
+      // **被顶掉了**：别人发起了更新的请求，我的响应作废——
+```
+
+**为什么「被顶掉」也算问过了**：它说的是「**问过了**」，不是「拿到答案了」——
+顶掉的那次读**确实问过了**，只是答案被丢弃了。
+（`publish.ts` 的 `loaded` 是在 `seq` 检查**之后**置的，本仓库两处口径差这一点，
+理由如上。）
+
+**换人设时**不复位 `loaded`（与 `publish.ts` 一致）：
+那一支紧接着就有一次读在飞，界面此时显示的是「读取中」而不是空状态。
+
+**新增用例**（**每条都要有变异能把它打红**；`loaded` 那四条**两个 store 各写一遍**，
+它们是对称的，只写一边就等于另一半没测）：
+
+| 用例 | 在哪个 store | 变异 |
+|---|---|---|
+| 读之前 `loaded` 是 `false` | prompt + feedback | 把 `const loaded = ref(false)` 改成 `ref(true)` |
+| 读成功之后 `loaded` 是 `true` | prompt + feedback | 删掉 `loaded.value = true` |
+| 读失败之后 `loaded` **也是** `true` | prompt + feedback | 把 `loaded.value = true` 挪到 `if (!list)` **之后** |
+| 被别的请求顶掉之后 `loaded` 也是 `true` | prompt + feedback | 把 `loaded.value = true` 挪到 `if (seq !== versionsSeq) return null` **之后** |
+| `createVersion` 之后 `loading` 是 `false`（在途的读被作废，转圈要停） | prompt | 删掉 `createVersion` 里的 `loading.value = false` |
+| 没先读就 `activate`：列表归属落到那个版本的人设上，且那一行进列表 | prompt | 删掉 `if (viewedIpId.value === null) viewedIpId.value = activated.ipId` |
+
+**共 10 条新用例**（`loaded` 4 条 × 2 个 store + 2 条）。
+
+**门禁**：`src/stores` 9 文件 / **249 条**（239 → 249）、
+全前端 19 文件 / **315 条**（305 → 315）、`vue-tsc` 退出码 **0**。
+
+**变异**：**49 处**（前 43 + 本轮 6；一条变异可以打红多条用例，
+但**每条新用例都要被至少一条变异覆盖**）。
+日志：`src-tauri/.mut/t8_mutations.log`（**追加**）。
+
 
 ---
 
@@ -9202,6 +9292,7 @@ feat(web): 提示词版本与复盘的 store
 | `promptStore.activeVersion` | `PromptVersion \| null` | 当前人设的生效版本（**共享状态**） |
 | `promptStore.failed` / `feedbackStore.failed` | `boolean` | 上一次**读**失败 |
 | `promptStore.loading` / `feedbackStore.loading` | `boolean` | 正在读 |
+| `promptStore.loaded` / `feedbackStore.loaded` | `boolean` | **已经问过了**（成功、失败、被别的请求顶掉都算）。区分「还没读」与「读了是空的」——第一次读回来之前，界面不能说「还没有版本」 |
 | `feedbackStore.building` | `boolean` | 正在跑复盘 |
 | `ipStore.activeVersion` / `ipStore.latestDirectives` | **只读** | 人设页递过来的**快照**，预览真正用的就是这个 |
 
@@ -9210,6 +9301,19 @@ feat(web): 提示词版本与复盘的 store
 `ipStore.view()` 只改 `currentId`、**不动草稿**，两者会**分叉**。
 共享字段（`versions` / `activeVersion`）只保证「**最后一次读的那个 ipId**」，
 所以**要谁的版本，就用谁那次读的返回值**，别回头读共享字段。
+
+**空状态的四档顺序**（设置页那两张卡的标题栏，与 `src/pages/Publish.vue` 的
+`emptyDescription` 一个路数）：
+
+| 条件 | 显示 | 为什么 |
+|---|---|---|
+| `loading` | 读取中 | 正在读 |
+| `failed` | 读取失败 | 上一次读失败了（**不是**「没有」） |
+| `!loaded` | 正在读取… | **还没问过**——这时说「还没有版本」是在断言「从来没有过版本」 |
+| 其余 | 还没有版本 / 还没有复盘 | 问过了，确实是空的 |
+
+**`loading` 排在 `failed` 前面**：重读在飞的时候，上一轮的 `failed` 可能还是真的，
+界面这时应该说「读取中」——那一轮的结果还没回来，说「失败」是**过期**的结论。
 
 - [ ] **Step 1：改 `src/pages/IpProfile.vue`——预览要用生效版本**
 
@@ -9485,8 +9589,9 @@ onMounted(async () => {
     <n-space vertical size="medium">
       <n-space align="center">
         <n-text strong>复盘摘要</n-text>
-        <n-tag v-if="feedbackStore.failed" type="warning" size="small">读取失败</n-tag>
-        <n-text v-else-if="feedbackStore.loading" depth="3" size="small">读取中</n-text>
+        <n-text v-if="feedbackStore.loading" depth="3" size="small">读取中</n-text>
+        <n-tag v-else-if="feedbackStore.failed" type="warning" size="small">读取失败</n-tag>
+        <n-text v-else-if="!feedbackStore.loaded" depth="3" size="small">正在读取…</n-text>
         <n-text v-else-if="!feedbackStore.latest" depth="3" size="small">还没有复盘</n-text>
       </n-space>
       <n-text depth="3">
@@ -9529,8 +9634,9 @@ onMounted(async () => {
     <n-space vertical size="medium">
       <n-space align="center">
         <n-text strong>提示词版本</n-text>
-        <n-tag v-if="promptStore.failed" type="warning" size="small">读取失败</n-tag>
-        <n-text v-else-if="promptStore.loading" depth="3" size="small">读取中</n-text>
+        <n-text v-if="promptStore.loading" depth="3" size="small">读取中</n-text>
+        <n-tag v-else-if="promptStore.failed" type="warning" size="small">读取失败</n-tag>
+        <n-text v-else-if="!promptStore.loaded" depth="3" size="small">正在读取…</n-text>
         <n-text v-else-if="!promptStore.versions.length" depth="3" size="small">还没有版本</n-text>
       </n-space>
       <n-text depth="3">
