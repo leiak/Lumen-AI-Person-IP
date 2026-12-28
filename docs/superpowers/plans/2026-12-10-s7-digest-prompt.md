@@ -7825,6 +7825,17 @@ export const usePromptStore = defineStore('prompt', () => {
   /** 正在读。 */
   const loading = ref(false)
   /**
+   * **已经问过了**（成功、失败、被别的请求顶掉都算）。
+   *
+   * **用来区分「还没读」与「读了是空的」**：
+   * 界面在第一次请求回来之前说「还没有版本」，
+   * 那是在断言「从来没有过版本」。
+   *
+   * （先例：`src/stores/publish.ts` 的 `loaded`、
+   *   `src/stores/comment.ts` 的 `loaded`。）
+   */
+  const loaded = ref(false)
+  /**
    * **界面上正在看的人设 id。**
    *
    * **版本是每个人设各自的空间**：把甲的版本带到乙上，
@@ -7871,11 +7882,26 @@ export const usePromptStore = defineStore('prompt', () => {
       // 不能挂到新人设的界面上——那等于在说「乙读失败了」，
       // 而乙**还没读**。（新请求失败时会自己把它置真。）
       failed.value = false
+      // **`loaded` 不复位**（与 `src/stores/publish.ts` 的 `load` 同一口径）：
+      // 紧接着就有一次读在飞，那次读会把它置真。
+      // 复位它**也不多给信息**——「正在读取…」是 `loading` 负责说的。
     }
     const seq = ++versionsSeq
     loading.value = true
     try {
       const list = await withToast(listPromptVersions(ipId), '读取提示词版本')
+      // **问过了**（成功、失败、被顶掉都算）：
+      // 界面据此说「正在读取…」还是「还没有版本」。
+      //
+      // **为什么「被顶掉」也算**：这一条说的是「**问过了**」，
+      // 不是「拿到答案了」——顶掉的那次读**确实问过了**，
+      // 只是答案被丢弃了。
+      //
+      // **这里与 `src/stores/publish.ts` 的 `loaded` 口径不同**
+      // （那边是在 `seq` 检查**之后**才置的，被顶掉就不置）：
+      // **不是笔误**，是两边回答的问题不同——
+      // 本条回答「**问过没有**」，`seq` 检查回答「**这个答案还有效吗**」。
+      loaded.value = true
       // **被顶掉了**：别人发起了更新的请求，我的响应作废——
       // 这时返回 `null`，**不要**把 store 上（此刻是别人的）数据当成自己的。
       if (seq !== versionsSeq) return null
@@ -7915,6 +7941,15 @@ export const usePromptStore = defineStore('prompt', () => {
     versions.value = [...versions.value, created]
     // **作废在途的读请求**：那个请求是在**这个版本还不存在**的时候发出去的，
     // 它的响应会把整份列表覆盖掉，刚新建的版本就凭空消失了。
+    //
+    // **代价**：被作废的那次读**带回来的其它行也一起丢了**——
+    // 本地列表会变成「旧列表 + 新建这一条」，
+    // 要等下一次读才补得齐（界面上就是**少了几行旧版本**）。
+    // **全程没有任何报错**：界面看上去一切正常，只是少了几行。
+    //
+    // **窗口很窄**：新建版本要先打字，那次首次读通常早完了，
+    // 所以这条代价在正常使用下几乎遇不到——
+    // 但它**确实存在**（读很慢、用户手快的时候）。
     versionsSeq += 1
     // 被作废的那个请求回来时也不会收 `loading`（它的序号已经落后），
     // 所以这里自己收掉。
@@ -7933,7 +7968,10 @@ export const usePromptStore = defineStore('prompt', () => {
     // **归属校验**：列表是「正在看的那个人设」的空间。
     // 激活了别人人设的版本，却把**当前列表的每一行**都置失效——
     // 界面显示「暂无生效版本」，而库里其实有生效版本。
-    // （列表还没归属任何人时，就以这次激活的版本为准。）
+    //
+    // **列表还没归属任何人时**（还没读过任何人设的版本，
+    // 界面直接点了「启用」）：就以**这次激活的版本**为准——
+    // 那一次激活既然成功了，列表就该落到那个人设名下。
     if (viewedIpId.value === null) viewedIpId.value = activated.ipId
     // **返回 `true` 是对的**：后端**确实**激活了，只是那不属于当前列表。
     if (activated.ipId !== viewedIpId.value) return true
@@ -7953,7 +7991,7 @@ export const usePromptStore = defineStore('prompt', () => {
   }
 
   return {
-    versions, failed, loading, viewedIpId, activeVersion,
+    versions, failed, loading, loaded, viewedIpId, activeVersion,
     loadVersions, createVersion, activate,
   }
 })
@@ -7977,6 +8015,17 @@ export const useFeedbackStore = defineStore('feedback', () => {
   const failed = ref(false)
   /** 正在读。 */
   const loading = ref(false)
+  /**
+   * **已经问过了**（成功、失败、被别的请求顶掉都算）。
+   *
+   * **用来区分「还没读」与「读了是空的」**：
+   * 界面在第一次请求回来之前说「还没有复盘」，
+   * 那是在断言「从来没有过复盘」。
+   *
+   * （先例：`src/stores/publish.ts` 的 `loaded`、
+   *   `src/stores/comment.ts` 的 `loaded`。）
+   */
+  const loaded = ref(false)
   /** 正在跑一次复盘。 */
   const building = ref(false)
   /**
@@ -8029,11 +8078,26 @@ export const useFeedbackStore = defineStore('feedback', () => {
       // 不能挂到新人设的界面上——那等于在说「乙读失败了」，
       // 而乙**还没读**。（新请求失败时会自己把它置真。）
       failed.value = false
+      // **`loaded` 不复位**（与 `src/stores/publish.ts` 的 `load` 同一口径）：
+      // 紧接着就有一次读在飞，那次读会把它置真。
+      // 复位它**也不多给信息**——「正在读取…」是 `loading` 负责说的。
     }
     const seq = ++digestsSeq
     loading.value = true
     try {
       const list = await withToast(listDigests(ipId), '读取复盘摘要')
+      // **问过了**（成功、失败、被顶掉都算）：
+      // 界面据此说「正在读取…」还是「还没有复盘」。
+      //
+      // **为什么「被顶掉」也算**：这一条说的是「**问过了**」，
+      // 不是「拿到答案了」——顶掉的那次读**确实问过了**，
+      // 只是答案被丢弃了。
+      //
+      // **这里与 `src/stores/publish.ts` 的 `loaded` 口径不同**
+      // （那边是在 `seq` 检查**之后**才置的，被顶掉就不置）：
+      // **不是笔误**，是两边回答的问题不同——
+      // 本条回答「**问过没有**」，`seq` 检查回答「**这个答案还有效吗**」。
+      loaded.value = true
       // **被顶掉了**：别人发起了更新的请求，我的响应作废——
       // 这时返回 `null`，**不要**把 store 上（此刻是别人的）数据当成自己的。
       if (seq !== digestsSeq) return null
@@ -8073,7 +8137,7 @@ export const useFeedbackStore = defineStore('feedback', () => {
   }
 
   return {
-    digests, failed, loading, building, viewedIpId, latest, latestDirectives,
+    digests, failed, loading, loaded, building, viewedIpId, latest, latestDirectives,
     load, build,
   }
 })
@@ -8480,6 +8544,66 @@ describe('prompt store', () => {
     expect(store.loading, '读完就不该再转圈').toBe(false)
   })
 
+  /**
+   * **读之前不能说「还没有版本」。**
+   *
+   * 第一次请求回来之前，界面只**知道「还没读」**——
+   * 说「还没有版本」是在断言「从来没有过版本」。
+   * （先例：`src/stores/publish.ts` 与 `src/stores/comment.ts` 的 `loaded`。）
+   */
+  it('读之前 loaded 是 false', () => {
+    const store = usePromptStore()
+    expect(store.loaded, '还没读就不能说「读过了」').toBe(false)
+  })
+
+  it('读成功之后 loaded 是 true', async () => {
+    listMock.mockResolvedValue([version(1, false)])
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    expect(store.loaded, '问过了就该说「读过了」').toBe(true)
+  })
+
+  /**
+   * **读失败之后也算问过了。**
+   *
+   * 问过了，只是没拿到答案——那是 `failed` 负责说的话，
+   * 不是「还没有版本」。
+   */
+  it('读失败之后 loaded 也是 true', async () => {
+    listMock.mockRejectedValue(new Error('boom'))
+    const store = usePromptStore()
+    await store.loadVersions(1)
+    expect(store.failed).toBe(true)
+    expect(store.loaded, '问过了就是问过了，哪怕没拿到答案').toBe(true)
+  })
+
+  /**
+   * **被别的请求顶掉之后也算问过了。**
+   *
+   * 被顶掉的那次读**确实问过了**，只是答案被丢弃了——
+   * 「问过了」与「拿到答案了」是两件事。
+   */
+  it('被别的请求顶掉之后 loaded 也是 true', async () => {
+    let releaseFirst: (v: unknown) => void = () => {}
+    let releaseSecond: (v: unknown) => void = () => {}
+    listMock
+      .mockImplementationOnce(() => new Promise((r) => { releaseFirst = r }))
+      .mockImplementationOnce(() => new Promise((r) => { releaseSecond = r }))
+    const store = usePromptStore()
+    const p1 = store.loadVersions(1)
+    // 第二个请求把第一个顶掉了。
+    const p2 = store.loadVersions(2)
+
+    // **被顶掉的那个先回来**：它的答案被丢弃了，但**问过了**。
+    releaseFirst([version(1, false)])
+    await p1
+    expect(store.loaded, '被顶掉的那次读也是问过了').toBe(true)
+
+    releaseSecond([version(2, false, 2)])
+    await p2
+    expect(store.loaded).toBe(true)
+  })
+
   it('新建失败时列表不变', async () => {
     listMock.mockResolvedValue([version(1, false)])
     const store = usePromptStore()
@@ -8526,11 +8650,42 @@ describe('prompt store', () => {
     const ok = await store.createVersion(1, '开头直接给结论', null)
     expect(ok).toBe(true)
     expect(store.versions).toHaveLength(1)
+    // **新建完就不该再转圈**：被作废的读不会收 `loading`（序号已落后），
+    // 只有 `createVersion` 自己收。
+    expect(store.loading, '新建完就不该再转圈').toBe(false)
 
     // 读请求这时才回来（它发出去的时候，这个版本还不存在）。
     release([])
     await p
     expect(store.versions, '新建的版本不该被在途的读请求覆盖掉').toHaveLength(1)
+    expect(store.loading, '被作废的读回来后也不该再转圈').toBe(false)
+  })
+
+  /**
+   * **新建版本之后，转圈必须停。**
+   *
+   * `createVersion` 把在途读的序号作废之后，那些被作废的读的 `finally` 里
+   * `if (seq === versionsSeq)` **不成立** → 它们**不会**收 `loading`。
+   * **只有 `createVersion` 里那一行会收**——
+   * 它是「转圈永远停不下来」的**唯一防线**，
+   * 而它原先**一次都没被测过**（删掉它，别的用例照样全绿）。
+   */
+  it('新建版本后 loading 停转圈（哪怕还有被作废的读在飞）', async () => {
+    let release: (v: unknown) => void = () => {}
+    listMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    const store = usePromptStore()
+    const p = store.loadVersions(1)
+    expect(store.loading, '读还在飞就要转圈').toBe(true)
+
+    createMock.mockResolvedValue(version(1, false, 1))
+    await store.createVersion(1, '开头直接给结论', null)
+    expect(store.loading, '新建完就不该再转圈').toBe(false)
+
+    // **被作废的读这时才回来**：它的 `finally` 收不了 `loading`
+    // （序号已经落后）——所以 `loading` 只能是 `createVersion` 收的那个值。
+    release([])
+    await p
+    expect(store.loading, '被作废的读回来后也不该再转圈').toBe(false)
   })
 
   it('启用失败时生效状态不变', async () => {
@@ -8598,6 +8753,24 @@ describe('prompt store', () => {
     const store = usePromptStore()
     await store.loadVersions(1)
     expect(store.viewedIpId).toBe(1)
+  })
+
+  /**
+   * **没先读就激活：列表归属落到那个版本的人设上。**
+   *
+   * 界面可以直接点「启用」——那时**还没读过任何人设的版本**，
+   * 列表**还没有归属**。这一支（`viewedIpId` 为 `null` 时
+   * 用这次激活的版本）是**活代码**：
+   * 少了它，激活会「成功」却什么都不落到界面上。
+   */
+  it('没先读就 activate：列表归属落到那个版本的人设上', async () => {
+    activateMock.mockResolvedValue({ ...version(2, true, 2) })
+    const store = usePromptStore()
+    const ok = await store.activate(2)
+    expect(ok, '后端确实激活了').toBe(true)
+    expect(store.viewedIpId, '列表该归属到刚激活的那个版本的人设上').toBe(2)
+    expect(store.versions.map((v) => v.id), '那一行该进列表').toEqual([2])
+    expect(store.activeVersion?.id, '而且它是生效的').toBe(2)
   })
 })
 ```
@@ -8791,6 +8964,66 @@ describe('feedback store', () => {
     release([digest(1, '2026-12-18~2026-12-24', '新指令')])
     await p
     expect(store.loading, '读完就不该再转圈').toBe(false)
+  })
+
+  /**
+   * **读之前不能说「还没有复盘」。**
+   *
+   * 第一次请求回来之前，界面只**知道「还没读」**——
+   * 说「还没有复盘」是在断言「从来没有过复盘」。
+   * （先例：`src/stores/publish.ts` 与 `src/stores/comment.ts` 的 `loaded`。）
+   */
+  it('读之前 loaded 是 false', () => {
+    const store = useFeedbackStore()
+    expect(store.loaded, '还没读就不能说「读过了」').toBe(false)
+  })
+
+  it('读成功之后 loaded 是 true', async () => {
+    listMock.mockResolvedValue([digest(1, '2026-12-18~2026-12-24', '新指令')])
+    const store = useFeedbackStore()
+    await store.load(1)
+    expect(store.loaded, '问过了就该说「读过了」').toBe(true)
+  })
+
+  /**
+   * **读失败之后也算问过了。**
+   *
+   * 问过了，只是没拿到答案——那是 `failed` 负责说的话，
+   * 不是「还没有复盘」。
+   */
+  it('读失败之后 loaded 也是 true', async () => {
+    listMock.mockRejectedValue(new Error('boom'))
+    const store = useFeedbackStore()
+    await store.load(1)
+    expect(store.failed).toBe(true)
+    expect(store.loaded, '问过了就是问过了，哪怕没拿到答案').toBe(true)
+  })
+
+  /**
+   * **被别的请求顶掉之后也算问过了。**
+   *
+   * 被顶掉的那次读**确实问过了**，只是答案被丢弃了——
+   * 「问过了」与「拿到答案了」是两件事。
+   */
+  it('被别的请求顶掉之后 loaded 也是 true', async () => {
+    let releaseFirst: (v: unknown) => void = () => {}
+    let releaseSecond: (v: unknown) => void = () => {}
+    listMock
+      .mockImplementationOnce(() => new Promise((r) => { releaseFirst = r }))
+      .mockImplementationOnce(() => new Promise((r) => { releaseSecond = r }))
+    const store = useFeedbackStore()
+    const p1 = store.load(1)
+    // 第二个请求把第一个顶掉了。
+    const p2 = store.load(2)
+
+    // **被顶掉的那个先回来**：它的答案被丢弃了，但**问过了**。
+    releaseFirst([digest(1, '2026-12-18~2026-12-24', '老指令')])
+    await p1
+    expect(store.loaded, '被顶掉的那次读也是问过了').toBe(true)
+
+    releaseSecond([digest(2, '2026-12-18~2026-12-24', '新指令', 2)])
+    await p2
+    expect(store.loaded).toBe(true)
   })
 
   it('跑复盘时 building 是 true，跑完是 false', async () => {
@@ -9236,14 +9469,24 @@ Task 9 的设置页要显示「还没有版本」「还没有复盘」——
       const list = await withToast(listPromptVersions(ipId), '读取提示词版本')
       // **问过了**（成功、失败、被顶掉都算）：
       // 界面据此说「正在读取…」还是「还没有版本」。
+      //
+      // **为什么「被顶掉」也算**：这一条说的是「**问过了**」，
+      // 不是「拿到答案了」——顶掉的那次读**确实问过了**，
+      // 只是答案被丢弃了。
+      //
+      // **这里与 `src/stores/publish.ts` 的 `loaded` 口径不同**
+      // （那边是在 `seq` 检查**之后**才置的，被顶掉就不置）：
+      // **不是笔误**，是两边回答的问题不同——
+      // 本条回答「**问过没有**」，`seq` 检查回答「**这个答案还有效吗**」。
       loaded.value = true
       // **被顶掉了**：别人发起了更新的请求，我的响应作废——
 ```
 
-**为什么「被顶掉」也算问过了**：它说的是「**问过了**」，不是「拿到答案了」——
-顶掉的那次读**确实问过了**，只是答案被丢弃了。
-（`publish.ts` 的 `loaded` 是在 `seq` 检查**之后**置的，本仓库两处口径差这一点，
-理由如上。）
+（上面代码注释里已经把这层意思写全了：置真的位置在 `seq` 检查**之前**，
+所以「被顶掉」的那次读也算「问过了」。）
+
+`src/stores/feedback.ts` 里是**对称的一份**（「还没有版本」换成「还没有复盘」，
+序号变量是 `digestsSeq`）。
 
 **换人设时**不复位 `loaded`（与 `publish.ts` 一致）：
 那一支紧接着就有一次读在飞，界面此时显示的是「读取中」而不是空状态。
@@ -9262,12 +9505,48 @@ Task 9 的设置页要显示「还没有版本」「还没有复盘」——
 
 **共 10 条新用例**（`loaded` 4 条 × 2 个 store + 2 条）。
 
-**门禁**：`src/stores` 9 文件 / **249 条**（239 → 249）、
-全前端 19 文件 / **315 条**（305 → 315）、`vue-tsc` 退出码 **0**。
+**第 3 条的逐字改动**（`src/stores/__tests__/ip.test.ts`）：
 
-**变异**：**49 处**（前 43 + 本轮 6；一条变异可以打红多条用例，
-但**每条新用例都要被至少一条变异覆盖**）。
-日志：`src-tauri/.mut/t8_mutations.log`（**追加**）。
+```ts
+    try {
+      ;(store as unknown as { activeVersion: unknown }).activeVersion = { id: 999 }
+    } catch {
+      // **兜底**：按现在这一层（Vue 3.5 的 getter-only computed 带
+      // `__v_isReadonly = true`）**赋值不会抛异常**——
+      // 写入走 reactive 的 set trap，dev 下 warn 一条就 `return true`，
+      // 赋值被**静默丢弃**（实测：`threw = NO`，值没变）。
+      // 这个 catch 只是**防将来哪一层改成抛异常**。
+    }
+```
+
+**落地结果**（提交 `667db48`，只动了 5 个文件）：
+
+| 项 | 结果 |
+|---|---|
+| 门禁 | `src/stores` **9 文件 / 249 条**（239 → 249）、全前端 **19 文件 / 315 条**（305 → 315）、`vue-tsc` 退出码 **0** |
+| 变异 | 前 43 + 本轮 **10 次**（6 种 × 两个 store，因为改一边打不到对面的用例）= **53 次**，日志 MUT 44–53 |
+| 还原 | 全部用 `cp`（当前 mtime），`cmp` 逐字节一致，重跑全绿 |
+
+**实现者提的两条，控制者判定后采纳**：
+
+1. **变异表要写「6 种 × 两个 store = 10 次」**，不能写「6 处」——
+   `prompt.ts` 与 `feedback.ts` 是两个文件，改一边**打不到**另一边的用例。
+2. **`loaded` 的语义边界要钉一句**：它回答的是「**问过没有**」，
+   `seq` 检查回答的是「**这个答案还有效吗**」。仓库自己就不统一
+   （`publish.ts` 在 `seq` 检查**之后**才置、`comment.ts` 换记录时**复位**），
+   本切片按 `publish.ts` 的 `load` 口径做（不复位），并在代码注释里写明「不是笔误」。
+
+**控制者独立复跑了三条**（不采信实现者的报告）：
+
+| 变异 | 结果 |
+|---|---|
+| 删掉 `loaded.value = true` | 红 3 条（读成功 / 读失败 / 被顶掉），还原后逐字节一致、重跑全绿 |
+| 删掉 `createVersion` 里的 `loading.value = false` | 红 2 条（两条都盯这一行），还原后逐字节一致、重跑全绿 |
+| 删掉 `if (viewedIpId.value === null) viewedIpId.value = activated.ipId` | 红 1 条（没先读就 activate），还原后逐字节一致、重跑全绿 |
+
+**实现者额外做的一条对照**（值得记）：把三个测试文件临时换回 HEAD 版本
+（用 `git show HEAD:<file>`，**没用** stash/checkout）再施加「删掉 `loading.value = false`」
+→ **239 条原有用例照样全绿**——证实「那行原先一次都没被测过」这句注释是真的。
 
 
 ---
@@ -9569,8 +9848,8 @@ import { toastError, toastSuccess } from '../api/client'
 
 ```ts
 onMounted(async () => {
-  await load()
-  await loadKeyState()
+  // **设置与密钥的读互不依赖**：并起来发，别串成两趟。
+  await Promise.all([load(), loadKeyState()])
   // **要有人设被选中**：版本与复盘都是**按人设**分的，
   // 没有选中就不知道该列谁的。
   await ipStore.loadIps()
@@ -9829,12 +10108,17 @@ cd /d/work-ai/0401-lumen-Person-IP && pnpm dev
 1. **人设页**：切到「人设配置」，看「提示词实时预览」那张卡——
    没有版本时，历史段应显示「暂无（这是第一次生成，还没有复盘反馈）」与
    「暂无（还没有启用提示词版本）」**两行**。
-2. **设置页 → 提示词版本**：填一条指令「开头直接给结论」，
+2. **设置页 → 提示词版本**：**先看一眼标题栏那行**——
+   应该是「还没有版本」（**不是**「读取失败」）。
+   这条验的是「读到了、确实是空的」与「读失败」的区分：
+   第一次读回来之前显示的是「正在读取…」，**不是**「还没有版本」。
+   然后填一条指令「开头直接给结论」，
    点「新建版本」→ 列表里出现 `v1`；再点「启用这个版本」→
    它变成「生效中」。
 3. **回人设页**：历史段的第二行应变成「生效版本指令：开头直接给结论」。
    **这一步是 S7 的验收点**——版本真的接进了提示词。
-4. **设置页 → 复盘摘要**：点「生成复盘」。
+4. **设置页 → 复盘摘要**：**先看一眼标题栏那行**——应该是「还没有复盘」
+   （**不是**「读取失败」）。然后点「生成复盘」。
    - 库里没有发布记录 → 报「这段时间里没有发布记录，先发布几篇再来复盘」，
      **且不扣额度**（任务中心里不该多出一条调用）；
    - 有发布记录 → 跑完后出现一条复盘摘要，`summary` 与 `directives` 有内容。
