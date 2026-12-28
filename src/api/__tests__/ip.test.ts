@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }))
 
@@ -35,6 +35,11 @@ const DRAFT: IpProfile = {
 }
 
 describe('ip api', () => {
+  beforeEach(() => {
+    // **先重置 mock**：否则上一条用例的调用会混进这一条的断言里。
+    invokeMock.mockReset()
+  })
+
   it('list_ips 调用 list_ips 命令且不带参数', async () => {
     invokeMock.mockResolvedValue([])
     await listIps()
