@@ -53,9 +53,32 @@ describe('ip api', () => {
     expect(invokeMock).toHaveBeenCalledWith('save_ip_profile', { profile: DRAFT })
   })
 
-  it('preview_prompt 把表单当前状态传过去', async () => {
+  it('preview_prompt 把表单当前状态与版本一起传过去', async () => {
+    invokeMock.mockResolvedValue({ system: 's' })
+    const version = {
+      id: 3,
+      ipId: 1,
+      version: 'v1',
+      body: '开头直接给结论',
+      spec: null,
+      isActive: true,
+      createdAt: null,
+    }
+    await previewPrompt(DRAFT, '多用反例', version)
+    expect(invokeMock).toHaveBeenCalledWith('preview_prompt', {
+      profile: DRAFT,
+      directives: '多用反例',
+      version,
+    })
+  })
+
+  it('preview_prompt 不传版本与指令时给 null', async () => {
     invokeMock.mockResolvedValue({ system: 's' })
     await previewPrompt(DRAFT)
-    expect(invokeMock).toHaveBeenCalledWith('preview_prompt', { profile: DRAFT })
+    expect(invokeMock).toHaveBeenCalledWith('preview_prompt', {
+      profile: DRAFT,
+      directives: null,
+      version: null,
+    })
   })
 })

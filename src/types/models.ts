@@ -317,8 +317,14 @@ export interface FeedbackDigest {
   period: string
   summary: string
   directives: string
-  topTopics: string | null
-  badTopics: string | null
+  /**
+   * 表现好的话题。**是列表，不是 JSON 文本**——
+   * 后端 `FeedbackDigest.top_topics` 是 `Option<Vec<String>>`，
+   * 库里那一列存 JSON 数组文本，但**接口这一头已经拆开了**。
+   */
+  topTopics: string[] | null
+  /** 表现差的话题。同上。 */
+  badTopics: string[] | null
   createdAt: string | null
 }
 

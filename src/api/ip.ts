@@ -1,5 +1,5 @@
 import { invokeApi } from './client'
-import type { IpProfile, PromptPreview } from '../types/models'
+import type { IpProfile, PromptPreview, PromptVersion } from '../types/models'
 
 export const listIps = () => invokeApi<IpProfile[]>('list_ips')
 
@@ -15,8 +15,21 @@ export const saveIpProfile = (profile: IpProfile) =>
 /**
  * 预览四段提示词。入参是表单当前状态，可以还没保存。
  *
- * 后端的 `directives` 参数是 `Option<String>`——Tauri v2 对缺失的 `Option` 键
- * 直接给 `None`，所以这里**不传** `directives` 不会报错。
+ * 后端的 `directives` 与 `version` 都是 `Option<...>`——Tauri v2 对缺失的
+ * `Option` 键直接给 `None`，所以这里**不传**也不会报错。
+ *
+ * **`version` 传的是整个版本对象**（不是 id）：后端的
+ * `domain::prompt::build` 是**纯函数**、不碰数据库，
+ * 版本由前端查好了传过去。**后端不认「只给 id」**——
+ * 那会让纯函数去查库，把「提示词拼装」与「数据库」绑在一起。
  */
-export const previewPrompt = (profile: IpProfile) =>
-  invokeApi<PromptPreview>('preview_prompt', { profile })
+export const previewPrompt = (
+  profile: IpProfile,
+  directives?: string | null,
+  version?: PromptVersion | null,
+) =>
+  invokeApi<PromptPreview>('preview_prompt', {
+    profile,
+    directives: directives ?? null,
+    version: version ?? null,
+  })
