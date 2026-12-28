@@ -16,6 +16,21 @@ export const usePromptStore = defineStore('prompt', () => {
   const failed = ref(false)
   /** 正在读。 */
   const loading = ref(false)
+  /**
+   * **界面上正在看的人设 id。**
+   *
+   * **版本是每个人设各自的空间**：把甲的版本带到乙上，
+   * 界面上就是「乙的名下摆着甲的版本」。
+   */
+  const viewedIpId = ref<number | null>(null)
+
+  /**
+   * **在途请求的序号**。
+   *
+   * 用途与 `src/stores/material.ts` 的 `materialsSeq` 一样：
+   * 只有最后一次请求能写列表、才能收掉 `loading`。
+   */
+  let versionsSeq = 0
 
   /**
    * 当前生效的版本。
@@ -28,16 +43,41 @@ export const usePromptStore = defineStore('prompt', () => {
     () => versions.value.find((v) => v.isActive) ?? null,
   )
 
-  /** 读这个人设下的所有版本。 */
-  async function loadVersions(ipId: number): Promise<void> {
+  /**
+   * 读这个人设下的所有版本。
+   *
+   * **返回这个人设的生效版本**（读失败、或被别的请求顶掉时给 `null`）：
+   * 返回值的口径是「**我这次要的**」，与共享状态无关——
+   * `await` 之后、页面去读 store 上的字段之前，
+   * 另一个页面的请求可能刚好落地，那时 store 上的 `activeVersion` 已经是别人的了。
+   */
+  async function loadVersions(ipId: number): Promise<PromptVersion | null> {
+    // **换人设就换版本空间**：版本是每个人设各自的，
+    // 把甲的版本带到乙上，界面上就是「乙的名下摆着甲的版本」。
+    if (viewedIpId.value !== ipId) {
+      viewedIpId.value = ipId
+      // **换人设立刻清空列表**：清空要**趁在请求之前**——
+      // 请求失败时列表不会更新，旧行会一直赖着，那正是本条要防的错位。
+      versions.value = []
+    }
+    const seq = ++versionsSeq
     loading.value = true
-    const list = await withToast(listPromptVersions(ipId), '读取提示词版本')
-    loading.value = false
-    if (list) {
+    try {
+      const list = await withToast(listPromptVersions(ipId), '读取提示词版本')
+      // **被顶掉了**：别人发起了更新的请求，我的响应作废——
+      // 这时返回 `null`，**不要**把 store 上（此刻是别人的）数据当成自己的。
+      if (seq !== versionsSeq) return null
+      if (!list) {
+        failed.value = true
+        return null
+      }
       versions.value = list
       failed.value = false
-    } else {
-      failed.value = true
+      return activeVersion.value
+    } finally {
+      // 只有最后一次请求结束时才把 loading 收掉，
+      // 否则第二个请求还在飞、转圈却已经消失。
+      if (seq === versionsSeq) loading.value = false
     }
   }
 
@@ -48,6 +88,12 @@ export const usePromptStore = defineStore('prompt', () => {
   async function createVersion(ipId: number, body: string, spec: string | null): Promise<boolean> {
     const created = await withToast(createPromptVersion(ipId, body, spec), '新建提示词版本')
     if (!created) return false
+    // **塞回列表前先核对归属**：列表是**正在看的那个人设**的空间，
+    // 把别人空间的版本塞进来，界面上就串了。
+    // （`viewedIpId` 为 null = 还没读过任何人设的版本，
+    // 这时以**这次请求的 ipId** 为准。）
+    if (viewedIpId.value === null) viewedIpId.value = ipId
+    if (viewedIpId.value !== ipId || created.ipId !== ipId) return true
     // **把新建的塞回列表**：省掉一次读请求，
     // 用户新建完就能在列表里看到它。
     versions.value = [...versions.value, created]
@@ -62,10 +108,15 @@ export const usePromptStore = defineStore('prompt', () => {
   async function activate(id: number): Promise<boolean> {
     const activated = await withToast(activatePrompt(id), '启用提示词版本')
     if (!activated) return false
+    // **列表里没有那一行就把它补进去**：列表可能还没加载，
+    // 只 `map` 的话本地会变成「一个生效的都没有」，
+    // 界面显示「暂无生效版本」——**而后端确实有一个生效版本**。
+    const known = versions.value.some((v) => v.id === activated.id)
+    const rows = known ? versions.value : [...versions.value, activated]
     // **就地改那一行的 `isActive`**：后端已经把旧的那一个置失效了，
     // 但前端手里的旧行还写着「生效」——不改它的话，
     // 界面会同时显示两个「生效中」。
-    versions.value = versions.value.map((v) => ({
+    versions.value = rows.map((v) => ({
       ...v,
       isActive: v.id === activated.id,
     }))

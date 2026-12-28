@@ -13,6 +13,21 @@ export const useFeedbackStore = defineStore('feedback', () => {
   const loading = ref(false)
   /** 正在跑一次复盘。 */
   const building = ref(false)
+  /**
+   * **界面上正在看的人设 id。**
+   *
+   * **复盘是每个人设各自的空间**：把甲的复盘带到乙上，
+   * 界面上就是「乙的名下摆着甲的复盘」。
+   */
+  const viewedIpId = ref<number | null>(null)
+
+  /**
+   * **在途请求的序号**。
+   *
+   * 用途与 `src/stores/material.ts` 的 `materialsSeq` 一样：
+   * 只有最后一次请求能写列表、才能收掉 `loading`。
+   */
+  let digestsSeq = 0
 
   /**
    * 最近一条复盘。
@@ -28,16 +43,41 @@ export const useFeedbackStore = defineStore('feedback', () => {
    */
   const latestDirectives = computed<string | null>(() => latest.value?.directives ?? null)
 
-  /** 读这个人设下的复盘摘要。 */
-  async function load(ipId: number): Promise<void> {
+  /**
+   * 读这个人设下的复盘摘要。
+   *
+   * **返回这个人设的反馈指令**（读失败、或被别的请求顶掉时给 `null`）：
+   * 返回值的口径是「**我这次要的**」，与共享状态无关——
+   * `await` 之后、页面去读 store 上的字段之前，
+   * 另一个页面的请求可能刚好落地，那时 store 上的指令已经是别人的了。
+   */
+  async function load(ipId: number): Promise<string | null> {
+    // **换人设就换复盘空间**：复盘是每个人设各自的，
+    // 把甲的复盘带到乙上，界面上就是「乙的名下摆着甲的复盘」。
+    if (viewedIpId.value !== ipId) {
+      viewedIpId.value = ipId
+      // **换人设立刻清空列表**：清空要**趁在请求之前**——
+      // 请求失败时列表不会更新，旧行会一直赖着，那正是本条要防的错位。
+      digests.value = []
+    }
+    const seq = ++digestsSeq
     loading.value = true
-    const list = await withToast(listDigests(ipId), '读取复盘摘要')
-    loading.value = false
-    if (list) {
+    try {
+      const list = await withToast(listDigests(ipId), '读取复盘摘要')
+      // **被顶掉了**：别人发起了更新的请求，我的响应作废——
+      // 这时返回 `null`，**不要**把 store 上（此刻是别人的）数据当成自己的。
+      if (seq !== digestsSeq) return null
+      if (!list) {
+        failed.value = true
+        return null
+      }
       digests.value = list
       failed.value = false
-    } else {
-      failed.value = true
+      return latestDirectives.value
+    } finally {
+      // 只有最后一次请求结束时才把 loading 收掉，
+      // 否则第二个请求还在飞、转圈却已经消失。
+      if (seq === digestsSeq) loading.value = false
     }
   }
 

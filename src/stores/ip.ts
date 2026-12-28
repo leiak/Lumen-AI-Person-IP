@@ -79,21 +79,35 @@ export const useIpStore = defineStore('ip', () => {
   const isDraftingNew = computed(() => draftingNew.value)
   /** 四段提示词预览 */
   const preview = ref<PromptPreview | null>(null)
+  /** 页面递过来的生效版本（内部）。 */
+  const contextVersion = ref<PromptVersion | null>(null)
+  /** 页面递过来的反馈指令（内部）。 */
+  const contextDirectives = ref<string | null>(null)
   /**
    * 当前生效的提示词版本。
    *
    * **由页面塞进来**，不由这个 store 去查——
-   * 提示词版本住在 `stores/prompt.ts` 里，而 `stores/ip.ts` **不 import 它**：
-   * 两个 store 互相 import 会绕成一圈，Pinia 初始化顺序一旦变就会炸。
-   * 页面把两者都拿到手，再调 `setPromptContext` 递给这里。
+   * 版本状态归 `stores/prompt.ts` 管，`ip.ts` 只保存**快照**：
+   * 页面把两个 store 都拿到手、再调 `setPromptContext` 递过来。
+   *
+   * **为什么不直接 import `stores/prompt.ts`**：版本属于**某一个人设**，
+   * 而人设页正在编辑的**草稿**未必是「当前选中的人设」——
+   * `stores/ip.ts` 的 `view()` 只改 `currentId`、不动草稿，两者会分叉。
+   * 直接 import 会取到 prompt store 里**另一个人设**的版本。
+   * 页面递过来，才能保证版本与**正在编辑的那份草稿**是同一个人的。
+   *
+   * （真要互调，只能在 **action 里**调 `usePromptStore()`；
+   * **不能**在 setup 体里**互相**实例化——那会无限递归。）
+   *
+   * **只读**：改它只能走 `setPromptContext()`——所以对外只给读，不给写。
    */
-  const activeVersion = ref<PromptVersion | null>(null)
+  const activeVersion = computed(() => contextVersion.value)
   /**
    * 最近一条复盘的反馈指令。
    *
    * 同上：由页面塞进来。
    */
-  const latestDirectives = ref<string | null>(null)
+  const latestDirectives = computed(() => contextDirectives.value)
 
   let timer: ReturnType<typeof setTimeout> | null = null
 
@@ -243,10 +257,13 @@ export const useIpStore = defineStore('ip', () => {
    * **预览要用它们**：提示词的四段里有两段是它们给的——
    * `[约束]` 段用版本的字数区间与结构，`[历史]` 段用版本的指令与复盘的指令。
    * 不递给它，预览里就永远看不到版本与反馈的效果。
+   *
+   * **调用方要自己重排一次预览**（`schedulePreview()`）——
+   * 这里只存值，不排预览。
    */
   function setPromptContext(version: PromptVersion | null, directives: string | null): void {
-    activeVersion.value = version
-    latestDirectives.value = directives
+    contextVersion.value = version
+    contextDirectives.value = directives
   }
 
   /**

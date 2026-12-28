@@ -71,13 +71,19 @@ describe('feedback store', () => {
   })
 
   it('跑完复盘要重读列表', async () => {
-    listMock.mockResolvedValue([])
+    // **重读回来的就是新内容**：库里那一行被覆盖了。
+    listMock.mockResolvedValueOnce([digest(1, '2026-12-18~2026-12-24', '新指令')])
     buildMock.mockResolvedValue(digest(1, '2026-12-18~2026-12-24', '新指令'))
     const store = useFeedbackStore()
     const ok = await store.build(1, null)
     expect(ok).toBe(true)
     // **重读**：同一个周期重跑是覆盖，库里还是那一行但内容换了。
     expect(listMock).toHaveBeenCalledTimes(1)
+    // **重读用的是同一个人设**：读别人的人设就串了。
+    expect(listMock).toHaveBeenCalledWith(1)
+    // **重读之后 store 里的数据真的换掉了**。
+    expect(store.digests).toHaveLength(1)
+    expect(store.latestDirectives).toBe('新指令')
   })
 
   it('复盘失败时返回 false', async () => {
@@ -85,5 +91,107 @@ describe('feedback store', () => {
     const store = useFeedbackStore()
     const ok = await store.build(1, null)
     expect(ok).toBe(false)
+  })
+
+  /**
+   * **换人设立刻清空复盘列表。**
+   *
+   * 复盘是每个人设各自的空间：甲的复盘赖在乙的列表里，
+   * 界面上就是「乙的名下摆着甲的复盘」。
+   * 清空必须**趁在请求之前**——请求失败时列表不会更新，旧行会一直赖着。
+   */
+  it('换人设立刻清空复盘列表', async () => {
+    listMock.mockResolvedValue([digest(1, '2026-12-18~2026-12-24', '新指令')])
+    const store = useFeedbackStore()
+    await store.load(1)
+    expect(store.digests).toHaveLength(1)
+
+    // **第二个请求还没回来**，列表就已经空了。
+    let release: (v: unknown) => void = () => {}
+    listMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    const p = store.load(2)
+    expect(store.digests, '换人设后旧复盘的行不该还赖着').toEqual([])
+
+    release([digest(2, '2026-12-18~2026-12-24', '别人的指令')])
+    await p
+    expect(store.digests).toHaveLength(1)
+  })
+
+  /**
+   * **慢的旧请求回来不覆盖新请求的结果。**
+   *
+   * 连点两个人设时两个请求都在飞，先发的可能后到。
+   * 不看序号的话，界面上的复盘会是**上一次那个人设的**。
+   */
+  it('慢的旧请求回来不覆盖新请求的结果', async () => {
+    let releaseFirst: (v: unknown) => void = () => {}
+    listMock.mockImplementationOnce(() => new Promise((r) => { releaseFirst = r }))
+    const store = useFeedbackStore()
+    const p1 = store.load(1)
+
+    listMock.mockResolvedValue([digest(2, '2026-12-18~2026-12-24', '新指令')])
+    await store.load(2)
+    expect(store.latestDirectives).toBe('新指令')
+
+    // 旧请求这时才回来。
+    releaseFirst([digest(1, '2026-12-01~2026-12-07', '老指令')])
+    const r1 = await p1
+    expect(store.latestDirectives, '旧请求的结果不该覆盖新的').toBe('新指令')
+    // **被顶掉的请求返回 null**：不要把 store 上（此刻是别人的）数据当成自己的。
+    expect(r1, '被顶掉的请求不该返回别人的数据').toBeNull()
+  })
+
+  it('读复盘时 loading 是 true，读完是 false', async () => {
+    let release: (v: unknown) => void = () => {}
+    listMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    const store = useFeedbackStore()
+    const p = store.load(1)
+    expect(store.loading, '读的时候要转圈').toBe(true)
+    release([digest(1, '2026-12-18~2026-12-24', '新指令')])
+    await p
+    expect(store.loading, '读完就不该再转圈').toBe(false)
+  })
+
+  it('跑复盘时 building 是 true，跑完是 false', async () => {
+    let release: (v: unknown) => void = () => {}
+    buildMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    listMock.mockResolvedValue([])
+    const store = useFeedbackStore()
+    const p = store.build(1, null)
+    expect(store.building, '跑复盘的时候要转圈').toBe(true)
+    release(digest(1, '2026-12-18~2026-12-24', '新指令'))
+    await p
+    expect(store.building, '跑完就不该再转圈').toBe(false)
+  })
+
+  /**
+   * **读失败之后再读成功要清掉 failed。**
+   *
+   * 上一次失败不代表现在还失败——否则界面会一直停在「读取失败」上。
+   */
+  it('读失败之后再读成功要清掉 failed', async () => {
+    listMock.mockRejectedValue(new Error('boom'))
+    const store = useFeedbackStore()
+    await store.load(1)
+    expect(store.failed).toBe(true)
+
+    listMock.mockResolvedValue([digest(1, '2026-12-18~2026-12-24', '新指令')])
+    await store.load(1)
+    expect(store.failed).toBe(false)
+    expect(store.digests).toHaveLength(1)
+  })
+
+  /**
+   * **load 返回「这个人设」的反馈指令。**
+   *
+   * 返回值的口径是「我这次要的」，与共享状态无关——
+   * `await` 之后、页面去读 store 上的字段之前，
+   * 另一个页面的请求可能刚好落地，那时 store 上的指令已经是别人的了。
+   */
+  it('load 返回这个人设的反馈指令', async () => {
+    listMock.mockResolvedValue([digest(1, '2026-12-18~2026-12-24', '新指令')])
+    const store = useFeedbackStore()
+    const directives = await store.load(1)
+    expect(directives).toBe('新指令')
   })
 })
