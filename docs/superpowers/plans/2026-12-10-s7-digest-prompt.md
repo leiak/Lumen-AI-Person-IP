@@ -7867,6 +7867,21 @@ export const usePromptStore = defineStore('prompt', () => {
    *
    * **「还没有版本」是第四档**（轮到它时 `loaded` 已经为真）。
    *
+   * **Task 9 做出来之后，那两张卡的状态行在四档前面还多一档**：
+   * 「还没有选中人设」。
+   *
+   * **那一档是页面才知道的事**：有没有选中人设，store 不知道
+   * （人设的选中状态住在 `stores/ip.ts` 里），所以它自己判不了。
+   *
+   * **为什么必须有那一档**：没有选中人设 ⇒ **一个读都发不出去**
+   * （设置页在读之前先看有没有选中人设，没有就不读）
+   * ⇒ `loaded` 永远是假
+   * ⇒ 第三档的「正在读取…」会**一直**停在屏幕上，
+   * 而**什么也没在读**——那句话此时是假的。
+   *
+   * **四档本身一个字都没改**（顺序与文案都一样），
+   * 只是前面多了这一档。
+   *
    * **前瞻**：Task 9 那两张卡的 `!loaded` 档也必须是「正在读取…」——
    * 换成「还没有版本」，`createVersion` 那里的结论当场翻案。
    *
@@ -8131,6 +8146,21 @@ export const useFeedbackStore = defineStore('feedback', () => {
    * 那时两种排法显示的一样。
    *
    * **「还没有复盘」是第四档**（轮到它时 `loaded` 已经为真）。
+   *
+   * **Task 9 做出来之后，那两张卡的状态行在四档前面还多一档**：
+   * 「还没有选中人设」。
+   *
+   * **那一档是页面才知道的事**：有没有选中人设，store 不知道
+   * （人设的选中状态住在 `stores/ip.ts` 里），所以它自己判不了。
+   *
+   * **为什么必须有那一档**：没有选中人设 ⇒ **一个读都发不出去**
+   * （设置页在读之前先看有没有选中人设，没有就不读）
+   * ⇒ `loaded` 永远是假
+   * ⇒ 第三档的「正在读取…」会**一直**停在屏幕上，
+   * 而**什么也没在读**——那句话此时是假的。
+   *
+   * **四档本身一个字都没改**（顺序与文案都一样），
+   * 只是前面多了这一档。
    *
    * **前瞻**：Task 9 那两张卡的 `!loaded` 档也必须是「正在读取…」——
    * 换成「还没有复盘」/「还没有版本」，
@@ -9946,7 +9976,8 @@ B1 的根子就是控制器派活时写的「界面显示的是「正在读取�
 | `promptStore.activeVersion` | `PromptVersion \| null` | 当前人设的生效版本（**共享状态**） |
 | `promptStore.failed` / `feedbackStore.failed` | `boolean` | 上一次**读**失败 |
 | `promptStore.loading` / `feedbackStore.loading` | `boolean` | 正在读 |
-| `promptStore.loaded` / `feedbackStore.loaded` | `boolean` | **已经问过了**（成功、失败、被别的请求顶掉都算）。区分「还没读」与「读了是空的」——第一次读回来之前，界面不能说「还没有版本」 |
+| `promptStore.loaded` / `feedbackStore.loaded` | `boolean` | **读回来过**（成功、失败、被别的请求顶掉都算——**一旦为真就再也不复位**）。区分「还没读」与「读了是空的」——第一次读回来之前，界面不能说「还没有版本」 |
+| `promptStore.viewedIpId` / `feedbackStore.viewedIpId` | `number \| null` | **共享列表归属谁**：它是**最后一次读的那个 id**（`load` 一开始就设上，并**先把旧列表清空**）。**归属的凭据** |
 | `feedbackStore.building` | `boolean` | 正在跑复盘 |
 | `ipStore.activeVersion` / `ipStore.latestDirectives` | **只读** | 人设页递过来的**快照**，预览真正用的就是这个 |
 
@@ -9956,18 +9987,28 @@ B1 的根子就是控制器派活时写的「界面显示的是「正在读取�
 共享字段（`versions` / `activeVersion`）只保证「**最后一次读的那个 ipId**」，
 所以**要谁的版本，就用谁那次读的返回值**，别回头读共享字段。
 
-**空状态的四档顺序**（设置页那两张卡的标题栏，与 `src/pages/Publish.vue` 的
-`emptyDescription` 一个路数）：
+**空状态的档位**（设置页那两张卡的标题栏，与 `src/pages/Publish.vue` 的
+`emptyDescription` 一个路数）。**四档的顺序一个字没动**，
+但**前面还多一档**——那一档是**页面**才知道的事：
 
 | 条件 | 显示 | 为什么 |
 |---|---|---|
+| `!ipStore.currentId` | 还没有选中人设 | **一个读都发不出去**（`onMounted` 里 `if (!ipId) return`）⇒ `loaded` 永远是假 ⇒ 第三档的「正在读取…」会**一直**停在屏幕上，而**什么也没在读** |
 | `loading` | 读取中 | 正在读 |
 | `failed` | 读取失败 | 上一次读失败了（**不是**「没有」） |
-| `!loaded` | 正在读取… | **还没问过**——这时说「还没有版本」是在断言「从来没有过版本」 |
-| 其余 | 还没有版本 / 还没有复盘 | 问过了，确实是空的 |
+| `!loaded` | 正在读取… | **还没读回来过**——这时说「还没有版本」是在断言「从来没有过版本」 |
+| 其余 | 还没有版本 / 还没有复盘 | 读回来过了，确实是空的 |
 
 **`loading` 排在 `failed` 前面**：重读在飞的时候，上一轮的 `failed` 可能还是真的，
 界面这时应该说「读取中」——那一轮的结果还没回来，说「失败」是**过期**的结论。
+
+**`!loaded` 那一档说「正在读取…」**：只要**有一个读在飞**，那句话就是真话；
+`loaded` 一旦为真就再也不复位，那一档直接跳过。
+
+**「还没有选中人设」那一档为什么不能省**：它是 store **判不了**的事
+（人设的选中状态住在 `stores/ip.ts` 里），
+所以只能由**页面**在四档**前面**先判。
+（Task 8 那一轮定的四档，**四档本身一个字没改**。）
 
 - [ ] **Step 1：改 `src/pages/IpProfile.vue`——预览要用生效版本**
 
@@ -9995,7 +10036,7 @@ const feedbackStore = useFeedbackStore()
  * `[历史]` 段用版本的指令与复盘的指令。
  *
  * **用返回值，不要回头读 store 上的字段**：
- * `await` 之后、读字段之前，别页面的请求可能刚好落地——
+ * `await` 之后、读字段之前，别的页面的请求可能刚好落地——
  * 那时 store 上的版本已经是**另一个人设**的了。
  * 返回值的口径是「**我这次要的**」，与共享状态无关。
  */
@@ -10114,10 +10155,12 @@ function onCreate() {
 
 - [ ] **Step 2：改 `src/pages/Settings.vue`——加两块**
 
-**(a)** 顶部 import 改一批：
+**(a)** 顶部 import 改一批（**`../api/client` 那行合成一行**——
+原来只有 `withToast`，现在还要 `toastError` 与 `toastSuccess`，
+**别写成两行同样的模块路径**）：
 
 ```ts
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import {
   NButton,
   NCard,
@@ -10131,7 +10174,7 @@ import {
   NText,
 } from 'naive-ui'
 import { deleteApiKey, getSettings, hasApiKey, ping, setApiKey } from '../api/settings'
-import { withToast } from '../api/client'
+import { toastError, toastSuccess, withToast } from '../api/client'
 import { useIpStore } from '../stores/ip'
 import { usePromptStore } from '../stores/prompt'
 import { useFeedbackStore } from '../stores/feedback'
@@ -10208,16 +10251,36 @@ async function onActivateVersion(id: number) {
   if (!ok) return
   toastSuccess('已切换生效版本')
 }
+
+/**
+ * 这一页要显示的那份复盘（**属于当前选中的人设**的那一份）。
+ *
+ * **共享状态会串**：复盘摘要住在共享的 store 里，
+ * 它属于**最后一次读的那个 id**（`viewedIpId`）。
+ * 没人被选中时，store 上挂着的可能是**上一个人设**的复盘——
+ * 那是别人的东西，不许显示。
+ *
+ * **`viewedIpId` 就是归属的凭据**：`load()` 一开始就把 `viewedIpId`
+ * 设成它要读的那个 id——**换人设时（`viewedIpId` 变了）先把旧列表清空**，
+ * **同一个人设重读时列表先留着**（留着的也是这个人设的旧数据，
+ * 不存在「摆着别人家的东西」这回事）。
+ * 所以「`viewedIpId` 等于当前人设」时，列表里的就是这个人设的。
+ */
+const digestOfCurrentIp = computed(() =>
+  ipStore.currentId != null && feedbackStore.viewedIpId === ipStore.currentId
+    ? feedbackStore.latest
+    : null,
+)
+
+/**
+ * 这一页要列的那些版本（**理由同 `digestOfCurrentIp`**）。
+ */
+const versionsOfCurrentIp = computed(() =>
+  ipStore.currentId != null && promptStore.viewedIpId === ipStore.currentId
+    ? promptStore.versions
+    : [],
+)
 ```
-
-顶部还要补一个 import：
-
-```ts
-import { toastError, toastSuccess } from '../api/client'
-```
-
-（**并把原来那行 `import { withToast } from '../api/client'` 合并成一行**：
-`import { toastError, toastSuccess, withToast } from '../api/client'`。）
 
 **(c)** `onMounted` 改成：
 
@@ -10239,101 +10302,31 @@ onMounted(async () => {
 
 ```html
     <n-divider style="margin: 16px 0" />
-
-    <n-space vertical size="medium">
+    <n-space vertical size="small">
       <n-space align="center">
-        <n-text strong>复盘摘要</n-text>
-        <n-text v-if="feedbackStore.loading" depth="3" size="small">读取中</n-text>
-        <n-tag v-else-if="feedbackStore.failed" type="warning" size="small">读取失败</n-tag>
-        <n-text v-else-if="!feedbackStore.loaded" depth="3" size="small">正在读取…</n-text>
-        <n-text v-else-if="!feedbackStore.latest" depth="3" size="small">还没有复盘</n-text>
+        <n-text strong>模型密钥</n-text>
+        <n-tag v-if="keyFailed" type="warning" size="small">读取失败</n-tag>
+        <n-tag v-else-if="keyPresent === true" type="success" size="small">已配置</n-tag>
+        <n-tag v-else-if="keyPresent === false" type="default" size="small">未配置</n-tag>
+        <n-tag v-else type="default" size="small">尚未查询</n-tag>
       </n-space>
       <n-text depth="3">
-        复盘把一段时间里的发布数据与评论标签交给模型解读，产出一条给下一轮的写作指令。
-        留空周期就是最近 7 天（含今天）。
+        密钥只写进系统钥匙串，不落库、不回显。删掉之后需要在模型服务方重新取一次。
       </n-text>
       <n-space align="center">
         <n-input
-          v-model:value="digestPeriod"
-          placeholder="周期，例：2026-12-18~2026-12-24（留空 = 最近 7 天）"
-          style="max-width: 320px"
-          :disabled="feedbackStore.building"
+          v-model:value="keyInput"
+          type="password"
+          show-password-on="click"
+          placeholder="粘贴模型服务的密钥"
+          style="max-width: 480px"
+          :disabled="keySaving"
         />
-        <n-button type="primary" :loading="feedbackStore.building" @click="onBuildDigest">生成复盘</n-button>
+        <n-button type="primary" :loading="keySaving" :disabled="keyInput === ''" @click="onSaveKey">
+          保存
+        </n-button>
+        <n-button :disabled="keyPresent !== true || keySaving" @click="onDeleteKey">删除</n-button>
       </n-space>
-      <n-card v-if="feedbackStore.latest" size="small" :bordered="true">
-        <n-space vertical size="small">
-          <n-space align="center">
-            <n-tag size="small" type="info">{{ feedbackStore.latest.period }}</n-tag>
-            <n-text depth="3" style="font-size: 12px">
-              创建于 {{ feedbackStore.latest.createdAt ?? '—' }}
-            </n-text>
-          </n-space>
-          <n-text style="white-space: pre-wrap">{{ feedbackStore.latest.summary }}</n-text>
-          <n-text depth="2" style="white-space: pre-wrap">下一轮的指令：{{ feedbackStore.latest.directives }}</n-text>
-          <n-space v-if="feedbackStore.latest.topTopics?.length" align="center">
-            <n-text depth="3" style="font-size: 12px">表现好的话题</n-text>
-            <n-tag v-for="t in feedbackStore.latest.topTopics" :key="t" size="small" type="success">{{ t }}</n-tag>
-          </n-space>
-          <n-space v-if="feedbackStore.latest.badTopics?.length" align="center">
-            <n-text depth="3" style="font-size: 12px">表现差的话题</n-text>
-            <n-tag v-for="t in feedbackStore.latest.badTopics" :key="t" size="small" type="warning">{{ t }}</n-tag>
-          </n-space>
-        </n-space>
-      </n-card>
-    </n-space>
-
-    <n-divider style="margin: 16px 0" />
-
-    <n-space vertical size="medium">
-      <n-space align="center">
-        <n-text strong>提示词版本</n-text>
-        <n-text v-if="promptStore.loading" depth="3" size="small">读取中</n-text>
-        <n-tag v-else-if="promptStore.failed" type="warning" size="small">读取失败</n-tag>
-        <n-text v-else-if="!promptStore.loaded" depth="3" size="small">正在读取…</n-text>
-        <n-text v-else-if="!promptStore.versions.length" depth="3" size="small">还没有版本</n-text>
-      </n-space>
-      <n-text depth="3">
-        版本里可以写自然语言指令，也可以改字数区间与结构。
-        同时只有一个版本生效；启用旧版本就是回滚。版本不能删。
-      </n-text>
-      <n-card size="small" title="新建版本" :bordered="true">
-        <n-space vertical size="small">
-          <n-input
-            v-model:value="versionBody"
-            type="textarea"
-            placeholder="自然语言指令，例：开头直接给结论"
-            :autosize="{ minRows: 2, maxRows: 6 }"
-          />
-          <n-space align="center">
-            <n-input
-              v-model:value="versionWordRange"
-              placeholder="字数区间（例 1200-2000，留空用默认）"
-              style="max-width: 200px"
-            />
-            <n-input
-              v-model:value="versionStructure"
-              placeholder="结构模板（留空用默认）"
-              style="max-width: 260px"
-            />
-          </n-space>
-          <n-button type="primary" @click="onCreateVersion">新建版本</n-button>
-        </n-space>
-      </n-card>
-      <n-card v-for="v in promptStore.versions" :key="v.id" size="small" :bordered="true">
-        <n-space vertical size="small">
-          <n-space align="center">
-            <n-tag size="small" :type="v.isActive ? 'success' : 'default'">{{ v.version }}</n-tag>
-            <n-tag v-if="v.isActive" size="small" type="success">生效中</n-tag>
-            <n-text depth="3" style="font-size: 12px">
-              创建于 {{ v.createdAt ?? '—' }}
-            </n-text>
-          </n-space>
-          <n-text v-if="v.body" style="white-space: pre-wrap">{{ v.body }}</n-text>
-          <n-text v-else depth="3" style="font-size: 12px">（没有自然语言指令）</n-text>
-          <n-button v-if="!v.isActive" size="small" @click="onActivateVersion(v.id)">启用这个版本</n-button>
-        </n-space>
-      </n-card>
     </n-space>
 ```
 
@@ -10387,8 +10380,10 @@ const promptVersionLabel = computed(() => {
 在 `Studio.vue` 里那个「换人设」的 watch 附近加：
 
 ```ts
-// **版本名要靠列表才拿得到**：直接进创作台时列表是空的，
-// 标签会退化成「#12」——切人设时顺手读一次版本列表。
+/**
+ * **版本名要靠列表才拿得到**：直接进创作台时列表是空的，
+ * 标签会退化成「#12」——切人设时顺手读一次版本列表。
+ */
 watch(
   () => ipId.value,
   (id) => {
@@ -10403,13 +10398,22 @@ watch(
 
 **(d)** 在「质检」那张卡的上方加一行：
 
-**(c)** 在「质检」那张卡的上方加一行：
-
 ```html
-        <n-space align="center" style="margin-bottom: 8px">
+        <!--
+          **没有文章就不显示这一行**：「无」本来只该说「这篇文章当时没有生效版本」，
+          没有打开任何文章时它会被读成另一件事——
+          那是**拿一件事说成另一件**。
+          （下面那张「质检」卡自己有「还没有质检报告」，够了。）
+        -->
+        <n-space v-if="art.current" align="center" style="margin-bottom: 8px">
           <n-tag size="small" type="info">提示词版本：{{ promptVersionLabel }}</n-tag>
         </n-space>
 ```
+
+（**`v-if="art.current"` 不可省**：「正文」那张卡是**常驻**的
+（它不挂在 `v-if="art.current"` 下面），所以这一行**没有文章时也会露出来**，
+而「无」会被读成「这篇文章当时没有生效版本」——
+**那是拿一件事说成另一件**。）
 
 - [ ] **Step 4：跑类型检查与前端测试**
 
@@ -10450,11 +10454,130 @@ pnpm exec vue-tsc --noEmit -p src-tauri/.mut/probe/tsconfig.json
 
 **教训**：`FeedbackDigest.topTopics` / `badTopics` 是 `string[] | null`
 （`src/types/models.ts:325/327`，**全模型里唯二的 nullable 数组**），
-模板里 `v-for` 遍历它们**要靠外层 `v-if="feedbackStore.latest"` 把 `latest` 收窄**——
+模板里 `v-for` 遍历它们**要靠外层那个 `v-if` 把对象收窄**——
 **那个 `v-if` 不能省**。省了它，`vue-tsc` 会拦下。
+
+（**落地时外层那个 `v-if` 的对象换成了 `digestOfCurrentIp`**
+——它才是收窄后的那个值，要求不变：`v-for` 遍历 `topTopics` / `badTopics` 时，
+外层必须有 `v-if="digestOfCurrentIp"`。）
 
 （另外记一句：**别拿印象当事实**——控制器原以为 Volar 的槽内容收窄不住，
 实测**收得住**：`n-card` 的 `v-if` 能一路传到插槽里的 `v-for`。）
+
+---
+
+## Task 9 第一轮整改：规格漏看了控制流，三处补上
+
+**提交**：`ef5e372`（实现）→ `3d1e36f`（收尾）→ `16d2fba`（`size` 那处）。
+**门禁**：`vue-tsc` 退出码 0；**19 个测试文件 / 315 个用例全绿**。
+
+**这一轮改的是规格本身**：下面三条**都是控制器写规格时漏看了控制流**，
+由实现者在落地时发现并提出，控制器核过后**全部采纳**。
+Task 9 的正文（上面的代码块）**已按落地后的样子改过一遍**，
+这一节记的是「为什么与原来不一样」。
+
+### ① 四档前面多一档「还没有选中人设」
+
+**规格原来写的是四档**（`loading` → `failed` → `!loaded` → 空）。
+**实现者发现那个前提不成立**：四档的第三档说「正在读取…」，
+**只有在确实有一个读在飞的时候才是真话**；
+而设置页的读是**按人设**发的，`onMounted` 里 `if (!ipId) return`——
+**没有选中人设就一个读都发不出去** ⇒ `loaded` 永远是假
+⇒ 第三档那句话会**一直**停在屏幕上，而**什么也没在读**。
+
+**为什么 store 判不了**：有没有选中人设住在 `stores/ip.ts` 里，
+`prompt` / `feedback` 两个 store **不知道**这件事，
+所以那一档**只能由页面判**——排在四档**前面**。
+
+**落地**：两张卡的状态行前面各加一条
+`<n-text v-if="!ipStore.currentId" …>还没有选中人设</n-text>`。
+**四档本身（顺序与四句文案）一个字没改。**
+
+**顺带**：`src/stores/prompt.ts` 与 `src/stores/feedback.ts` 的 `loaded`
+docblock 里那句「Task 9 要在设置页加的两张卡（复盘摘要、提示词版本）就是这个顺序」
+**现在不够准**（少说了一档）⇒ 两个文件各补了一段说明（`3d1e36f`，**纯注释**）。
+
+### ② 两个列表加归属校验：`digestOfCurrentIp` / `versionsOfCurrentIp`
+
+**规格原来直接读共享字段**（`feedbackStore.latest` / `promptStore.versions`）。
+**实现者指出那会串**：这两个字段住在**共享的 store** 里，
+属于**最后一次读的那个 id**；没人被选中时，store 上挂着的可能是
+**上一个人设**的复盘与版本——**那是别人的东西，不许显示**。
+
+**落地**：加两个 computed，**只在 `viewedIpId` 等于当前人设时**才把共享列表交出去：
+
+```ts
+const digestOfCurrentIp = computed(() =>
+  ipStore.currentId != null && feedbackStore.viewedIpId === ipStore.currentId
+    ? feedbackStore.latest
+    : null,
+)
+const versionsOfCurrentIp = computed(() =>
+  ipStore.currentId != null && promptStore.viewedIpId === ipStore.currentId
+    ? promptStore.versions
+    : [],
+)
+```
+
+**`viewedIpId` 为什么能当归属凭据**：`load()` 一开始就把它设成要读的那个 id，
+**换人设时（`viewedIpId` 变了）先把旧列表清空**——所以「`viewedIpId` 等于当前人设」时，
+列表里的就**确实是**这个人设的。
+
+（**同一个人设重读时列表先留着**——留着的也是这个人设的旧数据，
+不存在「摆着别人家的东西」这回事。**结论在两条路上都成立。**）
+
+### ③ 创作台：没有文章就不显示版本号
+
+**规格原来那行是常驻的**（「正文」那张卡**不**挂在 `v-if="art.current"` 下面）
+⇒ 没有打开任何文章时，它也会显示「提示词版本：无」。
+而「无」本来**只该**说「这篇文章当时没有生效版本」——
+没有文章时它被读成了**另一件事**。
+
+**落地**：给那个 `n-space` 加 `v-if="art.current"`；
+**`promptVersionLabel` 本身不动**（文章在、但它当时没有生效版本时，
+仍然显示「无」，那才是这一档该说的话）。
+
+### ④ 控制器自己写错的一处：`<n-text size="small">`
+
+`NText` **没有 `size` 这个 prop**（只有 `depth`；`size` 是 `NTag` 的）——
+那 8 处 `size="small"` 会被 Vue 当成**普通 HTML 属性**落到根 `<span>` 上，
+**什么效果都没有**：字一点没变小，还多了一个没意义的属性。
+`vue-tsc` 拦不住，是因为仓库 tsconfig **没开 `strictTemplates`**。
+
+**落地**：8 处全换成仓库现有的写法 `style="font-size: 12px"`；
+`<n-tag … size="small">` **一处不动**（`NTag` **有** `size` prop）。
+
+### ⑤ 归属凭据那句注释自己也订正了一处（**控制器查出来的**）
+
+②落地后那段注释里有一句**全称话**：
+
+```
+ * 设成它要读的那个 id，并**先把旧列表清空**——
+```
+
+**「先把旧列表清空」只在换人设时成立**（`src/stores/prompt.ts:121-125`：
+`if (viewedIpId.value !== ipId) { …; versions.value = [] }`），
+**同一个人设重读时列表先留着**。
+**结论没受影响**（两条路上列表里都是这个人设的），**但理由那句话说得比事实宽**。
+
+**落地**：改成「**换人设时（`viewedIpId` 变了）先把旧列表清空**」，
+并补一句「同一个人设重读时列表先留着（留着的也是这个人设的旧数据）」。
+**只改注释，一行可执行代码没动**（`5c9ffea`）。
+
+### 这一轮的教训
+
+**规格给的「档位顺序」带着一个没说出口的前提**——
+「有一个读在飞**或**已经读过」。
+**前提没写出来，例外就藏在里面**：没选中人设时那个前提不成立，
+而四档里**每一档**都会说错话。
+
+**通用做法**：给状态机写档位之前，先把「**这个状态机由谁驱动**」写清楚
+（这里是：按人设发的读，读不发得出去取决于**有没有选中人设**），
+再逐档问一句「**这个前提在这一档成立吗**」。
+
+**另一条**：**共享状态**在单页应用里天然会串——
+展示之前必须问一句「**这份数据属于谁**」，
+归属凭据要能从 store 里读出来（这里是 `viewedIpId`）。
 
 ---
 
@@ -10551,6 +10674,7 @@ cd /d/work-ai/0401-lumen-Person-IP && pnpm dev
 | `tools/sync_plan_code.py` **在「块首行对不上」时会静默跳过** | 它只在「代码块首行 == 仓库文件首行」时才替换或比对，首行对不上就 `continue`——`--check` 照样打印「全部一致」、退出码 0，**块其实是旧的**。Task 6 第二轮就踩过这个坑（`94ebbf4` 那次提交声称同步过，其实没同步）。本切片只**绕过去了**（把块首行改成仓库的首行再同步，再用 `verify_create_block.py` 逐字比对），**没改脚本本身**——改它要动 `tools/`，不在本切片范围 |
 | `generate_article` / `regenerate_section` **没有做成 `R: Runtime` 泛型命令** | 它们的第一个参数是 `tauri::AppHandle`（即 `AppHandle<Wry>`），而 **`AppHandle<Wry>` 没有实现 `CommandArg<'_, MockRuntime>`**——注册进 mock 的 `generate_handler!` 会编译报错（E0277）。所以 Task 6 的 IPC 契约测试**只能查 `tauri::command_metadata!` 算出来的参数键表**，发不出真的 invoke。改成 `pub async fn generate_article<R: Runtime>(app: tauri::AppHandle<R>, …)` 就能发真的 invoke，但那是**生产代码改动**（还要看 `tauri::command` 对泛型参数的支持），本切片不做——登记为独立一件事 |
 | `tokio-cron-scheduler` **是个没用的依赖** | S4（`2586815`）加进来的，**全仓库一处都没用**（`src-tauri/src` 与 `src-tauri/tests` 里搜不到 `cron`）。`cargo clippy --all-targets -j 1 -- -D warnings` 会报一条 manifest 警告「unused dependency `tokio-cron-scheduler`」——但那是 **cargo 的 manifest lint，不是 rustc 的 lint**，**不走 `-- -D warnings`**，所以**退出码仍是 0**，**不挡门禁**。删它要动 `Cargo.toml` 与 `Cargo.lock`、触发整仓重编，**不在本切片范围** |
+| `stores/ip.ts` 的 `refreshPreview()` **缺请求序号保护** | 同仓的 `stores/prompt.ts`（`versionsSeq`）、`stores/feedback.ts`（`digestsSeq`）、`stores/material.ts`（`materialsSeq`）、`stores/ip.ts` 自己的 `select()`（`selectSeq`）都有，唯独预览这条没有。**后果**：保存或切人设时，`store.save()` 内部排的那次预览（带**旧**上下文）如果**后到**，会覆盖 `loadPromptContext()` 排的那次（带**新**上下文）——界面看上去正常，只是四段预览里的「约束」与「历史」是**旧的**，**没有任何报错**。**窗口**：`schedulePreview()` 是 300ms 防抖，两次读（`loadVersions` + `load`）加起来 **< 300ms** 时甲被乙清掉、没有竞态（常态）；**> 300ms** 才碰得到。修它要给 `refreshPreview` 加一个 `previewSeq`（只有最后一次响应能写 `preview`），要改 `src/stores/ip.ts`——本切片 Task 9 只许改三个 `.vue`，**不在本切片范围** |
 
 - [ ] **Step 6：写收尾报告**
 
