@@ -7843,7 +7843,7 @@ export const usePromptStore = defineStore('prompt', () => {
    *   这里跟的是 `publish.ts`：**不复位**。）
    *
    * **界面那套四档顺序**是 `loading` → `failed` → `!loaded` → 空。
-   * **Task 9 要在设置页加的两张卡（复盘摘要、提示词版本）就是这个顺序**，
+   * **设置页那两张卡（复盘摘要、提示词版本）就是这个顺序**，
    * **文案是**：`loading` 那一档「读取中」、
    * `failed` 那一档「读取失败」、
    * `!loaded` 那一档「正在读取…」、
@@ -7867,7 +7867,7 @@ export const usePromptStore = defineStore('prompt', () => {
    *
    * **「还没有版本」是第四档**（轮到它时 `loaded` 已经为真）。
    *
-   * **Task 9 做出来之后，那两张卡的状态行在四档前面还多一档**：
+   * **设置页那两张卡的状态行在四档前面还多一档**：
    * 「还没有选中人设」。
    *
    * **那一档是页面才知道的事**：有没有选中人设，store 不知道
@@ -7882,7 +7882,7 @@ export const usePromptStore = defineStore('prompt', () => {
    * **四档本身一个字都没改**（顺序与文案都一样），
    * 只是前面多了这一档。
    *
-   * **前瞻**：Task 9 那两张卡的 `!loaded` 档也必须是「正在读取…」——
+   * **设置页那两张卡的 `!loaded` 档也必须是「正在读取…」——
    * 换成「还没有版本」，`createVersion` 那里的结论当场翻案。
    *
    * （**新建版本把那次读作废时会破例**，见 `createVersion` 那一支。）
@@ -8123,7 +8123,7 @@ export const useFeedbackStore = defineStore('feedback', () => {
    *   这里跟的是 `publish.ts`：**不复位**。）
    *
    * **界面那套四档顺序**是 `loading` → `failed` → `!loaded` → 空。
-   * **Task 9 要在设置页加的两张卡（复盘摘要、提示词版本）就是这个顺序**，
+   * **设置页那两张卡（复盘摘要、提示词版本）就是这个顺序**，
    * **文案是**：`loading` 那一档「读取中」、
    * `failed` 那一档「读取失败」、
    * `!loaded` 那一档「正在读取…」、
@@ -8147,7 +8147,7 @@ export const useFeedbackStore = defineStore('feedback', () => {
    *
    * **「还没有复盘」是第四档**（轮到它时 `loaded` 已经为真）。
    *
-   * **Task 9 做出来之后，那两张卡的状态行在四档前面还多一档**：
+   * **设置页那两张卡的状态行在四档前面还多一档**：
    * 「还没有选中人设」。
    *
    * **那一档是页面才知道的事**：有没有选中人设，store 不知道
@@ -8162,7 +8162,7 @@ export const useFeedbackStore = defineStore('feedback', () => {
    * **四档本身一个字都没改**（顺序与文案都一样），
    * 只是前面多了这一档。
    *
-   * **前瞻**：Task 9 那两张卡的 `!loaded` 档也必须是「正在读取…」——
+   * **设置页那两张卡的 `!loaded` 档也必须是「正在读取…」——
    * 换成「还没有复盘」/「还没有版本」，
    * 下面「换人设」那一支的结论当场翻案。
    *
@@ -9963,6 +9963,13 @@ B1 的根子就是控制器派活时写的「界面显示的是「正在读取�
 - Modify: `src/pages/IpProfile.vue`
 - Modify: `src/pages/Studio.vue`
 
+> **本节的代码块是「规格审查通过后的第一轮形态」。**
+> 代码质量审查之后又改了 10 处（人设页的请求序号、预览卡五档、
+> 设置页的复盘确认与其它周期、「重新读取」连带重读、档位收口、
+> 在途保护、创作台的归属校验……）——
+> **最终形态逐字见 `## Task 9 第二轮整改：代码质量审查` 一节**，
+> 受影响的 Step 下面都有指引。
+
 **这一步是「看得见」的部分**：版本与复盘不是藏在库里，
 用户得能在界面上建、启用、看结论。
 
@@ -10027,6 +10034,9 @@ const feedbackStore = useFeedbackStore()
 ```
 
 **(b)** 加一个「把版本与反馈指令递给 ip store」的函数：
+
+（**代码质量整改轮又改过这一段**：加了页面本地的请求序号 `contextSeq`
+与两道写回前的检查——最终形态见 `## Task 9 第二轮整改` 的 ②。）
 
 ```ts
 /**
@@ -10098,6 +10108,10 @@ watch(() => store.draft.id, () => store.schedulePreview())
 草稿 id 变化时重排预览那条路径照旧。）
 
 **(f)** 在「提示词实时预览」那张卡的标题上写清楚**预览用的是哪个版本**：
+
+（**代码质量整改轮又改过这一段**：这里原来只按 `store.activeVersion` 显示，
+后来收成**五档**（读取中 / 读取失败 / 正在读取… / 生效版本：{版本号} / 生效版本：暂无），
+由 `versionHeader` 这个 computed 算——最终形态见 `## Task 9 第二轮整改` 的 ②。）
 
 把
 
@@ -10190,6 +10204,11 @@ const feedbackStore = useFeedbackStore()
 ```
 
 **(b)** 加「复盘摘要」那一块的脚本：
+
+（**代码质量整改轮又改过这一段**：复盘跑完补一句确认、
+新增「其它周期」列表、新增 `versionSaving` 在途保护、
+新增 `ipScopedState` 档位收口与 `loadIpScopedData` / `reloadAll`——
+最终形态见 `## Task 9 第二轮整改` 的 ③～⑥。）
 
 ```ts
 /**
@@ -10284,6 +10303,9 @@ const versionsOfCurrentIp = computed(() =>
 
 **(c)** `onMounted` 改成：
 
+（**代码质量整改轮又改过这一段**：现在走 `loadIpScopedData()`，
+与「重新读取」同一个入口——最终形态见 `## Task 9 第二轮整改` 的 ⑤。）
+
 ```ts
 onMounted(async () => {
   // **设置与密钥的读互不依赖**：并起来发，别串成两趟。
@@ -10299,6 +10321,10 @@ onMounted(async () => {
 ```
 
 **(d)** 模板：在「模型密钥」那块之后、`<n-text v-if="health">` 之前，插入两块。
+
+（**代码质量整改轮又改过这一段**：两张卡各补了「当前人设：xxx」、
+档位标签与失败时的重试提示，复盘卡下面补了「其它周期」列表——
+最终形态见 `## Task 9 第二轮整改` 的 ③、④、⑤、⑥。）
 
 ```html
     <n-divider style="margin: 16px 0" />
@@ -10354,6 +10380,10 @@ const promptStore = usePromptStore()
 ```
 
 **(b)** 加一个「版本号」的计算属性：
+
+（**代码质量整改轮又改过这一段**：加了归属校验
+（`viewedIpId` 不等于当前人设时按「无」处理）——
+最终形态见 `## Task 9 第二轮整改` 的 ⑦。）
 
 ```ts
 /**
@@ -10578,6 +10608,603 @@ const versionsOfCurrentIp = computed(() =>
 **另一条**：**共享状态**在单页应用里天然会串——
 展示之前必须问一句「**这份数据属于谁**」，
 归属凭据要能从 store 里读出来（这里是 `viewedIpId`）。
+
+---
+
+## Task 9 第二轮整改：代码质量审查
+
+**提交**：`5ace9d1`（实现）→ `17e6486`（一处文案订正）。
+
+**这一轮是代码质量审查**（规格审查在上一轮已经 ✅ 通过，零问题）。
+审查者给出 **1 条必须改 + 4 条建议改**；
+控制器逐条复核后派实现者做了 **10 处**改动——
+**不是照抄审查意见**：有几条是控制器复核时发现「审查者说得不准 / 没说全」，补上去的。
+
+**这一轮改的全是「界面上的话怎么说准」，不是「功能对不对」**——
+所以下面每一段都只列**最终形态的代码**（逐字来自仓库），
+外加**为什么必须这样写**。
+
+### ① 必须改的那一条：读失败与「压根没有」在界面上长成同一件事
+
+**审查者说**：两个 store 的 `loadVersions` / `load` 在**读失败**与**被别的请求顶掉**时
+**都返回 `null`**——返回值本身分不清这两种情况；
+而人设页**无条件**把它写回 store，于是「读失败」在界面上
+和「这个人设压根没有生效版本」长得**一模一样**。
+
+**复核结论：成立**。但**修的位置不是「不写回」**——
+写回 `null` 本身**是对的**：旧上下文属于**上一个人设**，留着就是串。
+真正缺的是**界面那一档**：它必须按 store 暴露出来的 `failed` 说「读取失败」，
+不许说「暂无」（说「暂无」是在断言「从来没有过生效版本」——
+用户会以为版本丢了）。
+
+**落地**：见 ②（预览卡头部收成五档）。
+
+### ② 人设页：页面本地请求序号 + 预览卡头部五档
+
+**为什么要有页面本地的序号**：store 里的序号守的是
+「**store 内部**的后一次读顶掉前一次读」；
+而人设页连着发**两个**请求（版本 + 复盘），用户快速切人设 A → B 时，
+**A 那次读若后到**，会把 B 的上下文覆盖成 A 的（或 `(null, null)`）——
+界面**不报错**，也不会自愈（预览里的「[约束]」「[历史]」悄悄退回默认）。
+**store 的序号挡不住这一种**，所以页面自己再排一次。
+
+```ts
+/**
+ * **读取上下文时的在途序号**（页面本地）。
+ *
+ * 只有**最后一次**读取允许把结果写回 `ip` store。
+ * 理由见 `loadPromptContext` 的注释——
+ * store 里的序号守不住「自己那次晚到」这一种。
+ */
+let contextSeq = 0
+```
+
+```ts
+/**
+ * 把「生效版本」与「最近一条复盘的指令」递给 `ip` store。
+ *
+ * **预览要用它们**：`[约束]` 段用版本的字数区间与结构，
+ * `[历史]` 段用版本的指令与复盘的指令。
+ *
+ * **用返回值，不要回头读 store 上的字段**：
+ * `await` 之后、读字段之前，别的页面的请求可能刚好落地——
+ * 那时 store 上的版本已经是**另一个人设**的了。
+ * 返回值的口径是「**我这次要的**」，与共享状态无关。
+ *
+ * **页面自己的请求序号**（`contextSeq`）：
+ * 上面的返回值只挡得住「**store 上别人的字段**」，
+ * 挡不住「**我自己那次读晚到了**」——
+ * 用户快速切人设 A → B 时，A 那次读若后到，
+ * 会把 B 的上下文覆盖成 A 的（或 `(null, null)`），
+ * 界面**不报错**，也不会自愈（预览里的「[约束]」「[历史]」
+ * 悄悄退回默认）。所以这里还要自己排一次序号。
+ */
+async function loadPromptContext() {
+  const ipId = store.draft.id
+  // **序号先取**：哪怕这次没有 id（新建草稿），
+  // 也要把**上一次**那次读作废掉——否则它晚到时会把
+  // 新草稿的上下文写成旧人设的。
+  const seq = ++contextSeq
+  if (!ipId) {
+    store.setPromptContext(null, null)
+    return
+  }
+  const [version, directives] = await Promise.all([
+    promptStore.loadVersions(ipId),
+    feedbackStore.load(ipId),
+  ])
+  // **两道检查，缺一不可**：
+  // 1. `seq !== contextSeq`——**我自己那次晚到了**：
+  //    用户已经切到别的人设，后一次读已经在飞。
+  //    store 里的 `seq` 守卫挡不住这一条：它守的是
+  //    「store 内部的后一次读顶掉前一次读」，
+  //    而这里前后两次读**打的是同一个人设**，store 那边都算数。
+  if (seq !== contextSeq) return
+  // 2. `store.draft.id !== ipId`——**人设已经变了**
+  //    （草稿被换掉，而那次换没有带新的读取）。
+  if (store.draft.id !== ipId) return
+  // **读失败与被顶掉是两回事**：
+  // 两个 store 的 `loadVersions` / `load` 在「读失败」与
+  // 「被别的请求顶掉」时都返回 `null`——
+  // 但**失败**是 store 暴露出来的（`promptStore.failed` /
+  // `feedbackStore.failed`），**被顶掉**不是。
+  // 所以**返回值本身说不清**是哪一种。
+  //
+  // **失败时照样清空上下文**（写回的就是 `null`）：
+  // 旧上下文属于**上一个人设**，留着就是串。
+  // 界面那一档不在这里管——`versionHeader` 按 store 的 `failed`
+  // 显示「读取失败」，**不对用户说「暂无」**。
+  //
+  // **`failed` 为假而返回值是 `null`**：要么这个人设
+  // **确实没有生效版本**（正常状态），要么这次读被顶掉了——
+  // 两种情况写回 `null` 都是对的。
+  store.setPromptContext(version, directives)
+  // **重排一次预览**：版本变了，预览的四段也要跟着变。
+  store.schedulePreview()
+}
+```
+
+**预览卡头部的五档**（与设置页那两张卡**同一个口径**）：
+
+```ts
+/**
+ * 预览卡头部那一行（**五档**）。
+ *
+ * **档位与文案照设置页那两张卡的口径**
+ * （`src/pages/Settings.vue` 的 `ipScopedState`）：
+ * 读取中 / 读取失败 / 正在读取… / 生效版本：{版本号} / 生效版本：暂无。
+ *
+ * **为什么不加「还没有选中人设」那一档**：那一档是**页面级**的
+ * （有没有选中人设 store 不知道），而预览卡只出现在
+ * 正在编辑的某个人设的表单里——**新建草稿**（`draft.id` 为 0）
+ * 另算一档（那时压根没有读可发）。
+ */
+const versionHeader = computed<{ kind: 'tag' | 'text'; text: string; type?: 'warning' }>(() => {
+  const draftId = store.draft.id
+  // **新建草稿还没有 id**：没有读可发，也没有生效版本可显示。
+  if (!draftId) return { kind: 'text', text: '生效版本：暂无' }
+  // **归属校验**：版本是每个人设各自的空间，归属凭据是 `viewedIpId`。
+  // store 上的那份状态**不是**这个草稿的，就不许拿它当答案
+  // （切人设时那一下，旧人设的版本会挂在新人设的表单上）。
+  if (promptStore.viewedIpId !== draftId) return { kind: 'text', text: '生效版本：暂无' }
+  if (promptStore.loading) return { kind: 'text', text: '读取中' }
+  // **读失败不许说「暂无」**：库里其实可能有版本，
+  // 说「暂无」是在断言「从来没有过生效版本」——用户会误以为版本丢了。
+  if (promptStore.failed) return { kind: 'tag', text: '读取失败', type: 'warning' }
+  if (!promptStore.loaded) return { kind: 'text', text: '正在读取…' }
+  if (store.activeVersion) {
+    return { kind: 'text', text: `生效版本：${store.activeVersion.version}` }
+  }
+  return { kind: 'text', text: '生效版本：暂无' }
+})
+```
+
+```html
+    <n-card title="提示词实时预览（四段）" :bordered="false">
+      <template #header-extra>
+        <!--
+          **五档**：读取中 / 读取失败 / 正在读取… / 生效版本：{版本号} / 生效版本：暂无。
+          （口径见 `versionHeader` 的注释。）
+          「读取失败」那一档**不说「暂无」**——库里其实可能有版本，
+          而这一页没有刷新按钮，所以也不许诺一个不存在的按钮。
+        -->
+        <n-tag
+          v-if="versionHeader.kind === 'tag'"
+          :type="versionHeader.type ?? 'default'"
+          size="small"
+        >
+          {{ versionHeader.text }}
+        </n-tag>
+        <n-text v-else depth="3" style="font-size: 12px">{{ versionHeader.text }}</n-text>
+      </template>
+```
+
+### ③ 设置页：复盘跑完要给一句确认；旧周期也要看得见
+
+**审查者说**：用户填一个**旧周期**跑复盘时，
+新跑出来的那条**排在后面**（`latest` = `digests[0]` = 周期最新那条）——
+**复盘真跑了、额度也真扣了，而卡片一个字都没变**。
+用户只当白扣了一次额度。
+
+**落地**：① 跑完给一句确认；② 把**其它周期**列出来（只列周期文本，不展开摘要）。
+
+```ts
+/** 跑一次复盘。 */
+async function onBuildDigest() {
+  const ipId = ipStore.currentId
+  if (!ipId) {
+    toastError('先在「人设配置」里选中一个人设')
+    return
+  }
+  // **转圈状态用 store 上的 `building`**：页面不再自己维护一份。
+  // 两份状态迟早会有一份是旧的——按钮还在转圈，而请求早就结束了。
+  const ok = await feedbackStore.build(ipId, digestPeriod.value.trim() || null)
+  // **成功要给一句确认**：复盘**每次都要过一次日额度闸门**，
+  // 而界面上「卡片一个字都没变」——用户填一个**旧周期**跑复盘时
+  // 尤其如此（`latest` 是周期最新那条，新复盘排在后面）。
+  // 不说话的话，用户只当白扣了一次额度。
+  //
+  // **失败不用自己弹**：`withToast` 已经弹过错误了。
+  //
+  // **这句是中性提示**，不带冒号。
+  if (ok) toastSuccess('复盘摘要已生成')
+}
+```
+
+```ts
+/**
+ * 当前人设名下的**其它周期**（不含卡片上正展示的那一条）。
+ *
+ * **为什么要列出来**：卡片上展示的是 `latest`（= `digests[0]`，
+ * 后端按 `period DESC` 排的**周期最新**那条）。
+ * 用户填一个**旧周期**跑复盘时，新复盘排在后面——
+ * 复盘真跑了、额度也真扣了，而**卡片一个字都没变**。
+ * 把其它周期列出来，用户才看得见「刚才那条存在哪儿」。
+ *
+ * **归属校验一个字都不能少**（理由同 `digestOfCurrentIp`）：
+ * `viewedIpId` 不是当前人设时，这份列表**不是**他的。
+ */
+const otherDigests = computed(() =>
+  ipStore.currentId != null && feedbackStore.viewedIpId === ipStore.currentId
+    ? feedbackStore.digests.slice(1)
+    : [],
+)
+```
+
+```html
+      <!--
+        **其它周期**：卡片上展示的是**周期最新**的那一条
+        （`latest` = `digests[0]`，后端按 `period DESC` 排）。
+        用户填一个**旧周期**跑复盘时，新跑出来的那条排在后面——
+        复盘真跑了、额度也真扣了，而卡片一个字都没变。
+        把其它周期列出来，用户才看得见「刚才那条存在哪儿」。
+        （**只列周期文本**，不展开摘要。）
+      -->
+      <n-space v-if="otherDigests.length" vertical size="small">
+        <n-text depth="3" style="font-size: 12px">其它周期</n-text>
+        <n-text v-for="d in otherDigests" :key="d.id" depth="3" style="font-size: 12px">
+          {{ d.period }}
+        </n-text>
+      </n-space>
+```
+
+### ④ 设置页：「重新读取」要把按人设的那两份也重读；读失败要给重试入口
+
+**审查者说**：设置卡右上角那个「重新读取」原本**只重读后端配置**，
+而版本与复盘挂在下面那两张卡上——那两张卡读失败时，
+用户**没有别的入口**，只能整个页面刷新。
+
+**落地**：① 「重新读取」连带重读；② 失败那一档旁边补一句重试提示。
+
+```ts
+/**
+ * 读**按人设分**的那两份数据（提示词版本、复盘摘要）。
+ *
+ * **没有选中人设就不读**：这两份数据都是**按人设**分的，
+ * 没有选中就不知道该读谁的——发了也是读别人家的。
+ * （那一档在界面上是「还没有选中人设」，
+ * 详见 `src/stores/prompt.ts` 的 `loaded` 注释里「为什么必须有那一档」。）
+ *
+ * **`onMounted` 与「重新读取」都走这里**。
+ */
+async function loadIpScopedData() {
+  const ipId = ipStore.currentId
+  if (!ipId) return
+  await Promise.all([promptStore.loadVersions(ipId), feedbackStore.load(ipId)])
+}
+
+/**
+ * 「重新读取」：**后端配置**与**按人设的那两份**一起重读。
+ *
+ * **为什么把按人设的那两份也带上**：设置卡右上角这个按钮
+ * 原本只重读后端配置，而版本与复盘挂在下面那两张卡上——
+ * 那两张卡读失败时，用户**没有别的入口**，只能整个页面刷新。
+ */
+async function reloadAll() {
+  await Promise.all([load(), loadIpScopedData()])
+}
+```
+
+```html
+        <n-button size="small" @click="reloadAll">重新读取</n-button>
+```
+
+```ts
+  if (failed) {
+    return {
+      kind: 'tag',
+      text: '读取失败',
+      type: 'warning',
+      // **失败那一档要告诉用户怎么重试**：光挂一个标签，
+      // 用户没法重试——那两张卡上都没有刷新按钮，
+      // 入口是**页面右上角**那个「重新读取」。
+      // （**别把这一句塞进标签里**：标签会被撑成好长一串。）
+      hint: '点页面右上角的「重新读取」重试',
+    }
+  }
+```
+
+### ⑤ 设置页：两张卡的状态档收口成**同一个**页面内函数
+
+**审查者说**：两个 store 的档位语义**必须完全一致**，
+手抄两份迟早漂（顺序或文案差一个字，界面就开始说错话）。
+
+**落地**：抽成 `ipScopedState`（五档，**顺序与文案一个字没动**），
+两张卡各调一次。
+
+```ts
+/**
+ * 两张卡共用的**状态档**（五档）。
+ *
+ * **档位顺序一个字都不能改**：
+ * 「还没有选中人设」→ 读取中（`loading`）→ 读取失败（`failed`）
+ * → 正在读取…（`!loaded`）→ 空。
+ * 顺序背后的理由写在 `src/stores/prompt.ts` 与
+ * `src/stores/feedback.ts` 的 `loaded` 注释里——**别在这里另讲一套**。
+ *
+ * **为什么抽成函数**：两个 store 的档位语义**必须完全一致**，
+ * 手抄两份迟早漂（顺序或文案差一个字，界面就开始说错话）。
+ *
+ * **「还没有选中人设」是页面级的那一档**：有没有选中人设
+ * store 不知道（人设的选中状态住在 `src/stores/ip.ts` 里）。
+ *
+ * @param loading    store 正在读
+ * @param failed     上一次读失败
+ * @param loaded     这个 store 问过了（成功、失败、被顶掉都算）
+ * @param hasData    归属校验之后**有没有**数据
+ * @param emptyText  没有数据那一档的文案
+ */
+function ipScopedState(
+  loading: boolean,
+  failed: boolean,
+  loaded: boolean,
+  hasData: boolean,
+  emptyText: string,
+): ScopedState {
+  if (!ipStore.currentId) return { kind: 'text', text: '还没有选中人设' }
+  if (loading) return { kind: 'text', text: '读取中' }
+  if (failed) {
+    return {
+      kind: 'tag',
+      text: '读取失败',
+      type: 'warning',
+      // **失败那一档要告诉用户怎么重试**：光挂一个标签，
+      // 用户没法重试——那两张卡上都没有刷新按钮，
+      // 入口是**页面右上角**那个「重新读取」。
+      // （**别把这一句塞进标签里**：标签会被撑成好长一串。）
+      hint: '点页面右上角的「重新读取」重试',
+    }
+  }
+  if (!loaded) return { kind: 'text', text: '正在读取…' }
+  // **有数据就不说话**：最后一档是「还没有…」，
+  // 有数据时说它就是**假话**。文本给空串，模板据此不渲染。
+  if (hasData) return { kind: 'text', text: '' }
+  return { kind: 'text', text: emptyText }
+}
+
+/** 两张卡的状态档（形状见 `ipScopedState`）。 */
+type ScopedState = {
+  /** `tag` 渲染成标签，`text` 渲染成灰色小字。 */
+  kind: 'tag' | 'text'
+  /** 这一档的文案（空串 = 什么都不说）。 */
+  text: string
+  /** 标签的颜色（只有 `tag` 那一档用得上）。 */
+  type?: 'warning'
+  /** 标签旁边的小字（告诉用户怎么重试）。 */
+  hint?: string
+}
+
+/** 复盘摘要那张卡的状态档。 */
+const digestState = computed(() =>
+  ipScopedState(
+    feedbackStore.loading,
+    feedbackStore.failed,
+    feedbackStore.loaded,
+    digestOfCurrentIp.value != null,
+    '还没有复盘',
+  ),
+)
+
+/** 提示词版本那张卡的状态档。 */
+const versionState = computed(() =>
+  ipScopedState(
+    promptStore.loading,
+    promptStore.failed,
+    promptStore.loaded,
+    versionsOfCurrentIp.value.length > 0,
+    '还没有版本',
+  ),
+)
+```
+
+**两张卡还各补了一句「当前人设：xxx」**——
+界面上原来**没有任何东西说这两张卡属于谁**：
+
+```ts
+/**
+ * **当前人设的名字**（界面上指认「这是哪个人设的数据」）。
+ *
+ * **从 `ipStore.ips` 里找，不动 store 的契约**：那份列表是现成的
+ * （`loadIps()` 读回来的），当前人设的名字就在里面。
+ * 找不到就当没有——**不拿「未知」当「有名字」**。
+ */
+const currentIpName = computed(() => {
+  const id = ipStore.currentId
+  if (id == null) return null
+  return ipStore.ips.find((p) => p.id === id)?.name ?? null
+})
+```
+
+**两张卡的标题栏**（档位标签 + 「当前人设」 + 重试提示）：
+
+```html
+      <n-space align="center">
+        <n-text strong>复盘摘要</n-text>
+        <!--
+          **指认一下这是谁的数据**：用户有多个人设时，
+          界面上原来没有任何东西说这两张卡属于谁。
+        -->
+        <n-text v-if="currentIpName" depth="3" style="font-size: 12px">
+          当前人设：{{ currentIpName }}
+        </n-text>
+        <!--
+          **五档**（`digestState`）：档位顺序与文案见 `ipScopedState` 的注释。
+          「读取失败」那一档**旁边补一句小字**告诉用户怎么重试——
+          那两张卡上都没有刷新按钮，入口是**页面右上角**那个「重新读取」。
+        -->
+        <n-tag
+          v-if="digestState.kind === 'tag'"
+          :type="digestState.type ?? 'default'"
+          size="small"
+        >{{ digestState.text }}</n-tag>
+        <n-text v-else-if="digestState.text" depth="3" style="font-size: 12px">
+          {{ digestState.text }}
+        </n-text>
+        <n-text v-if="digestState.hint" depth="3" style="font-size: 12px">
+          {{ digestState.hint }}
+        </n-text>
+      </n-space>
+```
+
+```html
+      <n-space align="center">
+        <n-text strong>提示词版本</n-text>
+        <!-- **同样指认一下这是谁的数据**（理由同上面那张卡）。 -->
+        <n-text v-if="currentIpName" depth="3" style="font-size: 12px">
+          当前人设：{{ currentIpName }}
+        </n-text>
+        <!-- **五档**（`versionState`）：口径与 `digestState` 完全一致。 -->
+        <n-tag
+          v-if="versionState.kind === 'tag'"
+          :type="versionState.type ?? 'default'"
+          size="small"
+        >{{ versionState.text }}</n-tag>
+        <n-text v-else-if="versionState.text" depth="3" style="font-size: 12px">
+          {{ versionState.text }}
+        </n-text>
+        <n-text v-if="versionState.hint" depth="3" style="font-size: 12px">
+          {{ versionState.hint }}
+        </n-text>
+      </n-space>
+```
+
+**`onMounted` 也改成走 `loadIpScopedData`**（与「重新读取」同一个入口）：
+
+```ts
+onMounted(async () => {
+  // **设置与密钥的读互不依赖**：并起来发，别串成两趟。
+  await Promise.all([load(), loadKeyState()])
+  // **要有人设被选中**：版本与复盘都是**按人设**分的，
+  // 没有选中就不知道该列谁的。
+  await ipStore.loadIps()
+  await ipStore.ensureSelected()
+  await loadIpScopedData()
+})
+```
+
+### ⑥ 设置页：新建版本 / 启用版本要挡连点
+
+**审查者说**：这两个动作**都是写操作**，而它们的请求**不是幂等的**——
+版本名是 `v{count+1}` 算出来的（非原子），
+连点两下**可能真的建出两条**，而两条还可能撞名。
+「生成复盘」有 store 上的 `building` 挡着，这两个没有。
+
+**落地**：页面自己维护一份 `versionSaving`（**不改 store 的对外契约**），
+按钮转圈 + 禁用。
+
+```ts
+/**
+ * **正在新建或启用版本**（在途保护）。
+ *
+ * **为什么页面自己维护这一份**：这两个动作**都是写操作**，
+ * 而它们的请求**不是幂等的**——版本名是 `v{count+1}` 算出来的，
+ * 非原子：连点两下**可能真的建出两条**，而两条还可能撞名。
+ * 「生成复盘」有 store 上的 `building` 挡着，这两个没有。
+ *
+ * **不改 store 的对外契约**：这里只是页面上的在途标记，
+ * store 那边不用多一个字段。
+ */
+const versionSaving = ref(false)
+```
+
+```html
+          <!--
+            **在途保护**：`versionSaving` 期间按钮转圈并禁用——
+            连点「新建版本」会**真的建出两条**，而版本名是
+            `v{count+1}` 算出来的（非原子），两条还可能撞名。
+          -->
+          <n-button
+            type="primary"
+            :loading="versionSaving"
+            :disabled="versionSaving"
+            @click="onCreateVersion"
+          >新建版本</n-button>
+```
+
+```html
+          <!-- **在途保护**：同「新建版本」（`versionSaving`）。 -->
+          <n-button
+            v-if="!v.isActive"
+            size="small"
+            :loading="versionSaving"
+            :disabled="versionSaving"
+            @click="onActivateVersion(v.id)"
+          >启用这个版本</n-button>
+```
+
+### ⑦ 创作台：版本标签要加归属校验
+
+**审查者说**：版本列表住在**共享的** store 里，它属于**最后一次读的那个人设**
+（`viewedIpId`）——别人读过的列表会顶掉当前人设的那份。
+拿它当答案就是**串人设**。
+
+```ts
+/**
+ * 当前这篇文章用的是哪个提示词版本（**只显示版本名**）。
+ *
+ * **`null` = 当时没有生效版本**：那篇文章是**没有版本**的时候生成的，
+ * 显示成「无」比显示成空标签更清楚。
+ *
+ * **找不到就显示 `#id`**：版本列表没加载出来时（用户直接进了创作台）
+ * 至少还能看出是哪一条，而不是一片空白。
+ *
+ * **归属校验（现在要这一层）**：版本列表住在**共享的** store 里，
+ * 它属于**最后一次读的那个人设**（`viewedIpId`）——
+ * 别人读过的列表会顶掉当前人设的那份。
+ * 归属凭据就是 `viewedIpId`：它不等于当前人设时，
+ * 手上那份列表**不是**这篇文章所在人设的，
+ * 拿它当答案就是串人设 ⇒ 那一档按「没有生效版本」处理。
+ */
+const promptVersionLabel = computed(() => {
+  const id = art.current?.promptId
+  if (!id) return '无'
+  if (promptStore.viewedIpId !== ipId.value) return '无'
+  return promptStore.versions.find((v) => v.id === id)?.version ?? `#${id}`
+})
+```
+
+### ⑧ 两个 store 的注释改成现在时（**纯注释，零运行时改动**）
+
+`src/stores/prompt.ts` / `src/stores/feedback.ts` 的注释里
+还留着「**Task 9 要在设置页加的两张卡……**」「**Task 9 做出来之后……**」
+和「**前瞻**：……」——**Task 9 已经做出来了**，那些句子是**过期的话**。
+改成现在时（「设置页那两张卡……」「做完之后……」）。
+
+**这两个文件是 `Create:` 块**，改完注释后跑一次
+`python tools/sync_plan_code.py <plan>`（写模式）把计划里的块重同步，
+`--check` 必须退出码 **0**。
+
+### 没让改的一条（理由留档，免得又被提出来）
+
+- **创作台进页面时重拉一次版本列表**：审查者把这条列成「可选项」。
+  **本轮不做**——创作台已经有 `watch(() => ipId.value, …, { immediate: true })`
+  在切人设时读版本列表；**直接进创作台**时列表为空，标签退化成「#12」，
+  但**那一档本来就是「读不出来就显示 `#id`」的既定口径**，不是错。
+  真要改就是**多发一次请求**，而收益只是把「#12」变成「v2」。
+
+### 这一轮的教训
+
+**「返回值是 `null`」不等于「没有数据」**——
+共享 store 的读接口有**三种**都给 `null` 的情形
+（失败 / 被顶掉 / 本来就没有），
+**返回值本身分不清**，只有 store 暴露出来的 `failed` 能分。
+**所以「读失败」那一档只能由 `failed` 驱动**，
+而「写回 `null`」这件事**是对的**（旧上下文属于上一个人设）。
+
+**另一条**：**页面自己维护的那一份在途状态是有必要的**——
+`building` 挡得住「生成复盘」，因为它幂等；
+「新建版本」**不幂等**（`v{count+1}` 非原子），
+连点会**真的建出两条**。**幂等与否**决定要不要挡。
+
+### 门禁
+
+| 门禁 | 结果 |
+|---|---|
+| `pnpm exec vue-tsc --noEmit` | 退出码 **0** |
+| `pnpm exec vitest run` | **19 个文件 / 315 条全过** |
+| `python tools/sync_plan_code.py <plan> --check` | 退出码 **0** |
+
+**Rust 侧这一轮零改动**（改的全是前端），所以 Rust 门禁沿用 Task 9 之前的结论。
 
 ---
 
