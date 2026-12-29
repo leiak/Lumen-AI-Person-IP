@@ -64,10 +64,18 @@ const ipId = computed(() => ip.currentId)
  *
  * **找不到就显示 `#id`**：版本列表没加载出来时（用户直接进了创作台）
  * 至少还能看出是哪一条，而不是一片空白。
+ *
+ * **归属校验（现在要这一层）**：版本列表住在**共享的** store 里，
+ * 它属于**最后一次读的那个人设**（`viewedIpId`）——
+ * 别人读过的列表会顶掉当前人设的那份。
+ * 归属凭据就是 `viewedIpId`：它不等于当前人设时，
+ * 手上那份列表**不是**这篇文章所在人设的，
+ * 拿它当答案就是串人设 ⇒ 那一档按「没有生效版本」处理。
  */
 const promptVersionLabel = computed(() => {
   const id = art.current?.promptId
   if (!id) return '无'
+  if (promptStore.viewedIpId !== ipId.value) return '无'
   return promptStore.versions.find((v) => v.id === id)?.version ?? `#${id}`
 })
 /** 创作台只看前 20 条素材，够用又不至于把左栏撑爆。 */

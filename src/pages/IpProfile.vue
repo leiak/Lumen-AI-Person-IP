@@ -12,6 +12,15 @@ const store = useIpStore()
 const promptStore = usePromptStore()
 const feedbackStore = useFeedbackStore()
 
+/**
+ * **读取上下文时的在途序号**（页面本地）。
+ *
+ * 只有**最后一次**读取允许把结果写回 `ip` store。
+ * 理由见 `loadPromptContext` 的注释——
+ * store 里的序号守不住「自己那次晚到」这一种。
+ */
+let contextSeq = 0
+
 /** 人设下拉项。 */
 const options = computed(() =>
   store.ips.map((p) => ({ label: p.name || `未命名 #${p.id}`, value: p.id })),
@@ -59,9 +68,21 @@ function onFieldInput(f: Field, value: string) {
  * `await` 之后、读字段之前，别的页面的请求可能刚好落地——
  * 那时 store 上的版本已经是**另一个人设**的了。
  * 返回值的口径是「**我这次要的**」，与共享状态无关。
+ *
+ * **页面自己的请求序号**（`contextSeq`）：
+ * 上面的返回值只挡得住「**store 上别人的字段**」，
+ * 挡不住「**我自己那次读晚到了**」——
+ * 用户快速切人设 A → B 时，A 那次读若后到，
+ * 会把 B 的上下文覆盖成 A 的（或 `(null, null)`），
+ * 界面**不报错**，也不会自愈（预览里的「[约束]」「[历史]」
+ * 悄悄退回默认）。所以这里还要自己排一次序号。
  */
 async function loadPromptContext() {
   const ipId = store.draft.id
+  // **序号先取**：哪怕这次没有 id（新建草稿），
+  // 也要把**上一次**那次读作废掉——否则它晚到时会把
+  // 新草稿的上下文写成旧人设的。
+  const seq = ++contextSeq
   if (!ipId) {
     store.setPromptContext(null, null)
     return
@@ -70,10 +91,66 @@ async function loadPromptContext() {
     promptStore.loadVersions(ipId),
     feedbackStore.load(ipId),
   ])
+  // **两道检查，缺一不可**：
+  // 1. `seq !== contextSeq`——**我自己那次晚到了**：
+  //    用户已经切到别的人设，后一次读已经在飞。
+  //    store 里的 `seq` 守卫挡不住这一条：它守的是
+  //    「store 内部的后一次读顶掉前一次读」，
+  //    而这里前后两次读**打的是同一个人设**，store 那边都算数。
+  if (seq !== contextSeq) return
+  // 2. `store.draft.id !== ipId`——**人设已经变了**
+  //    （草稿被换掉，而那次换没有带新的读取）。
+  if (store.draft.id !== ipId) return
+  // **读失败与被顶掉是两回事**：
+  // 两个 store 的 `loadVersions` / `load` 在「读失败」与
+  // 「被别的请求顶掉」时都返回 `null`——
+  // 但**失败**是 store 暴露出来的（`promptStore.failed` /
+  // `feedbackStore.failed`），**被顶掉**不是。
+  // 所以**返回值本身说不清**是哪一种。
+  //
+  // **失败时照样清空上下文**（写回的就是 `null`）：
+  // 旧上下文属于**上一个人设**，留着就是串。
+  // 界面那一档不在这里管——`versionHeader` 按 store 的 `failed`
+  // 显示「读取失败」，**不对用户说「暂无」**。
+  //
+  // **`failed` 为假而返回值是 `null`**：要么这个人设
+  // **确实没有生效版本**（正常状态），要么这次读被顶掉了——
+  // 两种情况写回 `null` 都是对的。
   store.setPromptContext(version, directives)
   // **重排一次预览**：版本变了，预览的四段也要跟着变。
   store.schedulePreview()
 }
+
+/**
+ * 预览卡头部那一行（**五档**）。
+ *
+ * **档位与文案照设置页那两张卡的口径**
+ * （`src/pages/Settings.vue` 的 `ipScopedState`）：
+ * 读取中 / 读取失败 / 正在读取… / 生效版本：{版本号} / 生效版本：暂无。
+ *
+ * **为什么不加「还没有选中人设」那一档**：那一档是**页面级**的
+ * （有没有选中人设 store 不知道），而预览卡只出现在
+ * 正在编辑的某个人设的表单里——**新建草稿**（`draft.id` 为 0）
+ * 另算一档（那时压根没有读可发）。
+ */
+const versionHeader = computed<{ kind: 'tag' | 'text'; text: string; type?: 'warning' }>(() => {
+  const draftId = store.draft.id
+  // **新建草稿还没有 id**：没有读可发，也没有生效版本可显示。
+  if (!draftId) return { kind: 'text', text: '生效版本：暂无' }
+  // **归属校验**：版本是每个人设各自的空间，归属凭据是 `viewedIpId`。
+  // store 上的那份状态**不是**这个草稿的，就不许拿它当答案
+  // （切人设时那一下，旧人设的版本会挂在新人设的表单上）。
+  if (promptStore.viewedIpId !== draftId) return { kind: 'text', text: '生效版本：暂无' }
+  if (promptStore.loading) return { kind: 'text', text: '读取中' }
+  // **读失败不许说「暂无」**：库里其实可能有版本，
+  // 说「暂无」是在断言「从来没有过生效版本」——用户会误以为版本丢了。
+  if (promptStore.failed) return { kind: 'tag', text: '读取失败', type: 'warning' }
+  if (!promptStore.loaded) return { kind: 'text', text: '正在读取…' }
+  if (store.activeVersion) {
+    return { kind: 'text', text: `生效版本：${store.activeVersion.version}` }
+  }
+  return { kind: 'text', text: '生效版本：暂无' }
+})
 
 /**
  * NSelect 的 `update:value` 回调签名是 `(value: string | number | null, option: SelectOption | null) => void`。
@@ -196,10 +273,20 @@ onUnmounted(() => store.cancelPreview())
 
     <n-card title="提示词实时预览（四段）" :bordered="false">
       <template #header-extra>
-        <n-text v-if="store.activeVersion" depth="3" style="font-size: 12px">
-          生效版本：{{ store.activeVersion.version }}
-        </n-text>
-        <n-text v-else depth="3" style="font-size: 12px">生效版本：暂无</n-text>
+        <!--
+          **五档**：读取中 / 读取失败 / 正在读取… / 生效版本：{版本号} / 生效版本：暂无。
+          （口径见 `versionHeader` 的注释。）
+          「读取失败」那一档**不说「暂无」**——库里其实可能有版本，
+          而这一页没有刷新按钮，所以也不许诺一个不存在的按钮。
+        -->
+        <n-tag
+          v-if="versionHeader.kind === 'tag'"
+          :type="versionHeader.type ?? 'default'"
+          size="small"
+        >
+          {{ versionHeader.text }}
+        </n-tag>
+        <n-text v-else depth="3" style="font-size: 12px">{{ versionHeader.text }}</n-text>
       </template>
       <n-spin :show="!store.preview">
         <n-space v-if="store.preview" vertical size="medium">

@@ -123,7 +123,16 @@ async function onBuildDigest() {
   }
   // **转圈状态用 store 上的 `building`**：页面不再自己维护一份。
   // 两份状态迟早会有一份是旧的——按钮还在转圈，而请求早就结束了。
-  await feedbackStore.build(ipId, digestPeriod.value.trim() || null)
+  const ok = await feedbackStore.build(ipId, digestPeriod.value.trim() || null)
+  // **成功要给一句确认**：复盘**每次都要过一次日额度闸门**，
+  // 而界面上「卡片一个字都没变」——用户填一个**旧周期**跑复盘时
+  // 尤其如此（`latest` 是周期最新那条，新复盘排在后面）。
+  // 不说话的话，用户只当白扣了一次额度。
+  //
+  // **失败不用自己弹**：`withToast` 已经弹过错误了。
+  //
+  // **这句是中性提示**，不带冒号。
+  if (ok) toastSuccess('复盘摘要已生成')
 }
 
 /** 新建一个提示词版本。 */
@@ -137,6 +146,18 @@ const versionBody = ref('')
 const versionWordRange = ref('')
 /** 新建版本的参数（结构模板）。空 = 用默认的。 */
 const versionStructure = ref('')
+/**
+ * **正在新建或启用版本**（在途保护）。
+ *
+ * **为什么页面自己维护这一份**：这两个动作**都是写操作**，
+ * 而它们的请求**不是幂等的**——版本名是 `v{count+1}` 算出来的，
+ * 非原子：连点两下**可能真的建出两条**，而两条还可能撞名。
+ * 「生成复盘」有 store 上的 `building` 挡着，这两个没有。
+ *
+ * **不改 store 的对外契约**：这里只是页面上的在途标记，
+ * store 那边不用多一个字段。
+ */
+const versionSaving = ref(false)
 
 /** 新建一个提示词版本（**不自动启用**）。 */
 async function onCreateVersion() {
@@ -145,28 +166,38 @@ async function onCreateVersion() {
     toastError('先在「人设配置」里选中一个人设')
     return
   }
-  // **参数拼成 JSON 文本**：后端认的是一个 JSON 对象，
-  // 两个字段都没填就不给 `spec`（后端会当成「用默认的」）。
-  const spec: Record<string, string> = {}
-  if (versionWordRange.value.trim()) spec.wordRange = versionWordRange.value.trim()
-  if (versionStructure.value.trim()) spec.structure = versionStructure.value.trim()
-  const ok = await promptStore.createVersion(
-    ipId,
-    versionBody.value,
-    Object.keys(spec).length > 0 ? JSON.stringify(spec) : null,
-  )
-  if (!ok) return
-  versionBody.value = ''
-  versionWordRange.value = ''
-  versionStructure.value = ''
-  toastSuccess('提示词版本已新建，启用后才会生效')
+  versionSaving.value = true
+  try {
+    // **参数拼成 JSON 文本**：后端认的是一个 JSON 对象，
+    // 两个字段都没填就不给 `spec`（后端会当成「用默认的」）。
+    const spec: Record<string, string> = {}
+    if (versionWordRange.value.trim()) spec.wordRange = versionWordRange.value.trim()
+    if (versionStructure.value.trim()) spec.structure = versionStructure.value.trim()
+    const ok = await promptStore.createVersion(
+      ipId,
+      versionBody.value,
+      Object.keys(spec).length > 0 ? JSON.stringify(spec) : null,
+    )
+    if (!ok) return
+    versionBody.value = ''
+    versionWordRange.value = ''
+    versionStructure.value = ''
+    toastSuccess('提示词版本已新建，启用后才会生效')
+  } finally {
+    versionSaving.value = false
+  }
 }
 
 /** 启用一个提示词版本。 */
 async function onActivateVersion(id: number) {
-  const ok = await promptStore.activate(id)
-  if (!ok) return
-  toastSuccess('已切换生效版本')
+  versionSaving.value = true
+  try {
+    const ok = await promptStore.activate(id)
+    if (!ok) return
+    toastSuccess('已切换生效版本')
+  } finally {
+    versionSaving.value = false
+  }
 }
 
 /**
@@ -198,6 +229,147 @@ const versionsOfCurrentIp = computed(() =>
     : [],
 )
 
+/**
+ * **当前人设的名字**（界面上指认「这是哪个人设的数据」）。
+ *
+ * **从 `ipStore.ips` 里找，不动 store 的契约**：那份列表是现成的
+ * （`loadIps()` 读回来的），当前人设的名字就在里面。
+ * 找不到就当没有——**不拿「未知」当「有名字」**。
+ */
+const currentIpName = computed(() => {
+  const id = ipStore.currentId
+  if (id == null) return null
+  return ipStore.ips.find((p) => p.id === id)?.name ?? null
+})
+
+/**
+ * 当前人设名下的**其它周期**（不含卡片上正展示的那一条）。
+ *
+ * **为什么要列出来**：卡片上展示的是 `latest`（= `digests[0]`，
+ * 后端按 `period DESC` 排的**周期最新**那条）。
+ * 用户填一个**旧周期**跑复盘时，新复盘排在后面——
+ * 复盘真跑了、额度也真扣了，而**卡片一个字都没变**。
+ * 把其它周期列出来，用户才看得见「刚才那条存在哪儿」。
+ *
+ * **归属校验一个字都不能少**（理由同 `digestOfCurrentIp`）：
+ * `viewedIpId` 不是当前人设时，这份列表**不是**他的。
+ */
+const otherDigests = computed(() =>
+  ipStore.currentId != null && feedbackStore.viewedIpId === ipStore.currentId
+    ? feedbackStore.digests.slice(1)
+    : [],
+)
+
+/**
+ * 读**按人设分**的那两份数据（提示词版本、复盘摘要）。
+ *
+ * **没有选中人设就不读**：这两份数据都是**按人设**分的，
+ * 没有选中就不知道该读谁的——发了也是读别人家的。
+ * （那一档在界面上是「还没有选中人设」，
+ * 详见 `src/stores/prompt.ts` 的 `loaded` 注释里「为什么必须有那一档」。）
+ *
+ * **`onMounted` 与「重新读取」都走这里**。
+ */
+async function loadIpScopedData() {
+  const ipId = ipStore.currentId
+  if (!ipId) return
+  await Promise.all([promptStore.loadVersions(ipId), feedbackStore.load(ipId)])
+}
+
+/**
+ * 「重新读取」：**后端配置**与**按人设的那两份**一起重读。
+ *
+ * **为什么把按人设的那两份也带上**：设置卡右上角这个按钮
+ * 原本只重读后端配置，而版本与复盘挂在下面那两张卡上——
+ * 那两张卡读失败时，用户**没有别的入口**，只能整个页面刷新。
+ */
+async function reloadAll() {
+  await Promise.all([load(), loadIpScopedData()])
+}
+
+/**
+ * 两张卡共用的**状态档**（五档）。
+ *
+ * **档位顺序一个字都不能改**：
+ * 「还没有选中人设」→ 读取中（`loading`）→ 读取失败（`failed`）
+ * → 正在读取…（`!loaded`）→ 空。
+ * 顺序背后的理由写在 `src/stores/prompt.ts` 与
+ * `src/stores/feedback.ts` 的 `loaded` 注释里——**别在这里另讲一套**。
+ *
+ * **为什么抽成函数**：两个 store 的档位语义**必须完全一致**，
+ * 手抄两份迟早漂（顺序或文案差一个字，界面就开始说错话）。
+ *
+ * **「还没有选中人设」是页面级的那一档**：有没有选中人设
+ * store 不知道（人设的选中状态住在 `src/stores/ip.ts` 里）。
+ *
+ * @param loading    store 正在读
+ * @param failed     上一次读失败
+ * @param loaded     这个 store 问过了（成功、失败、被顶掉都算）
+ * @param hasData    归属校验之后**有没有**数据
+ * @param emptyText  没有数据那一档的文案
+ */
+function ipScopedState(
+  loading: boolean,
+  failed: boolean,
+  loaded: boolean,
+  hasData: boolean,
+  emptyText: string,
+): ScopedState {
+  if (!ipStore.currentId) return { kind: 'text', text: '还没有选中人设' }
+  if (loading) return { kind: 'text', text: '读取中' }
+  if (failed) {
+    return {
+      kind: 'tag',
+      text: '读取失败',
+      type: 'warning',
+      // **失败那一档要告诉用户怎么重试**：光挂一个标签，
+      // 用户没法重试——那两张卡上都没有刷新按钮，
+      // 入口是页面右上角那个「重新读取」。
+      // （**别把这一句塞进标签里**：标签会被撑成好长一串。）
+      hint: '点右上角的「重新读取」重试',
+    }
+  }
+  if (!loaded) return { kind: 'text', text: '正在读取…' }
+  // **有数据就不说话**：最后一档是「还没有…」，
+  // 有数据时说它就是**假话**。文本给空串，模板据此不渲染。
+  if (hasData) return { kind: 'text', text: '' }
+  return { kind: 'text', text: emptyText }
+}
+
+/** 两张卡的状态档（形状见 `ipScopedState`）。 */
+type ScopedState = {
+  /** `tag` 渲染成标签，`text` 渲染成灰色小字。 */
+  kind: 'tag' | 'text'
+  /** 这一档的文案（空串 = 什么都不说）。 */
+  text: string
+  /** 标签的颜色（只有 `tag` 那一档用得上）。 */
+  type?: 'warning'
+  /** 标签旁边的小字（告诉用户怎么重试）。 */
+  hint?: string
+}
+
+/** 复盘摘要那张卡的状态档。 */
+const digestState = computed(() =>
+  ipScopedState(
+    feedbackStore.loading,
+    feedbackStore.failed,
+    feedbackStore.loaded,
+    digestOfCurrentIp.value != null,
+    '还没有复盘',
+  ),
+)
+
+/** 提示词版本那张卡的状态档。 */
+const versionState = computed(() =>
+  ipScopedState(
+    promptStore.loading,
+    promptStore.failed,
+    promptStore.loaded,
+    versionsOfCurrentIp.value.length > 0,
+    '还没有版本',
+  ),
+)
+
 onMounted(async () => {
   // **设置与密钥的读互不依赖**：并起来发，别串成两趟。
   await Promise.all([load(), loadKeyState()])
@@ -205,9 +377,7 @@ onMounted(async () => {
   // 没有选中就不知道该列谁的。
   await ipStore.loadIps()
   await ipStore.ensureSelected()
-  const ipId = ipStore.currentId
-  if (!ipId) return
-  await Promise.all([promptStore.loadVersions(ipId), feedbackStore.load(ipId)])
+  await loadIpScopedData()
 })
 </script>
 
@@ -215,7 +385,7 @@ onMounted(async () => {
   <n-card title="设置" :bordered="false">
     <template #header-extra>
       <n-space>
-        <n-button size="small" @click="load">重新读取</n-button>
+        <n-button size="small" @click="reloadAll">重新读取</n-button>
         <n-button size="small" @click="check">健康检查</n-button>
       </n-space>
     </template>
@@ -274,17 +444,38 @@ onMounted(async () => {
         只有在确实有读在飞的时候才是真话。
 
         **没人被选中时那个前提不成立**：本页的读是**按人设**发的，
-        没有选中就没有读可发（`onMounted` 里 `if (!ipId) return`）——
+        没有选中就没有读可发（`loadIpScopedData` 里 `if (!ipId) return`）——
         这时那一句「正在读取…」会**一直**停在屏幕上，
         而实际上什么也没在读。所以先判这一档。
+
+        **这五档由 `ipScopedState` 统一算**：两张卡共用同一个函数，
+        手抄两份迟早漂（理由见那个函数的注释）。
       -->
       <n-space align="center">
         <n-text strong>复盘摘要</n-text>
-        <n-text v-if="!ipStore.currentId" depth="3" style="font-size: 12px">还没有选中人设</n-text>
-        <n-text v-else-if="feedbackStore.loading" depth="3" style="font-size: 12px">读取中</n-text>
-        <n-tag v-else-if="feedbackStore.failed" type="warning" size="small">读取失败</n-tag>
-        <n-text v-else-if="!feedbackStore.loaded" depth="3" style="font-size: 12px">正在读取…</n-text>
-        <n-text v-else-if="!digestOfCurrentIp" depth="3" style="font-size: 12px">还没有复盘</n-text>
+        <!--
+          **指认一下这是谁的数据**：用户有多个人设时，
+          界面上原来没有任何东西说这两张卡属于谁。
+        -->
+        <n-text v-if="currentIpName" depth="3" style="font-size: 12px">
+          当前人设：{{ currentIpName }}
+        </n-text>
+        <!--
+          **五档**（`digestState`）：档位顺序与文案见 `ipScopedState` 的注释。
+          「读取失败」那一档**旁边补一句小字**告诉用户怎么重试——
+          那两张卡上都没有刷新按钮，入口是右上角那个「重新读取」。
+        -->
+        <n-tag
+          v-if="digestState.kind === 'tag'"
+          :type="digestState.type ?? 'default'"
+          size="small"
+        >{{ digestState.text }}</n-tag>
+        <n-text v-else-if="digestState.text" depth="3" style="font-size: 12px">
+          {{ digestState.text }}
+        </n-text>
+        <n-text v-if="digestState.hint" depth="3" style="font-size: 12px">
+          {{ digestState.hint }}
+        </n-text>
       </n-space>
       <n-text depth="3">
         复盘把一段时间里的发布数据与评论标签交给模型解读，产出一条给下一轮的写作指令。
@@ -319,6 +510,20 @@ onMounted(async () => {
           </n-space>
         </n-space>
       </n-card>
+      <!--
+        **其它周期**：卡片上展示的是**周期最新**的那一条
+        （`latest` = `digests[0]`，后端按 `period DESC` 排）。
+        用户填一个**旧周期**跑复盘时，新跑出来的那条排在后面——
+        复盘真跑了、额度也真扣了，而卡片一个字都没变。
+        把其它周期列出来，用户才看得见「刚才那条存在哪儿」。
+        （**只列周期文本**，不展开摘要。）
+      -->
+      <n-space v-if="otherDigests.length" vertical size="small">
+        <n-text depth="3" style="font-size: 12px">其它周期</n-text>
+        <n-text v-for="d in otherDigests" :key="d.id" depth="3" style="font-size: 12px">
+          {{ d.period }}
+        </n-text>
+      </n-space>
     </n-space>
 
     <n-divider style="margin: 16px 0" />
@@ -326,11 +531,22 @@ onMounted(async () => {
     <n-space vertical size="medium">
       <n-space align="center">
         <n-text strong>提示词版本</n-text>
-        <n-text v-if="!ipStore.currentId" depth="3" style="font-size: 12px">还没有选中人设</n-text>
-        <n-text v-else-if="promptStore.loading" depth="3" style="font-size: 12px">读取中</n-text>
-        <n-tag v-else-if="promptStore.failed" type="warning" size="small">读取失败</n-tag>
-        <n-text v-else-if="!promptStore.loaded" depth="3" style="font-size: 12px">正在读取…</n-text>
-        <n-text v-else-if="!versionsOfCurrentIp.length" depth="3" style="font-size: 12px">还没有版本</n-text>
+        <!-- **同样指认一下这是谁的数据**（理由同上面那张卡）。 -->
+        <n-text v-if="currentIpName" depth="3" style="font-size: 12px">
+          当前人设：{{ currentIpName }}
+        </n-text>
+        <!-- **五档**（`versionState`）：口径与 `digestState` 完全一致。 -->
+        <n-tag
+          v-if="versionState.kind === 'tag'"
+          :type="versionState.type ?? 'default'"
+          size="small"
+        >{{ versionState.text }}</n-tag>
+        <n-text v-else-if="versionState.text" depth="3" style="font-size: 12px">
+          {{ versionState.text }}
+        </n-text>
+        <n-text v-if="versionState.hint" depth="3" style="font-size: 12px">
+          {{ versionState.hint }}
+        </n-text>
       </n-space>
       <n-text depth="3">
         版本里可以写自然语言指令，也可以改字数区间与结构。
@@ -356,7 +572,17 @@ onMounted(async () => {
               style="max-width: 260px"
             />
           </n-space>
-          <n-button type="primary" @click="onCreateVersion">新建版本</n-button>
+          <!--
+            **在途保护**：`versionSaving` 期间按钮转圈并禁用——
+            连点「新建版本」会**真的建出两条**，而版本名是
+            `v{count+1}` 算出来的（非原子），两条还可能撞名。
+          -->
+          <n-button
+            type="primary"
+            :loading="versionSaving"
+            :disabled="versionSaving"
+            @click="onCreateVersion"
+          >新建版本</n-button>
         </n-space>
       </n-card>
       <n-card v-for="v in versionsOfCurrentIp" :key="v.id" size="small" :bordered="true">
@@ -370,7 +596,14 @@ onMounted(async () => {
           </n-space>
           <n-text v-if="v.body" style="white-space: pre-wrap">{{ v.body }}</n-text>
           <n-text v-else depth="3" style="font-size: 12px">（没有自然语言指令）</n-text>
-          <n-button v-if="!v.isActive" size="small" @click="onActivateVersion(v.id)">启用这个版本</n-button>
+          <!-- **在途保护**：同「新建版本」（`versionSaving`）。 -->
+          <n-button
+            v-if="!v.isActive"
+            size="small"
+            :loading="versionSaving"
+            :disabled="versionSaving"
+            @click="onActivateVersion(v.id)"
+          >启用这个版本</n-button>
         </n-space>
       </n-card>
     </n-space>

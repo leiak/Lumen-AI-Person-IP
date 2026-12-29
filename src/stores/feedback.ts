@@ -30,7 +30,7 @@ export const useFeedbackStore = defineStore('feedback', () => {
    *   这里跟的是 `publish.ts`：**不复位**。）
    *
    * **界面那套四档顺序**是 `loading` → `failed` → `!loaded` → 空。
-   * **Task 9 要在设置页加的两张卡（复盘摘要、提示词版本）就是这个顺序**，
+   * **设置页那两张卡（复盘摘要、提示词版本）就是这个顺序**，
    * **文案是**：`loading` 那一档「读取中」、
    * `failed` 那一档「读取失败」、
    * `!loaded` 那一档「正在读取…」、
@@ -54,7 +54,7 @@ export const useFeedbackStore = defineStore('feedback', () => {
    *
    * **「还没有复盘」是第四档**（轮到它时 `loaded` 已经为真）。
    *
-   * **Task 9 做出来之后，那两张卡的状态行在四档前面还多一档**：
+   * **设置页那两张卡的状态行在四档前面还多一档**：
    * 「还没有选中人设」。
    *
    * **那一档是页面才知道的事**：有没有选中人设，store 不知道
@@ -69,7 +69,7 @@ export const useFeedbackStore = defineStore('feedback', () => {
    * **四档本身一个字都没改**（顺序与文案都一样），
    * 只是前面多了这一档。
    *
-   * **前瞻**：Task 9 那两张卡的 `!loaded` 档也必须是「正在读取…」——
+   * **设置页那两张卡的 `!loaded` 档也必须是「正在读取…」——
    * 换成「还没有复盘」/「还没有版本」，
    * 下面「换人设」那一支的结论当场翻案。
    *
