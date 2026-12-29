@@ -128,7 +128,7 @@ export const useFeedbackStore = defineStore('feedback', () => {
       // 所以那个窗口**也够不着它**。
       // **如果**界面先判 `loading`（现在的顺序）——
       // **要是有 view 先判 `!loaded`**：
-      // `loaded` 还为假时（**第一次读**）显示的是
+      // `loaded` 还为假时（**还没有任何一次读回来过**）显示的是
       // `!loaded` 那一档自己的文案（「正在读取…」）；
       // **`loaded` 一旦为真就再也不复位**：
       // **只要有任何一次读回来过，它就是为真的**
