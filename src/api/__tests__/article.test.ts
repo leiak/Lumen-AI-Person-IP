@@ -333,8 +333,8 @@ const contract = JSON.parse(readFileSync(CONTRACT_PATH, 'utf-8')) as {
   /**
    * 平台的**顺序**（界面上的四个 tab）。
    *
-   * **前端那一半留给 Task 9**——Task 9 才有 `PLATFORMS` 这个常量，
-   * 由它对着这一份数组断言。这里先把形状写出来，不做断言。
+   * **前端那一半已经有断言**——`PLATFORMS` 这个常量
+   * 对着这一份数组断言（见下面「前端平台清单的顺序与契约 fixture 一致」那条用例）。
    */
   platformOrder: Platform[]
   streamChunk: StreamChunk
