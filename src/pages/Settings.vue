@@ -178,7 +178,9 @@ async function onActivateVersion(id: number) {
  * 那是别人的东西，不许显示。
  *
  * **`viewedIpId` 就是归属的凭据**：`load()` 一开始就把 `viewedIpId`
- * 设成它要读的那个 id，并**先把旧列表清空**——
+ * 设成它要读的那个 id——**换人设时（`viewedIpId` 变了）先把旧列表清空**，
+ * **同一个人设重读时列表先留着**（留着的也是这个人设的旧数据，
+ * 不存在「摆着别人家的东西」这回事）。
  * 所以「`viewedIpId` 等于当前人设」时，列表里的就是这个人设的。
  */
 const digestOfCurrentIp = computed(() =>
