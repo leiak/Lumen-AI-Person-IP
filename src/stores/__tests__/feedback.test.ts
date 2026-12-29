@@ -259,8 +259,11 @@ describe('feedback store', () => {
   /**
    * **重读期间 `building` 仍要是 true。**
    *
-   * 设置页的模板是 `:loading="feedbackStore.building"` /
-   * `:disabled="feedbackStore.building"`——重读期间按钮要一直转圈、一直禁用，
+   * 设置页的模板：「生成复盘」那个按钮是
+   * `:loading="feedbackStore.building"`——**转圈期间点不动**
+   * （naive-ui 的 `loading` 自己就不派发点击），
+   * 它**旁边那个周期输入框**才是 `:disabled="feedbackStore.building"`。
+   * 重读期间按钮要一直转圈、一直点不动，
    * 不然用户能再点一次，而复盘**每次都要过一次日额度闸门**，
    * 多点一次就是多烧一次额度。
    */
