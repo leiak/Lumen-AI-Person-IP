@@ -5,8 +5,12 @@ import {
   NInput, NSelect, NSpace, NSpin, NSwitch, NTag, NText,
 } from 'naive-ui'
 import { useIpStore } from '../stores/ip'
+import { usePromptStore } from '../stores/prompt'
+import { useFeedbackStore } from '../stores/feedback'
 
 const store = useIpStore()
+const promptStore = usePromptStore()
+const feedbackStore = useFeedbackStore()
 
 /** 人设下拉项。 */
 const options = computed(() =>
@@ -46,6 +50,32 @@ function onFieldInput(f: Field, value: string) {
 }
 
 /**
+ * 把「生效版本」与「最近一条复盘的指令」递给 `ip` store。
+ *
+ * **预览要用它们**：`[约束]` 段用版本的字数区间与结构，
+ * `[历史]` 段用版本的指令与复盘的指令。
+ *
+ * **用返回值，不要回头读 store 上的字段**：
+ * `await` 之后、读字段之前，别的页面的请求可能刚好落地——
+ * 那时 store 上的版本已经是**另一个人设**的了。
+ * 返回值的口径是「**我这次要的**」，与共享状态无关。
+ */
+async function loadPromptContext() {
+  const ipId = store.draft.id
+  if (!ipId) {
+    store.setPromptContext(null, null)
+    return
+  }
+  const [version, directives] = await Promise.all([
+    promptStore.loadVersions(ipId),
+    feedbackStore.load(ipId),
+  ])
+  store.setPromptContext(version, directives)
+  // **重排一次预览**：版本变了，预览的四段也要跟着变。
+  store.schedulePreview()
+}
+
+/**
  * NSelect 的 `update:value` 回调签名是 `(value: string | number | null, option: SelectOption | null) => void`。
  *
  * 直接写 `@update:value="onSelect"` 且 `onSelect(id: number)` 会被 vue-tsc 拦下
@@ -54,15 +84,24 @@ function onFieldInput(f: Field, value: string) {
  */
 function onSelect(value: string | number | null) {
   if (value == null) return
-  void store.select(Number(value))
+  void store.select(Number(value)).then(loadPromptContext)
 }
 
 async function onSave() {
-  await store.save()
+  const ok = await store.save()
+  // **存下来之后要重载上下文**：新建的人设是**新 id**，
+  // 而上下文里可能还揣着**上一个人设**的版本与指令——
+  // 预览会用错的那一份。
+  if (ok) await loadPromptContext()
 }
 
 function onCreate() {
   store.createNew()
+  // **新建时上下文要清空**：草稿的 id 是 0（还没存），
+  // 但上下文里还揣着**上一个人设**的版本——
+  // 新人设的预览会用错的那一份。
+  // （`loadPromptContext` 看到 `draft.id` 为 0，就会递 `(null, null)`。）
+  void loadPromptContext()
 }
 
 // 切换人设后重新拉预览（select 内部已排期，这里兜底初始加载）
@@ -71,6 +110,7 @@ onMounted(async () => {
   // **不要无条件选默认人设**（理由同 `stores/ip.ts` 的 `ensureSelected` 注释）：
   // 那样会把用户切回最早建的那个人设，并冲掉**没保存的草稿**。
   await store.ensureSelected()
+  await loadPromptContext()
 })
 
 // 草稿里的关键字段变了就重排预览（表单 onInput 已经调 schedulePreview，
@@ -155,6 +195,12 @@ onUnmounted(() => store.cancelPreview())
     </n-card>
 
     <n-card title="提示词实时预览（四段）" :bordered="false">
+      <template #header-extra>
+        <n-text v-if="store.activeVersion" depth="3" style="font-size: 12px">
+          生效版本：{{ store.activeVersion.version }}
+        </n-text>
+        <n-text v-else depth="3" style="font-size: 12px">生效版本：暂无</n-text>
+      </template>
       <n-spin :show="!store.preview">
         <n-space v-if="store.preview" vertical size="medium">
           <n-card size="small" title="[系统] 人设与风格" :bordered="true">

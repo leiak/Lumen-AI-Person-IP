@@ -4,6 +4,7 @@ import { NAlert, NButton, NCard, NEmpty, NInput, NSpace, NTabPane, NTabs, NTag, 
 import { useArticleStore } from '../stores/article'
 import { useIpStore } from '../stores/ip'
 import { useMaterialStore } from '../stores/material'
+import { usePromptStore } from '../stores/prompt'
 import { useVariantStore } from '../stores/variant'
 import { PLATFORMS } from '../api/article'
 import { ARTICLE_STATUS_LABELS, articleStatusTagType, PLATFORM_LABELS } from '../types/models'
@@ -14,6 +15,7 @@ const ip = useIpStore()
 const mat = useMaterialStore()
 const art = useArticleStore()
 const varStore = useVariantStore()
+const promptStore = usePromptStore()
 
 /**
  * 正文编辑框的 DOM 引用。
@@ -54,6 +56,20 @@ const saving = ref(false)
 
 /** 当前人设 id。 */
 const ipId = computed(() => ip.currentId)
+/**
+ * 当前这篇文章用的是哪个提示词版本（**只显示版本名**）。
+ *
+ * **`null` = 当时没有生效版本**：那篇文章是**没有版本**的时候生成的，
+ * 显示成「无」比显示成空标签更清楚。
+ *
+ * **找不到就显示 `#id`**：版本列表没加载出来时（用户直接进了创作台）
+ * 至少还能看出是哪一条，而不是一片空白。
+ */
+const promptVersionLabel = computed(() => {
+  const id = art.current?.promptId
+  if (!id) return '无'
+  return promptStore.versions.find((v) => v.id === id)?.version ?? `#${id}`
+})
 /** 创作台只看前 20 条素材，够用又不至于把左栏撑爆。 */
 const usableMaterials = computed(() => mat.materials.slice(0, 20))
 /**
@@ -262,6 +278,18 @@ watch(
     materialId.value = null
     // **两次拉取并行**：互不依赖，串行只是白等一轮。
     await Promise.all([art.loadArticles(id), mat.loadMaterials(id)])
+  },
+  { immediate: true },
+)
+
+/**
+ * **版本名要靠列表才拿得到**：直接进创作台时列表是空的，
+ * 标签会退化成「#12」——切人设时顺手读一次版本列表。
+ */
+watch(
+  () => ipId.value,
+  (id) => {
+    if (id) void promptStore.loadVersions(id)
   },
   { immediate: true },
 )
@@ -646,6 +674,10 @@ watch(
             </n-alert>
           </div>
         </n-card>
+
+        <n-space align="center" style="margin-bottom: 8px">
+          <n-tag size="small" type="info">提示词版本：{{ promptVersionLabel }}</n-tag>
+        </n-space>
 
         <n-card title="质检" size="small">
           <template #header-extra>
