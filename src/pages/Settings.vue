@@ -278,11 +278,11 @@ onMounted(async () => {
       -->
       <n-space align="center">
         <n-text strong>复盘摘要</n-text>
-        <n-text v-if="!ipStore.currentId" depth="3" size="small">还没有选中人设</n-text>
-        <n-text v-else-if="feedbackStore.loading" depth="3" size="small">读取中</n-text>
+        <n-text v-if="!ipStore.currentId" depth="3" style="font-size: 12px">还没有选中人设</n-text>
+        <n-text v-else-if="feedbackStore.loading" depth="3" style="font-size: 12px">读取中</n-text>
         <n-tag v-else-if="feedbackStore.failed" type="warning" size="small">读取失败</n-tag>
-        <n-text v-else-if="!feedbackStore.loaded" depth="3" size="small">正在读取…</n-text>
-        <n-text v-else-if="!digestOfCurrentIp" depth="3" size="small">还没有复盘</n-text>
+        <n-text v-else-if="!feedbackStore.loaded" depth="3" style="font-size: 12px">正在读取…</n-text>
+        <n-text v-else-if="!digestOfCurrentIp" depth="3" style="font-size: 12px">还没有复盘</n-text>
       </n-space>
       <n-text depth="3">
         复盘把一段时间里的发布数据与评论标签交给模型解读，产出一条给下一轮的写作指令。
@@ -324,11 +324,11 @@ onMounted(async () => {
     <n-space vertical size="medium">
       <n-space align="center">
         <n-text strong>提示词版本</n-text>
-        <n-text v-if="!ipStore.currentId" depth="3" size="small">还没有选中人设</n-text>
-        <n-text v-else-if="promptStore.loading" depth="3" size="small">读取中</n-text>
+        <n-text v-if="!ipStore.currentId" depth="3" style="font-size: 12px">还没有选中人设</n-text>
+        <n-text v-else-if="promptStore.loading" depth="3" style="font-size: 12px">读取中</n-text>
         <n-tag v-else-if="promptStore.failed" type="warning" size="small">读取失败</n-tag>
-        <n-text v-else-if="!promptStore.loaded" depth="3" size="small">正在读取…</n-text>
-        <n-text v-else-if="!versionsOfCurrentIp.length" depth="3" size="small">还没有版本</n-text>
+        <n-text v-else-if="!promptStore.loaded" depth="3" style="font-size: 12px">正在读取…</n-text>
+        <n-text v-else-if="!versionsOfCurrentIp.length" depth="3" style="font-size: 12px">还没有版本</n-text>
       </n-space>
       <n-text depth="3">
         版本里可以写自然语言指令，也可以改字数区间与结构。
