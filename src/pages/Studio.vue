@@ -675,7 +675,13 @@ watch(
           </div>
         </n-card>
 
-        <n-space align="center" style="margin-bottom: 8px">
+        <!--
+          **没有文章就不显示这一行**：「无」本来只该说「这篇文章当时没有生效版本」，
+          没有打开任何文章时它会被读成另一件事——
+          那是**拿一件事说成另一件**。
+          （下面那张「质检」卡自己有「还没有质检报告」，够了。）
+        -->
+        <n-space v-if="art.current" align="center" style="margin-bottom: 8px">
           <n-tag size="small" type="info">提示词版本：{{ promptVersionLabel }}</n-tag>
         </n-space>
 
