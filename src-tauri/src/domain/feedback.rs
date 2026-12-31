@@ -22,10 +22,11 @@
 //! 字典序排下来就等于按起始日排（**结束日只在两段周期的起始日相同时才参与比较**——
 //! 起始日不同的两段周期，字典序先比起始日就分出先后，结束日根本没机会上场）。
 
-use chrono::{Duration, Local, NaiveDate};
+use chrono::NaiveDate;
 use serde::Deserialize;
 
 use crate::domain::llm_json;
+use crate::domain::period;
 use crate::infra::db::{brief_db_error, DbConn};
 use crate::infra::llm::LlmRequest;
 use crate::models::FeedbackDigest;
@@ -51,87 +52,26 @@ fn effective_limit(limit: Option<i64>) -> i64 {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
 
-/// 默认复盘周期：**最近 7 天**（含今天）。
+/// 复盘的默认周期：**最近 7 天**（含今天）。
 ///
 /// **含今天**：复盘的是「刚发出去的那批」，不含今天的话，
 /// 用户当天发的文章根本不在这次复盘里。
+///
+/// **天数住在 `domain::period` 里**：看板也用同一套，
+/// 两处各算一遍的话，「最近 N 天」会在某一天对不上。
 pub fn default_period() -> String {
-    let end = Local::now().date_naive();
-    let start = end - Duration::days(6);
-    format!("{start}~{end}")
+    period::recent_period(7)
 }
 
-/// 判断一段日期文本是不是**定宽**的 `YYYY-MM-DD`，且**每一段都是 ASCII 数字**。
+/// 解析复盘的周期文本。
 ///
-/// **为什么要自己校验**：chrono 的 `%Y-%m-%d` **照单全收 1~4 位**——
-/// `26-12-20` 会被当成公元 26 年，`2026-1-2` 也能过。
-/// 周期文本是**排序键**，定宽不成立的话字典序就不是时间序。
+/// **校验只有一份实现**（`domain::period::parse_period`）：
+/// 抄一份会漂——校验规则一改，抄的那份就会放行坏文本。
 ///
-/// **为什么还要查「是不是数字」（不只是位宽）**：
-/// 位宽查的是**字节数**，而一个汉字占 3 个字节——「：6」正好 4 个字节，
-/// 能混过位宽检查，一路走到「回显用户输入」那条路，
-/// 错误消息里就带进了全角冒号（**一条消息两种冒号**，违反仓库规矩）。
-/// 换个带换行的输入（「2026-1\n-18」里的 `"1\n"` 正好 2 个字节），
-/// 消息里还会带进裸换行。
-/// **「ABCD-EF-GH」过得了位宽，但它压根不是日期。**
-///
-/// **只管定宽与数字，不管「是不是个存在的日子」**：
-/// 那件事交给 chrono 的解析（`2026-02-30` 解析失败就报错）。
-fn is_canonical_date(text: &str) -> bool {
-    let Some((year, rest)) = text.split_once('-') else {
-        return false;
-    };
-    let Some((month, day)) = rest.split_once('-') else {
-        return false;
-    };
-    is_ascii_digits(year, 4) && is_ascii_digits(month, 2) && is_ascii_digits(day, 2)
-}
-
-/// 一段文本是不是**正好 `n` 个 ASCII 数字**。
-///
-/// **用字节数就够**：全是 ASCII 数字时，字节数与字符数相等。
-fn is_ascii_digits(text: &str, n: usize) -> bool {
-    text.len() == n && text.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// 解析周期文本，返回（起始日，结束日）。
-///
-/// **格式必须是 `YYYY-MM-DD~YYYY-MM-DD`**：起始日不晚于结束日。
-///
-/// **日期必须定宽**（年份四位、月份与日期各两位）——
-/// 理由见 [`is_canonical_date`]。
-///
-/// **日期的两种坏法，文案要分开**：
-/// - **格式不对**（位宽不对，或某一段不是数字，如 `2026-1-2`、`：6-12-18`）
-///   → 说「请写成 2026-12-18 这样的格式」；
-/// - **日子不存在**（写法对、但那天不存在，如 `2026-02-30`）→ 说「不存在」。
-///
-/// **分成两句不是为了啰嗦**：共用一句的话，
-/// **把两条路的文案对调，用户就会收到「格式不对」去改一个格式没问题的日期**。
+/// **文案里的「复盘」两个字由这里的 `label` 决定**：
+/// 看板那边传「看板」，用户看到的就是「看板周期的格式不对」。
 pub fn parse_period(period: &str) -> Result<(NaiveDate, NaiveDate), String> {
-    // **整体先 trim 一次**——其实**是冗余的**：`~` 两边各 trim 一次已经吃干净了，
-    // 删掉它行为不变（等价变异，没有用例会红）。
-    // 留着是因为「先去掉整体空白」这件事一眼看得见。
-    let trimmed = period.trim();
-    let Some((from, to)) = trimmed.split_once('~') else {
-        return Err("复盘周期的格式不对: 请用「起始日~结束日」，例如 2026-12-18~2026-12-24".to_string());
-    };
-    let from = from.trim();
-    let to = to.trim();
-    if !is_canonical_date(from) {
-        return Err("复盘周期的起始日期不对: 请写成 2026-12-18 这样的格式（年份四位，月份与日期各两位，且全是数字）".to_string());
-    }
-    if !is_canonical_date(to) {
-        return Err("复盘周期的结束日期不对: 请写成 2026-12-24 这样的格式（年份四位，月份与日期各两位，且全是数字）".to_string());
-    }
-    let start = NaiveDate::parse_from_str(from, "%Y-%m-%d")
-        .map_err(|_| format!("复盘周期的起始日期不存在: {from} 不是一个存在的日子"))?;
-    let end = NaiveDate::parse_from_str(to, "%Y-%m-%d")
-        .map_err(|_| format!("复盘周期的结束日期不存在: {to} 不是一个存在的日子"))?;
-    if start > end {
-        return Err("复盘周期的起始日期不能晚于结束日期".to_string());
-    }
-    Ok((start, end))
+    period::parse_period("复盘", period)
 }
 
 /// 把一段周期写成规范文本（`起始日~结束日`，定宽）。
@@ -140,7 +80,7 @@ pub fn parse_period(period: &str) -> Result<(NaiveDate, NaiveDate), String> {
 /// `save` 与 `get_by_period` 都用它把调用方给的文本归一化，
 /// 免得同一段日期落成两种写法。
 pub fn format_period(start: NaiveDate, end: NaiveDate) -> String {
-    format!("{start}~{end}")
+    period::format_period(start, end)
 }
 
 /// 周期里的一篇表现最好的文章。
@@ -800,6 +740,8 @@ mod tests {
     use super::*;
 
     use crate::infra::db::DbPool;
+
+    use chrono::Local;
 
     fn temp_pool() -> (tempfile::TempDir, DbPool) {
         let dir = tempfile::tempdir().expect("创建临时目录");
@@ -1984,7 +1926,7 @@ mod tests {
         // **位宽对、但日子不存在**，也得拒。
         //
         // **`2026-02-30` 的位宽是合法的**（年四位、月两位、日两位），
-        // 所以 `is_canonical_date` 放它过关——
+        // 所以**定宽校验**放它过关——
         // 它走的是 **chrono 解析失败**那条路，
         // 与 `2026/12/18` 那种（被位宽检查挡下的）**不是同一条路**。
         //

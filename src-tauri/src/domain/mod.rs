@@ -13,6 +13,7 @@ pub mod generate;
 pub mod ip_profile;
 pub mod llm_json;
 pub mod material;
+pub mod period;
 pub mod platform;
 pub mod prompt;
 pub mod prompt_version;
