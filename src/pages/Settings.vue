@@ -17,6 +17,7 @@ import { toastError, toastSuccess, withToast } from '../api/client'
 import { useIpStore } from '../stores/ip'
 import { usePromptStore } from '../stores/prompt'
 import { useFeedbackStore } from '../stores/feedback'
+import { ipScopedState } from '../utils/scopedState'
 import type { Settings } from '../types/models'
 
 /**
@@ -294,70 +295,10 @@ async function reloadAll() {
   await Promise.all([load(), loadIpScopedData()])
 }
 
-/**
- * 两张卡共用的**状态档**（五档）。
- *
- * **档位顺序一个字都不能改**：
- * 「还没有选中人设」→ 读取中（`loading`）→ 读取失败（`failed`）
- * → 正在读取…（`!loaded`）→ 空。
- * 顺序背后的理由写在 `src/stores/prompt.ts` 与
- * `src/stores/feedback.ts` 的 `loaded` 注释里——**别在这里另讲一套**。
- *
- * **为什么抽成函数**：两个 store 的档位语义**必须完全一致**，
- * 手抄两份迟早漂（顺序或文案差一个字，界面就开始说错话）。
- *
- * **「还没有选中人设」是页面级的那一档**：有没有选中人设
- * store 不知道（人设的选中状态住在 `src/stores/ip.ts` 里）。
- *
- * @param loading    store 正在读
- * @param failed     上一次读失败
- * @param loaded     这个 store 问过了（成功、失败、被顶掉都算）
- * @param hasData    归属校验之后**有没有**数据
- * @param emptyText  没有数据那一档的文案
- */
-function ipScopedState(
-  loading: boolean,
-  failed: boolean,
-  loaded: boolean,
-  hasData: boolean,
-  emptyText: string,
-): ScopedState {
-  if (!ipStore.currentId) return { kind: 'text', text: '还没有选中人设' }
-  if (loading) return { kind: 'text', text: '读取中' }
-  if (failed) {
-    return {
-      kind: 'tag',
-      text: '读取失败',
-      type: 'warning',
-      // **失败那一档要告诉用户怎么重试**：光挂一个标签，
-      // 用户没法重试——那两张卡上都没有刷新按钮，
-      // 入口是**页面右上角**那个「重新读取」。
-      // （**别把这一句塞进标签里**：标签会被撑成好长一串。）
-      hint: '点页面右上角的「重新读取」重试',
-    }
-  }
-  if (!loaded) return { kind: 'text', text: '正在读取…' }
-  // **有数据就不说话**：最后一档是「还没有…」，
-  // 有数据时说它就是**假话**。文本给空串，模板据此不渲染。
-  if (hasData) return { kind: 'text', text: '' }
-  return { kind: 'text', text: emptyText }
-}
-
-/** 两张卡的状态档（形状见 `ipScopedState`）。 */
-type ScopedState = {
-  /** `tag` 渲染成标签，`text` 渲染成灰色小字。 */
-  kind: 'tag' | 'text'
-  /** 这一档的文案（空串 = 什么都不说）。 */
-  text: string
-  /** 标签的颜色（只有 `tag` 那一档用得上）。 */
-  type?: 'warning'
-  /** 标签旁边的小字（告诉用户怎么重试）。 */
-  hint?: string
-}
-
 /** 复盘摘要那张卡的状态档。 */
 const digestState = computed(() =>
   ipScopedState(
+    ipStore.currentId != null,
     feedbackStore.loading,
     feedbackStore.failed,
     feedbackStore.loaded,
@@ -369,6 +310,7 @@ const digestState = computed(() =>
 /** 提示词版本那张卡的状态档。 */
 const versionState = computed(() =>
   ipScopedState(
+    ipStore.currentId != null,
     promptStore.loading,
     promptStore.failed,
     promptStore.loaded,
@@ -455,8 +397,8 @@ onMounted(async () => {
         这时那一句「正在读取…」会**一直**停在屏幕上，
         而实际上什么也没在读。所以先判这一档。
 
-        **这五档由 `ipScopedState` 统一算**：两张卡共用同一个函数，
-        手抄两份迟早漂（理由见那个函数的注释）。
+        **这五档由 `ipScopedState` 统一算**（`src/utils/scopedState.ts`）：两张卡共用同一个函数，
+        手抄两份迟早漂（理由见那个文件的注释）。
       -->
       <n-space align="center">
         <n-text strong>复盘摘要</n-text>
