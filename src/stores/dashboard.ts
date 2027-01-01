@@ -28,8 +28,24 @@ export const useDashboardStore = defineStore('dashboard', () => {
    *
    * **看板是每个人设各自的空间**：把甲的数据带到乙上，
    * 界面上就是「乙的名下摆着甲的数」。
+   *
+   * **它和 `viewedPeriod` 是一对**：看板是「人设 × 周期」两个维度的空间。
    */
   const viewedIpId = ref<number | null>(null)
+  /**
+   * **界面上正在看的周期文本。**
+   *
+   * **它和 `viewedIpId` 是一对**：看板是「**人设 × 周期**」两个维度的空间——
+   * 换了人设是**换了一个空间**，换了周期是**同一个空间里的另一段时间**，
+   * 但两种换法都得**清空旧数据**。
+   *
+   * **不清空就是在骗人**：读在飞时页面上还摆着上一周期的合计与图表，
+   * 而输入框里已经是新周期；读失败时更糟——「读取失败」的标签旁边
+   * 还挂着一整屏上一周期的数字。
+   *
+   * **`null` = 用后端默认**（最近 30 天）。
+   */
+  const viewedPeriod = ref<string | null>(null)
 
   /**
    * **在途请求的序号**。
@@ -47,18 +63,25 @@ export const useDashboardStore = defineStore('dashboard', () => {
    *
    * **`period` 不传就是最近 30 天**（后端的默认）。
    *
+   * **换人设或换周期就换看板空间**：旧数据会**立刻**清空（趁在请求之前）。
+   *
    * **返回「读到没有」**：读失败或被别的请求顶掉时给 `false`。
    */
   async function load(ipId: number, period?: string | null): Promise<boolean> {
-    // **换人设就换看板空间**：看板是每个人设各自的，
-    // 把甲的数据带到乙上，界面上就是「乙的名下摆着甲的数」。
-    if (viewedIpId.value !== ipId) {
+    // **周期文本就是「用后端默认」的写法**：`undefined` 与 `null` 一视同仁。
+    const key = period ?? null
+    // **换人设或换周期就换看板空间**：看板是「人设 × 周期」两个维度的空间，
+    // 把甲的数据带到乙上，界面上就是「乙的名下摆着甲的数」；
+    // 把上一周期的数带到新周期上，界面上就是「新周期里摆着上一周期的数」。
+    if (viewedIpId.value !== ipId || viewedPeriod.value !== key) {
       viewedIpId.value = ipId
-      // **换人设立刻清空数据**：清空要**趁在请求之前**——
+      viewedPeriod.value = key
+      // **换人设或换周期立刻清空数据**：清空要**趁在请求之前**——
       // 请求失败时数据不会更新，旧数据会一直赖着，那正是本条要防的错位。
       dashboard.value = null
-      // **`failed` 也一起复位**：上一个人设读失败留下的标记，
-      // 不能挂到新人设的界面上——那等于在说「乙读失败了」，而乙**还没读**。
+      // **`failed` 也一起复位**：上一次读失败留下的标记，
+      // 不能挂到新的人设或新周期的界面上——那等于在说「这一屏读失败了」，
+      // 而它**还没读**。
       failed.value = false
       // **`loaded` 不复位**（口径与 `src/stores/feedback.ts` 一致）：
       // 紧接着就有一次读在飞，那次读会把它置真。
@@ -69,6 +92,10 @@ export const useDashboardStore = defineStore('dashboard', () => {
       const data = await withToast(getDashboard(ipId, period), '读取看板数据')
       // **问过了**（成功、失败、被顶掉都算）：
       // 界面据此说「正在读取…」还是「这段时间里没有发布记录」。
+      //
+      // **置真写在序号检查之前**：被顶掉的那次读**确实问过了**，
+      // 只是答案被丢弃了——「问过了」与「拿到答案了」是两件事。
+      // （先例与理由见 `src/stores/feedback.ts` 里 `loaded` 的那段注释。）
       loaded.value = true
       // **被顶掉了**：别人发起了更新的请求，我的响应作废——
       // 这时返回 `false`，**不要**把 store 上（此刻是别人的）数据当成自己的。
@@ -88,6 +115,6 @@ export const useDashboardStore = defineStore('dashboard', () => {
   }
 
   return {
-    dashboard, failed, loading, loaded, viewedIpId, totals, load,
+    dashboard, failed, loading, loaded, viewedIpId, viewedPeriod, totals, load,
   }
 })

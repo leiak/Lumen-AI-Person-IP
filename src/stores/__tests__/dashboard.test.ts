@@ -76,6 +76,42 @@ describe('dashboard store', () => {
     expect(store.loaded).toBe(true)
   })
 
+  it('读成功之后 loaded 是 true', async () => {
+    getDashboardMock.mockResolvedValue(board())
+    const store = useDashboardStore()
+    await store.load(1)
+    expect(store.loaded, '问过了就该说「读过了」').toBe(true)
+  })
+
+  /**
+   * **被别的请求顶掉之后也算问过了。**
+   *
+   * 被顶掉的那次读**确实问过了**，只是答案被丢弃了——
+   * 「问过了」与「拿到答案了」是两件事。
+   *
+   * **这条钉住 `loaded` 的置真时机**：它写在序号检查**之前**。
+   */
+  it('被别的请求顶掉之后 loaded 也是 true', async () => {
+    let releaseFirst: (v: unknown) => void = () => {}
+    let releaseSecond: (v: unknown) => void = () => {}
+    getDashboardMock
+      .mockImplementationOnce(() => new Promise((r) => { releaseFirst = r }))
+      .mockImplementationOnce(() => new Promise((r) => { releaseSecond = r }))
+    const store = useDashboardStore()
+    const p1 = store.load(1)
+    // 第二个请求把第一个顶掉了。
+    const p2 = store.load(2)
+
+    // **被顶掉的那个先回来**：它的答案被丢弃了，但**问过了**。
+    releaseFirst(board(1))
+    await p1
+    expect(store.loaded, '被顶掉的那次读也是问过了').toBe(true)
+
+    releaseSecond(board(2))
+    await p2
+    expect(store.loaded).toBe(true)
+  })
+
   it('读之前 loaded 是 false', () => {
     const store = useDashboardStore()
     expect(store.loaded, '还没读就不能说「读过了」').toBe(false)
@@ -112,6 +148,33 @@ describe('dashboard store', () => {
 
     release(board(2))
     await p
+  })
+
+  /**
+   * **换周期立刻清空数据。**
+   *
+   * 看板是「人设 × 周期」两个维度的空间：
+   * 旧周期的数挂在新周期的输入框下面，那是在骗人；
+   * 读失败时更糟——「读取失败」的标签旁边还摆着一整屏上一周期的数字。
+   *
+   * 清空必须**趁在请求之前**——请求失败时数据不会更新，旧数据会一直赖着。
+   */
+  it('换周期立刻清空数据', async () => {
+    getDashboardMock.mockResolvedValue(board(1))
+    const store = useDashboardStore()
+    await store.load(1, '2026-12-18~2026-12-24')
+    expect(store.dashboard).not.toBeNull()
+    expect(store.viewedPeriod, '这屏数据属于哪个周期').toBe('2026-12-18~2026-12-24')
+
+    // **同一个人设，换一个周期**。
+    let release: (v: unknown) => void = () => {}
+    getDashboardMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    const p = store.load(1, '2026-12-01~2026-12-07')
+    expect(store.dashboard, '换周期后旧周期的数不该还赖着').toBeNull()
+
+    release(board(1))
+    await p
+    expect(store.viewedPeriod, '这屏数据属于新周期').toBe('2026-12-01~2026-12-07')
   })
 
   /**
@@ -168,6 +231,38 @@ describe('dashboard store', () => {
     release(board(2))
     await p
     expect(store.failed).toBe(false)
+  })
+
+  /**
+   * **读失败之后再读成功要清掉 failed。**
+   *
+   * 上一次失败不代表现在还失败——否则界面会一直停在「读取失败」上。
+   */
+  it('读失败之后再读成功要清掉 failed', async () => {
+    getDashboardMock.mockRejectedValue(new Error('boom'))
+    const store = useDashboardStore()
+    await store.load(1)
+    expect(store.failed).toBe(true)
+
+    getDashboardMock.mockResolvedValue(board())
+    await store.load(1)
+    expect(store.failed).toBe(false)
+    expect(store.dashboard).not.toBeNull()
+  })
+
+  /** **load 的返回值说的是「我这次读到没有」。** */
+  it('读成功时 load 返回 true', async () => {
+    getDashboardMock.mockResolvedValue(board())
+    const store = useDashboardStore()
+    const ok = await store.load(1)
+    expect(ok, '读到了就该说「读到了」').toBe(true)
+  })
+
+  it('读失败时 load 返回 false', async () => {
+    getDashboardMock.mockRejectedValue(new Error('boom'))
+    const store = useDashboardStore()
+    const ok = await store.load(1)
+    expect(ok, '没读到就不能说「读到了」').toBe(false)
   })
 
   it('viewedIpId 记着这份看板属于谁', async () => {
