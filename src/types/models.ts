@@ -550,6 +550,84 @@ export const PLATFORM_LABELS: Record<Platform, string> = {
   toutiao: '头条',
 }
 
+/** 看板的一屏数据。 */
+export interface Dashboard {
+  /** 人设 id。 */
+  ipId: number
+  /** 周期文本（`起始日~结束日`）。 */
+  period: string
+  /** 起始日（`YYYY-MM-DD`）。 */
+  startDate: string
+  /** 结束日（`YYYY-MM-DD`）。 */
+  endDate: string
+  /** 这段时间的合计。 */
+  totals: DashboardTotals
+  /** 四个平台各自的合计（顺序固定，没有数据的平台也给 0）。 */
+  platforms: PlatformStat[]
+  /** 每天一行（区间里的每一天都在，没有发布记录的天补 0）。 */
+  trend: TrendPoint[]
+  /** 阅读数最高的五篇。 */
+  topArticles: ArticleStat[]
+  /** 阅读数最低的五篇。 */
+  bottomArticles: ArticleStat[]
+}
+
+/** 这段时间的合计。 */
+export interface DashboardTotals {
+  /** 发布条数（数的是发布记录，不是文章）。 */
+  published: number
+  /** 阅读合计。 */
+  views: number
+  /** 点赞合计。 */
+  likes: number
+  /** 收藏合计。 */
+  saves: number
+  /** 转发合计。 */
+  shares: number
+  /** 涨粉合计。 */
+  fans: number
+  /** 评论条数。 */
+  comments: number
+}
+
+/** 一个平台在这段时间里的合计。 */
+export interface PlatformStat {
+  platform: Platform
+  published: number
+  views: number
+  likes: number
+  saves: number
+  shares: number
+  fans: number
+  comments: number
+}
+
+/** 某一天的合计（趋势图上的一个点）。 */
+export interface TrendPoint {
+  /** 那一天（`YYYY-MM-DD`）。 */
+  date: string
+  /** 那天的发布条数。 */
+  published: number
+  /** 那天的阅读合计。 */
+  views: number
+  /** 那天的点赞合计。 */
+  likes: number
+}
+
+/** 一篇文章在这段时间里的合计（爆款与扑街清单上的一行）。 */
+export interface ArticleStat {
+  /** 文章 id。 */
+  articleId: number
+  /** 文章标题。 */
+  title: string
+  /** 阅读合计（这篇发在所有平台上的合计）。 */
+  views: number
+  /** 点赞合计。 */
+  likes: number
+  /** 评论条数。 */
+  comments: number
+}
+
 /** 一个平台的改写版本。 */
 export interface PlatformVariant {
   platform: Platform
