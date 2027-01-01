@@ -452,7 +452,8 @@ mod tests {
 pub mod period;
 ```
 
-插在 `pub mod platform;` 与 `pub mod prompt;` 之间。
+插在 `pub mod material;` 与 `pub mod platform;` 之间（`period` 排在 `platform` 前面——
+`e` 在 `l` 前面）。
 
 - [ ] **Step 3：把 `feedback.rs` 里的周期三件套换成调用公共件**
 
@@ -738,7 +739,7 @@ pub struct ArticleStat {
 //! 这个坑 `domain/feedback.rs` 里已经踩过一次，那里的注释就是成例。
 
 use crate::infra::db::{brief_db_error, DbConn};
-use crate::models::{Dashboard, DashboardTotals, Platform, PlatformStat};
+use crate::models::{ArticleStat, Dashboard, DashboardTotals, Platform, PlatformStat, TrendPoint};
 
 /// 看板最多看多少天（一年）。
 ///
@@ -774,6 +775,9 @@ pub fn collect(
 
     let totals = collect_totals(conn, ip_id, &from, &to)?;
     let platforms = collect_platforms(conn, ip_id, &from, &to)?;
+    let trend = collect_trend(conn, ip_id, &from, &to, start, end)?;
+    let top_articles = collect_articles(conn, ip_id, &from, &to, Rank::Top)?;
+    let bottom_articles = collect_articles(conn, ip_id, &from, &to, Rank::Bottom)?;
 
     Ok(Dashboard {
         ip_id,
@@ -782,11 +786,9 @@ pub fn collect(
         end_date: to,
         totals,
         platforms,
-        // **趋势与爆款/扑街是 Task 3 加进来的**——
-        // 这一版先把两个字段摆出来，编译器逼着下一个任务把它们填上。
-        trend: Vec::new(),
-        top_articles: Vec::new(),
-        bottom_articles: Vec::new(),
+        trend,
+        top_articles,
+        bottom_articles,
     })
 }
 
@@ -1016,6 +1018,232 @@ fn count_comments_by_platform(
     Ok(out)
 }
 
+/// 查这段时间每天的合计。
+///
+/// **区间里的每一天都要出现**：没有发布记录的天补 0。
+///
+/// **为什么不能有洞**：折线图上的洞会被读成「那天断更了」，
+/// 而补 0 的那天 `published` 是 0，说明那天**确实没有发布记录**——
+/// 这两件事在图上长得一模一样，但意思完全相反。
+fn collect_trend(
+    conn: &DbConn,
+    ip_id: i64,
+    from: &str,
+    to: &str,
+    start: chrono::NaiveDate,
+    end: chrono::NaiveDate,
+) -> Result<Vec<TrendPoint>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT substr(pr.published_at, 1, 10),
+                    COUNT(*),
+                    COALESCE(SUM(pr.views), 0),
+                    COALESCE(SUM(pr.likes), 0)
+             FROM publish_record pr
+             JOIN article a ON a.id = pr.article_id
+             WHERE a.ip_id = ?1
+               AND pr.published_at IS NOT NULL
+               AND substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3
+             GROUP BY substr(pr.published_at, 1, 10)",
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "准备统计每日趋势失败");
+            format!("统计看板数据失败: {}", brief_db_error(&e))
+        })?;
+    let rows = stmt
+        .query_map(rusqlite::params![ip_id, from, to], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|e| {
+            tracing::error!(error = %e, "统计每日趋势失败");
+            format!("统计看板数据失败: {}", brief_db_error(&e))
+        })?;
+    // **按天归档**：`BTreeMap` 是有序的，键是日期文本（定宽，字典序就是时间序）。
+    let mut by_day: std::collections::BTreeMap<String, (i64, i64, i64)> =
+        std::collections::BTreeMap::new();
+    for r in rows {
+        let (day, published, views, likes) = r.map_err(|e| {
+            tracing::error!(error = %e, "读取每日趋势的一行失败");
+            format!("统计看板数据失败: {}", brief_db_error(&e))
+        })?;
+        by_day.insert(day, (published, views, likes));
+    }
+
+    // **区间里的每一天都要出现**：没有发布记录的天补 0。
+    let mut out = Vec::new();
+    let mut day = start;
+    while day <= end {
+        let key = day.format("%Y-%m-%d").to_string();
+        let (published, views, likes) = by_day.get(&key).copied().unwrap_or((0, 0, 0));
+        out.push(TrendPoint {
+            date: key,
+            published,
+            views,
+            likes,
+        });
+        let Some(next) = day.succ_opt() else {
+            break;
+        };
+        day = next;
+    }
+    Ok(out)
+}
+
+/// 要哪一份清单（爆款还是扑街）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rank {
+    /// 阅读数从多到少。
+    Top,
+    /// 阅读数从少到多。
+    Bottom,
+}
+
+/// 查阅读数最高（或最低）的几篇文章。
+///
+/// **按文章合计**：同一篇文章发在四个平台是**四条发布记录**——
+/// 要合计，不是取最大的一条。
+///
+/// **排序键是阅读数**，评论数只展示、不参与排序。
+/// 同阅读数时按 `article_id` 升序（**确定性**：不然两次读出来的顺序可能不同）。
+///
+/// **爆款与扑街可以重叠**：区间里只有两三篇文章时，两份清单就是同一批文章。
+/// 这不是 bug——总比为了「不重叠」而少给一条强。
+fn collect_articles(
+    conn: &DbConn,
+    ip_id: i64,
+    from: &str,
+    to: &str,
+    rank: Rank,
+) -> Result<Vec<ArticleStat>, String> {
+    let mut stmt = conn
+        .prepare(match rank {
+            Rank::Top => TOP_ARTICLES_SQL,
+            Rank::Bottom => BOTTOM_ARTICLES_SQL,
+        })
+        .map_err(|e| {
+            tracing::error!(error = %e, "准备查文章清单失败");
+            format!("统计看板数据失败: {}", brief_db_error(&e))
+        })?;
+    let rows = stmt
+        .query_map(rusqlite::params![ip_id, from, to, ARTICLE_LIST_LEN], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|e| {
+            tracing::error!(error = %e, "查文章清单失败");
+            format!("统计看板数据失败: {}", brief_db_error(&e))
+        })?;
+    let mut picked = Vec::new();
+    for r in rows {
+        picked.push(r.map_err(|e| {
+            tracing::error!(error = %e, "读取文章清单的一行失败");
+            format!("统计看板数据失败: {}", brief_db_error(&e))
+        })?);
+    }
+    if picked.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // **每篇文章的评论条数**（单独一条 SQL）。
+    // **拆开的原因是浏览量会被 JOIN 放大**：一条发布记录挂了几条评论，
+    // JOIN 之后它就被复制成好几行，浏览量合计跟着翻倍。
+    let comment_counts = count_comments_by_article(conn, ip_id, from, to)?;
+
+    Ok(picked
+        .into_iter()
+        .map(|(article_id, title, views, likes)| {
+            let comments = comment_counts
+                .iter()
+                .find(|(aid, _)| *aid == article_id)
+                .map(|(_, n)| *n)
+                .unwrap_or(0);
+            ArticleStat {
+                article_id,
+                title,
+                views,
+                likes,
+                comments,
+            }
+        })
+        .collect())
+}
+
+/// 阅读数最高的几篇。
+const TOP_ARTICLES_SQL: &str = "
+    SELECT a.id, a.title,
+           COALESCE(SUM(pr.views), 0),
+           COALESCE(SUM(pr.likes), 0)
+    FROM publish_record pr
+    JOIN article a ON a.id = pr.article_id
+    WHERE a.ip_id = ?1
+      AND pr.published_at IS NOT NULL
+      AND substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3
+    GROUP BY a.id, a.title
+    ORDER BY COALESCE(SUM(pr.views), 0) DESC, a.id ASC
+    LIMIT ?4";
+
+/// 阅读数最低的几篇。
+const BOTTOM_ARTICLES_SQL: &str = "
+    SELECT a.id, a.title,
+           COALESCE(SUM(pr.views), 0),
+           COALESCE(SUM(pr.likes), 0)
+    FROM publish_record pr
+    JOIN article a ON a.id = pr.article_id
+    WHERE a.ip_id = ?1
+      AND pr.published_at IS NOT NULL
+      AND substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3
+    GROUP BY a.id, a.title
+    ORDER BY COALESCE(SUM(pr.views), 0) ASC, a.id ASC
+    LIMIT ?4";
+
+/// 查各篇文章的评论条数。
+fn count_comments_by_article(
+    conn: &DbConn,
+    ip_id: i64,
+    from: &str,
+    to: &str,
+) -> Result<Vec<(i64, i64)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT pr.article_id, COUNT(*)
+             FROM comment c
+             JOIN publish_record pr ON pr.id = c.record_id
+             JOIN article a ON a.id = pr.article_id
+             WHERE a.ip_id = ?1
+               AND substr(pr.published_at, 1, 10) BETWEEN ?2 AND ?3
+             GROUP BY pr.article_id",
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "准备统计各文章评论数失败");
+            format!("统计看板数据失败: {}", brief_db_error(&e))
+        })?;
+    let rows = stmt
+        .query_map(rusqlite::params![ip_id, from, to], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map_err(|e| {
+            tracing::error!(error = %e, "统计各文章评论数失败");
+            format!("统计看板数据失败: {}", brief_db_error(&e))
+        })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| {
+            tracing::error!(error = %e, "读取各文章评论数的一行失败");
+            format!("统计看板数据失败: {}", brief_db_error(&e))
+        })?);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1157,6 +1385,113 @@ mod tests {
             err.contains("这段时间太长了"),
             "文案里该有「这段时间太长了」，实际: {err}"
         );
+        drop(dir);
+    }
+
+    #[test]
+    fn the_trend_has_one_point_per_day() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        // **只在第一天与第三天发**：中间那天要补 0。
+        seed_publish(&c, ip_id, "甲", "wechat", "2026-12-18 10:00:00", 100, 10);
+        seed_publish(&c, ip_id, "乙", "wechat", "2026-12-20 10:00:00", 30, 3);
+
+        let (start, end) = period_of("2026-12-18~2026-12-20");
+        let d = collect(&c, ip_id, start, end).expect("算看板");
+        assert_eq!(d.trend.len(), 3, "区间里的每一天都要出现: {:?}", d.trend);
+        assert_eq!(d.trend[0].date, "2026-12-18", "第一天: {:?}", d.trend);
+        assert_eq!(d.trend[0].views, 100, "第一天的阅读数: {:?}", d.trend);
+        assert_eq!(d.trend[1].date, "2026-12-19", "第二天: {:?}", d.trend);
+        assert_eq!(d.trend[1].published, 0, "没发布的那天补 0: {:?}", d.trend);
+        assert_eq!(d.trend[1].views, 0, "没发布的那天补 0: {:?}", d.trend);
+        assert_eq!(d.trend[2].date, "2026-12-20", "第三天: {:?}", d.trend);
+        assert_eq!(d.trend[2].views, 30, "第三天的阅读数: {:?}", d.trend);
+        drop(dir);
+    }
+
+    #[test]
+    fn the_top_articles_are_ordered_by_views() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        seed_publish(&c, ip_id, "甲", "wechat", "2026-12-18 10:00:00", 100, 10);
+        seed_publish(&c, ip_id, "乙", "wechat", "2026-12-18 10:00:00", 300, 30);
+        seed_publish(&c, ip_id, "丙", "wechat", "2026-12-18 10:00:00", 200, 20);
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let d = collect(&c, ip_id, start, end).expect("算看板");
+        let titles: Vec<&str> = d.top_articles.iter().map(|a| a.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["乙", "丙", "甲"],
+            "爆款按阅读数从多到少: {titles:?}"
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn the_bottom_articles_are_ordered_by_views_ascending() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        seed_publish(&c, ip_id, "甲", "wechat", "2026-12-18 10:00:00", 100, 10);
+        seed_publish(&c, ip_id, "乙", "wechat", "2026-12-18 10:00:00", 300, 30);
+        seed_publish(&c, ip_id, "丙", "wechat", "2026-12-18 10:00:00", 200, 20);
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let d = collect(&c, ip_id, start, end).expect("算看板");
+        let titles: Vec<&str> = d.bottom_articles.iter().map(|a| a.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["甲", "丙", "乙"],
+            "扑街按阅读数从少到多: {titles:?}"
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn the_article_lists_count_the_comments() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        let rid = seed_publish(&c, ip_id, "甲", "wechat", "2026-12-18 10:00:00", 100, 10);
+        crate::domain::test_support::insert_comment(&c, rid, "好", None, None, None).expect("建评论");
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let d = collect(&c, ip_id, start, end).expect("算看板");
+        assert_eq!(d.top_articles.len(), 1, "爆款清单: {:?}", d.top_articles);
+        assert_eq!(
+            d.top_articles[0].comments, 1,
+            "文章清单里要有评论数: {:?}",
+            d.top_articles
+        );
+        assert_eq!(d.top_articles[0].views, 100, "浏览量不许被评论放大: {:?}", d.top_articles);
+        drop(dir);
+    }
+
+    #[test]
+    fn the_article_lists_are_capped_at_five() {
+        let (dir, pool) = temp_pool();
+        let ip_id = seed_ip(&pool);
+        let c = crate::infra::db::conn(&pool).expect("取连接");
+        // **造七篇**：清单最多给五条。
+        for i in 0..7 {
+            seed_publish(
+                &c,
+                ip_id,
+                &format!("文章{i}"),
+                "wechat",
+                "2026-12-18 10:00:00",
+                i,
+                0,
+            );
+        }
+
+        let (start, end) = period_of("2026-12-18~2026-12-24");
+        let d = collect(&c, ip_id, start, end).expect("算看板");
+        assert_eq!(d.top_articles.len(), 5, "爆款最多五条: {:?}", d.top_articles);
+        assert_eq!(d.bottom_articles.len(), 5, "扑街最多五条: {:?}", d.bottom_articles);
         drop(dir);
     }
 }
@@ -1860,6 +2195,7 @@ feat(commands): get_dashboard 命令
 //! **造数走 `domain::test_support`**：集成测试是外部 crate，
 //! 只能用公开 API 造数据，**一处裸 SQL 都不许有**。
 
+use chrono::NaiveDate;
 use ip_desk_lib::commands::dashboard;
 use ip_desk_lib::domain::test_support;
 use ip_desk_lib::infra::config::SettingsStore;
@@ -2096,10 +2432,18 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warni
 | # | 改坏哪一处 | 该红的用例 |
 |---|---|---|
 | 1 | `commands/dashboard.rs` 里形参 `period` 改名成 `period_text` | `camel_case_keys_are_accepted`（前端发的 `period` 收不到了） |
-| 2 | `commands/dashboard.rs` 里形参 `ip_id` 改名成 `profile_id` | `snake_case_keys_are_rejected`（`ip_id` 居然被收下了） |
+| 2 | `commands/dashboard.rs` 里形参 `ip_id` 改名成 `profile_id` | `camel_case_keys_are_accepted`（**实测**：连带 `the_response_uses_camel_case_keys` / `the_four_platforms_are_in_the_response` / `the_default_period_covers_thirty_days` 也红——它们都先撞上「命令没成功」。**`snake_case_keys_are_rejected` 照样绿**） |
 | 3 | `models.rs` 里 `Dashboard` 的 `#[serde(rename_all = "camelCase")]` 删掉 | `the_response_uses_camel_case_keys` |
 | 4 | `domain/dashboard.rs` 里 `for p in Platform::ALL` → `for p in [Platform::Wechat, Platform::Zhihu]` | `the_four_platforms_are_in_the_response` |
 | 5 | `commands/dashboard.rs` 里 `recent_period(30)` → `recent_period(7)` | `the_default_period_covers_thirty_days` |
+
+**第 2 条为什么红的是 camelCase 那条（订正）**：形参改名改的是**命令要的那个键**
+——`ip_id` 改成 `profile_id` 之后，宏要的键从 `ipId` 变成 `profileId`，
+前端发的 `ipId` **收不到了**。所以红的是「camelCase 的键必须被收下」那条。
+**`snake_case_keys_are_rejected` 照样绿**：它发的 `ip_id` 本来就被拒，
+改名之后**更**被拒——那条用例钉的是「snake_case 会被拒」，
+它对「键叫什么」不敏感。**一条用例只钉它该钉的那一件事**，
+这正是要它存在的理由。
 
 - [ ] **Step 4：提交**
 
@@ -2179,13 +2523,21 @@ export interface DashboardTotals {
 
 /** 一个平台在这段时间里的合计。 */
 export interface PlatformStat {
+  /** 四个平台里的哪一个（取值与 `PLATFORM_LABELS` 的键一致）。 */
   platform: Platform
+  /** 发布条数（数的是发布记录，不是文章）。 */
   published: number
+  /** 阅读合计。 */
   views: number
+  /** 点赞合计。 */
   likes: number
+  /** 收藏合计。 */
   saves: number
+  /** 转发合计。 */
   shares: number
+  /** 涨粉合计。 */
   fans: number
+  /** 评论条数。 */
   comments: number
 }
 
@@ -2244,34 +2596,33 @@ export const getDashboard = (ipId: number, period?: string | null) =>
 ```ts
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }))
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 
-vi.mock('@tauri-apps/api/core', () => ({
-  invoke: invokeMock,
-}))
-
+// client.ts 在模块顶层 import 了 naive-ui 的 createDiscreteApi。
+// 这里替换成空实现，避免把整个 naive-ui 拖进 node 环境。
 vi.mock('naive-ui', () => ({
   createDiscreteApi: vi.fn(() => ({ message: { error: vi.fn() } })),
 }))
 
+import { invoke } from '@tauri-apps/api/core'
 import { getDashboard } from '../dashboard'
 
 describe('dashboard api', () => {
   beforeEach(() => {
     // **先重置 mock**：否则上一条用例的调用会混进这一条的断言里。
-    invokeMock.mockReset()
+    vi.mocked(invoke).mockReset()
   })
 
   it('get_dashboard 把 ipId 放进具名参数', async () => {
-    invokeMock.mockResolvedValue({})
+    vi.mocked(invoke).mockResolvedValue({} as never)
     await getDashboard(7)
-    expect(invokeMock).toHaveBeenCalledWith('get_dashboard', { ipId: 7, period: null })
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('get_dashboard', { ipId: 7, period: null })
   })
 
   it('get_dashboard 带周期时把周期传过去', async () => {
-    invokeMock.mockResolvedValue({})
+    vi.mocked(invoke).mockResolvedValue({} as never)
     await getDashboard(7, '2026-12-18~2026-12-24')
-    expect(invokeMock).toHaveBeenCalledWith('get_dashboard', {
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('get_dashboard', {
       ipId: 7,
       period: '2026-12-18~2026-12-24',
     })
@@ -2301,7 +2652,7 @@ describe('dashboard api', () => {
       topArticles: [],
       bottomArticles: [],
     }
-    invokeMock.mockResolvedValue(dashboard)
+    vi.mocked(invoke).mockResolvedValue(dashboard as never)
     const got = await getDashboard(7)
     expect(got).toEqual(dashboard)
   })
@@ -2317,7 +2668,45 @@ pnpm exec vue-tsc --noEmit
 
 **期望**：3 条前端用例全绿；`vue-tsc` 退出码 0。
 
-- [ ] **Step 5：提交**
+- [ ] **Step 5：变异验证（一条用例一处，共 4 处）**
+
+**做法**（一次只改一处；改的是**生产代码**）：
+
+1. `cp src/api/dashboard.ts target/.mut/dashboard.ts.bak`（**`cp`，不许 `cp -p`**）
+2. 改坏下面表格里的那一处
+3. `pnpm exec vitest run src/api/__tests__/dashboard.test.ts` —— 该红的用例必须**红**
+4. `cp target/.mut/dashboard.ts.bak src/api/dashboard.ts`（**当前 mtime 的 `cp`**）
+5. `cmp target/.mut/dashboard.ts.bak src/api/dashboard.ts` —— **必须逐字节相同**
+6. 重跑 —— 必须**全绿**
+
+**不许删断言让测试变绿**，**不许改测试**。
+
+| # | 改坏哪一处 | 该红的用例 |
+|---|---|---|
+| 1 | `src/api/dashboard.ts` 里命令名 `'get_dashboard'` → `'get_dashboards'` | `get_dashboard 把 ipId 放进具名参数` |
+| 2 | `src/api/dashboard.ts` 的参数对象里删掉 `period: period ?? null` | `get_dashboard 带周期时把周期传过去`（连带第 1 条也红） |
+| 3 | `src/api/dashboard.ts` 的返回值被吞掉：`invokeApi<Dashboard>(...)` 后面接 `.then(() => null as unknown as Dashboard)` | `invoke 的返回值原样透传给调用方` |
+| 4 | `src/api/dashboard.ts` 的形参 `ipId: number` → `ipId: string` | **这一处由 `pnpm exec vue-tsc --noEmit` 报红来验**（vitest 不做类型检查，跑它只会「绿」） |
+
+**第 2 条为什么连带第 1 条也红**：第 1 条断言的是
+`toHaveBeenCalledWith('get_dashboard', { ipId: 7, period: null })`——
+`period` 这个键本来就在期望里，删掉它那条断言也不成立。**两条钉的是不同的键**：
+第 1 条钉「命令名与 `ipId`」，第 2 条钉「`period` 原样传过去」。
+
+**第 4 条为什么不用 vitest 验**：vitest 是 `environment: 'node'`，
+**不做类型检查**——`ipId` 从 `number` 变成 `string` 时，
+`expect(got).toEqual(dashboard)` 照样绿（两边都是同一个字面量对象）。
+**唯一能钉住它的是 `vue-tsc`**：改坏后 `pnpm exec vue-tsc --noEmit` **退出码非 0**，
+还原后**退出码 0**。
+
+**`src/types/models.ts` 在这一层没有护栏——这是实话**：
+Task 6 结束时那 5 个 interface **还没有任何消费方**（store 在 Task 7、页面在 Task 8），
+vitest 与 `vue-tsc` 都碰不到字段名。
+那些字段名在两个地方被钉住：**Task 7/Task 8 里读它的代码**（字段名写错，`vue-tsc` 报红），
+以及 **Task 5 的 Rust 侧契约测试**（它断言响应里是 `ipId` / `topArticles` 这些 camelCase 键）。
+**别指望在本任务里靠变异验出类型字段名错了。**
+
+- [ ] **Step 6：提交**
 
 ```bash
 git add src/types/models.ts src/api/dashboard.ts src/api/__tests__/dashboard.test.ts
@@ -2347,6 +2736,7 @@ missing required key，而且那是运行期才炸）。
 - Create: `src/utils/scopedState.ts`
 - Create: `src/utils/__tests__/period.test.ts`
 - Create: `src/utils/__tests__/scopedState.test.ts`
+- Create: `src/stores/__tests__/dashboard.test.ts`
 
 **这一层做什么**：**存状态**（数据、加载中、失败、问过没有）与**两个纯函数**
 （算最近 N 天的周期文本、按人设读的数据该显示哪一档状态）。
@@ -2367,7 +2757,7 @@ missing required key，而且那是运行期才炸）。
  * `起始日~结束日`，**含今天**，`N` 是天数不是「往回退几天」
  * （`recentPeriod(7)` 覆盖今天在内的 7 天，跨度 6 天）。
  *
- * **为什么前端也要有一份**：周期输入框要显示一个**占位的默认值**，
+ * **为什么前端也要有一份**：周期输入框要显示一个**默认的初值**（实算出来的周期文本），
  * 而后端算出来的周期只有发过去才知道——等它回来再显示，
  * 输入框会先空着再跳一下。
  *
@@ -2376,10 +2766,14 @@ missing required key，而且那是运行期才炸）。
  * **改一处要记得改另一处**。
  */
 export function recentPeriod(days: number): string {
+  // **天数小于 1 一律按 1 天算**（后端 `recent_period` 的口径）：
+  // 不然起始日晚于结束日，周期文本成了「倒着的一段」。
   const n = Math.max(1, Math.floor(days))
   const end = new Date()
-  // **用 `setDate` 而不是减毫秒**：减毫秒会跨月时区偏移，
-  // `setDate` 走的是日历算法（`getDate()` 减 30 天，跨月自动进位）。
+  // **用 `setDate` 而不是减毫秒**：减毫秒是按「一天恒为 24 小时」算的，
+  // 遇上**夏令时**（那一天有 23 小时或 25 小时）就会差一天；
+  // `setDate` 走的是**日历算法**（`getDate()` 减 N 天，跨月自动进位，
+  // 夏令时切换的那天也对）。
   const start = new Date(end.getTime())
   start.setDate(end.getDate() - (n - 1))
   return `${formatDate(start)}~${formatDate(end)}`
@@ -2503,8 +2897,24 @@ export const useDashboardStore = defineStore('dashboard', () => {
    *
    * **看板是每个人设各自的空间**：把甲的数据带到乙上，
    * 界面上就是「乙的名下摆着甲的数」。
+   *
+   * **它和 `viewedPeriod` 是一对**：看板是「人设 × 周期」两个维度的空间。
    */
   const viewedIpId = ref<number | null>(null)
+  /**
+   * **界面上正在看的周期文本。**
+   *
+   * **它和 `viewedIpId` 是一对**：看板是「**人设 × 周期**」两个维度的空间——
+   * 换了人设是**换了一个空间**，换了周期是**同一个空间里的另一段时间**，
+   * 但两种换法都得**清空旧数据**。
+   *
+   * **不清空就是在骗人**：读在飞时页面上还摆着上一周期的合计与图表，
+   * 而输入框里已经是新周期；读失败时更糟——「读取失败」的标签旁边
+   * 还挂着一整屏上一周期的数字。
+   *
+   * **`null` = 用后端默认**（最近 30 天）。
+   */
+  const viewedPeriod = ref<string | null>(null)
 
   /**
    * **在途请求的序号**。
@@ -2522,18 +2932,25 @@ export const useDashboardStore = defineStore('dashboard', () => {
    *
    * **`period` 不传就是最近 30 天**（后端的默认）。
    *
+   * **换人设或换周期就换看板空间**：旧数据会**立刻**清空（趁在请求之前）。
+   *
    * **返回「读到没有」**：读失败或被别的请求顶掉时给 `false`。
    */
   async function load(ipId: number, period?: string | null): Promise<boolean> {
-    // **换人设就换看板空间**：看板是每个人设各自的，
-    // 把甲的数据带到乙上，界面上就是「乙的名下摆着甲的数」。
-    if (viewedIpId.value !== ipId) {
+    // **周期文本就是「用后端默认」的写法**：`undefined` 与 `null` 一视同仁。
+    const key = period ?? null
+    // **换人设或换周期就换看板空间**：看板是「人设 × 周期」两个维度的空间，
+    // 把甲的数据带到乙上，界面上就是「乙的名下摆着甲的数」；
+    // 把上一周期的数带到新周期上，界面上就是「新周期里摆着上一周期的数」。
+    if (viewedIpId.value !== ipId || viewedPeriod.value !== key) {
       viewedIpId.value = ipId
-      // **换人设立刻清空数据**：清空要**趁在请求之前**——
+      viewedPeriod.value = key
+      // **换人设或换周期立刻清空数据**：清空要**趁在请求之前**——
       // 请求失败时数据不会更新，旧数据会一直赖着，那正是本条要防的错位。
       dashboard.value = null
-      // **`failed` 也一起复位**：上一个人设读失败留下的标记，
-      // 不能挂到新人设的界面上——那等于在说「乙读失败了」，而乙**还没读**。
+      // **`failed` 也一起复位**：上一次读失败留下的标记，
+      // 不能挂到新的人设或新周期的界面上——那等于在说「这一屏读失败了」，
+      // 而它**还没读**。
       failed.value = false
       // **`loaded` 不复位**（口径与 `src/stores/feedback.ts` 一致）：
       // 紧接着就有一次读在飞，那次读会把它置真。
@@ -2544,6 +2961,10 @@ export const useDashboardStore = defineStore('dashboard', () => {
       const data = await withToast(getDashboard(ipId, period), '读取看板数据')
       // **问过了**（成功、失败、被顶掉都算）：
       // 界面据此说「正在读取…」还是「这段时间里没有发布记录」。
+      //
+      // **置真写在序号检查之前**：被顶掉的那次读**确实问过了**，
+      // 只是答案被丢弃了——「问过了」与「拿到答案了」是两件事。
+      // （先例与理由见 `src/stores/feedback.ts` 里 `loaded` 的那段注释。）
       loaded.value = true
       // **被顶掉了**：别人发起了更新的请求，我的响应作废——
       // 这时返回 `false`，**不要**把 store 上（此刻是别人的）数据当成自己的。
@@ -2563,7 +2984,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
   }
 
   return {
-    dashboard, failed, loading, loaded, viewedIpId, totals, load,
+    dashboard, failed, loading, loaded, viewedIpId, viewedPeriod, totals, load,
   }
 })
 ```
@@ -2620,9 +3041,40 @@ describe('period util', () => {
     expect(start).toBe(end)
   })
 
+  /**
+   * **负数天数也按 1 天算。**
+   *
+   * 口径与后端 `src-tauri/src/domain/period.rs` 的 `recent_period` 一致：
+   * **天数小于 1 一律按 1 天算**——不然起始日晚于结束日，
+   * 周期文本成了「倒着的一段」。
+   *
+   * **顺带钉住 `Math.floor` 的取整口径**：小数天数**向下取整**，
+   * 不是四舍五入（7.9 天按 7 天算）；负的小数也一样取整后再按 1 天算。
+   */
+  it('负数天数按 1 天算', () => {
+    const [start, end] = recentPeriod(-3).split('~')
+    expect(start, '-3 天按 1 天算').toBe(end)
+
+    const [negStart, negEnd] = recentPeriod(-3.9).split('~')
+    expect(negStart, '负的小数天数也按 1 天算').toBe(negEnd)
+
+    const [fracStart, fracEnd] = recentPeriod(7.9).split('~')
+    expect(
+      (dayNumber(fracEnd!) - dayNumber(fracStart!)) / 86400000,
+      '7.9 天向下取整成 7 天（含今天是 6 天跨度）',
+    ).toBe(6)
+  })
+
+  /**
+   * **周期文本是定宽的**（整串断言）。
+   *
+   * **两半都要定宽**，而且**中间那个 `~` 不能少**：
+   * 后端 `parse_period` 对 `~` 两边的格式是硬要求——
+   * `2026-1-2`（月份与日期不补零）过不了位宽检查，会被拒掉。
+   */
   it('周期文本是定宽的', () => {
-    const [start] = recentPeriod(30).split('~')
-    expect(start).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+    const period = recentPeriod(30)
+    expect(period).toMatch(/^\d{4}-\d{2}-\d{2}~\d{4}-\d{2}-\d{2}$/)
   })
 })
 ```
@@ -2635,7 +3087,7 @@ import { ipScopedState } from '../scopedState'
 
 describe('scoped state', () => {
   it('没有选中人设时是那一档', () => {
-    expect(ipScopedState(false, false, false, false, '还没有数据').text).toBe('还没有选中人设')
+    expect(ipScopedState(false, false, false, false, false, '还没有数据').text).toBe('还没有选中人设')
   })
 
   /**
@@ -2645,32 +3097,46 @@ describe('scoped state', () => {
    * 界面这时应该说「读取中」——说「失败」是**过期**的结论。
    */
   it('读取中排在读取失败前面', () => {
-    expect(ipScopedState(true, true, false, false, '还没有数据').text).toBe('读取中')
+    expect(ipScopedState(true, true, true, false, false, '还没有数据').text).toBe('读取中')
   })
 
   it('读取失败那一档是标签并带重试提示', () => {
-    const s = ipScopedState(true, false, true, false, '还没有数据')
+    const s = ipScopedState(true, false, true, false, false, '还没有数据')
     expect(s.kind).toBe('tag')
     expect(s.text).toBe('读取失败')
     expect(s.hint).toContain('重新读取')
   })
 
   it('还没问过时是正在读取', () => {
-    expect(ipScopedState(true, false, false, false, '还没有数据').text).toBe('正在读取…')
+    expect(ipScopedState(true, false, false, false, false, '还没有数据').text).toBe('正在读取…')
   })
 
   it('有数据时不说话', () => {
     // **最后一档是「还没有…」**：有数据时说它就是假话。
-    expect(ipScopedState(true, false, true, true, '还没有数据').text).toBe('')
+    expect(ipScopedState(true, false, false, true, true, '还没有数据').text).toBe('')
   })
 
   it('没数据时是那一档的文案', () => {
-    expect(ipScopedState(true, false, true, false, '还没有复盘').text).toBe('还没有复盘')
+    expect(ipScopedState(true, false, false, true, false, '还没有复盘').text).toBe('还没有复盘')
   })
 })
 ```
 
 - [ ] **Step 5：写 store 的测试**
+
+**这六条用例的实参是挑过的，不是随手填的**：
+
+- **第 1 条** `hasIp=false` → 走第一档。
+- **第 2 条**（读取中排在读取失败前面）**`failed` 故意取 `true`**：
+  只有 `loading` 与 `failed` 同时为真，两条分支的先后才测得出来——
+  把 `if (loading)` 与 `if (failed)` 对调，这一条立刻红。
+  （`failed=false` 时那条分支根本够不着，变异打不红它。）
+- **第 3 条** `failed=true` → 走失败那一档（标签 + 重试提示）。
+- **第 4 条** `loaded=false` → 走「正在读取…」。
+- **第 5、6 条**（有数据时不说话 / 没数据时是那一档的文案）
+  **`failed` 故意取 `false`**：`failed=true` 时 `if (failed)` 先命中，
+  后面的 `hasData` 与 `emptyText` 两档**根本走不到**——
+  断言就会变成在测「读取失败」那一档，测的东西全错了。
 
 创建 `src/stores/__tests__/dashboard.test.ts`：
 
@@ -2753,6 +3219,42 @@ describe('dashboard store', () => {
     expect(store.loaded).toBe(true)
   })
 
+  it('读成功之后 loaded 是 true', async () => {
+    getDashboardMock.mockResolvedValue(board())
+    const store = useDashboardStore()
+    await store.load(1)
+    expect(store.loaded, '问过了就该说「读过了」').toBe(true)
+  })
+
+  /**
+   * **被别的请求顶掉之后也算问过了。**
+   *
+   * 被顶掉的那次读**确实问过了**，只是答案被丢弃了——
+   * 「问过了」与「拿到答案了」是两件事。
+   *
+   * **这条钉住 `loaded` 的置真时机**：它写在序号检查**之前**。
+   */
+  it('被别的请求顶掉之后 loaded 也是 true', async () => {
+    let releaseFirst: (v: unknown) => void = () => {}
+    let releaseSecond: (v: unknown) => void = () => {}
+    getDashboardMock
+      .mockImplementationOnce(() => new Promise((r) => { releaseFirst = r }))
+      .mockImplementationOnce(() => new Promise((r) => { releaseSecond = r }))
+    const store = useDashboardStore()
+    const p1 = store.load(1)
+    // 第二个请求把第一个顶掉了。
+    const p2 = store.load(2)
+
+    // **被顶掉的那个先回来**：它的答案被丢弃了，但**问过了**。
+    releaseFirst(board(1))
+    await p1
+    expect(store.loaded, '被顶掉的那次读也是问过了').toBe(true)
+
+    releaseSecond(board(2))
+    await p2
+    expect(store.loaded).toBe(true)
+  })
+
   it('读之前 loaded 是 false', () => {
     const store = useDashboardStore()
     expect(store.loaded, '还没读就不能说「读过了」').toBe(false)
@@ -2789,6 +3291,33 @@ describe('dashboard store', () => {
 
     release(board(2))
     await p
+  })
+
+  /**
+   * **换周期立刻清空数据。**
+   *
+   * 看板是「人设 × 周期」两个维度的空间：
+   * 旧周期的数挂在新周期的输入框下面，那是在骗人；
+   * 读失败时更糟——「读取失败」的标签旁边还摆着一整屏上一周期的数字。
+   *
+   * 清空必须**趁在请求之前**——请求失败时数据不会更新，旧数据会一直赖着。
+   */
+  it('换周期立刻清空数据', async () => {
+    getDashboardMock.mockResolvedValue(board(1))
+    const store = useDashboardStore()
+    await store.load(1, '2026-12-18~2026-12-24')
+    expect(store.dashboard).not.toBeNull()
+    expect(store.viewedPeriod, '这屏数据属于哪个周期').toBe('2026-12-18~2026-12-24')
+
+    // **同一个人设，换一个周期**。
+    let release: (v: unknown) => void = () => {}
+    getDashboardMock.mockImplementationOnce(() => new Promise((r) => { release = r }))
+    const p = store.load(1, '2026-12-01~2026-12-07')
+    expect(store.dashboard, '换周期后旧周期的数不该还赖着').toBeNull()
+
+    release(board(1))
+    await p
+    expect(store.viewedPeriod, '这屏数据属于新周期').toBe('2026-12-01~2026-12-07')
   })
 
   /**
@@ -2847,6 +3376,38 @@ describe('dashboard store', () => {
     expect(store.failed).toBe(false)
   })
 
+  /**
+   * **读失败之后再读成功要清掉 failed。**
+   *
+   * 上一次失败不代表现在还失败——否则界面会一直停在「读取失败」上。
+   */
+  it('读失败之后再读成功要清掉 failed', async () => {
+    getDashboardMock.mockRejectedValue(new Error('boom'))
+    const store = useDashboardStore()
+    await store.load(1)
+    expect(store.failed).toBe(true)
+
+    getDashboardMock.mockResolvedValue(board())
+    await store.load(1)
+    expect(store.failed).toBe(false)
+    expect(store.dashboard).not.toBeNull()
+  })
+
+  /** **load 的返回值说的是「我这次读到没有」。** */
+  it('读成功时 load 返回 true', async () => {
+    getDashboardMock.mockResolvedValue(board())
+    const store = useDashboardStore()
+    const ok = await store.load(1)
+    expect(ok, '读到了就该说「读到了」').toBe(true)
+  })
+
+  it('读失败时 load 返回 false', async () => {
+    getDashboardMock.mockRejectedValue(new Error('boom'))
+    const store = useDashboardStore()
+    const ok = await store.load(1)
+    expect(ok, '没读到就不能说「读到了」').toBe(false)
+  })
+
   it('viewedIpId 记着这份看板属于谁', async () => {
     getDashboardMock.mockResolvedValue(board())
     const store = useDashboardStore()
@@ -2865,7 +3426,59 @@ pnpm exec vue-tsc --noEmit
 
 **期望**：全部绿；`vue-tsc` 退出码 0。
 
-- [ ] **Step 7：提交**
+- [ ] **Step 7：变异验证（一条用例一处，共 20 处）**
+
+**做法**（一次只改一处；改的是**生产代码**）：
+
+1. `cp <被改的文件> target/.mut/<文件名>.bak`（**`cp`，不许 `cp -p`**）
+2. 改坏下面表格里的那一处
+3. `pnpm exec vitest run src/utils src/stores/__tests__/dashboard.test.ts` —— 该红的用例必须**红**
+4. `cp target/.mut/<文件名>.bak <被改的文件>`（**当前 mtime 的 `cp`**）
+5. `cmp target/.mut/<文件名>.bak <被改的文件>` —— **必须逐字节相同**
+6. 重跑 —— 必须**全绿**
+
+**不许删断言让测试变绿**，**不许改测试**。
+
+| # | 改坏哪一处 | 该红的用例 |
+|---|---|---|
+| 1 | `src/utils/period.ts` 的 `start.setDate(end.getDate() - (n - 1))` → `start.setDate(end.getDate() - n)` | `最近 7 天含今天`（连带下面两条也红） |
+| 2 | `src/utils/period.ts` 的 `const n = Math.max(1, Math.floor(days))` → `const n = Math.max(2, Math.floor(days))` | `最近 1 天就是今天`（连带 `0 天按 1 天算`） |
+| 3 | `src/utils/period.ts` 的 `const n = Math.max(1, Math.floor(days))` → `const n = Math.floor(days)` | `0 天按 1 天算` |
+| 4 | `src/utils/period.ts` 的 `formatDate` 里 `String(d.getMonth() + 1).padStart(2, '0')` → `.padStart(3, '0')` | `周期文本是定宽的`（连带上面两条也红） |
+| 5 | `src/utils/scopedState.ts` 的 `if (!hasIp) return …` → `if (false) return …` | `没有选中人设时是那一档` |
+| 6 | `src/utils/scopedState.ts` 里 `if (loading)` 与 `if (failed)` 两个分支**对调** | `读取中排在读取失败前面` |
+| 7 | `src/utils/scopedState.ts` 的 `hint: '点页面右上角的「重新读取」重试'` → 删掉这一行 | `读取失败那一档是标签并带重试提示` |
+| 8 | `src/utils/scopedState.ts` 的 `if (!loaded) return { kind: 'text', text: '正在读取…' }` → `text: '正在读取'`（去掉省略号） | `还没问过时是正在读取` |
+| 9 | `src/utils/scopedState.ts` 的 `if (hasData) return { kind: 'text', text: '' }` → `text: '有数据'` | `有数据时不说话` |
+| 10 | `src/utils/scopedState.ts` 的 `return { kind: 'text', text: emptyText }` → `text: '还没有数据'`（写死） | `没数据时是那一档的文案` |
+| 11 | `src/stores/dashboard.ts` 的 `dashboard.value = data` → `dashboard.value = null` | `读到的看板就是后端给的那一屏`（实测连带 `换人设立刻清空数据`、`慢的旧请求回来不覆盖新请求的结果` 也红——共 3 条） |
+| 12 | `src/stores/dashboard.ts` 的 `if (!data) { failed.value = true; return false }` → `failed.value = false` | `读失败时 failed 是 true` |
+| 13 | `src/stores/dashboard.ts` 的 `loaded.value = true` → `loaded.value = false` | `读失败之后 loaded 也是 true` |
+| 14 | `src/stores/dashboard.ts` 的 `const loaded = ref(false)` → `const loaded = ref(true)` | `读之前 loaded 是 false` |
+| 15 | `src/stores/dashboard.ts` 的 `loading.value = true` → 删掉这一行 | `读的时候 loading 是 true，读完是 false` |
+| 16 | `src/stores/dashboard.ts` 换人设那段里的 `dashboard.value = null` → 删掉这一行 | `换人设立刻清空数据` |
+| 17 | `src/stores/dashboard.ts` 的 `if (seq !== dashSeq) return false` → 删掉这一行 | `慢的旧请求回来不覆盖新请求的结果` |
+| 18 | `src/stores/dashboard.ts` 的 `if (seq === dashSeq) loading.value = false` → `loading.value = false` | `旧请求先回来时 loading 仍是 true` |
+| 19 | `src/stores/dashboard.ts` 换人设那段里的 `failed.value = false` → 删掉这一行 | `换人设时 failed 复位` |
+| 20 | `src/stores/dashboard.ts` 的 `viewedIpId.value = ipId` → `viewedIpId.value = null` | `viewedIpId 记着这份看板属于谁`（**实测只红这一条**：换人设那段照跑——`viewedIpId` 初值是 `null`，`viewedIpId.value !== ipId` 对每次 `load` 都成立，所以第 16、19 两条不受影响） |
+
+**第 1、2、3、4 条为什么互相连带**：那四条用例盯的是**同一个公式**
+（`起始日 = 结束日 - (N - 1)`，`N` 最小是 1）。
+它们从四个角度钉它：跨度、1 天、0 天、定宽。
+**一处改动会同时打红几条——那说明它们盯的是同一处**，不是用例写重了。
+
+**第 6 条为什么是对调而不是删掉**：这一档的顺序本身就是要守的东西
+（重读在飞的时候上一轮的 `failed` 可能还是真的，界面这时要说「读取中」）。
+删掉 `if (loading)` 那条用例也会红，但**对调**才说得清「顺序反了会怎样」。
+
+**第 20 条为什么只红那一条**：`viewedIpId` 一旦不更新，
+「换人设就换看板空间」那个判断**并不会**永远不成立——
+`viewedIpId` 的初值是 `null`，而 `ipId` 是数字，
+`viewedIpId.value !== ipId` 恒为真，所以换人设那段**每次 `load` 都照跑**。
+第 16、19 条靠的不是 `viewedIpId` 被更新，而是**那段代码确实执行了**。
+（实测：第 20 条只红 `viewedIpId 记着这份看板属于谁` 这一条。）
+
+- [ ] **Step 8：提交**
 
 ```bash
 git add src/stores/dashboard.ts src/utils/period.ts src/utils/scopedState.ts src/utils/__tests__/period.test.ts src/utils/__tests__/scopedState.test.ts src/stores/__tests__/dashboard.test.ts
@@ -2883,10 +3496,82 @@ utils/period.ts：算「最近 N 天」的周期文本，含今天，N 是天数
 口径与后端 domain/period.rs 一致（那边是 Rust 那一份，改一处记得改另一处）。
 
 utils/scopedState.ts：把「按人设读的数据该显示哪一档状态」从 pages/Settings.vue
-里抽出来——设置页与看板页的档位语义必须一致，手抄两份迟早漂。
-那一档的顺序一个字都不能改。
+抽出来——设置页与看板页**都要用同一套档位**，手抄两份迟早漂。
 
-新增 12 条用例。
+新增 20 条用例（period 4 条 + scopedState 6 条 + store 10 条）。
+```
+
+- [ ] **Step 9：M2 的修复——store 也要记周期**
+
+**这是审查提出来的真问题**：看板是**「人设 × 周期」两个维度**的空间，
+但 store 只记了人设（`viewedIpId`）。**换周期时旧数据会赖着**——
+页面上摆着上一周期的合计与图表，而输入框里已经是新周期；
+读失败时更糟——「读取失败」的标签旁边还挂着一整屏上一周期的数字。
+
+**改什么**（`src/stores/dashboard.ts`）：
+
+1. **加 `viewedPeriod`**：与 `viewedIpId` 是一对，记「这屏数据属于哪段周期」。
+   `null` = 用后端默认（最近 30 天）。
+2. **换人设或换周期都清空数据**：判断从
+   `viewedIpId.value !== ipId` 改成
+   `viewedIpId.value !== ipId || viewedPeriod.value !== key`，
+   **`key = period ?? null`**（`undefined` 与 `null` 一视同仁）。
+   清空仍然**趁在请求之前**，`failed` 也一起复位。
+
+**加什么用例**（`src/stores/__tests__/dashboard.test.ts`，共 7 条）：
+
+| 用例 | 钉的是哪一件事 |
+|---|---|
+| `读成功之后 loaded 是 true` | 读到东西之后 `loaded` 是真 |
+| `被别的请求顶掉之后 loaded 也是 true` | **被顶掉的那次读也算「问过了」**（`loaded` 写在序号检查**之前**） |
+| `换周期立刻清空数据` | 换周期时旧周期的数**立刻**清掉；`viewedPeriod` 跟着换 |
+| `读失败之后再读成功要清掉 failed` | 上一次失败不代表现在还失败 |
+| `读成功时 load 返回 true` | `load` 的返回值说的是「我这次读到没有」 |
+| `读失败时 load 返回 false` | 同上 |
+| （period 那条）`负数天数按 1 天算` | 天数小于 1 一律按 1 天算；小数**向下取整**（7.9 天按 7 天算） |
+
+**再加两处变异**（接在上面那张 20 行的表后面）：
+
+| # | 改坏哪一处 | 该红的用例 |
+|---|---|---|
+| 21 | `src/stores/dashboard.ts` 的 `if (viewedIpId.value !== ipId \|\| viewedPeriod.value !== key)` → `if (viewedIpId.value !== ipId)` | `换周期立刻清空数据` |
+| 22 | `src/stores/dashboard.ts` 换空间那段里的 `viewedPeriod.value = key` → 删掉这一行 | `换周期立刻清空数据` |
+
+**第 21 条与第 22 条为什么都红同一条用例**：那一条用例既断言
+「换周期后旧数据立刻清掉」，也断言「`viewedPeriod` 记着新周期」。
+第 21 条改的是**判断**（周期变了算不算换空间），第 22 条改的是**记账**
+（换空间时没记下新周期）——两处坏了同一条断言就塌。
+
+**还有两处措辞与注释的修正**（同一个提交里）：
+
+- `src/utils/period.ts` 的注释：**夏令时**那天的解释要改
+  （减毫秒是按「一天恒为 24 小时」算的，夏令时那天差一天）；
+  「占位的默认值」的说法改成「默认的初值（实算出来的周期文本）」。
+- `src/utils/__tests__/period.test.ts`：**周期文本是定宽的**那条改成整串断言
+  （两半都要定宽，中间那个 `~` 不能少——后端 `parse_period` 对 `~` 两边
+  的位宽是硬要求）。
+
+**提交**：
+
+```bash
+git add src/stores/dashboard.ts src/utils/period.ts src/utils/__tests__/period.test.ts src/stores/__tests__/dashboard.test.ts
+```
+
+提交信息写进 UTF-8 文件后 `git commit -F <file> -- <显式路径>`：
+
+```
+fix(web): 看板的 store 记周期，换周期与读失败都要清干净
+
+看板是「人设 × 周期」两个维度的空间：换了人设是换了一个空间，
+换了周期是同一个空间里的另一段时间——两种换法都得清空旧数据。
+不清空就是在骗人：读在飞时页面上还摆着上一周期的合计与图表，
+读失败时更糟——「读取失败」的标签旁边还挂着一整屏上一周期的数字。
+
+store 里加 viewedPeriod，与 viewedIpId 是一对。
+换周期立刻清空数据，并补齐 loaded 的置真时机与 load 返回值的断言。
+
+另修三处：负数天数按 1 天算（小数向下取整，口径与后端一致）、
+周期文本整串定宽的断言、夏令时那段的解释与「默认值」的措辞。
 ```
 
 ## Task 8：图表层与看板页
@@ -3105,7 +3790,10 @@ export function trendLineOption(points: TrendPoint[]): EChartsCoreOption {
       {
         type: 'line',
         name: '每日阅读',
-        data: points.map((p) => p.views),
+        // **数据项用 `{ value }` 的形状**（不是裸数字）：
+        // 柱状与折线共用同一种数据项形状——`series[0].data[i].value`
+        // 是这一列的读法，工具与用例都按它来。
+        data: points.map((p) => ({ value: p.views })),
         showSymbol: false,
         lineStyle: { color: TREND_COLOR, width: 2 },
         itemStyle: { color: TREND_COLOR },
@@ -3414,14 +4102,18 @@ onMounted(async () => {
           placeholder="周期，例：2026-12-18~2026-12-24（留空 = 最近 30 天）"
           style="width: 320px"
         />
-        <n-button type="primary" :loading="dashStore.loading" @click="reload">读取</n-button>
+        <n-button type="primary" :loading="dashStore.loading" @click="reload">
+          重新读取
+        </n-button>
       </div>
     </template>
 
     <!--
       **状态档（五档）**：档位顺序与文案见 `src/utils/scopedState.ts`。
       「读取失败」那一档**旁边补一句小字**告诉用户怎么重试——
-      这一页的入口是**卡片右上角**那个「读取」。
+      这一页的入口是**页面右上角**那个「重新读取」。
+      （按钮名与设置页那个同名：`ipScopedState` 里那句重试提示
+      在两页上都成立，一句文案不许只在一页为真。）
     -->
     <div style="display: flex; align-items: center; gap: 8px">
       <n-tag v-if="state.kind === 'tag'" :type="state.type ?? 'default'" size="small">
@@ -3602,7 +4294,7 @@ pnpm exec vitest run
 ```
 
 **期望**：`src/charts` 那 5 条新用例全绿；`vue-tsc` 退出码 0；
-全量前端用例一条没红（既有 315 条 + 本任务 5 条）。
+全量前端用例一条没红（既有 345 条 + 本任务 5 条 = 350 条）。
 
 - [ ] **Step 7：变异验证（每条用例一次，共 5 处）**
 
@@ -3707,8 +4399,13 @@ pnpm exec vue-tsc --noEmit
 pnpm exec vitest run
 ```
 
-**期望**：`vue-tsc` 退出码 0；vitest 全绿（S7 是 19 个文件 / 315 条，
-本切片新增 `src/charts/__tests__/theme.test.ts` 5 条）。
+**期望**：`vue-tsc` 退出码 0；vitest 全绿（**24 个文件 / 350 条**——
+S7 是 19 个文件 / 315 条，本切片新增
+`src/api/__tests__/dashboard.test.ts` 3 条、
+`src/utils/__tests__/period.test.ts` 5 条、
+`src/utils/__tests__/scopedState.test.ts` 6 条、
+`src/stores/__tests__/dashboard.test.ts` 16 条、
+`src/charts/__tests__/theme.test.ts` 5 条）。
 
 - [ ] **Step 4：真机走查**
 
@@ -3817,3 +4514,113 @@ docs: S8 收尾——门禁结果、推迟项登记与切片地图更新
 - [ ] 总览计划书的 **S8 那行**已更新（条数写真实数字）
 - [ ] 推迟项登记表里**追加了本切片新产生的推迟项**
 - [ ] 本计划书末尾有**收尾报告**（六块：门禁／真机／推迟项／未做的／终审后改的／下一个切片）
+
+---
+
+## 收尾报告
+
+- **做了什么**（S8 的三个交付物）：
+  1. **周期的公共件**：`domain/period.rs`（`parse_period` / `format_period` /
+     `recent_period`）——`domain/feedback.rs` 里原来手抄的三件套改成调用它，
+     **复盘那六条错误文案一个字没变**。
+  2. **看板数据**：`domain/dashboard.rs`（合计、平台对比、每日趋势、爆款/扑街）
+     + `models.rs` 里的五个结构体（`Dashboard` / `DashboardTotals` / `PlatformStat` /
+     `TrendPoint` / `ArticleStat`）+ `commands/dashboard.rs` 的 `get_dashboard`
+     （周期在**命令层**解析，用户填的坏文本一个查询都发不出去）。
+  3. **看板页面**：`src/charts/theme.ts`（ECharts option）+ `src/components/ChartCanvas.vue`
+     + `src/pages/Dashboard.vue` + `src/stores/dashboard.ts`；
+     设置页里手抄的档位函数换成共享的 `src/utils/scopedState.ts`，
+     周期输入框的初值也换成共享的 `src/utils/period.ts`。
+
+- **门禁**（都在本切片收尾时跑过，退出码全是 0）：
+  - `cargo test --manifest-path src-tauri/Cargo.toml -j 1`：**通过 878 条，失败 0 条**
+    （18 个测试目标；库内单测 780 条，`tests/dashboard_commands.rs` 5 条）；
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 1 -- -D warnings`：
+    退出码 **0**（只有一条 cargo manifest 级别的
+    「unused dependency `tokio-cron-scheduler`」警告，**不是 clippy lint**，不影响退出码）；
+  - `pnpm exec vue-tsc --noEmit`：退出码 **0**；
+  - `pnpm exec vitest run`：**通过 350 条**（24 个测试文件）；
+  - `python tools/sync_plan_code.py docs/superpowers/plans/2026-12-10-s8-dashboard.md --check`：
+    退出码 **0**（7 个 `Create:` 文件的代码块与仓库逐字一致）。
+  - **变异验证**：计划书给每个任务都列了变异处数（Task 1：8 处、Task 2：5 处、
+    Task 3：6 处、Task 5：5 处、Task 6：4 处、Task 7：22 处、Task 8：5 处）。
+    **子代理配额用尽之后，控制者自己补跑了一部分**：Task 3 的第 6 处、Task 5 的**全部 5 处**、
+    Task 7 的第 16／21／22／11 处（那四处正好是 M2 修复动的那几行）。
+    日志留在 `target/t3_mut.log` / `target/t5_mut.log` / `target/t7_mut.log`
+    （都在 `target/` 下，**不入库**）。规矩是**备份用 `cp`、还原用 `cp`（不带 `-p`）**、
+    还原后 `cmp` 逐字节比对、重跑确认全绿；Rust 侧每次都先确认输出里有
+    `Compiling ip-desk v0.1.0`（否则跑的是旧二进制，结果不算数）。
+
+- **真机**（`pnpm tauri dev` 起真窗口，用 CDP 连进 WebView 操作；
+  探针脚本是 `.cjs`，放在 `D:/tmp/probe/`（**仓库外，未入库**）。
+  这里照实写结果）：
+  1. **侧边栏点「数据看板」→ 页面打开**，不是白屏；
+     **0 条 console error/warning、0 个 HTTP ≥ 400、0 个未捕获异常**。
+  2. **有数据时**（周期 `2026-12-03~2027-01-01`，即默认的最近 30 天）：
+     合计区是**四个数字格**（发布 1 / 阅读 999 / 点赞 888 / 评论 37）；
+     **三张图都画出来了**（两张平台柱状图 + 一张趋势折线，canvas 尺寸
+     501×240 / 500×240 / 1017×260）；**y 轴从 0 起**（三张图最下面一格都是 0）；
+     爆款与扑街**两份清单都有行**（区间里只有一篇文章，两份清单是同一批——
+     这正是计划书里写明的「爆款与扑街可以重叠」）。
+  3. **空状态**（周期改成 `2026-12-01~2026-12-19`，这段时间没有发布记录）：
+     合计区是**四个 0**，两份清单各写「**这段时间里没有发布记录**」。
+     **照实说**：**顶层那行状态区是空的**——状态档的第五档以「看板为 null」为准，
+     而后端在空区间**照样返回**一份合计全 0 的看板，那一档**够不着**。
+     「这段时间里没有发布记录」这句话**确实出现在页面上**（在两份清单里），
+     不是空白、也不是卡在「正在读取…」。这一点已登记成推迟项。
+  4. **换人设、换周期，数字跟着换**：
+     切到第二个人设「走查用第二人设」→ 四个数字全 0（两份清单都是「这段时间里没有发布记录」）；
+     切回「测试人设」→ 1 / 999 / 888 / 37；
+     周期换成单日 `2026-12-20~2026-12-20` → 仍是 1 / 999 / 888 / 37
+     （那条发布记录就在这天）；周期挪到没有记录的那段 → 四个 0。
+  5. **顺带验的坏路径**：周期填 `坏周期` → 状态区变成「**读取失败**」+
+     「点页面右上角的「重新读取」重试」，弹一条中文提示
+     「读取看板数据失败: 看板周期的格式不对: 请用「起始日~结束日」，例如 2026-12-18~2026-12-24」，
+     **没有未捕获异常、没有 HTTP ≥ 400**。控制台里那条 `error:` 是前端 `withToast` 的老规矩
+     （每个失败的 invoke 都记一条），**不是看板这一页独有的**。
+  6. **真机走查在应用库里留下了东西**：用**界面本身**（「人设配置」页 → 新建 → 保存）
+     在 `%APPDATA%\com.lumen.personip\ip.db` 里新建了第二个人设「走查用第二人设」（id 2）。
+     应用**没有删除人设的入口**，所以它留在库里了——名字自带说明，不影响别的数据。
+
+- **推迟项**：登记处新增 **3 条**本切片产生的推迟项：
+  **趋势没有每天的评论数**（`TrendPoint` 只有 `published` / `views` / `likes`）、
+  **图表渲染没有测试覆盖**（vitest 是 node 环境、不许写组件测试，
+  「y 轴从 0 起」这类只有真机看得见；本切片把 option 层的 `min: 0` 用单测钉住了）、
+  **看板页「空数据」那一档够不着**（详见上面真机第 3 条）。
+  **S8 计划书 Task 9 Step 5** 与**总览计划书的推迟项登记表**两边都登记了。
+
+- **未做的**（照实列）：
+  - **前端没有组件测试**（全局约定：vitest 是 `environment: 'node'`，jsdom 在本机装不上）——
+    图表**画出来是什么样**没有自动化回归，只有真机这一条路；
+    本切片把能单测的那一层（option 里的 `min: 0`、平台色、tooltip 的三个数）都钉住了。
+  - **没截到「换人设那一瞬」的界面**：要看那一瞬得把探针卡在两个请求之间，
+    真机上没做到；「换人设立刻清空数据」「换周期立刻清空数据」**只有 store 层的单测**守着。
+  - **趋势的每日点赞与每日评论没做**（要它得先定「评论归到哪一天」，是产品决定）——已登记。
+  - **看板没有下钻**：点平台柱子不反应，没有「按平台筛」「按文章排序」这类可选口径。
+  - **本切片没有写迁移**：`001_init.sql` 已定稿，看板只读既有表，**没动表结构**。
+  - **审查没派出去**：Task 1–8 的规格合规审查与代码质量审查**都没有派子代理**
+    （子代理配额在切片的第 3 段用尽，五个后台代理全部 HTTP 429），
+    **由控制者自己逐个文件读过**（`domain/period.rs`、`domain/dashboard.rs`、
+    `commands/dashboard.rs`、`tests/dashboard_commands.rs`、`src/types/models.ts`、
+    `src/api/dashboard.ts`、`src/stores/dashboard.ts`、`src/utils/{period,scopedState}.ts`、
+    `src/charts/theme.ts`、`src/components/ChartCanvas.vue`、`src/pages/Dashboard.vue`、
+    `src/pages/Settings.vue`），**没发现违例**——但这**不等于**有独立审查者签字。
+  - **测试条数与计划书的预告一致**：Task 8 预告的「本任务 5 条」前端测试落在
+    `src/charts/__tests__/theme.test.ts`（**5 条**），Task 9 Step 3 预告的
+    「24 个文件 / 350 条」与实测**一模一样**。
+
+- **终审之后又改的**（没有派出去终审，所以这一块记的是**审查缺位之后**由控制者自己查出并改掉的）：
+  - **Task 5 的计划书表格订正**：原表写「把 `ip_id` 改名成 `profile_id` 会让
+    snake_case 那条变红」——**实测反了**：改名后红的是 **camelCase 那条**
+    （连带另外三条也红，因为它们也先撞上「命令没成功」），
+    snake_case 那条**照样绿**（它发的 `ip_id` 本来就被拒）。
+    计划书已按实测改写，并加了一段说明为什么是这条红。
+  - **Task 7 的 M2 修复**（换周期时数据没立刻清空，旧周期的数字还挂着）：
+    store 加了 `viewedPeriod`，判定条件从「人设变了」改成「**人设变了或周期变了**」，
+    两处措辞与注释同步改了。落在 `ed08b76`。
+  - **Task 3 中途的一次事故**：变异脚本在还原之前被打断，仓库里一度留下
+    `unwrap_or((1, 1, 1))`——用 `cp`（不带 `-p`）从 `src-tauri/.mut/` 的备份还原，
+    `cmp` 逐字节比对确认回到 `unwrap_or((0, 0, 0))`，重跑全绿。
+
+- **下一个切片**：**S9（备份恢复 + 调度 + 更新器）**——备份可恢复；定时任务按频率跑。
+
