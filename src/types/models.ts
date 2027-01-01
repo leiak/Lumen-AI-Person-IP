@@ -592,13 +592,21 @@ export interface DashboardTotals {
 
 /** 一个平台在这段时间里的合计。 */
 export interface PlatformStat {
+  /** 四个平台里的哪一个（取值与 `PLATFORM_LABELS` 的键一致）。 */
   platform: Platform
+  /** 发布条数（数的是发布记录，不是文章）。 */
   published: number
+  /** 阅读合计。 */
   views: number
+  /** 点赞合计。 */
   likes: number
+  /** 收藏合计。 */
   saves: number
+  /** 转发合计。 */
   shares: number
+  /** 涨粉合计。 */
   fans: number
+  /** 评论条数。 */
   comments: number
 }
 

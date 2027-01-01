@@ -1,33 +1,32 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }))
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 
-vi.mock('@tauri-apps/api/core', () => ({
-  invoke: invokeMock,
-}))
-
+// client.ts 在模块顶层 import 了 naive-ui 的 createDiscreteApi。
+// 这里替换成空实现，避免把整个 naive-ui 拖进 node 环境。
 vi.mock('naive-ui', () => ({
   createDiscreteApi: vi.fn(() => ({ message: { error: vi.fn() } })),
 }))
 
+import { invoke } from '@tauri-apps/api/core'
 import { getDashboard } from '../dashboard'
 
 describe('dashboard api', () => {
   beforeEach(() => {
     // **先重置 mock**：否则上一条用例的调用会混进这一条的断言里。
-    invokeMock.mockReset()
+    vi.mocked(invoke).mockReset()
   })
 
   it('get_dashboard 把 ipId 放进具名参数', async () => {
-    invokeMock.mockResolvedValue({})
+    vi.mocked(invoke).mockResolvedValue({} as never)
     await getDashboard(7)
-    expect(invokeMock).toHaveBeenCalledWith('get_dashboard', { ipId: 7, period: null })
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('get_dashboard', { ipId: 7, period: null })
   })
 
   it('get_dashboard 带周期时把周期传过去', async () => {
-    invokeMock.mockResolvedValue({})
+    vi.mocked(invoke).mockResolvedValue({} as never)
     await getDashboard(7, '2026-12-18~2026-12-24')
-    expect(invokeMock).toHaveBeenCalledWith('get_dashboard', {
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('get_dashboard', {
       ipId: 7,
       period: '2026-12-18~2026-12-24',
     })
@@ -57,7 +56,7 @@ describe('dashboard api', () => {
       topArticles: [],
       bottomArticles: [],
     }
-    invokeMock.mockResolvedValue(dashboard)
+    vi.mocked(invoke).mockResolvedValue(dashboard as never)
     const got = await getDashboard(7)
     expect(got).toEqual(dashboard)
   })
