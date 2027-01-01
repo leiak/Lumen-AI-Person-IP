@@ -6,6 +6,7 @@ pub mod comment;
 pub mod comment_fetch;
 pub mod comment_parse;
 pub mod comment_tag;
+pub mod dashboard;
 pub mod ending;
 pub mod feedback;
 pub mod fingerprint;

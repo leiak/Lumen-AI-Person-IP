@@ -402,6 +402,107 @@ impl Platform {
     }
 }
 
+/// 看板的一屏数据。
+///
+/// **一屏就是四个维度**：合计、四个平台的对比、每天的趋势、爆款与扑街。
+///
+/// **`period` 是规范周期文本**（`起始日~结束日`，定宽）——
+/// 前端把它显示在标题栏上，用户看到的与库里存的是同一段。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Dashboard {
+    /// 人设 id。
+    pub ip_id: i64,
+    /// 周期文本（`起始日~结束日`）。
+    pub period: String,
+    /// 起始日（`YYYY-MM-DD`）。
+    pub start_date: String,
+    /// 结束日（`YYYY-MM-DD`）。
+    pub end_date: String,
+    /// 这段时间的合计。
+    pub totals: DashboardTotals,
+    /// 四个平台各自的合计（**顺序固定**，没有数据的平台也给 0）。
+    pub platforms: Vec<PlatformStat>,
+    /// 每天一行（**区间里的每一天都在**，没有发布记录的天补 0）。
+    pub trend: Vec<TrendPoint>,
+    /// 阅读数最高的五篇。
+    pub top_articles: Vec<ArticleStat>,
+    /// 阅读数最低的五篇。
+    pub bottom_articles: Vec<ArticleStat>,
+}
+
+/// 这段时间的合计。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardTotals {
+    /// 发布条数（数的是**发布记录**，不是文章）。
+    pub published: i64,
+    /// 阅读合计。
+    pub views: i64,
+    /// 点赞合计。
+    pub likes: i64,
+    /// 收藏合计。
+    pub saves: i64,
+    /// 转发合计。
+    pub shares: i64,
+    /// 涨粉合计。
+    pub fans: i64,
+    /// 评论条数。
+    pub comments: i64,
+}
+
+/// 一个平台在这段时间里的合计。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformStat {
+    /// 平台。
+    pub platform: Platform,
+    /// 发布条数。
+    pub published: i64,
+    /// 阅读合计。
+    pub views: i64,
+    /// 点赞合计。
+    pub likes: i64,
+    /// 收藏合计。
+    pub saves: i64,
+    /// 转发合计。
+    pub shares: i64,
+    /// 涨粉合计。
+    pub fans: i64,
+    /// 评论条数。
+    pub comments: i64,
+}
+
+/// 某一天的合计（趋势图上的一个点）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrendPoint {
+    /// 那一天（`YYYY-MM-DD`）。
+    pub date: String,
+    /// 那天的发布条数。
+    pub published: i64,
+    /// 那天的阅读合计。
+    pub views: i64,
+    /// 那天的点赞合计。
+    pub likes: i64,
+}
+
+/// 一篇文章在这段时间里的合计（爆款与扑街清单上的一行）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ArticleStat {
+    /// 文章 id。
+    pub article_id: i64,
+    /// 文章标题。
+    pub title: String,
+    /// 阅读合计（这篇发在所有平台上的合计）。
+    pub views: i64,
+    /// 点赞合计。
+    pub likes: i64,
+    /// 评论条数。
+    pub comments: i64,
+}
+
 /// 一个平台的改写版本。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
