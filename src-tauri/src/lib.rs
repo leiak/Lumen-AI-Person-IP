@@ -69,6 +69,7 @@ pub fn run() {
             commands::prompt::activate_prompt,
             commands::feedback::build_digest,
             commands::feedback::list_digests,
+            commands::dashboard::get_dashboard,
             commands::material::list_materials,
             commands::material::add_material,
             commands::material::collect_materials,
